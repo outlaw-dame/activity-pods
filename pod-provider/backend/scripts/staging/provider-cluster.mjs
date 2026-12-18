@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 
 export async function callProviderAction({ service, action, params, env = process.env }) {
   const { ServiceBroker } = require('moleculer');
-  const RdfJSONSerializer = require('../../RdfJSONSerializer.js');
+  const { RdfJSONSerializer } = require('../../RdfJSONSerializer.mts');
   const { validateRedisTransporterUrl } = require('../../config/moleculer-fabric.js');
   const transporter = validateRedisTransporterUrl(env.SEMAPPS_REDIS_TRANSPORTER_URL);
   if (!transporter) throw new Error('SEMAPPS_REDIS_TRANSPORTER_URL is required to reach the provider');

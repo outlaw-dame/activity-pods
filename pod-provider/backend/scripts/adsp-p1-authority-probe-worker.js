@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const { ServiceBroker } = require('moleculer');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 
 const nodeID = process.env.ADSP_P1_WORKER_NODE_ID;
 const namespace = process.env.ADSP_P1_NAMESPACE;

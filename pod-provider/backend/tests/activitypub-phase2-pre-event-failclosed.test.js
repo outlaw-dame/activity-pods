@@ -2,7 +2,7 @@
 
 const {
   createOutboxPostHandler
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 function externalSettings() {
   return {

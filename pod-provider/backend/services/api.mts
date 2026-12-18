@@ -6,6 +6,7 @@ import { optimizeApiRouteOrder, prioritizeExplicitAliases } from '../utils/api-r
 import type { ApiGateway } from '../utils/api-route-ordering.mts';
 import { applyContentIsolationHeaders, createAppShellProxy } from '../utils/app-shell.mts';
 import type { AppShellProxy } from '../utils/app-shell.mts';
+import { WebSocketMixin } from '../mixins/websocket.mts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 /**
@@ -23,9 +24,8 @@ interface ApiGatewayUsed {
   };
 }
 const { Errors: E } = ApiGatewayService as unknown as ApiGatewayUsed;
-// The WebSocket mixin and config/config.js are still CommonJS.
+// config/config.js is still CommonJS.
 const require = createRequire(import.meta.url);
-const WebSocketMixin = require('../mixins/websocket.js') as Record<string, unknown>;
 const CONFIG = require('../config/config.js') as { BASE_URL: string; PORT: unknown; FRONTEND_URL: string };
 
 /** The parts of a Moleculer Context the actions and the methods use. */
@@ -166,7 +166,7 @@ export const ApiService = {
     },
     // Every request reaches the gateway through this method (moleculer-web creates its server with it).
     httpHandler(this: ApiServiceThis, req: IncomingMessage, res: ServerResponse, next?: unknown) {
-      // A WebSocket upgrade (mixins/websocket.js) also comes through here; it is never a page or a file.
+      // A WebSocket upgrade (mixins/websocket.mts) also comes through here; it is never a page or a file.
       if (!req.headers.upgrade) {
         if (this.appShellProxy?.(req, res)) return undefined;
         applyContentIsolationHeaders(req, res);

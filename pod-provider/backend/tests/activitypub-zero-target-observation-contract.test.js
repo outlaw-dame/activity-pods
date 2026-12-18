@@ -3,7 +3,7 @@
 const {
   REMOTE_DELIVERY_PLANNED_EVENT,
   createOutboxPostHandler
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 const { toSidecarOutboxPayload } = require('../utils/activitypub-delivery-handoff.mts');
 
 function externalSettings() {

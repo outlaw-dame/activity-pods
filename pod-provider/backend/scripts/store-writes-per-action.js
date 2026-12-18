@@ -26,8 +26,14 @@ const ACTIONS = [
   'reply',
   'boost',
   'follow',
-  'unfollow'
+  'unfollow',
+  'quote',
+  'quote-request',
+  'mention',
+  'dm'
 ];
+// FEP-044f quote property and QuoteRequest, as full IRIs so they survive whatever context the outbox applies.
+const FEP044F = 'https://w3id.org/fep/044f#';
 // Recipients that follow the sender in the follow/unfollow samples: past every follower set the posts use.
 const FOLLOW_INDEX_START = 100;
 const SETTLE_MS = 2_000;
@@ -333,6 +339,38 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
         }
         if (action === 'boost')
           activity = { type: 'Announce', object: noteId, to: [AS_PUBLIC], cc: [sender.webId, actorFollowers] };
+        const mention = { type: 'Mention', href: sender.webId, name: `@${sender.username}` };
+        // A quote post (FEP-044f `quote`), public, telling the quoted author.
+        const quoteNote = n => ({
+          type: 'Create',
+          to: [AS_PUBLIC],
+          cc: [sender.webId, actorFollowers],
+          object: { type: 'Note', content: `Quote ${n}`, [`${FEP044F}quote`]: noteId, tag: [mention] }
+        });
+        if (action === 'quote') activity = quoteNote(i);
+        if (action === 'quote-request') {
+          // Setup (not measured): the quote post the request is for. Measured: the request and its answer (stamp, Accept).
+          const quote = await post(broker, actor, quoteNote(i), `spa-setup-quote-${i}-${Date.now()}`);
+          await sleep(SETTLE_MS);
+          const quoteId = typeof quote.object === 'string' ? quote.object : quote.object?.id;
+          activity = { type: `${FEP044F}QuoteRequest`, object: noteId, instrument: quoteId, to: [sender.webId] };
+        }
+        if (action === 'mention') {
+          activity = {
+            type: 'Create',
+            to: [AS_PUBLIC],
+            cc: [sender.webId, actorFollowers],
+            object: { type: 'Note', content: `@${sender.username} mention ${i}`, tag: [mention] }
+          };
+        }
+        if (action === 'dm') {
+          // A direct message: addressed to the one person mentioned, nobody else (Mastodon's and Bonfire's shape).
+          activity = {
+            type: 'Create',
+            to: [sender.webId],
+            object: { type: 'Note', content: `@${sender.username} direct ${i}`, to: [sender.webId], tag: [mention] }
+          };
+        }
         if (action === 'unlike') {
           const like = await post(
             broker,

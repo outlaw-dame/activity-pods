@@ -15,7 +15,7 @@ on:
       actions:
         description: Space-separated actions to measure (default all)
         required: false
-        default: 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow'
+        default: 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow quote quote-request mention dm'
       one_write:
         description: One write per new item (APDM_ONE_WRITE_PER_ITEM); 'false' measures without it
         required: false
@@ -159,7 +159,7 @@ jobs:
 
       - name: Measure each action
         env:
-          ACTIONS_TO_RUN: ${{ github.event.inputs.actions || 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow' }}
+          ACTIONS_TO_RUN: ${{ github.event.inputs.actions || 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow quote quote-request mention dm' }}
         run: |
           set -euo pipefail
           posts=$(( SAMPLES / 3 )); [ "${posts}" -lt 3 ] && posts=3
@@ -222,7 +222,7 @@ jobs:
           console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
           const failures = {};
           const paths = {};
-          for (const action of ['post-1', 'post-10', 'post-100', 'post-hashtag', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow']) {
+          for (const action of ['post-1', 'post-10', 'post-100', 'post-hashtag', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow', 'quote', 'quote-request', 'mention', 'dm']) {
             const file = `measurements/result-${action}.json`;
             if (!fs.existsSync(file)) { console.log(`| ${action} | missing | | | | | | | | |`); continue; }
             const all = JSON.parse(fs.readFileSync(file, 'utf8')).samples;

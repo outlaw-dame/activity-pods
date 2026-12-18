@@ -47,6 +47,9 @@ const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod
 const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
 const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
+const { SameServerFollowDedupeMiddleware } = require('./middlewares/same-server-follow-dedupe.mts');
+const { LocalPodActorReadMiddleware } = require('./middlewares/local-pod-actor-read.mts');
+const { PollVotesNotRepliesMiddleware } = require('./middlewares/poll-votes-not-replies.mts');
 const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
 const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
@@ -159,7 +162,16 @@ function createPodCellMiddlewares() {
     // Replies between two Pods on this provider skip the inbox's reply-policy check; check them here.
     LocalReplyPolicyGateMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.CONVERSATION_RECORD_RECEIVED }),
     // Unfollow also removes a remote account's published id when it was followed by another of its URLs.
-    FollowTargetAliasMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.UNFOLLOW_BY_ACTOR_ID_ENABLED, logger: console }),
+    FollowTargetAliasMiddleware({
+      baseUrl: CONFIG.BASE_URL,
+      enabled: CONFIG.UNFOLLOW_BY_ACTOR_ID_ENABLED,
+      logger: console
+    }),
+    // A follow or unfollow between two Pods on this provider is written once, not again when received.
+    SameServerFollowDedupeMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.SAME_SERVER_FOLLOW_DEDUPE_ENABLED }),
+    LocalPodActorReadMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.LOCAL_POD_ACTOR_READ_ENABLED }),
+    // Poll votes are counted by the polls service and stay out of the poll's replies collection.
+    PollVotesNotRepliesMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.POLL_VOTES_NOT_REPLIES_ENABLED }),
     InboxActorMismatchLogMiddleware({ logger: console }),
     SignerKeyCacheMiddleware(),
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one

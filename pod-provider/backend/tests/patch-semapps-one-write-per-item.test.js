@@ -13,14 +13,6 @@ const WEBACL_ROOT = path.dirname(require.resolve('@semapps/webacl/package.json')
 const FILES = {
   addRights: [path.join(WEBACL_ROOT, 'dist', patch.ADD_RIGHTS_PATH), patch.patchAddRights, [[patch.ADD_RIGHTS_BEFORE, patch.ADD_RIGHTS_AFTER]]],
   middleware: [path.join(WEBACL_ROOT, 'dist', patch.MIDDLEWARE_PATH), patch.patchMiddleware, [[patch.MIDDLEWARE_BEFORE, patch.MIDDLEWARE_AFTER]]],
-  post: [
-    path.join(LDP_ROOT, 'dist', patch.POST_PATH),
-    patch.patchPost,
-    [
-      [patch.POST_INSERT_BEFORE, patch.POST_INSERT_AFTER],
-      [patch.POST_CREATE_BEFORE, patch.POST_CREATE_AFTER]
-    ]
-  ],
   create: [
     path.join(LDP_ROOT, 'dist', patch.CREATE_PATH),
     patch.patchCreate,
@@ -30,6 +22,9 @@ const FILES = {
     ]
   ]
 };
+
+// ldp.container.post as installed: it is not patched by this script, so it is loaded as is.
+const POST_FILE = path.join(LDP_ROOT, 'dist', 'services/container/actions/post.js');
 
 // Installed source with our patch reverted (a no-op before postinstall), i.e. the pinned upstream.
 function upstream(name) {
@@ -58,7 +53,7 @@ class MoleculerError extends Error {
 
 const urlJoin = (...parts) => parts.map((part, i) => (i === 0 ? part.replace(/\/+$/u, '') : part.replace(/^\/+|\/+$/gu, ''))).join('/');
 const getAclUriFromResourceUri = (baseUrl, uri) => uri.replace(baseUrl, urlJoin(baseUrl, '_acl'));
-// Enough of webacl's processRights for user / anon read, write and control
+// Enough of webacl's processRights for user / anyUser / anon read, write and control
 function processRights(rights, aclUri) {
   const out = [];
   const modes = { read: 'Read', append: 'Append', write: 'Write', control: 'Control' };
@@ -68,6 +63,7 @@ function processRights(rights, aclUri) {
       if (!value[mode]) continue;
       if (kind === 'user') out.push({ auth: `${aclUri}${name}`, p: `${ACL}agent`, o: value.uri });
       if (kind === 'anon') out.push({ auth: `${aclUri}${name}`, p: `${ACL}agentClass`, o: 'http://xmlns.com/foaf/0.1/Agent' });
+      if (kind === 'anyUser') out.push({ auth: `${aclUri}${name}`, p: `${ACL}agentClass`, o: `${ACL}AuthenticatedAgent` });
     }
   }
   return out;
@@ -119,7 +115,7 @@ async function run({ env, webId = ALICE, failUpdate = false, controlledCreate = 
   const { default: WebAclMiddleware } = evalModule(patched('middleware'), STUBS);
   const { action: addRightsAction } = evalModule(patched('addRights'), STUBS);
   const { default: createSchema } = evalModule(patched('create'), STUBS);
-  const { default: postSchema } = evalModule(patched('post'), STUBS);
+  const { default: postSchema } = evalModule(fs.readFileSync(POST_FILE, 'utf8'), STUBS);
   let counter = 0;
   const broker = new ServiceBroker({ logger: false, middlewares: [WebAclMiddleware({ baseUrl: BASE, podProvider: true })] });
   broker.createService({
@@ -140,7 +136,19 @@ async function run({ env, webId = ALICE, failUpdate = false, controlledCreate = 
   broker.createService({
     name: 'ldp.registry',
     actions: {
-      getByUri() {
+      // As SemApps: a resource's options come from its container, found through the ldp:contains link
+      // already written; without it, the default options, whose 'system' rights let anyUser write.
+      getByUri(ctx) {
+        const { resourceUri } = ctx.params;
+        const linked = writes.some(
+          w => w.kind === 'insert' && w.text === `<${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${resourceUri}>`
+        );
+        if (resourceUri && !linked) {
+          return {
+            newResourcesPermissions: who => (who === 'system' ? { anon: { read: true }, anyUser: { write: true } } : { user: { uri: who, write: true } }),
+            controlledActions: {}
+          };
+        }
         return {
           newResourcesPermissions: owner => ({ user: { uri: owner, read: true, write: true, control: true } }),
           controlledActions: controlledCreate ? { create: 'notes.create' } : {}
@@ -269,31 +277,39 @@ describe('one write per new item', () => {
     }
   });
 
-  test("the Pod owner's new item is written with one update: rights, container link, tags, resource", async () => {
+  test("the Pod owner's new item: the container link, then one update with rights, tags and resource", async () => {
     const { writes, events, tagCalls, error } = await run();
     expect(error).toBeNull();
-    expect(writes).toHaveLength(1);
-    const [write] = writes;
-    expect(write.kind).toBe('update');
+    expect(writes.map(w => w.kind)).toEqual(['insert', 'update']);
+    expect(writes[0].text).toBe(`<${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${CONTAINER}/n1>`);
+    const write = writes[1];
     // The owner's writes run as system (WebACL triplestore middleware), so one request carries them all.
     expect(write.webId).toBe('system');
     const operations = write.text.split(' ;\n');
-    expect(operations).toHaveLength(4);
+    expect(operations).toHaveLength(3);
     expect(operations[0]).toMatch(new RegExp(`^INSERT DATA \\{ GRAPH <${ACL_GRAPH}> \\{ `, 'u'));
     expect(operations[0]).toContain(`<${BASE}/_acl/alice/data/as/note/n1#Control> <${ACL}agent> <${ALICE}>`);
-    expect(operations[1]).toBe(`INSERT DATA { <${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${CONTAINER}/n1> }`);
-    expect(operations[2]).toContain('<http://purl.org/dc/terms/created>');
-    expect(operations[2]).toContain(`<${CONTAINER}/n1> <http://purl.org/dc/terms/creator> <${ALICE}> .`);
-    expect(operations[3]).toMatch(/^INSERT \{ /u);
+    expect(operations[1]).toContain('<http://purl.org/dc/terms/created>');
+    expect(operations[1]).toContain(`<${CONTAINER}/n1> <http://purl.org/dc/terms/creator> <${ALICE}> .`);
+    expect(operations[2]).toMatch(/^INSERT \{ /u);
     // The awaited tagger still runs and finds nothing to add
     expect(tagCalls).toHaveLength(1);
     expect(tagCalls[0].newData).toMatchObject({ 'dc:creator': ALICE });
     expect(events).toEqual([`webacl.created:${CONTAINER}/n1`, 'ldp.created:true', 'attached']);
   });
 
+  test("the new item's rights come from its container, never the defaults that let any signed-in user write", async () => {
+    for (const webId of [ALICE, 'system']) {
+      const { writes } = await run({ webId });
+      const acl = writes.find(w => w.kind === 'update').text.split(' ;\n')[0];
+      expect(acl).toContain(`<${ACL}agent>`);
+      expect(acl).not.toContain('AuthenticatedAgent');
+    }
+  });
+
   test('a dc:created the resource already has is kept, as the tagger does', async () => {
     const { writes } = await run({ withCreated: true });
-    const tags = writes[0].text.split(' ;\n')[2];
+    const tags = writes[1].text.split(' ;\n')[1];
     expect(tags).not.toContain('/created>');
     expect(tags).toContain('/modified>');
   });
@@ -303,29 +319,30 @@ describe('one write per new item', () => {
     expect(writes.map(w => w.kind)).toEqual(['insert', 'insert', 'update', 'tag']);
     expect(writes[0].text).toBe(`<${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${CONTAINER}/n1>`);
     expect(writes[1].text).toMatch(new RegExp(`^GRAPH <${ACL_GRAPH}> `, 'u'));
+    expect(writes[1].text).not.toContain('AuthenticatedAgent');
     expect(tagCalls).toHaveLength(1);
     expect(events[0]).toBe(`webacl.created:${CONTAINER}/n1`);
     expect(events).toContain('ldp.created:true');
   });
 
-  test('another writer keeps separate writes, the container link still before the resource', async () => {
+  test('another writer keeps the upstream writes', async () => {
     const { writes } = await run({ webId: BOB });
     expect(writes.map(w => w.kind)).toEqual(['insert', 'insert', 'update', 'tag']);
-    expect(writes[0].text).toMatch(new RegExp(`^GRAPH <${ACL_GRAPH}> `, 'u'));
-    expect(writes[1].text).toBe(`<${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${CONTAINER}/n1>`);
-    expect(writes[1].webId).toBe(BOB);
+    expect(writes[0].text).toBe(`<${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${CONTAINER}/n1>`);
+    expect(writes[0].webId).toBe(BOB);
+    expect(writes[1].text).toMatch(new RegExp(`^GRAPH <${ACL_GRAPH}> `, 'u'));
   });
 
   test('with tagging before the event switched off, tags stay with the event handler', async () => {
     process.env.APDM_TAG_BEFORE_CREATED_EVENT = 'false';
     const { writes, events } = await run();
-    expect(writes).toHaveLength(1);
-    expect(writes[0].text.split(' ;\n')).toHaveLength(3);
-    expect(writes[0].text).not.toContain('dc/terms/created');
+    expect(writes.map(w => w.kind)).toEqual(['insert', 'update']);
+    expect(writes[1].text.split(' ;\n')).toHaveLength(2);
+    expect(writes[1].text).not.toContain('dc/terms/created');
     expect(events).toContain('ldp.created:false');
   });
 
-  test('a controlled create action keeps the upstream link', async () => {
+  test('a controlled create action keeps the upstream path', async () => {
     const { writes } = await run({ controlledCreate: true });
     expect(writes.map(w => w.kind)).toEqual(['insert']);
     expect(writes[0].text).toContain('ldp#contains');
@@ -334,14 +351,14 @@ describe('one write per new item', () => {
   test('a failed update writes nothing and runs the upstream clean-up', async () => {
     const { writes, events, error } = await run({ failUpdate: true });
     expect(error).toBeTruthy();
-    expect(writes.map(w => w.kind)).toEqual(['deleteAllRights', 'update']);
-    expect(writes[1].text).toMatch(/^DELETE WHERE/u);
+    expect(writes.map(w => w.kind)).toEqual(['insert', 'deleteAllRights', 'update']);
+    expect(writes[2].text).toMatch(/^DELETE WHERE/u);
     expect(events).toEqual([]);
   });
 
   test('postinstall applied patch to installed version-locked SemApps', () => {
     const results = patch.applyPatch();
-    expect(results.map(result => result.changed)).toEqual([false, false, false, false]);
+    expect(results.map(result => result.changed)).toEqual([false, false, false]);
     for (const name of Object.keys(FILES)) {
       const [file, , pairs] = FILES[name];
       for (const [, after] of pairs) expect(fs.readFileSync(file, 'utf8')).toContain(after);

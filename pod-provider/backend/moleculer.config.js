@@ -89,7 +89,10 @@ function createPodCellMiddlewares() {
       ? new IndexedRedisCacher({
           ...redisCacherOptions,
           prefix: `${redisCacherOptions.prefix}${INDEXED_PREFIX_SUFFIX}`,
-          legacyPrefix: redisCacherOptions.prefix
+          legacyPrefix: redisCacherOptions.prefix,
+          // Refuse to cache a read that a write's clean overtook (lib/indexed-redis-cacher.mts).
+          // SEMAPPS_CACHE_READ_GUARD=false turns it off.
+          readGuard: CONFIG.CACHE_READ_GUARD_ENABLED
         })
       : new IndexedRedisCacher({ ...redisCacherOptions, mode: 'scan' })
     : undefined;

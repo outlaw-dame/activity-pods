@@ -48,6 +48,7 @@ const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-colle
 const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
 const { SameServerFollowDedupeMiddleware } = require('./middlewares/same-server-follow-dedupe.mts');
+const { LocalPodActorReadMiddleware } = require('./middlewares/local-pod-actor-read.mts');
 const { PollVotesNotRepliesMiddleware } = require('./middlewares/poll-votes-not-replies.mts');
 const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
 const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
@@ -169,6 +170,7 @@ function createPodCellMiddlewares() {
     }),
     // A follow or unfollow between two Pods on this provider is written once, not again when received.
     SameServerFollowDedupeMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.SAME_SERVER_FOLLOW_DEDUPE_ENABLED }),
+    LocalPodActorReadMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.LOCAL_POD_ACTOR_READ_ENABLED }),
     // Poll votes are counted by the polls service and stay out of the poll's replies collection.
     PollVotesNotRepliesMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.POLL_VOTES_NOT_REPLIES_ENABLED }),
     InboxActorMismatchLogMiddleware({ logger: console }),

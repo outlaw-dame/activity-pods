@@ -60,6 +60,9 @@ module.exports = {
   // A follow or unfollow between two Pods on this provider writes each side once, not once as sent and again as
   // received (on by default; SEMAPPS_SAME_SERVER_FOLLOW_DEDUPE=false turns it off).
   SAME_SERVER_FOLLOW_DEDUPE_ENABLED: process.env.SEMAPPS_SAME_SERVER_FOLLOW_DEDUPE !== 'false',
+  // Read the actor of another Pod on this provider from the store, not over HTTP to this same server
+  // (on by default; SEMAPPS_LOCAL_POD_ACTOR_READ=false turns it off).
+  LOCAL_POD_ACTOR_READ_ENABLED: process.env.SEMAPPS_LOCAL_POD_ACTOR_READ !== 'false',
   // Poll votes stay out of the poll's replies collection (on by default; SEMAPPS_POLL_VOTES_NOT_REPLIES=false).
   POLL_VOTES_NOT_REPLIES_ENABLED: process.env.SEMAPPS_POLL_VOTES_NOT_REPLIES !== 'false',
   // ActivityPub delivery migration (APDM)

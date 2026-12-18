@@ -66,6 +66,9 @@ module.exports = {
   // Read the actor of another Pod on this provider from the store, not over HTTP to this same server
   // (on by default; SEMAPPS_LOCAL_POD_ACTOR_READ=false turns it off).
   LOCAL_POD_ACTOR_READ_ENABLED: process.env.SEMAPPS_LOCAL_POD_ACTOR_READ !== 'false',
+  // A person's own profile save is announced as a public Update(actor) to followers and the ATProto bridge
+  // (on by default; SEMAPPS_ACTOR_PROFILE_UPDATE=false turns it off).
+  ACTOR_PROFILE_UPDATE_ENABLED: process.env.SEMAPPS_ACTOR_PROFILE_UPDATE !== 'false',
   // Poll votes stay out of the poll's replies collection (on by default; SEMAPPS_POLL_VOTES_NOT_REPLIES=false).
   POLL_VOTES_NOT_REPLIES_ENABLED: process.env.SEMAPPS_POLL_VOTES_NOT_REPLIES !== 'false',
   // ActivityPub delivery migration (APDM)

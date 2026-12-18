@@ -9,6 +9,10 @@ import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
 import type { PublicSearchConsent } from '../utils/search-consent.mts';
 import { extractHashtagsFromText } from '../utils/hashtags.mts';
 import { resolvePhase6ObservationConfig } from '../lib/activitypub-phase6-observation-config.mts';
+import { embedSelfActor } from '../utils/embed-self-actor.mts';
+
+// Embed the actor in its own profile Update when handing it on (off switch: SEMAPPS_ACTOR_PROFILE_UPDATE=false).
+const EMBED_SELF_ACTOR = process.env.SEMAPPS_ACTOR_PROFILE_UPDATE !== 'false';
 
 /** The observation settings, as resolvePhase6ObservationConfig answers them. */
 interface ObservationConfig {
@@ -157,6 +161,10 @@ export const OutboxEmitterService = {
       ctx: EmitterContext,
       { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId }: CommittedEventInput
     ): Promise<CommittedEvent> {
+      const objectId = this.extractObjectId(activity);
+      if (EMBED_SELF_ACTOR) {
+        activity = await embedSelfActor(activity, actorUri, typeof ctx?.call === 'function' ? ctx.call.bind(ctx) : undefined);
+      }
       return {
         schema: 'ap.outbox.committed.v1',
         eventId: ulid(),
@@ -164,7 +172,7 @@ export const OutboxEmitterService = {
         actorUri,
         podDataset: ctx.meta?.podDataset,
         activityId: activity.id || activity['@id'],
-        objectId: this.extractObjectId(activity),
+        objectId,
         activityType: activity.type || activity['@type'],
         activity,
         deliveryTargets,

@@ -22,6 +22,10 @@
  *    stored in B's inbox like any other. On the outbox side, an Undo of a Follow (undoFollow) only undoes a Follow
  *    of the outbox owner: SemApps removes the undone Follow's own actor from the followers of its object.
  *
+ *  - activitypub.outbox.post, too: a content object (Note, Article, ...) posted without `attributedTo` gets the
+ *    outbox owner as its author, which SemApps never adds (lib/author-fill.mts; off switch
+ *    POD_FILL_ATTRIBUTED_TO=false).
+ *
  * It lives in our code and does not depend on a postinstall patch of SemApps having run.
  * On by default. Off switch: POD_ACTOR_BINDING_CHECK=false (read on every call).
  */
@@ -48,6 +52,10 @@ import {
   storedResourceRefusalReason,
   signedBodyRefusalReason
 } from '../lib/actor-binding.mts';
+import { fillAttributedTo, isFillEnabled } from '../lib/author-fill.mts';
+
+// Stands in for the owner while checking whether anything needs filling, before the owner is looked up.
+const PLACEHOLDER_AUTHOR = 'urn:x-pod:outbox-owner';
 
 const { Errors: WebErrors } = moleculerWeb;
 const { MoleculerError } = moleculer.Errors;
@@ -131,27 +139,44 @@ export const ActorBindingMiddleware = ({ logger: injectedLogger }: { logger?: Wa
     }
   };
 
+  /** The owner of the outbox an activity is posted to: the same lookup SemApps makes (it throws on failure). */
+  const outboxOwner = async (ctx: BindingContext, collectionUri: unknown) =>
+    ctx.call('activitypub.collection.getOwner', { collectionUri, collectionKey: 'outbox' });
+
   const wrapOutboxPost = (next: ActionHandler) => async (ctx: BindingContext) => {
-    if (!isEnabled()) return next(ctx);
+    const binding = isEnabled();
+    const fill = isFillEnabled();
+    if (!binding && !fill) return next(ctx);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars -- username and transient are not part of the activity
     const { collectionUri, username, transient, ...activity } = ctx.params || {};
-    const expanded = await expandOutboxParams(ctx, activity);
-    if (!claimsAuthorship(activity) && !expandedClaimsAuthorship(expanded)) return next(ctx);
+    // With the check off, params that can't be read as JSON-LD are left to SemApps, unfilled.
+    const expanded = binding
+      ? await expandOutboxParams(ctx, activity)
+      : await expandOutboxParams(ctx, activity).catch(() => undefined);
 
-    // The same lookup SemApps makes; it throws when it fails, so nothing is posted then.
-    const ownerUri = await ctx.call('activitypub.collection.getOwner', { collectionUri, collectionKey: 'outbox' });
-    // SemApps refuses an outbox without an owner itself.
-    if (!ownerUri) return next(ctx);
+    let ownerUri: unknown = null;
+    if (binding && (claimsAuthorship(activity) || expandedClaimsAuthorship(expanded))) {
+      ownerUri = await outboxOwner(ctx, collectionUri);
+      // SemApps refuses an outbox without an owner itself.
+      if (!ownerUri) return next(ctx);
 
-    const reason = outboxRefusalReason(activity, ownerUri) || expandedOutboxRefusalReason(expanded, ownerUri);
-    if (reason) {
-      warn(`refused an outbox post that speaks for someone else: ${reason}`, {
-        outbox: collectionUri,
-        owner: ownerUri,
-        actor: idOf(activity.actor) || null,
-        webId: ctx.meta && ctx.meta.webId
-      });
-      throw forbidden('ACTOR_NOT_OUTBOX_OWNER', reason, { outbox: collectionUri });
+      const reason = outboxRefusalReason(activity, ownerUri) || expandedOutboxRefusalReason(expanded, ownerUri);
+      if (reason) {
+        warn(`refused an outbox post that speaks for someone else: ${reason}`, {
+          outbox: collectionUri,
+          owner: ownerUri,
+          actor: idOf(activity.actor) || null,
+          webId: ctx.meta && ctx.meta.webId
+        });
+        throw forbidden('ACTOR_NOT_OUTBOX_OWNER', reason, { outbox: collectionUri });
+      }
+    }
+
+    // A content object posted without an author is the outbox owner's (lib/author-fill.mts).
+    if (fill && expanded !== undefined && fillAttributedTo(activity, PLACEHOLDER_AUTHOR, expanded)) {
+      ownerUri = ownerUri || (await outboxOwner(ctx, collectionUri));
+      const filled = typeof ownerUri === 'string' ? fillAttributedTo(activity, ownerUri, expanded) : null;
+      if (filled) ctx.params = { ...ctx.params, ...filled };
     }
     return next(ctx);
   };

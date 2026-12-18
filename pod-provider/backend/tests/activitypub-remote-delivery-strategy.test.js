@@ -10,7 +10,7 @@ const {
   createOutboxPostHandler,
   normalizeRemoteDeliveryMode,
   resolveSemappsInternalPaths
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 const { ServiceBroker } = require('moleculer');
 const semappsActivityPubPackage = require('@semapps/activitypub/package.json');

@@ -4,7 +4,7 @@ This document preserves the detailed ActivityPods Phase 2/5 delivery-strategy, c
 
 ## Phase 2 implementation — pre-`remotePost` strategy seam
 
-Phase 2 introduced an ActivityPods-owned adapter at `pod-provider/backend/lib/activitypub-service-with-delivery-strategy.js`.
+Phase 2 introduced an ActivityPods-owned adapter at `pod-provider/backend/lib/activitypub-service-with-delivery-strategy.mts`.
 
 ### Why an adapter is required
 

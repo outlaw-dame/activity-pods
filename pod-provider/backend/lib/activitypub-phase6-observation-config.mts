@@ -1,16 +1,35 @@
-'use strict';
+/** How remote ActivityPub delivery runs: SemApps' own queue (native) or the sidecar (external). */
+export type RemoteDeliveryMode = 'native' | 'external';
 
-const REMOTE_DELIVERY_MODES = new Set(['native', 'external']);
+/** The settings resolvePhase6ObservationConfig reads; each may be missing or come straight from the environment. */
+export interface Phase6ObservationConfigInput {
+  remoteDeliveryMode?: unknown;
+  sidecarObservationWebhookUrl?: unknown;
+  sidecarToken?: unknown;
+  observationWebhookRetries?: unknown;
+  observationWebhookTimeoutMs?: unknown;
+}
 
-function normalizeRemoteDeliveryMode(value) {
+/** The observation settings resolvePhase6ObservationConfig answers. */
+export interface Phase6ObservationConfig {
+  remoteDeliveryMode: RemoteDeliveryMode;
+  sidecarObservationWebhookUrl: unknown;
+  sidecarToken: unknown;
+  observationWebhookRetries: number;
+  observationWebhookTimeoutMs: number;
+}
+
+const REMOTE_DELIVERY_MODES = new Set<string>(['native', 'external']);
+
+export function normalizeRemoteDeliveryMode(value: unknown): RemoteDeliveryMode {
   const normalized = value === undefined || value === null ? 'native' : String(value).trim().toLowerCase();
   if (!REMOTE_DELIVERY_MODES.has(normalized)) {
     throw new Error(`Unsupported ActivityPub remote delivery mode '${value}'. Expected native or external.`);
   }
-  return normalized;
+  return normalized as RemoteDeliveryMode;
 }
 
-function parseExactHttpUrl(value, label) {
+export function parseExactHttpUrl(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.length === 0 || value !== value.trim() || value.includes('#')) {
     throw new Error(`${label} must be an exact credential-free HTTP(S) URL without fragments or whitespace padding`);
   }
@@ -23,7 +42,11 @@ function parseExactHttpUrl(value, label) {
   }
 }
 
-function parseInteger(value, fallback, { label, min, max }) {
+export function parseInteger(
+  value: unknown,
+  fallback: number,
+  { label, min, max }: { label: string; min: number; max: number }
+): number {
   if (value === undefined || value === null || value === '') return fallback;
   if (typeof value === 'string' && !/^[1-9]\d*$/u.test(value)) {
     throw new Error(`${label} must be an integer between ${min} and ${max}`);
@@ -35,13 +58,13 @@ function parseInteger(value, fallback, { label, min, max }) {
   return parsed;
 }
 
-function resolvePhase6ObservationConfig({
+export function resolvePhase6ObservationConfig({
   remoteDeliveryMode,
   sidecarObservationWebhookUrl,
   sidecarToken,
   observationWebhookRetries,
   observationWebhookTimeoutMs
-} = {}) {
+}: Phase6ObservationConfigInput = {}): Phase6ObservationConfig {
   const mode = normalizeRemoteDeliveryMode(remoteDeliveryMode);
 
   // External authority never invokes the native rollback observation transport.
@@ -67,15 +90,8 @@ function resolvePhase6ObservationConfig({
     min: 100,
     max: 60000
   });
-  const url = parseExactHttpUrl(
-    sidecarObservationWebhookUrl,
-    'ActivityPub native observation webhook URL'
-  );
-  if (
-    typeof sidecarToken !== 'string' ||
-    sidecarToken.length === 0 ||
-    sidecarToken !== sidecarToken.trim()
-  ) {
+  const url = parseExactHttpUrl(sidecarObservationWebhookUrl, 'ActivityPub native observation webhook URL');
+  if (typeof sidecarToken !== 'string' || sidecarToken.length === 0 || sidecarToken !== sidecarToken.trim()) {
     throw new Error('ActivityPub native observation requires a nonblank unpadded SIDECAR_TOKEN');
   }
 
@@ -87,10 +103,3 @@ function resolvePhase6ObservationConfig({
     observationWebhookTimeoutMs: timeoutMs
   };
 }
-
-module.exports = {
-  normalizeRemoteDeliveryMode,
-  parseExactHttpUrl,
-  parseInteger,
-  resolvePhase6ObservationConfig
-};

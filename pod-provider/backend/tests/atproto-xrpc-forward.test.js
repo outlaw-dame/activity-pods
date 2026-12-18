@@ -2,7 +2,7 @@ const http = require('node:http');
 const { ServiceBroker } = require('moleculer');
 const ApiGateway = require('moleculer-web');
 const WebSocket = require('ws');
-const WebSocketMixin = require('../mixins/websocket.js');
+const { WebSocketMixin } = require('../mixins/websocket.mts');
 const { optimizeApiRouteOrder, prioritizeExplicitAliases } = require('../utils/api-route-ordering.mts');
 const {
   AtprotoXrpcForwardService,

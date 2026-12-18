@@ -40,7 +40,7 @@ module.exports = {
   JENA_USER: TRIPLESTORE.user,
   JENA_PASSWORD: TRIPLESTORE.password,
   // Second store every Pod is copied and every write mirrored to while Pods move to Oxigraph; null when off
-  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.mts and mixins/triplestore-mirror.js)
+  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.mts and mixins/triplestore-mirror.mts)
   TRIPLESTORE_MIRROR,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',

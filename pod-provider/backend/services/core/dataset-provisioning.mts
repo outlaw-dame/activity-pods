@@ -156,7 +156,7 @@ export const DatasetProvisioningService = {
     },
 
     // With the triplestore mirror on, a new Pod starts empty on the mirror too, so its writes are mirrored from the
-    // first one (mixins/triplestore-mirror.js). The mirror never fails a Pod's creation: it repairs itself.
+    // first one (mixins/triplestore-mirror.mts). The mirror never fails a Pod's creation: it repairs itself.
     async mirrorNewDataset(this: DatasetProvisioningServiceThis, ctx: DatasetProvisioningContext, dataset: string) {
       if (!CONFIG.TRIPLESTORE_MIRROR) return;
       try {

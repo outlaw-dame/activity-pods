@@ -1,3 +1,5 @@
+import { presentActivityStreamsActor } from './activitypub-main-key.mts';
+
 type JsonRecord = Record<string, unknown>;
 type ActorReader = (action: string, params: JsonRecord) => Promise<unknown>;
 
@@ -34,6 +36,8 @@ export async function embedSelfActor<T extends JsonRecord>(
     return activity;
   }
   if (!actor || typeof actor !== 'object' || Array.isArray(actor) || idOf(actor) !== actorUri) return activity;
-  // The actor keeps its own @context inside the object, so its extra terms still resolve.
-  return { ...activity, object: actor };
+  // The actor keeps its own @context inside the object, so its extra terms still resolve. SemApps types
+  // a Pod's actor ["Person", "foaf:Person"]; it is presented with its one ActivityStreams type, as an
+  // activity+json read of the actor is, because receivers (the ATProto bridge, Akkoma) match on one type.
+  return { ...activity, object: presentActivityStreamsActor(actor) };
 }

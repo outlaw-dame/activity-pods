@@ -107,9 +107,18 @@ describe('embedSelfActor', () => {
   test('embeds the public actor in its own Update', async () => {
     const activity = { id: 'a1', type: 'Update', actor: ACTOR, object: ACTOR, to: [AS_PUBLIC] };
     const out = await embedSelfActor(activity, ACTOR, read);
-    expect(out.object).toEqual(publicActor);
+    expect(out.object).toMatchObject({ id: ACTOR, type: 'Person', icon: { url: 'x' } });
     expect(read).toHaveBeenCalledWith('activitypub.actor.get', { actorUri: ACTOR, webId: 'anon' });
     expect(activity.object).toBe(ACTOR);
+  });
+
+  test('gives a SemApps actor its one ActivityStreams type, as the bridge and Akkoma expect', async () => {
+    const semappsActor = { ...publicActor, type: ['Person', 'foaf:Person'] };
+    const activity = { type: 'Update', actor: ACTOR, object: ACTOR, to: [AS_PUBLIC] };
+    const out = await embedSelfActor(activity, ACTOR, async () => semappsActor);
+    expect(out.object.type).toBe('Person');
+    expect(out.object.icon).toEqual({ url: 'x' });
+    expect(semappsActor.type).toEqual(['Person', 'foaf:Person']);
   });
 
   test.each([

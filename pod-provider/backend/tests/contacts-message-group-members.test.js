@@ -63,3 +63,56 @@ describe("contacts.message: the recipients a Note adds to its author's contacts 
     ]);
   });
 });
+
+describe('contacts.message: polls are stored with notes', () => {
+  function makeService({ markerDone = false, accounts = [], failFor = [] } = {}) {
+    const calls = [];
+    const service = {
+      broker: {
+        waitForServices: async () => undefined,
+        async call(action, params) {
+          calls.push({ action, params });
+          if (action === 'triplestore.query') return markerDone;
+          if (action === 'auth.account.find') return accounts;
+          if (action === 'type-registrations.register' && failFor.includes(params.webId)) throw new Error('boom');
+          return undefined;
+        }
+      },
+      actions: { getContainerUri: async ({ webId }) => `${webId}/data/as/note` },
+      logger: { info: jest.fn(), warn: jest.fn() }
+    };
+    service.backfillTypeRegistrations = ContactsMessageService.methods.backfillTypeRegistrations.bind(service);
+    return { service, calls, called: action => calls.filter(c => c.action === action).map(c => c.params) };
+  }
+
+  test('the container accepts as:Question and keeps the path SemApps derived for as:Note', () => {
+    expect(ContactsMessageService.settings.acceptedTypes).toEqual(['as:Note', 'as:Question']);
+    expect(ContactsMessageService.settings.path).toBe('/as/note');
+  });
+
+  test('existing Pods get the new type on their registration once, then a marker skips it', async () => {
+    const { service, called } = makeService({ accounts: [{ webId: ALICE }, {}, { webId: BOB }] });
+    await service.backfillTypeRegistrations();
+
+    expect(called('type-registrations.register')).toEqual([
+      { types: ['as:Note', 'as:Question'], containerUri: `${ALICE}/data/as/note`, webId: ALICE },
+      { types: ['as:Note', 'as:Question'], containerUri: `${BOB}/data/as/note`, webId: BOB }
+    ]);
+    expect(called('triplestore.update')).toHaveLength(1);
+    expect(called('triplestore.update')[0].query).toContain('message-container-types-v1');
+  });
+
+  test('a finished backfill reads the marker and does nothing else', async () => {
+    const { service, calls } = makeService({ markerDone: true, accounts: [{ webId: ALICE }] });
+    await service.backfillTypeRegistrations();
+    expect(calls.map(c => c.action)).toEqual(['triplestore.query']);
+  });
+
+  test('a Pod that fails keeps the marker unset, so the next start retries', async () => {
+    const { service, called } = makeService({ accounts: [{ webId: ALICE }, { webId: BOB }], failFor: [ALICE] });
+    await service.backfillTypeRegistrations();
+    expect(called('type-registrations.register')).toHaveLength(2);
+    expect(called('triplestore.update')).toHaveLength(0);
+    expect(service.logger.warn).toHaveBeenCalled();
+  });
+});

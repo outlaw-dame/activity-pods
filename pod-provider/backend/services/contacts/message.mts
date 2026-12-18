@@ -17,6 +17,20 @@ interface NoteActivity {
   object: { id?: string };
 }
 
+const PUBLIC_ADDRESSES = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
+
+/** The `to` recipients of a Note that are actors to add to the emitter's contacts group. */
+export function contactCandidates(activity: NoteActivity, emitterUri: string): string[] {
+  const own = new Set([emitterUri, `${emitterUri}/followers`, `${emitterUri}/following`]);
+  const out = new Set<string>();
+  for (const target of arrayOf(activity.to)) {
+    if (typeof target !== 'string' || !/^https?:\/\//u.test(target)) continue;
+    if (PUBLIC_ADDRESSES.has(target) || own.has(target)) continue;
+    out.add(target);
+  }
+  return [...out];
+}
+
 export const ContactsMessageService = {
   name: 'contacts.message',
   mixins: [ControlledContainerMixin, ActivitiesHandlerMixin],
@@ -36,10 +50,16 @@ export const ContactsMessageService = {
         }
       },
       async onEmit(ctx: MessageContext, activity: NoteActivity, emitterUri: string) {
-        // Ensure the recipients are in the contacts WebACL group of the emitter so they can see his profile (and respond him)
-        for (const targetUri of arrayOf(activity.to)) {
+        // Ensure the recipients are in the contacts WebACL group of the emitter so they can see their profile
+        // (and answer them). Only actors: the public address and the emitter's own collections are not
+        // members (upstream added them, one write each, to every public or followers-only post). A recipient
+        // who is a member already costs an ASK, not a write (write cut 3).
+        const groupSlug = new URL(emitterUri).pathname + '/contacts';
+        for (const targetUri of contactCandidates(activity, emitterUri)) {
+          const isMember = await ctx.call('webacl.group.isMember', { groupSlug, memberId: targetUri, webId: 'system' });
+          if (isMember === true) continue;
           await ctx.call('webacl.group.addMember', {
-            groupSlug: new URL(emitterUri).pathname + '/contacts',
+            groupSlug,
             memberUri: targetUri,
             webId: emitterUri
           });

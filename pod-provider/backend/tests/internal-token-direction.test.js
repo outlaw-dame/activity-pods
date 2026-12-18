@@ -108,3 +108,40 @@ describe('internal signing API credential direction', () => {
     expect(accepts(other)).toBe(false);
   });
 });
+
+describe('internal ATProto bridge receive credential direction', () => {
+  async function receiveRouteFor(env) {
+    const { InternalAtprotoBridgeApiService: schema } = loadWithEnv('internal-atproto-bridge-api.service.mts', env);
+    let route;
+    const service = {
+      ...schema.methods,
+      settings: { ...schema.settings, redisUrl: '' },
+      logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      broker: {
+        call: jest.fn(async (action, params) => {
+          if (action === 'api.addRoute') route = params.route;
+        })
+      }
+    };
+    schema.created.call(service);
+    await schema.started.call(service);
+    return token => {
+      try {
+        route.onBeforeCall({ meta: {} }, route, { headers: { authorization: `Bearer ${token}` } });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+  }
+
+  test('accepts ACTIVITYPODS_TOKEN only, not SIDECAR_TOKEN or INTERNAL_API_TOKEN', async () => {
+    const token = freshToken();
+    const sidecar = freshToken();
+    const legacy = freshToken();
+    const accepts = await receiveRouteFor({ ACTIVITYPODS_TOKEN: token, SIDECAR_TOKEN: sidecar, INTERNAL_API_TOKEN: legacy });
+    expect(accepts(token)).toBe(true);
+    expect(accepts(sidecar)).toBe(false);
+    expect(accepts(legacy)).toBe(false);
+  });
+});

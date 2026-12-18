@@ -1,33 +1,124 @@
-'use strict';
-
-const urlJoin = require('url-join');
-const QueueMixin = require('moleculer-bull');
-const { as, sec } = require('@semapps/ontologies');
-const semappsActivityPubPackage = require('@semapps/activitypub/package.json');
-const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner.mts');
-const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan.mts');
-const { toFederationWireActivity } = require('../utils/activitypub-federation-wire.mts');
-const {
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import QueueMixin from 'moleculer-bull';
+import { as, sec } from '@semapps/ontologies';
+import { buildDeliveryPlanV1 } from '../utils/activitypub-delivery-planner.mts';
+import { sanitizeDeliveryActivity } from '../utils/activitypub-delivery-plan.mts';
+import { toFederationWireActivity } from '../utils/activitypub-federation-wire.mts';
+import {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,
   processDeliveryHandoffJob,
   startDeliveryHandoffRetention
-} = require('../utils/activitypub-delivery-handoff.mts');
+} from '../utils/activitypub-delivery-handoff.mts';
+import type {
+  DeliveryPlan,
+  HandoffJob,
+  HandoffService,
+  RetentionService
+} from '../utils/activitypub-delivery-handoff.mts';
+import type { PlannerContext } from '../utils/activitypub-delivery-planner.mts';
 
-const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.3.6';
-const REMOTE_DELIVERY_MODES = new Set(['native', 'external']);
-const REMOTE_DELIVERY_PLANNED_EVENT = 'activitypub.outbox.remote-delivery.handoff-queued';
+// The SemApps package manifest and its internal service modules are loaded with require(), as before: the modules by
+// a path this file resolves at run time.
+const require = createRequire(import.meta.url);
+const semappsActivityPubPackage = require('@semapps/activitypub/package.json') as { version: string };
+
+/** How remote ActivityPub delivery runs: SemApps' own remotePost queue (native) or the sidecar (external). */
+export type RemoteDeliveryMode = 'native' | 'external';
+/** A JSON-LD object (an Activity, its parameters, a job payload), as these checks read it. */
+type JsonObject = Record<string, unknown>;
+/** A SemApps service schema, as this adapter reads and composes it. */
+type ServiceSchema = Record<string, unknown> & {
+  actions?: Record<string, { handler?: unknown } | undefined>;
+  methods?: Record<string, unknown>;
+  queues?: Record<string, { process?: unknown; [key: string]: unknown } | undefined>;
+  events?: Record<string, unknown>;
+};
+/** The SemApps activitypub subservices and the fake queue mixin, by name (SEMAPPS_INTERNAL_PATHS). */
+export type SemappsInternals = Record<string, ServiceSchema>;
+/** A Moleculer context as the outbox post handler uses it. */
+interface OutboxContext {
+  params?: unknown;
+  call?(action: string, params?: unknown, options?: unknown): Promise<unknown>;
+  [key: string]: unknown;
+}
+/** A remotePost or localPost job, as SemApps 1.3.6 creates it and the adapter captures it. */
+interface CapturedJob {
+  jobId?: unknown;
+  recipientUri?: unknown;
+  activity?: unknown;
+  options?: unknown;
+}
+/** A localPost delivery, captured from a localPost job or a direct localPost call. */
+interface CapturedLocalPost {
+  recipients: unknown;
+  activity: unknown;
+}
+/** The settings of the outbox service, and of the activitypub service, that delivery reads. */
+interface DeliverySettings {
+  remoteDeliveryMode?: unknown;
+  allowExternalDeliveryPreview?: unknown;
+  queueServiceUrl?: unknown;
+  deliveryHandoffUrl?: unknown;
+  deliveryHandoffToken?: unknown;
+  deliveryHandoffTimeoutMs?: unknown;
+  podProvider?: unknown;
+  [key: string]: unknown;
+}
+type CreateJob = (queueName: string, jobId: unknown, payload: unknown, ...rest: unknown[]) => unknown;
+type LocalPost = (recipients: unknown, activity: unknown) => unknown;
+/** The SemApps outbox service, as the post handler runs in it. */
+interface OutboxServiceThis {
+  settings: DeliverySettings;
+  createJob?: CreateJob;
+  localPost?: LocalPost;
+  broker: { emit: (event: string, payload: unknown, options: unknown) => unknown };
+}
+/** Builds the Delivery Plan (utils/activitypub-delivery-planner.mts); replaceable in tests. */
+export type BuildDeliveryPlan = typeof buildDeliveryPlanV1;
+/** Queues the durable handoff of a Delivery Plan (utils/activitypub-delivery-handoff.mts); replaceable in tests. */
+export type EnqueueHandoff = typeof enqueueDeliveryHandoff;
+
+export const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.3.6';
+const REMOTE_DELIVERY_MODES = new Set<string>(['native', 'external']);
+export const REMOTE_DELIVERY_PLANNED_EVENT = 'activitypub.outbox.remote-delivery.handoff-queued';
 const PUBLIC_ADDRESSES = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const ACTIVITY_TYPE_NAMES = new Set([
-  'Accept', 'Add', 'Announce', 'Arrive', 'Block', 'Create', 'Delete', 'Dislike', 'Flag', 'Follow', 'Ignore', 'Invite',
-  'Join', 'Leave', 'Like', 'Listen', 'Move', 'Offer', 'Question', 'Reject', 'Read', 'Remove', 'TentativeReject',
-  'TentativeAccept', 'Travel', 'Undo', 'Update', 'View'
+  'Accept',
+  'Add',
+  'Announce',
+  'Arrive',
+  'Block',
+  'Create',
+  'Delete',
+  'Dislike',
+  'Flag',
+  'Follow',
+  'Ignore',
+  'Invite',
+  'Join',
+  'Leave',
+  'Like',
+  'Listen',
+  'Move',
+  'Offer',
+  'Question',
+  'Reject',
+  'Read',
+  'Remove',
+  'TentativeReject',
+  'TentativeAccept',
+  'Travel',
+  'Undo',
+  'Update',
+  'View'
 ]);
 const ACTIVITYSTREAMS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
 // SemApps 1.2+ is TypeScript compiled to ES modules under dist/; each module's default export is the
 // service schema (loaded through Node's require(esm), hence `.default`).
 const SEMAPPS_SUBSERVICES = '@semapps/activitypub/dist/services/activitypub/subservices';
-const SEMAPPS_INTERNAL_PATHS = Object.freeze({
+export const SEMAPPS_INTERNAL_PATHS = Object.freeze({
   ActorService: `${SEMAPPS_SUBSERVICES}/actor.js`,
   ActivityService: `${SEMAPPS_SUBSERVICES}/activity.js`,
   ApiService: `${SEMAPPS_SUBSERVICES}/api.js`,
@@ -47,7 +138,7 @@ const SEMAPPS_INTERNAL_PATHS = Object.freeze({
 // patches): recipients are resolved, remotePost jobs are created, outbox.posted is emitted, then local
 // delivery is either one localPost job per recipient (queue, NODE_ENV !== 'test') or a direct localPost
 // call. External mode must see every remotePost creation before anything is emitted.
-const SEMAPPS_OUTBOX_INTERCEPTION_MARKERS = Object.freeze([
+export const SEMAPPS_OUTBOX_INTERCEPTION_MARKERS = Object.freeze([
   'activitypub.activity.getRecipients',
   "this.createJob('remotePost'",
   'activitypub.outbox.posted',
@@ -55,15 +146,15 @@ const SEMAPPS_OUTBOX_INTERCEPTION_MARKERS = Object.freeze([
   'this.localPost(localRecipients, activity)'
 ]);
 
-function normalizeRemoteDeliveryMode(value) {
+export function normalizeRemoteDeliveryMode(value: unknown): RemoteDeliveryMode {
   const normalized = value === undefined || value === null ? 'native' : String(value).trim().toLowerCase();
   if (!REMOTE_DELIVERY_MODES.has(normalized)) {
     throw new Error(`Unsupported ActivityPub remote delivery mode '${value}'. Expected one of: native, external.`);
   }
-  return normalized;
+  return normalized as RemoteDeliveryMode;
 }
 
-function assertSupportedSemappsVersion() {
+export function assertSupportedSemappsVersion(): void {
   if (semappsActivityPubPackage.version !== SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION) {
     throw new Error(
       `APDM delivery strategy adapter supports @semapps/activitypub ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION}; ` +
@@ -72,7 +163,7 @@ function assertSupportedSemappsVersion() {
   }
 }
 
-function assertSupportedSemappsOutboxShape(OutboxService) {
+export function assertSupportedSemappsOutboxShape(OutboxService: ServiceSchema | undefined): void {
   const post = OutboxService?.actions?.post?.handler;
   const localPost = OutboxService?.methods?.localPost;
   const localPostToRecipient = OutboxService?.methods?.localPostToRecipient;
@@ -94,9 +185,12 @@ function assertSupportedSemappsOutboxShape(OutboxService) {
     );
   }
 
-  const source = Function.prototype.toString.call(post);
+  const source = Function.prototype.toString.call(post as (...args: unknown[]) => unknown);
   const indexes = SEMAPPS_OUTBOX_INTERCEPTION_MARKERS.map(marker => source.indexOf(marker));
-  if (indexes.some(index => index < 0) || indexes.some((index, position) => position > 0 && index <= indexes[position - 1])) {
+  if (
+    indexes.some(index => index < 0) ||
+    indexes.some((index, position) => position > 0 && index <= (indexes[position - 1] as number))
+  ) {
     throw new Error(
       'APDM delivery strategy detected incompatible SemApps outbox ordering. Expected getRecipients -> remotePost -> ' +
         'activitypub.outbox.posted -> localPost jobs / localPost before intercepting remote delivery.'
@@ -108,7 +202,7 @@ function assertSupportedSemappsOutboxShape(OutboxService) {
   }
 }
 
-function parseSafeHttpUrl(value) {
+function parseSafeHttpUrl(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   try {
     const parsed = new URL(value);
@@ -119,31 +213,31 @@ function parseSafeHttpUrl(value) {
   }
 }
 
-function normalizeEntityId(value) {
+function normalizeEntityId(value: unknown): string | null {
   if (typeof value === 'string' && value.length > 0) return value;
   if (value && typeof value === 'object' && !Array.isArray(value)) {
-    return value.id || value['@id'] || null;
+    return ((value as JsonObject).id || (value as JsonObject)['@id'] || null) as string | null;
   }
   return null;
 }
 
-function normalizeAddressValues(value) {
-  const values = Array.isArray(value) ? value : [value];
-  return values.map(normalizeEntityId).filter(item => typeof item === 'string' && item.length > 0);
+function normalizeAddressValues(value: unknown): string[] {
+  const values: unknown[] = Array.isArray(value) ? value : [value];
+  return values.map(normalizeEntityId).filter((item): item is string => typeof item === 'string' && item.length > 0);
 }
 
-function normalizeTypeValues(value) {
-  const values = Array.isArray(value) ? value : [value];
-  return values.filter(item => typeof item === 'string' && item.length > 0).map(item =>
-    item.startsWith(ACTIVITYSTREAMS_NAMESPACE) ? item.slice(ACTIVITYSTREAMS_NAMESPACE.length) : item
-  );
+function normalizeTypeValues(value: unknown): string[] {
+  const values: unknown[] = Array.isArray(value) ? value : [value];
+  return values
+    .filter((item): item is string => typeof item === 'string' && item.length > 0)
+    .map(item => (item.startsWith(ACTIVITYSTREAMS_NAMESPACE) ? item.slice(ACTIVITYSTREAMS_NAMESPACE.length) : item));
 }
 
-function isPostedActivity(params) {
+export function isPostedActivity(params: JsonObject | null | undefined): boolean {
   return normalizeTypeValues(params?.type ?? params?.['@type']).some(type => ACTIVITY_TYPE_NAMES.has(type));
 }
 
-function isActorFollowersAddress(value, actorUri) {
+function isActorFollowersAddress(value: unknown, actorUri: unknown): boolean {
   if (typeof value !== 'string' || typeof actorUri !== 'string') return false;
   try {
     const address = new URL(value);
@@ -158,14 +252,12 @@ function isActorFollowersAddress(value, actorUri) {
   }
 }
 
-function assertSupportedAudienceAddressing(params) {
+export function assertSupportedAudienceAddressing(params: JsonObject | null | undefined): void {
   const audience = normalizeAddressValues(params?.audience);
   if (audience.length === 0) return;
 
   const actorUri = normalizeEntityId(params?.actor || params?.attributedTo);
-  const standardAddresses = new Set(
-    ['to', 'bto', 'cc', 'bcc'].flatMap(key => normalizeAddressValues(params?.[key]))
-  );
+  const standardAddresses = new Set(['to', 'bto', 'cc', 'bcc'].flatMap(key => normalizeAddressValues(params?.[key])));
 
   for (const recipient of audience) {
     if (PUBLIC_ADDRESSES.has(recipient)) continue;
@@ -183,15 +275,15 @@ function assertSupportedAudienceAddressing(params) {
   }
 }
 
-function activityIdentity(activity) {
+function activityIdentity(activity: unknown): { id: string | null; actor: string | null } {
   if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return { id: null, actor: null };
   return {
-    id: normalizeEntityId(activity.id || activity['@id']),
-    actor: normalizeEntityId(activity.actor)
+    id: normalizeEntityId((activity as JsonObject).id || (activity as JsonObject)['@id']),
+    actor: normalizeEntityId((activity as JsonObject).actor)
   };
 }
 
-function assertMatchingActivityIdentity(expectedActivity, observedActivity, label) {
+function assertMatchingActivityIdentity(expectedActivity: unknown, observedActivity: unknown, label: string): void {
   const expected = activityIdentity(expectedActivity);
   const observed = activityIdentity(observedActivity);
   if (!expected.id || observed.id !== expected.id) {
@@ -202,17 +294,17 @@ function assertMatchingActivityIdentity(expectedActivity, observedActivity, labe
   }
 }
 
-function assertCapturedRemotePostStructure(job) {
+export function assertCapturedRemotePostStructure(job: CapturedJob | null | undefined): void {
   const recipientUri = job?.recipientUri;
   if (!parseSafeHttpUrl(recipientUri)) {
     throw new Error('APDM intercepted a remotePost job without a safe concrete HTTP(S) recipientUri.');
   }
-  if (job.jobId !== recipientUri) {
+  if (job!.jobId !== recipientUri) {
     throw new Error(
       `APDM intercepted an incompatible remotePost job: SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} requires jobId === recipientUri.`
     );
   }
-  const identity = activityIdentity(job.activity);
+  const identity = activityIdentity(job!.activity);
   if (!identity.id || !identity.actor) {
     throw new Error('APDM intercepted a remotePost job without a concrete Activity id and actor.');
   }
@@ -221,54 +313,57 @@ function assertCapturedRemotePostStructure(job) {
 // SemApps 1.3.6 creates one localPost job per local recipient: createJob('localPost', recipientUri,
 // { recipientUri, activity[, apdmRecipientDataset] }). The job goes to the native queue; its recipient is
 // recorded as a local recipient of the plan.
-function assertCapturedLocalPostJobStructure(job) {
+export function assertCapturedLocalPostJobStructure(job: CapturedJob | null | undefined): void {
   const recipientUri = job?.recipientUri;
   if (!parseSafeHttpUrl(recipientUri)) {
     throw new Error('APDM intercepted a localPost job without a safe concrete HTTP(S) recipientUri.');
   }
-  if (job.jobId !== recipientUri) {
+  if (job!.jobId !== recipientUri) {
     throw new Error(
       `APDM intercepted an incompatible localPost job: SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} requires jobId === recipientUri.`
     );
   }
-  const identity = activityIdentity(job.activity);
+  const identity = activityIdentity(job!.activity);
   if (!identity.id || !identity.actor) {
     throw new Error('APDM intercepted a localPost job without a concrete Activity id and actor.');
   }
 }
 
-function validateCapturedRemotePosts(capturedRemotePosts, activity) {
-  const recipients = [];
+export function validateCapturedRemotePosts(capturedRemotePosts: CapturedJob[], activity: unknown): string[] {
+  const recipients: string[] = [];
   for (const job of capturedRemotePosts) {
     assertCapturedRemotePostStructure(job);
     assertMatchingActivityIdentity(activity, job.activity, 'remotePost job');
-    recipients.push(job.recipientUri);
+    recipients.push(job.recipientUri as string);
   }
   return [...new Set(recipients)];
 }
 
-function validateCapturedLocalPosts(capturedLocalPosts, activity) {
-  const recipients = [];
+export function validateCapturedLocalPosts(capturedLocalPosts: CapturedLocalPost[], activity: unknown): string[] {
+  const recipients: string[] = [];
   for (const post of capturedLocalPosts) {
     if (!Array.isArray(post.recipients)) {
       throw new Error('APDM intercepted localPost with a non-array recipient list.');
     }
     assertMatchingActivityIdentity(activity, post.activity, 'localPost call');
-    for (const recipientUri of post.recipients) {
+    for (const recipientUri of post.recipients as unknown[]) {
       if (!parseSafeHttpUrl(recipientUri)) {
         throw new Error('APDM intercepted localPost without a safe concrete HTTP(S) recipientUri.');
       }
-      recipients.push(recipientUri);
+      recipients.push(recipientUri as string);
     }
   }
   return [...new Set(recipients)];
 }
 
-function hasBlindRecipients({ bto, bcc }) {
+function hasBlindRecipients({ bto, bcc }: { bto: unknown; bcc: unknown }): boolean {
   return bto !== undefined || bcc !== undefined;
 }
 
-function createPrivacySafeOutboxContext(ctx, { persistBlindSnapshot = false } = {}) {
+export function createPrivacySafeOutboxContext<C extends OutboxContext>(
+  ctx: C,
+  { persistBlindSnapshot = false }: { persistBlindSnapshot?: boolean } = {}
+): C {
   if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) {
     throw new TypeError('ActivityPub outbox context must be an object.');
   }
@@ -278,13 +373,13 @@ function createPrivacySafeOutboxContext(ctx, { persistBlindSnapshot = false } = 
     throw new TypeError('ActivityPub outbox context params must be an object.');
   }
 
-  const postedActivity = isPostedActivity(ctx.params);
-  if (postedActivity) assertSupportedAudienceAddressing(ctx.params);
+  const postedActivity = isPostedActivity(ctx.params as JsonObject);
+  if (postedActivity) assertSupportedAudienceAddressing(ctx.params as JsonObject);
 
   const blindRecipients = postedActivity
-    ? { bto: ctx.params.bto, bcc: ctx.params.bcc }
+    ? { bto: (ctx.params as JsonObject).bto, bcc: (ctx.params as JsonObject).bcc }
     : { bto: undefined, bcc: undefined };
-  const wrappedCtx = Object.create(ctx);
+  const wrappedCtx = Object.create(ctx) as C;
   wrappedCtx.params = sanitizeDeliveryActivity(ctx.params);
 
   if (typeof ctx.call !== 'function') {
@@ -295,14 +390,16 @@ function createPrivacySafeOutboxContext(ctx, { persistBlindSnapshot = false } = 
   }
 
   const nativeCall = ctx.call.bind(ctx);
-  wrappedCtx.call = async (action, params, options) => {
-    if (
-      action === 'activitypub.activity.post' &&
-      persistBlindSnapshot &&
-      hasBlindRecipients(blindRecipients)
-    ) {
+  wrappedCtx.call = async (
+    action: string,
+    params?: { resource?: unknown; activity?: JsonObject | null },
+    options?: unknown
+  ) => {
+    if (action === 'activitypub.activity.post' && persistBlindSnapshot && hasBlindRecipients(blindRecipients)) {
       if (!params?.resource || typeof params.resource !== 'object' || Array.isArray(params.resource)) {
-        throw new Error('APDM blind-address recovery snapshot requires the finalized Activity resource before persistence.');
+        throw new Error(
+          'APDM blind-address recovery snapshot requires the finalized Activity resource before persistence.'
+        );
       }
       await nativeCall(
         'activitypub-delivery-reconciler.storeBlindRecipientSnapshot',
@@ -338,19 +435,23 @@ function createPrivacySafeOutboxContext(ctx, { persistBlindSnapshot = false } = 
       options
     );
 
-    return [...new Set([...(baseRecipients || []), ...(blindRecipientsOnly || [])])];
+    return [...new Set([...((baseRecipients as unknown[]) || []), ...((blindRecipientsOnly as unknown[]) || [])])];
   };
 
   return wrappedCtx;
 }
 
-function assertExternalDeliveryConfiguration(settings) {
+export function assertExternalDeliveryConfiguration(settings: DeliverySettings): void {
   if (normalizeRemoteDeliveryMode(settings?.remoteDeliveryMode) !== 'external') return;
   if (settings.allowExternalDeliveryPreview !== true) {
-    throw new Error('ActivityPub external remote delivery requires the explicit APDM preview guard until Phase 5 cutover.');
+    throw new Error(
+      'ActivityPub external remote delivery requires the explicit APDM preview guard until Phase 5 cutover.'
+    );
   }
   if (typeof settings.queueServiceUrl !== 'string' || settings.queueServiceUrl.trim().length === 0) {
-    throw new Error('ActivityPub external remote delivery requires SEMAPPS_QUEUE_SERVICE_URL; FakeQueueMixin is forbidden.');
+    throw new Error(
+      'ActivityPub external remote delivery requires SEMAPPS_QUEUE_SERVICE_URL; FakeQueueMixin is forbidden.'
+    );
   }
   if (typeof settings.deliveryHandoffUrl !== 'string' || settings.deliveryHandoffUrl.trim().length === 0) {
     throw new Error('ActivityPub external remote delivery requires a sidecar Delivery Plan handoff URL.');
@@ -370,24 +471,26 @@ function assertExternalDeliveryConfiguration(settings) {
   }
   if (
     !Number.isInteger(settings.deliveryHandoffTimeoutMs) ||
-    settings.deliveryHandoffTimeoutMs < 100 ||
-    settings.deliveryHandoffTimeoutMs > 60000
+    (settings.deliveryHandoffTimeoutMs as number) < 100 ||
+    (settings.deliveryHandoffTimeoutMs as number) > 60000
   ) {
-    throw new Error('ActivityPub external remote delivery handoff timeout must be an integer between 100 and 60000 milliseconds.');
+    throw new Error(
+      'ActivityPub external remote delivery handoff timeout must be an integer between 100 and 60000 milliseconds.'
+    );
   }
 }
 
-function resolveSemappsInternalPaths() {
+export function resolveSemappsInternalPaths(): Record<string, string> {
   return Object.fromEntries(
     Object.entries(SEMAPPS_INTERNAL_PATHS).map(([name, modulePath]) => [name, require.resolve(modulePath)])
   );
 }
 
-function loadSemappsActivityPubInternals() {
+export function loadSemappsActivityPubInternals(): SemappsInternals {
   assertSupportedSemappsVersion();
   const internals = Object.fromEntries(
     Object.entries(SEMAPPS_INTERNAL_PATHS).map(([name, modulePath]) => {
-      const loaded = require(modulePath);
+      const loaded = require(modulePath) as { default?: unknown } | null;
       // require(esm) returns the module namespace; the service schema is its default export.
       const schema = loaded && loaded.default;
       if (!schema || typeof schema !== 'object') {
@@ -395,20 +498,25 @@ function loadSemappsActivityPubInternals() {
       }
       return [name, schema];
     })
-  );
+  ) as SemappsInternals;
   assertSupportedSemappsOutboxShape(internals.OutboxService);
   return internals;
 }
 
-function createOutboxPostHandler(
-  nativePostHandler,
-  { buildDeliveryPlan = buildDeliveryPlanV1, enqueueHandoff = enqueueDeliveryHandoff } = {}
+export function createOutboxPostHandler(
+  nativePostHandler: unknown,
+  {
+    buildDeliveryPlan = buildDeliveryPlanV1,
+    enqueueHandoff = enqueueDeliveryHandoff
+  }: { buildDeliveryPlan?: BuildDeliveryPlan | undefined; enqueueHandoff?: EnqueueHandoff | undefined } = {}
 ) {
   if (typeof nativePostHandler !== 'function') throw new TypeError('SemApps outbox post handler must be a function');
-  if (typeof buildDeliveryPlan !== 'function') throw new TypeError('ActivityPub delivery plan builder must be a function');
-  if (typeof enqueueHandoff !== 'function') throw new TypeError('ActivityPub durable handoff enqueuer must be a function');
+  if (typeof buildDeliveryPlan !== 'function')
+    throw new TypeError('ActivityPub delivery plan builder must be a function');
+  if (typeof enqueueHandoff !== 'function')
+    throw new TypeError('ActivityPub durable handoff enqueuer must be a function');
 
-  return async function postWithRemoteDeliveryStrategy(ctx) {
+  return async function postWithRemoteDeliveryStrategy(this: OutboxServiceThis, ctx: OutboxContext) {
     const mode = normalizeRemoteDeliveryMode(this.settings.remoteDeliveryMode);
     if (mode === 'external') assertExternalDeliveryConfiguration(this.settings);
 
@@ -417,32 +525,32 @@ function createOutboxPostHandler(
     if (mode === 'native') {
       // Native delivery sends each remotePost job's activity as is, so shape it for other servers here
       // (full public address, `published` on the object). Local jobs keep the stored form.
-      const nativeExecutionContext = Object.create(this);
-      const nativeJob = this.createJob.bind(this);
-      nativeExecutionContext.createJob = (queueName, jobId, payload, ...rest) =>
+      const nativeExecutionContext = Object.create(this) as OutboxServiceThis;
+      const nativeJob = this.createJob!.bind(this);
+      nativeExecutionContext.createJob = (queueName: string, jobId: unknown, payload: unknown, ...rest: unknown[]) =>
         nativeJob(
           queueName,
           jobId,
           queueName === 'remotePost' && payload && typeof payload === 'object' && !Array.isArray(payload)
-            ? { ...payload, activity: toFederationWireActivity(payload.activity) }
+            ? { ...payload, activity: toFederationWireActivity((payload as JsonObject).activity) }
             : payload,
           ...rest
         );
       return nativePostHandler.call(nativeExecutionContext, privacySafeCtx);
     }
 
-    const capturedRemotePosts = [];
-    const capturedLocalPosts = [];
-    const executionContext = Object.create(this);
-    const nativeCreateJob = this.createJob.bind(this);
+    const capturedRemotePosts: CapturedJob[] = [];
+    const capturedLocalPosts: CapturedLocalPost[] = [];
+    const executionContext = Object.create(this) as OutboxServiceThis;
+    const nativeCreateJob = this.createJob!.bind(this);
     const nativeLocalPost = typeof this.localPost === 'function' ? this.localPost.bind(this) : null;
 
-    executionContext.createJob = (queueName, jobId, payload, options) => {
+    executionContext.createJob = (queueName: string, jobId: unknown, payload: unknown, options?: unknown) => {
       if (queueName === 'localPost') {
         const capturedJob = {
           jobId,
-          recipientUri: payload && payload.recipientUri,
-          activity: payload && payload.activity
+          recipientUri: payload && (payload as JsonObject).recipientUri,
+          activity: payload && (payload as JsonObject).activity
         };
         assertCapturedLocalPostJobStructure(capturedJob);
         capturedLocalPosts.push({ recipients: [capturedJob.recipientUri], activity: capturedJob.activity });
@@ -451,8 +559,8 @@ function createOutboxPostHandler(
       if (queueName === 'remotePost') {
         const capturedJob = {
           jobId,
-          recipientUri: payload && payload.recipientUri,
-          activity: payload && payload.activity,
+          recipientUri: payload && (payload as JsonObject).recipientUri,
+          activity: payload && (payload as JsonObject).activity,
           options
         };
         assertCapturedRemotePostStructure(capturedJob);
@@ -463,7 +571,7 @@ function createOutboxPostHandler(
     };
 
     if (nativeLocalPost) {
-      executionContext.localPost = (recipients, localActivity) => {
+      executionContext.localPost = (recipients: unknown, localActivity: unknown) => {
         capturedLocalPosts.push({
           recipients: Array.isArray(recipients) ? [...recipients] : recipients,
           activity: localActivity
@@ -474,21 +582,23 @@ function createOutboxPostHandler(
 
     const activity = await nativePostHandler.call(executionContext, privacySafeCtx);
     if (!activityIdentity(activity).id) {
-      throw new Error('APDM external delivery requires the SemApps outbox handler to return an Activity with a concrete id.');
+      throw new Error(
+        'APDM external delivery requires the SemApps outbox handler to return an Activity with a concrete id.'
+      );
     }
 
     const remoteRecipientUris = validateCapturedRemotePosts(capturedRemotePosts, activity);
     const localRecipientUris = validateCapturedLocalPosts(capturedLocalPosts, activity);
 
-    const deliveryPlan = await buildDeliveryPlan(ctx, {
+    const deliveryPlan = await buildDeliveryPlan(ctx as unknown as PlannerContext, {
       activity,
       localRecipientUris,
       remoteRecipientUris,
-      podProvider: this.settings.podProvider,
+      podProvider: this.settings.podProvider as boolean,
       captureSearchConsent: true
     });
 
-    await enqueueHandoff(this, deliveryPlan);
+    await enqueueHandoff(this as unknown as HandoffService, deliveryPlan as unknown as DeliveryPlan);
 
     this.broker.emit(
       REMOTE_DELIVERY_PLANNED_EVENT,
@@ -508,7 +618,29 @@ function createOutboxPostHandler(
   };
 }
 
-function createOutboxServiceSchema({
+/** What createOutboxServiceSchema builds the outbox service from. */
+export interface OutboxServiceSchemaOptions {
+  baseUri?: unknown;
+  podProvider?: unknown;
+  queueServiceUrl?: unknown;
+  remoteDeliveryMode?: unknown;
+  allowExternalDeliveryPreview?: unknown;
+  deliveryHandoffUrl?: unknown;
+  deliveryHandoffToken?: unknown;
+  deliveryHandoffTimeoutMs?: unknown;
+  internals: SemappsInternals;
+  buildDeliveryPlan?: BuildDeliveryPlan | undefined;
+  enqueueHandoff?: EnqueueHandoff | undefined;
+}
+
+/** The outbox service while it runs, as its lifecycle handlers, actions and queues use it. */
+interface OutboxRuntimeThis {
+  settings: DeliverySettings;
+  getQueue?: unknown;
+  deliveryHandoffRetention?: ReturnType<typeof startDeliveryHandoffRetention> | null;
+}
+
+export function createOutboxServiceSchema({
   baseUri,
   podProvider,
   queueServiceUrl,
@@ -520,7 +652,7 @@ function createOutboxServiceSchema({
   internals,
   buildDeliveryPlan,
   enqueueHandoff
-}) {
+}: OutboxServiceSchemaOptions) {
   const { OutboxService, FakeQueueMixin } = internals;
   const nativePostHandler = OutboxService?.actions?.post?.handler;
   if (typeof nativePostHandler !== 'function') {
@@ -537,11 +669,11 @@ function createOutboxServiceSchema({
     deliveryHandoffTimeoutMs
   };
   assertExternalDeliveryConfiguration(settings);
-  const queueMixin = queueServiceUrl ? QueueMixin(queueServiceUrl) : FakeQueueMixin;
+  const queueMixin = queueServiceUrl ? QueueMixin(queueServiceUrl as string) : FakeQueueMixin;
   // Moleculer replaces (does not merge) a mixin's `queues` with the service's own, so the upstream
   // processors must be listed here or no localPost/remotePost job would ever be processed. External mode
   // registers no remotePost processor: this node can never deliver remotely, even a job left in Redis.
-  const { remotePost: nativeRemotePostQueue, ...nativeQueues } = OutboxService.queues || {};
+  const { remotePost: nativeRemotePostQueue, ...nativeQueues } = OutboxService!.queues || {};
   const upstreamQueues =
     normalizeRemoteDeliveryMode(remoteDeliveryMode) === 'external' || !nativeRemotePostQueue
       ? nativeQueues
@@ -550,13 +682,13 @@ function createOutboxServiceSchema({
   return {
     mixins: [OutboxService, queueMixin],
     settings,
-    started() {
+    started(this: OutboxRuntimeThis) {
       // Only a real Bull queue keeps finished jobs; FakeQueueMixin has none.
       if (queueServiceUrl && typeof this.getQueue === 'function') {
-        this.deliveryHandoffRetention = startDeliveryHandoffRetention(this);
+        this.deliveryHandoffRetention = startDeliveryHandoffRetention(this as unknown as RetentionService);
       }
     },
-    stopped() {
+    stopped(this: OutboxRuntimeThis) {
       if (this.deliveryHandoffRetention) {
         this.deliveryHandoffRetention.stop();
         this.deliveryHandoffRetention = null;
@@ -568,9 +700,9 @@ function createOutboxServiceSchema({
       },
       enqueueDeliveryHandoff: {
         params: { deliveryPlan: { type: 'object' } },
-        async handler(ctx) {
+        async handler(this: OutboxRuntimeThis, ctx: { params: { deliveryPlan: DeliveryPlan } }) {
           assertExternalDeliveryConfiguration(this.settings);
-          const intentId = await enqueueHandoff(this, ctx.params.deliveryPlan);
+          const intentId = await enqueueHandoff!(this as unknown as HandoffService, ctx.params.deliveryPlan);
           return { intentId };
         }
       }
@@ -579,22 +711,53 @@ function createOutboxServiceSchema({
       ...upstreamQueues,
       [DELIVERY_HANDOFF_QUEUE]: {
         name: '*',
-        async process(job) {
-          return processDeliveryHandoffJob(this, job);
+        async process(this: OutboxRuntimeThis, job: HandoffJob) {
+          return processDeliveryHandoffJob(this as unknown as HandoffService, job);
         }
       }
     }
   };
 }
 
-function createActivityPubServiceWithDeliveryStrategy({
+/** What createActivityPubServiceWithDeliveryStrategy builds the activitypub service from. */
+export interface ActivityPubServiceWithDeliveryStrategyOptions {
+  remoteDeliveryMode?: unknown;
+  allowExternalDeliveryPreview?: unknown;
+  settings?: Record<string, unknown>;
+  internals?: SemappsInternals;
+  buildDeliveryPlan?: BuildDeliveryPlan;
+  enqueueHandoff?: EnqueueHandoff;
+}
+
+/** The activitypub service while it runs, as created() and started() use it. */
+interface ActivityPubServiceThis {
+  settings: DeliverySettings & {
+    baseUri: string;
+    activitiesPath: unknown;
+    collectionsPath: unknown;
+    selectActorData: unknown;
+    activateTombstones: unknown;
+  };
+  broker: {
+    createService: (schema: Record<string, unknown>) => unknown;
+    call: (action: string, params?: unknown, options?: unknown) => Promise<unknown>;
+  };
+}
+
+/** The actor service while it handles auth.registered. */
+interface ActorServiceThis {
+  broker: { call: (action: string, params?: unknown, options?: unknown) => Promise<unknown> };
+  actions: { appendActorData: (params: unknown, options: unknown) => Promise<unknown> };
+}
+
+export function createActivityPubServiceWithDeliveryStrategy({
   remoteDeliveryMode = 'native',
   allowExternalDeliveryPreview = false,
   settings = {},
   internals,
   buildDeliveryPlan,
   enqueueHandoff
-} = {}) {
+}: ActivityPubServiceWithDeliveryStrategyOptions = {}) {
   assertSupportedSemappsVersion();
   if (typeof allowExternalDeliveryPreview !== 'boolean') {
     throw new TypeError('ActivityPub external delivery preview guard must be a boolean.');
@@ -622,7 +785,7 @@ function createActivityPubServiceWithDeliveryStrategy({
     name: 'activitypub',
     settings: serviceSettings,
     dependencies: ['api', 'ontologies'],
-    created() {
+    created(this: ActivityPubServiceThis) {
       const {
         baseUri,
         podProvider,
@@ -653,37 +816,54 @@ function createActivityPubServiceWithDeliveryStrategy({
         SideEffectsService,
         FakeQueueMixin
       } = resolvedInternals;
-      const sideEffectsQueueMixin = queueServiceUrl ? QueueMixin(queueServiceUrl) : FakeQueueMixin;
+      const sideEffectsQueueMixin = queueServiceUrl ? QueueMixin(queueServiceUrl as string) : FakeQueueMixin;
 
       this.broker.createService({ mixins: [SideEffectsService, sideEffectsQueueMixin], settings: { podProvider } });
       this.broker.createService({ mixins: [CollectionService], settings: { podProvider, path: collectionsPath } });
       this.broker.createService({ mixins: [CollectionsRegistryService], settings: { baseUri, podProvider } });
-      const actor = podProvider ? {
-        ...ActorService,
-        events: {
-          ...ActorService.events,
-          async 'auth.registered'(ctx) {
-            const { webId } = ctx.params;
-            const account = await this.broker.call('auth.account.findByWebId', { webId },
-              { meta: {}, retries: 0, timeout: 5000 });
-            if (typeof account?.username !== 'string' || !account.username ||
-                account.username === '.' || account.username === '..' ||
-                encodeURIComponent(account.username) !== account.username ||
-                account.webId !== webId || urlJoin(baseUri, account.username) !== webId) {
-              throw new Error('Registered actor has no matching local account');
+      const actor = podProvider
+        ? {
+            ...ActorService,
+            events: {
+              ...ActorService!.events,
+              async 'auth.registered'(this: ActorServiceThis, ctx: { params: { webId: string } }) {
+                const { webId } = ctx.params;
+                const account = (await this.broker.call(
+                  'auth.account.findByWebId',
+                  { webId },
+                  { meta: {}, retries: 0, timeout: 5000 }
+                )) as { username?: unknown; webId?: unknown } | null;
+                if (
+                  typeof account?.username !== 'string' ||
+                  !account.username ||
+                  account.username === '.' ||
+                  account.username === '..' ||
+                  encodeURIComponent(account.username) !== account.username ||
+                  account.webId !== webId ||
+                  urlJoin(baseUri, account.username) !== webId
+                ) {
+                  throw new Error('Registered actor has no matching local account');
+                }
+                // SemApps treats an actor with no dataset as remote. Bind only the
+                // actor bootstrap call to the owner resolved from the account store.
+                await this.actions.appendActorData(
+                  { actorUri: webId },
+                  {
+                    parentCtx: ctx,
+                    meta: { dataset: account.username, webId: null }
+                  }
+                );
+              }
             }
-            // SemApps treats an actor with no dataset as remote. Bind only the
-            // actor bootstrap call to the owner resolved from the account store.
-            await this.actions.appendActorData({ actorUri: webId }, {
-              parentCtx: ctx, meta: { dataset: account.username, webId: null }
-            });
           }
-        }
-      } : ActorService;
+        : ActorService;
       this.broker.createService({ mixins: [actor], settings: { baseUri, selectActorData, podProvider } });
       this.broker.createService({ mixins: [ApiService], settings: { baseUri, podProvider } });
       this.broker.createService({ mixins: [ObjectService], settings: { baseUri, podProvider, activateTombstones } });
-      this.broker.createService({ mixins: [ActivityService], settings: { baseUri, podProvider, path: activitiesPath } });
+      this.broker.createService({
+        mixins: [ActivityService],
+        settings: { baseUri, podProvider, path: activitiesPath }
+      });
       this.broker.createService({ mixins: [FollowService], settings: { baseUri } });
       this.broker.createService({ mixins: [InboxService], settings: { podProvider } });
       this.broker.createService({ mixins: [LikeService], settings: { baseUri, podProvider } });
@@ -705,32 +885,9 @@ function createActivityPubServiceWithDeliveryStrategy({
         })
       );
     },
-    async started() {
+    async started(this: ActivityPubServiceThis) {
       await this.broker.call('ontologies.register', as);
       await this.broker.call('ontologies.register', sec);
     }
   };
 }
-
-module.exports = {
-  REMOTE_DELIVERY_PLANNED_EVENT,
-  SEMAPPS_INTERNAL_PATHS,
-  SEMAPPS_OUTBOX_INTERCEPTION_MARKERS,
-  SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION,
-  assertCapturedLocalPostJobStructure,
-  assertCapturedRemotePostStructure,
-  assertExternalDeliveryConfiguration,
-  assertSupportedAudienceAddressing,
-  assertSupportedSemappsOutboxShape,
-  assertSupportedSemappsVersion,
-  createActivityPubServiceWithDeliveryStrategy,
-  createOutboxPostHandler,
-  createOutboxServiceSchema,
-  createPrivacySafeOutboxContext,
-  isPostedActivity,
-  loadSemappsActivityPubInternals,
-  normalizeRemoteDeliveryMode,
-  resolveSemappsInternalPaths,
-  validateCapturedLocalPosts,
-  validateCapturedRemotePosts
-};

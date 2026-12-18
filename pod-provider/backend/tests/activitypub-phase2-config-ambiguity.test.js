@@ -3,7 +3,7 @@
 const {
   createActivityPubServiceWithDeliveryStrategy,
   normalizeRemoteDeliveryMode
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 function fakeInternals() {
   const service = name => ({ name });

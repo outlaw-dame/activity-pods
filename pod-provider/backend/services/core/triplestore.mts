@@ -6,8 +6,9 @@ import { datasetDeleteAction } from '../../utils/triplestore-dataset-delete.mts'
 import type { DatasetDeleteParams } from '../../utils/triplestore-dataset-delete.mts';
 
 const { MoleculerError } = moleculer.Errors;
-// config/config.js, the triplestore mirror mixin and the local Pod data candidate are still CommonJS. config/config.js
-// reads the .env files, so it loads before the release boundary below reads the environment.
+// config/config.js and the local Pod data candidate are still CommonJS. config/config.js reads the .env files, so it
+// loads before the release boundary below reads the environment. The triplestore mirror mixin is required after it, as
+// it always has been.
 const require = createRequire(import.meta.url);
 const CONFIG = require('../../config/config.js') as {
   SPARQL_ENDPOINT: string;
@@ -16,9 +17,8 @@ const CONFIG = require('../../config/config.js') as {
   FUSEKI_BASE: string;
   TRIPLESTORE_MIRROR: unknown;
 };
-const { TriplestoreMirrorMixin } = require('../../mixins/triplestore-mirror.js') as {
-  TriplestoreMirrorMixin: Record<string, unknown>;
-};
+const { TriplestoreMirrorMixin } =
+  require('../../mixins/triplestore-mirror.mts') as typeof import('../../mixins/triplestore-mirror.mts');
 
 // Verify the release boundary before the generic RDF update service exists.
 assertNativeProtectedStorageReleased();
@@ -34,7 +34,7 @@ const { localPodData } = require('../../candidates/local-pod-data.js') as {
 };
 const podData = localPodData();
 
-/** The triplestore mirror (mixins/triplestore-mirror.js), as the dataset subservice uses it. */
+/** The triplestore mirror (mixins/triplestore-mirror.mts), as the dataset subservice uses it. */
 interface TriplestoreMirror {
   deleted: (dataset: string, primaryDelete: () => Promise<unknown>) => Promise<unknown>;
 }
@@ -98,7 +98,7 @@ export const ProviderTripleStoreService = {
           ...deleteAction,
           handler(this: ThisParameterType<typeof deleteAction.handler>, ctx: DatasetContext) {
             const primaryDelete = () => deleteAction.handler.call(this, ctx);
-            // With the mirror on, the Pod goes from the mirror too, and under its lock (mixins/triplestore-mirror.js)
+            // With the mirror on, the Pod goes from the mirror too, and under its lock (mixins/triplestore-mirror.mts)
             return mirror() ? mirror()!.deleted(ctx.params.dataset, primaryDelete) : primaryDelete();
           }
         }

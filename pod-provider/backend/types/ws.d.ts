@@ -27,6 +27,19 @@ declare module 'ws' {
     on(event: 'error', listener: (error: Error) => void): this;
     on(event: 'close', listener: (code: number, reason: Buffer) => void): this;
     on(event: 'open', listener: () => void): this;
+    addEventListener(type: 'message', listener: (event: { data: WebSocket.RawData | string }) => void): void;
+    addEventListener(type: 'close' | 'error', listener: (event: unknown) => void): void;
+  }
+
+  /** The server side, as mixins/websocket.mts uses it (noServer mode, upgrades handed over by the HTTP server). */
+  export class WebSocketServer extends EventEmitter {
+    constructor(options: { noServer?: boolean });
+    handleUpgrade(
+      request: IncomingMessage,
+      socket: import('node:stream').Duplex,
+      head: Buffer,
+      callback: (webSocket: WebSocket, request: IncomingMessage) => void
+    ): void;
   }
 
   export default WebSocket;

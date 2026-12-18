@@ -1,5 +1,5 @@
 # Reviewed candidate base; refresh after the pending December Node security release.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 
 RUN node -v
 RUN npm -v
@@ -51,14 +51,16 @@ RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean
 ADD backend /app/backend
 
 # Fresh runtime: do not copy compilers, apk build dependencies or npm/Yarn.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app/backend
 # Preserve shell, key-generation, Git/SSH and Python compatibility during
 # the first candidate. Prove application startup before removing more tools.
 # Grype CVE-2026-119170: refuse the vulnerable 3.14.10-r1 runtime package.
 # APK resolves the matching Python subpackages together; fail closed if the
 # reviewed Alpine repository cannot supply the fixed minimum.
-RUN apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
+# Pick up Alpine fixes released after the base image (Grype CVE-2026-38753 busybox, CVE-2026-119586 sqlite-libs).
+RUN apk upgrade --no-cache \
+    && apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
     && python3 -c 'import sys; assert sys.version_info >= (3, 14, 11), sys.version' \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn* \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \

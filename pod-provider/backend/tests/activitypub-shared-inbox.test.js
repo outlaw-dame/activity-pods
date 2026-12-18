@@ -171,16 +171,17 @@ describe('POST /inbox', () => {
     verify = { isValid: true, actorUri: SENDER },
     failInbox = null,
     flaky = [],
-    noAccount = []
+    noAccount = [],
+    headers = { host: 'pods.example', signature: `keyId="${SENDER}#main-key",signature="x"` }
   } = {}) {
     const calls = [];
     const ctx = {
       params: {},
-      meta: { rawBody: '{}', originalHeaders: { host: 'pods.example' } },
+      meta: { rawBody: '{}', originalHeaders: headers },
       call: jest.fn(async (action, params) => {
         calls.push({ action, params });
         if (action === 'signature.verifyDigest') return true;
-        if (action === 'signature.verifyHttpSignature') return verify;
+        if (action === 'signature.verifyHttpSignature') return typeof verify === 'function' ? verify(params) : verify;
         if (action === 'activitypub.actor.get') return { id: SENDER, followers: SENDER_FOLLOWERS };
         if (action === 'ldp.resource.get') {
           const uri = params.resourceUri;
@@ -286,6 +287,66 @@ describe('POST /inbox', () => {
     await expect(
       makeService({ verify: { isValid: true, actorUri: 'https://relay.example/actor' } }).receive(followersPost)
     ).rejects.toMatchObject({ code: 401 });
+  });
+
+  test('a sender whose server refuses unsigned fetches is checked with a key fetched as the Pod addressed', async () => {
+    const asked = [];
+    const { receive, posted } = makeService({
+      verify: params => {
+        asked.push(params.signAs);
+        return { isValid: true, actorUri: SENDER };
+      }
+    });
+    await receive({ ...followersPost, to: [`${ORIGIN}/alice`] });
+    expect(asked).toEqual([`${ORIGIN}/alice`]);
+    expect(posted()).toEqual([`${ORIGIN}/alice/inbox`]);
+  });
+
+  test('with no Pod addressed, a key no one could fetch is fetched again as a local follower of the sender', async () => {
+    const asked = [];
+    const { receive, posted } = makeService({
+      followers: [`${ORIGIN}/bob`],
+      verify: params => {
+        asked.push(params.signAs);
+        return params.signAs ? { isValid: true, actorUri: SENDER } : { isValid: false, keysUnavailable: true };
+      }
+    });
+    await receive(followersPost);
+    expect(asked).toEqual([null, `${ORIGIN}/bob`]);
+    expect(posted()).toEqual([`${ORIGIN}/bob/inbox`]);
+  });
+
+  test('a signature that is wrong, or a refusal when a Pod already signed the fetch, gets no second try', async () => {
+    for (const [activity, result] of [
+      [followersPost, { isValid: false }],
+      [{ ...followersPost, to: [`${ORIGIN}/alice`] }, { isValid: false, keysUnavailable: true }]
+    ]) {
+      const asked = [];
+      const { receive, ctx } = makeService({
+        followers: [`${ORIGIN}/bob`],
+        verify: params => {
+          asked.push(params.signAs);
+          return result;
+        }
+      });
+      await expect(receive(activity)).rejects.toMatchObject({ code: 401 });
+      expect(asked).toHaveLength(1);
+      expect(ctx.call.mock.calls.map(([action]) => action)).not.toContain('activitypub.inbox.post');
+    }
+  });
+
+  test('no Pod signs a fetch for a keyId on another server than the sender', async () => {
+    const asked = [];
+    const { receive } = makeService({
+      followers: [`${ORIGIN}/bob`],
+      headers: { host: 'pods.example', signature: 'keyId="https://elsewhere.example/key",signature="x"' },
+      verify: params => {
+        asked.push(params.signAs);
+        return { isValid: false, keysUnavailable: true };
+      }
+    });
+    await expect(receive({ ...followersPost, to: [`${ORIGIN}/alice`] })).rejects.toMatchObject({ code: 401 });
+    expect(asked).toEqual([null]);
   });
 
   test('an activity id on another server than its actor is refused', async () => {

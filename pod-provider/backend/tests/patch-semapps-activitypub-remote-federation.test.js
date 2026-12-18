@@ -58,7 +58,12 @@ describe('SemApps remote federation patch', () => {
     const { source } = patch.patchKeys(pristine('keys'));
     const handler = source.slice(source.indexOf('getRemotePublicKeys: {'));
     expect(handler).not.toContain("Accept: 'application/json'");
-    expect(handler.split(JSON.stringify(patch.ACCEPT)).length - 1).toBe(2);
+    // Both the signer's document and a key it names go through fetchSignerDocument, which asks for
+    // ActivityPub JSON.
+    expect(handler.split('await fetchSignerDocument(ctx, ').length - 1).toBe(2);
+    expect(source.slice(source.indexOf('async function fetchSignerDocument'))).toContain(
+      `Accept: ${JSON.stringify(patch.ACCEPT)}`
+    );
     expect(handler).toMatch(/try \{\s+actor = await response\.json\(\);\s+\}\s+catch \{\s+return false;/u);
     expect(handler).toMatch(/try \{\s+dereferencedKey = await response\.json\(\);\s+\}\s+catch \{\s+return false;/u);
     // Misskey types its key "Key": a PEM key is kept for the verifier, which checks it is RSA.
@@ -215,6 +220,62 @@ describe('patched SemApps HTTP signature verification', () => {
     expect(result.isValid).toBe(false);
   });
 
+  test('a signer whose server refuses the unsigned fetch is fetched again signed as the Pod addressed', async () => {
+    const key = { id: `${MASTODON}#main-key`, owner: MASTODON, publicKeyPem: signer.publicKey };
+    const asked = [];
+    const result = await service.actions.verifyHttpSignature.handler.call(service, {
+      params: {
+        url: 'https://pods.example/alice',
+        path: '/alice',
+        method: 'GET',
+        headers: signedHeaders({ keyId: `${MASTODON}#main-key`, algorithm: 'rsa-sha256' })
+      },
+      call: async (action, params) => {
+        if (action === 'auth.account.findByUsername') {
+          return params.username === 'alice' ? { webId: 'https://pods.example/alice' } : null;
+        }
+        expect(action).toBe('keys.getRemotePublicKeys');
+        asked.push(params.signAs ?? null);
+        // Authorized fetch: the unsigned fetch is refused.
+        return params.signAs === 'https://pods.example/alice' ? [key] : false;
+      }
+    });
+    expect(result).toMatchObject({ isValid: true, actorUri: MASTODON });
+    expect(asked).toEqual([null, 'https://pods.example/alice']);
+  });
+
+  test('a signer served unsigned is not fetched again, and a caller can name the Pod or none', async () => {
+    const key = { id: `${MASTODON}#main-key`, owner: MASTODON, publicKeyPem: signer.publicKey };
+    const headers = signedHeaders({ keyId: `${MASTODON}#main-key`, algorithm: 'rsa-sha256' });
+    const run = async (extra, keysFor) => {
+      const actions = [];
+      const result = await service.actions.verifyHttpSignature.handler.call(service, {
+        params: { url: 'https://pods.example/alice', method: 'GET', headers, ...extra },
+        call: async (action, params) => {
+          actions.push([action, params.signAs ?? params.username ?? null]);
+          if (action === 'keys.getRemotePublicKeys') return keysFor(params.signAs);
+          throw new Error(`unexpected ${action}`);
+        }
+      });
+      return { result, actions };
+    };
+    // Served unsigned: one fetch, no account lookup.
+    let { result, actions } = await run({ signAs: 'https://pods.example/bob' }, () => [key]);
+    expect(result.isValid).toBe(true);
+    expect(actions).toEqual([['keys.getRemotePublicKeys', null]]);
+    // Refused unsigned: the named Pod signs, with no lookup by path.
+    ({ result, actions } = await run({ signAs: 'https://pods.example/bob' }, signAs => (signAs ? [key] : false)));
+    expect(result.isValid).toBe(true);
+    expect(actions).toEqual([
+      ['keys.getRemotePublicKeys', null],
+      ['keys.getRemotePublicKeys', 'https://pods.example/bob']
+    ]);
+    // No Pod to sign as: refused, and the caller hears no key could be had.
+    ({ result, actions } = await run({ signAs: null }, () => false));
+    expect(result).toEqual({ isValid: false, keysUnavailable: true });
+    expect(actions).toEqual([['keys.getRemotePublicKeys', null]]);
+  });
+
   test('signs with <actor>#main-key', async () => {
     const headers = await service.actions.generateSignatureHeaders.handler.call(
       { ...service, ...service.methods },
@@ -229,5 +290,79 @@ describe('patched SemApps HTTP signature verification', () => {
       }
     );
     expect(headers.Signature).toContain('keyId="https://pods.example/alice#main-key"');
+  });
+});
+
+describe('patched SemApps signer key fetch', () => {
+  // The keys module itself imports ESM-only packages Jest does not transform, so the helper the patch
+  // adds is taken from the patched source and run on its own.
+  const http = require('http');
+  let fetchSignerDocument;
+  let server;
+  let origin;
+  let seen;
+
+  beforeAll(async () => {
+    const source = patchedChain().keys;
+    const start = source.indexOf('const signedSignerFetchesInFlight');
+    const end = source.indexOf('const KeysService = {');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    // eslint-disable-next-line no-new-func
+    fetchSignerDocument = new Function(`${source.slice(start, end)}\nreturn fetchSignerDocument;`)();
+    // A server with authorized fetch: its actor is served only to a signed request.
+    server = http.createServer((req, res) => {
+      seen.push({ url: req.url, signature: req.headers.signature || null, accept: req.headers.accept });
+      res.writeHead(req.headers.signature ? 200 : 401, { 'content-type': 'application/activity+json' });
+      res.end(req.headers.signature ? JSON.stringify({ id: `${origin}${req.url}` }) : '{"error":"Request not signed"}');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  afterAll(() => new Promise(resolve => (server ? server.close(resolve) : resolve())));
+
+  async function get(url, signAs, accounts = ['https://pods.example/alice']) {
+    seen = [];
+    const calls = [];
+    const ctx = {
+      call: async (action, params) => {
+        calls.push(action);
+        if (action === 'auth.account.findByWebId') {
+          return accounts.includes(params.webId) ? { webId: params.webId } : null;
+        }
+        expect(action).toBe('signature.generateSignatureHeaders');
+        expect(params).toMatchObject({ url, method: 'GET', actorUri: signAs });
+        return { Date: new Date().toUTCString(), Signature: `keyId="${params.actorUri}#main-key",signature="x"` };
+      }
+    };
+    const response = await fetchSignerDocument(ctx, url, signAs);
+    return { status: response.status, calls };
+  }
+
+  test('fetches unsigned when no Pod is named, and the refusal stands', async () => {
+    const { status, calls } = await get(`${origin}/users/carol`, undefined);
+    expect(status).toBe(401);
+    expect(calls).toEqual([]);
+    expect(seen).toEqual([{ url: '/users/carol', signature: null, accept: patch.ACCEPT }]);
+  });
+
+  test('named a Pod of this provider, signs as it and the server answers', async () => {
+    const { status, calls } = await get(`${origin}/users/carol`, 'https://pods.example/alice');
+    expect(status).toBe(200);
+    expect(calls).toEqual(['auth.account.findByWebId', 'signature.generateSignatureHeaders']);
+    expect(seen[0].signature).toContain('keyId="https://pods.example/alice#main-key"');
+    expect(seen[0].accept).toBe(patch.ACCEPT);
+  });
+
+  test('never signs as an account that is not this provider’s, nor for a document on its own origin', async () => {
+    let { status, calls } = await get(`${origin}/users/carol`, 'https://pods.example/mallory');
+    expect(status).toBe(401);
+    expect(calls).toEqual(['auth.account.findByWebId']);
+    expect(seen[0].signature).toBeNull();
+    ({ status, calls } = await get(`${origin}/users/carol`, `${origin}/users/alice`, [`${origin}/users/alice`]));
+    expect(status).toBe(401);
+    expect(calls).toEqual([]);
+    expect(seen[0].signature).toBeNull();
   });
 });

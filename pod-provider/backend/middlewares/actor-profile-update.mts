@@ -1,6 +1,10 @@
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const TARGET_ACTIONS = new Set(['ldp.resource.put', 'ldp.resource.patch']);
+const OUTBOX_POST = 'activitypub.outbox.post';
+const PUBLIC_FORMS = new Set([AS_PUBLIC, 'as:Public', 'Public']);
+
+const asList = (value: unknown): unknown[] => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
 
 type JsonRecord = Record<string, unknown>;
 interface ProfileWriteContext {
@@ -43,7 +47,9 @@ const resourceUriOf = (actionName: string, params: JsonRecord | null | undefined
  * then posts Update(actor) to Public with the followers in cc, as Mastodon sends a profile change.
  * The object stays the actor's URI here, so SemApps does not rewrite the actor; the outbox emitter embeds
  * the public actor when it hands the activity on. Writes by the system or to anything else are left to
- * the watcher. Register it after ObjectsWatcherMiddleware, so that it wraps the watcher.
+ * the watcher. Register it after ObjectsWatcherMiddleware, so that it wraps the watcher. When the watcher
+ * does post the Update (a write this middleware does not take over), its outbox post is given the same
+ * public audience, see publishSelfUpdate.
  * Off switch: SEMAPPS_ACTOR_PROFILE_UPDATE=false.
  */
 export function ActorProfileUpdateMiddleware({ baseUrl, enabled = true, logger = console }: ActorProfileUpdateOptions = {}) {
@@ -84,9 +90,44 @@ export function ActorProfileUpdateMiddleware({ baseUrl, enabled = true, logger =
     );
   };
 
+  /**
+   * SemApps' ObjectsWatcher announces a public resource's change with every recipient blind (bto),
+   * Public included. For an actor's Update of its own profile that hides the change: the outbox emitter
+   * and the ATProto bridge read to/cc, so the Update counted as direct and never reached Bluesky. A
+   * profile is public when Public is among its recipients, and Mastodon sends such an Update to Public
+   * with the followers in cc, so the audience is moved there. Any other blind recipient stays blind.
+   */
+  const publishSelfUpdate = (next: ActionHandler): ActionHandler => async (ctx: ProfileWriteContext) => {
+    const params = ctx.params;
+    const types = asList(params?.type);
+    const actorUri = idOf(params?.actor) ?? (typeof ctx.meta?.webId === 'string' ? (ctx.meta.webId as string) : null);
+    const objectUri = idOf(params?.object);
+    if (!params || !types.includes('Update') || !actorUri || objectUri !== actorUri || !isLocalActorUri(actorUri)) {
+      return next(ctx);
+    }
+    const audience = [...asList(params.to), ...asList(params.cc), ...asList(params.bto), ...asList(params.bcc)];
+    if (!audience.some(entry => PUBLIC_FORMS.has(idOf(entry) ?? ''))) return next(ctx);
+
+    const isFollowers = (entry: unknown) => (idOf(entry) ?? '').endsWith('/followers');
+    const followers = audience.find(isFollowers) ?? `${actorUri}/followers`;
+    const blind = (list: unknown) => asList(list).filter(entry => !PUBLIC_FORMS.has(idOf(entry) ?? '') && !isFollowers(entry));
+    const bto = blind(params.bto);
+    const bcc = blind(params.bcc);
+    const { bto: _bto, bcc: _bcc, ...rest } = params;
+    ctx.params = {
+      ...rest,
+      to: [AS_PUBLIC],
+      cc: [idOf(followers) ?? followers],
+      ...(bto.length ? { bto } : {}),
+      ...(bcc.length ? { bcc } : {})
+    };
+    return next(ctx);
+  };
+
   return {
     name: 'ActorProfileUpdateMiddleware',
     localAction(next: ActionHandler, action: { name?: string }) {
+      if (enabled && origin && action?.name === OUTBOX_POST) return publishSelfUpdate(next);
       if (!enabled || !origin || !TARGET_ACTIONS.has(action?.name ?? '')) return next;
       return async (ctx: ProfileWriteContext) => {
         const resourceUri = resourceUriOf(action.name as string, ctx.params);

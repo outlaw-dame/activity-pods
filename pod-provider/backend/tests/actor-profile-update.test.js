@@ -100,6 +100,59 @@ describe('ActorProfileUpdateMiddleware', () => {
   });
 });
 
+describe('the watcher\'s profile Update', () => {
+  const post = (params, meta = { webId: ACTOR }) => {
+    let seen;
+    const handler = jest.fn(async ctx => {
+      seen = ctx.params;
+      return 'posted';
+    });
+    const ctx = { params, meta, call: jest.fn() };
+    return { run: () => wrap(handler, 'activitypub.outbox.post')(ctx), seen: () => seen, handler };
+  };
+
+  test('goes to Public with the followers in cc, as Mastodon sends it', async () => {
+    const { run, seen } = post({
+      collectionUri: `${ACTOR}/outbox`,
+      '@context': 'https://www.w3.org/ns/activitystreams',
+      type: 'Update',
+      object: ACTOR,
+      bto: [`${ACTOR}/followers`, AS_PUBLIC]
+    });
+    await expect(run()).resolves.toBe('posted');
+    expect(seen()).toMatchObject({ type: 'Update', object: ACTOR, to: [AS_PUBLIC], cc: [`${ACTOR}/followers`] });
+    expect(seen().bto).toBeUndefined();
+  });
+
+  test('keeps other blind recipients blind', async () => {
+    const { run, seen } = post({ type: 'Update', object: ACTOR, bto: ['https://pod.example/bob', 'as:Public'] });
+    await run();
+    expect(seen()).toMatchObject({ to: [AS_PUBLIC], cc: [`${ACTOR}/followers`], bto: ['https://pod.example/bob'] });
+  });
+
+  test.each([
+    ['a private profile', { type: 'Update', object: ACTOR, bto: ['https://pod.example/bob'] }],
+    ['an Update of something else', { type: 'Update', object: `${ACTOR}/data/note`, bto: [AS_PUBLIC] }],
+    ['another activity', { type: 'Create', object: ACTOR, bto: [AS_PUBLIC] }],
+    ['another actor\'s profile', { type: 'Update', object: 'https://pod.example/bob', bto: [AS_PUBLIC] }]
+  ])('leaves %s as it is', async (_label, params) => {
+    const { run, seen } = post({ ...params });
+    await run();
+    expect(seen()).toEqual(params);
+  });
+
+  test('leaves a remote actor alone, and the off switch turns it off', async () => {
+    const remote = { type: 'Update', object: 'https://elsewhere.example/alice', actor: 'https://elsewhere.example/alice', bto: [AS_PUBLIC] };
+    const a = post({ ...remote });
+    await a.run();
+    expect(a.seen()).toEqual(remote);
+
+    const handler = jest.fn(async () => 'x');
+    const off = ActorProfileUpdateMiddleware({ baseUrl: 'https://pod.example/', enabled: false }).localAction(handler, { name: 'activitypub.outbox.post' });
+    expect(off).toBe(handler);
+  });
+});
+
 describe('embedSelfActor', () => {
   const publicActor = { '@context': ['https://www.w3.org/ns/activitystreams'], id: ACTOR, type: 'Person', icon: { url: 'x' } };
   const read = jest.fn(async () => publicActor);

@@ -7135,7 +7135,7 @@ export const UserSettingsApiService = {
      * the list is sent whole each time, so the next change sets it right.
      */
     syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string, hashtags: FollowedHashtag[]) {
-      const { followedTagsSidecarUrl, followedTagsSidecarToken, followedTagsSidecarSync } = this.settings as any;
+      const { followedTagsSidecarUrl, followedTagsSidecarToken, followedTagsSidecarSync } = this.settings;
       if (!followedTagsSidecarSync || !followedTagsSidecarUrl || !followedTagsSidecarToken) return;
       const tags = [...new Set(hashtags.map(item => String(item.tag || '').toLowerCase()).filter(Boolean))];
       const send = () =>

@@ -83,6 +83,23 @@ describe('user-settings hashtag follows', () => {
     expect(unfollowResult.data.hashtags.map(item => item.tag)).toEqual(['привет', 'ぼっち・ざ・ろっく']);
   });
 
+  test('an import can follow its tags without notifications', async () => {
+    const { service, ctx } = createServiceContext();
+
+    ctx.params = { data: { tags: ['#AI', 'ArtificialIntelligence', '#ai'], options: { notify: false } } };
+    const importResult = await serviceDefinition.actions.importFollowedHashtags.call(service, ctx);
+    expect(importResult.data.added).toBe(2);
+    expect(importResult.data.hashtags.map(item => [item.tag, item.notify, item.includeCrossProtocol])).toEqual([
+      ['ai', false, true],
+      ['artificialintelligence', false, true]
+    ]);
+
+    // Without options an import keeps notifications on, as before.
+    ctx.params = { data: { tags: '#Hello' } };
+    const defaultImport = await serviceDefinition.actions.importFollowedHashtags.call(service, ctx);
+    expect(defaultImport.data.hashtags.find(item => item.tag === 'hello').notify).toBe(true);
+  });
+
   test('rejects oversized hashtag import payloads', async () => {
     const { service, ctx } = createServiceContext();
 

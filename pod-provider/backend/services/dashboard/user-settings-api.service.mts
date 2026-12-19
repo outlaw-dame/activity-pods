@@ -3330,6 +3330,11 @@ export const UserSettingsApiService = {
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const parsed = this.parseHashtagFollowImportInput(input.tags);
       const replace = Boolean(input.replace);
+      // The same options for every imported tag, as followHashtag takes them; a Mastodon CSV import sends none,
+      // so it keeps notify on. An app following the tags for someone's interests sends notify: false.
+      const options = this.normalizeHashtagFollowOptions(
+        input.options && typeof input.options === 'object' ? (input.options as Record<string, unknown>) : {}
+      );
 
       let hashtags = replace ? [] : await this.getFollowedHashtags(ctx, webId);
       const existingByTag = new Map(hashtags.map(item => [String(item.tag || '').toLowerCase(), item]));
@@ -3343,9 +3348,7 @@ export const UserSettingsApiService = {
         const next = {
           tag: normalizedTag,
           displayTag: `#${normalizedTag}`,
-          notify: true,
-          includeCrossProtocol: true,
-          includeRelated: true,
+          ...options,
           createdAt: new Date().toISOString()
         };
 

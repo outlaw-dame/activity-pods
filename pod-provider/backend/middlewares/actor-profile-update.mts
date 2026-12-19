@@ -108,18 +108,24 @@ export function ActorProfileUpdateMiddleware({ baseUrl, enabled = true, logger =
     const audience = [...asList(params.to), ...asList(params.cc), ...asList(params.bto), ...asList(params.bcc)];
     if (!audience.some(entry => PUBLIC_FORMS.has(idOf(entry) ?? ''))) return next(ctx);
 
-    const isFollowers = (entry: unknown) => (idOf(entry) ?? '').endsWith('/followers');
-    const followers = audience.find(isFollowers) ?? `${actorUri}/followers`;
-    const blind = (list: unknown) => asList(list).filter(entry => !PUBLIC_FORMS.has(idOf(entry) ?? '') && !isFollowers(entry));
-    const bto = blind(params.bto);
-    const bcc = blind(params.bcc);
+    // Only this actor's own followers collection moves to cc; anyone else stays where they were.
+    const isOwnFollowers = (entry: unknown) => {
+      const id = idOf(entry) ?? '';
+      return id === `${actorUri}/followers` || (id.startsWith(`${actorUri}/`) && id.endsWith('/followers'));
+    };
+    const isPublic = (entry: unknown) => PUBLIC_FORMS.has(idOf(entry) ?? '');
+    const followers = idOf(audience.find(isOwnFollowers)) ?? `${actorUri}/followers`;
+    const others = (list: unknown) => asList(list).filter(entry => !isPublic(entry) && !isOwnFollowers(entry));
+    const shown = [...others(params.to), ...others(params.cc)];
+    const bto = others(params.bto);
+    const bcc = others(params.bcc);
     const rest: JsonRecord = { ...params };
     delete rest.bto;
     delete rest.bcc;
     ctx.params = {
       ...rest,
       to: [AS_PUBLIC],
-      cc: [idOf(followers) ?? followers],
+      cc: [followers, ...shown.filter(entry => idOf(entry) !== followers)],
       ...(bto.length ? { bto } : {}),
       ...(bcc.length ? { bcc } : {})
     };

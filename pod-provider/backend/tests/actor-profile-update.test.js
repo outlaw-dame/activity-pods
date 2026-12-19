@@ -130,6 +130,21 @@ describe('the watcher\'s profile Update', () => {
     expect(seen()).toMatchObject({ to: [AS_PUBLIC], cc: [`${ACTOR}/followers`], bto: ['https://pod.example/bob'] });
   });
 
+  test("keeps someone named in to or cc, and never takes another actor's followers for ours", async () => {
+    const { run, seen } = post({
+      type: 'Update',
+      object: ACTOR,
+      to: ['https://elsewhere.example/carol', AS_PUBLIC],
+      bto: ['https://pod.example/bob/followers', `${ACTOR}/followers`]
+    });
+    await run();
+    expect(seen()).toMatchObject({
+      to: [AS_PUBLIC],
+      cc: [`${ACTOR}/followers`, 'https://elsewhere.example/carol'],
+      bto: ['https://pod.example/bob/followers']
+    });
+  });
+
   test.each([
     ['a private profile', { type: 'Update', object: ACTOR, bto: ['https://pod.example/bob'] }],
     ['an Update of something else', { type: 'Update', object: `${ACTOR}/data/note`, bto: [AS_PUBLIC] }],

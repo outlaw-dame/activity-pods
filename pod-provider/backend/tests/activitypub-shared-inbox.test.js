@@ -14,7 +14,8 @@ const {
   planSharedInboxRecipients,
   localOwnerOf,
   isSharedInboxEnabled,
-  describeSignature
+  describeSignature,
+  sharedInboxUrlOverride
 } = require('../utils/activitypub-shared-inbox.mts');
 const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
 const { ActivityPubSharedInboxService } = require('../services/activitypub-shared-inbox.service.mts');
@@ -161,6 +162,50 @@ describe('actor documents advertise the shared inbox', () => {
       expect(isSharedInboxEnabled()).toBe(false);
       expect(presentActivityStreamsActor(actor()).endpoints).toBeUndefined();
     } finally {
+      delete process.env.APDM_SHARED_INBOX;
+    }
+  });
+});
+
+describe('the shared inbox can be the federation sidecar', () => {
+  const actor = () => ({ id: `${ORIGIN}/alice`, type: 'Person', inbox: `${ORIGIN}/alice/inbox` });
+
+  test('APDM_SHARED_INBOX_URL names the sidecar for local actors', () => {
+    process.env.APDM_SHARED_INBOX_URL = 'https://sidecar.example/sharedInbox';
+    try {
+      expect(presentActivityStreamsActor(actor()).endpoints).toEqual({ sharedInbox: 'https://sidecar.example/sharedInbox' });
+    } finally {
+      delete process.env.APDM_SHARED_INBOX_URL;
+    }
+  });
+
+  test('an unusable value falls back to the Pod\'s own /inbox', () => {
+    for (const value of [
+      'http://sidecar.example/sharedInbox',
+      'https://sidecar.example/other',
+      'https://user:pw@sidecar.example/inbox',
+      'https://sidecar.example/inbox?x=1',
+      'not a url',
+      ''
+    ]) {
+      expect(sharedInboxUrlOverride({ APDM_SHARED_INBOX_URL: value })).toBeNull();
+    }
+    expect(sharedInboxUrlOverride({ APDM_SHARED_INBOX_URL: 'http://localhost:8080/inbox' })).toBe('http://localhost:8080/inbox');
+    process.env.APDM_SHARED_INBOX_URL = 'https://sidecar.example/other';
+    try {
+      expect(presentActivityStreamsActor(actor()).endpoints).toEqual({ sharedInbox: `${ORIGIN}/inbox` });
+    } finally {
+      delete process.env.APDM_SHARED_INBOX_URL;
+    }
+  });
+
+  test('the kill switch still wins', () => {
+    process.env.APDM_SHARED_INBOX_URL = 'https://sidecar.example/sharedInbox';
+    process.env.APDM_SHARED_INBOX = 'false';
+    try {
+      expect(presentActivityStreamsActor(actor()).endpoints).toBeUndefined();
+    } finally {
+      delete process.env.APDM_SHARED_INBOX_URL;
       delete process.env.APDM_SHARED_INBOX;
     }
   });

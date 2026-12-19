@@ -1,0 +1,205 @@
+/**
+ * ATProto record writes for the signed-in account's own apps: POST /api/atproto/records (create) and
+ * POST /api/atproto/records/delete.
+ *
+ * An app signs in to the Pod with Solid-OIDC and holds no ATProto credential, yet a reply, like or repost of a
+ * Bluesky post has to be written to the account's ATProto repo. This route lets it do that without ever calling
+ * the sidecar's internal routes itself: the Pod checks who is asking, then mints a short-lived session for the
+ * account from the sidecar (the same trusted mint the dashboard uses) and writes through the sidecar's own XRPC
+ * createRecord / deleteRecord, so the sidecar's write policy, canonical intents and projections all apply.
+ *
+ * Who may write:
+ *  - the account itself (its own Pod session), or
+ *  - an app the account registered that holds `apods:PostOutbox`: an ATProto post, like or repost is as public as
+ *    an outbox post, so it takes the same right. The account is the token's `webid`, never one the app names.
+ * What may be written: app.bsky.feed.post, app.bsky.feed.like and app.bsky.feed.repost records, in the account's
+ * own repo (the DID the mint returns), with a `$type` that matches the collection.
+ *
+ * Off switch: APP_ATPROTO_RECORDS=false.
+ */
+import moleculer from 'moleculer';
+
+const { MoleculerError } = moleculer.Errors;
+
+export const WRITABLE_COLLECTIONS = new Set(['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost']);
+const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
+const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
+const TIMEOUT_MS = 15_000;
+
+interface ApiContext {
+  params: Record<string, unknown>;
+  meta: Record<string, unknown> & {
+    webId?: string;
+    impersonatedUser?: string;
+    $statusCode?: number;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+}
+
+interface ServiceThis {
+  settings: { path: string; enabled: boolean; baseUrl: string; upstream: string; token: string };
+  broker: { call: (action: string, params?: object) => Promise<unknown> };
+  logger: { warn: (...args: unknown[]) => void };
+  resolveWriter: (ctx: ApiContext) => Promise<string>;
+  mintSession: (canonicalAccountId: string) => Promise<{ accessJwt: string; did: string }>;
+  xrpc: (nsid: string, accessJwt: string, body: object) => Promise<{ status: number; body: Record<string, unknown> }>;
+}
+
+export function upstreamFromEnv(env: NodeJS.ProcessEnv = process.env): string {
+  const upstream = new URL(env.ATPROTO_XRPC_UPSTREAM_URL || DEFAULT_UPSTREAM);
+  if (upstream.protocol !== 'http:' && upstream.protocol !== 'https:') throw new Error('ATPROTO_XRPC_UPSTREAM_URL must be http(s)');
+  return upstream.origin;
+}
+
+/** The collection and record key of a request, or a 400. */
+export function validateTarget(params: Record<string, unknown>): { collection: string; rkey: string } {
+  const collection = typeof params.collection === 'string' ? params.collection : '';
+  const rkey = typeof params.rkey === 'string' ? params.rkey : '';
+  if (!WRITABLE_COLLECTIONS.has(collection)) {
+    throw new MoleculerError('This collection cannot be written by apps', 400, 'InvalidRequest');
+  }
+  if (!RECORD_KEY.test(rkey) || rkey === '.' || rkey === '..') {
+    throw new MoleculerError('Invalid record key', 400, 'InvalidRequest');
+  }
+  return { collection, rkey };
+}
+
+export function validateRecord(collection: string, record: unknown): Record<string, unknown> {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new MoleculerError('record must be an object', 400, 'InvalidRequest');
+  }
+  if ((record as Record<string, unknown>).$type !== collection) {
+    throw new MoleculerError('record.$type must match the collection', 400, 'InvalidRequest');
+  }
+  return record as Record<string, unknown>;
+}
+
+const noStore = (ctx: ApiContext) => {
+  ctx.meta.$responseHeaders = {
+    ...(ctx.meta.$responseHeaders || {}),
+    'Cache-Control': 'no-store',
+    Pragma: 'no-cache',
+    'X-Content-Type-Options': 'nosniff'
+  };
+};
+
+/** Passes the sidecar's XRPC answer on: its status and its { error, message } (or the record result). */
+function relay(ctx: ApiContext, result: { status: number; body: Record<string, unknown> }) {
+  ctx.meta.$statusCode = result.status;
+  if (result.status >= 400) {
+    return {
+      error: typeof result.body.error === 'string' ? result.body.error : 'InternalServerError',
+      message: typeof result.body.message === 'string' ? result.body.message : 'The record could not be written'
+    };
+  }
+  return result.body;
+}
+
+const AppAtprotoRecordsApiService = {
+  name: 'app-atproto-records-api',
+  dependencies: ['api'],
+  settings: {
+    path: '/api/atproto/records',
+    enabled: process.env.APP_ATPROTO_RECORDS !== 'false',
+    baseUrl: String(process.env.SEMAPPS_HOME_URL || '').replace(/\/$/u, ''),
+    upstream: upstreamFromEnv(),
+    token: String(process.env.ACTIVITYPODS_TOKEN || '').trim()
+  },
+  async started(this: ServiceThis) {
+    if (!this.settings.enabled) return;
+    if (!this.settings.token) this.logger.warn('[app-atproto-records-api] No ACTIVITYPODS_TOKEN: app ATProto writes are refused');
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'app-atproto-records',
+        path: this.settings.path,
+        authorization: true,
+        authentication: true,
+        bodyParsers: { json: { strict: true, limit: '32kb' } },
+        onBeforeCall: (ctx: ApiContext) => noStore(ctx),
+        aliases: {
+          'POST /': 'app-atproto-records-api.create',
+          'POST /delete': 'app-atproto-records-api.remove'
+        }
+      },
+      toBottom: false
+    });
+  },
+  actions: {
+    create: {
+      async handler(this: ServiceThis, ctx: ApiContext) {
+        const { collection, rkey } = validateTarget(ctx.params);
+        const record = validateRecord(collection, ctx.params.record);
+        const account = await this.resolveWriter(ctx);
+        const session = await this.mintSession(account);
+        return relay(
+          ctx,
+          await this.xrpc('com.atproto.repo.createRecord', session.accessJwt, { repo: session.did, collection, rkey, record })
+        );
+      }
+    },
+    remove: {
+      async handler(this: ServiceThis, ctx: ApiContext) {
+        const { collection, rkey } = validateTarget(ctx.params);
+        const account = await this.resolveWriter(ctx);
+        const session = await this.mintSession(account);
+        return relay(ctx, await this.xrpc('com.atproto.repo.deleteRecord', session.accessJwt, { repo: session.did, collection, rkey }));
+      }
+    }
+  },
+  methods: {
+    /** The local account the write is for: the caller itself, or the user behind an app's token. */
+    async resolveWriter(this: ServiceThis, ctx: ApiContext): Promise<string> {
+      const caller = String(ctx.meta.webId || '').trim();
+      if (!caller || caller === 'anon' || caller === 'system') {
+        throw new MoleculerError('Authentication required', 401, 'AuthRequired');
+      }
+      const impersonated = typeof ctx.meta.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
+      const account = impersonated || caller;
+      if (!this.settings.baseUrl || !account.startsWith(`${this.settings.baseUrl}/`)) {
+        throw new MoleculerError('Only accounts of this provider can write here', 403, 'Forbidden');
+      }
+      if (impersonated && caller !== impersonated) {
+        // An app acting for the account: it must be registered and allowed to publish for it.
+        const registered = await ctx.call<boolean>('app-registrations.isRegistered', { appUri: caller, podOwner: account });
+        if (!registered) throw new MoleculerError('Only registered applications may write records', 403, 'Forbidden');
+        const rights = await ctx.call<string[]>('access-authorizations.getSpecialRights', { appUri: caller, podOwner: account });
+        if (!Array.isArray(rights) || !rights.includes('apods:PostOutbox')) {
+          throw new MoleculerError('The application has no permission to publish (apods:PostOutbox)', 403, 'Forbidden');
+        }
+      }
+      return account;
+    },
+    async mintSession(this: ServiceThis, canonicalAccountId: string) {
+      if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');
+      const response = await fetch(new URL('/api/internal/atproto/session', this.settings.upstream), {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${this.settings.token}` },
+        body: JSON.stringify({ canonicalAccountId }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(TIMEOUT_MS)
+      });
+      const payload = (await response.json().catch(() => ({}))) as { accessJwt?: unknown; did?: unknown };
+      if (response.status === 404) throw new MoleculerError('This account has no ATProto identity', 404, 'NotFound');
+      if (response.status === 403) throw new MoleculerError('This account cannot write ATProto records here', 403, 'Forbidden');
+      if (!response.ok || typeof payload.accessJwt !== 'string' || typeof payload.did !== 'string') {
+        throw new MoleculerError('ATProto writes are unavailable', 502, 'UpstreamFailure');
+      }
+      return { accessJwt: payload.accessJwt, did: payload.did };
+    },
+    async xrpc(this: ServiceThis, nsid: string, accessJwt: string, body: object) {
+      const response = await fetch(new URL(`/xrpc/${nsid}`, this.settings.upstream), {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${accessJwt}` },
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal: AbortSignal.timeout(TIMEOUT_MS)
+      });
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      return { status: response.status, body: payload && typeof payload === 'object' ? payload : {} };
+    }
+  }
+};
+
+export default AppAtprotoRecordsApiService;
+export { AppAtprotoRecordsApiService };

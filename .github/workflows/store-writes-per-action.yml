@@ -1,0 +1,293 @@
+name: Store writes per action
+
+# Measurement only. Counts the store writes, reads and stored quads that each common action causes (post to
+# 1/10/100 followers, like, unlike, reply, boost, follow, unfollow) on our Oxigraph build, with every app fix
+# at its default (on). Also records the store's disk growth per action and its memory afterwards.
+# Changes no production default and produces no merge gate.
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Samples per interaction (posts use a third of this, at least 3)
+        required: false
+        default: '12'
+      actions:
+        description: Space-separated actions to measure (default all)
+        required: false
+        default: 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow quote quote-request mention dm'
+      one_write:
+        description: One write per new item (APDM_ONE_WRITE_PER_ITEM); 'false' measures without it
+        required: false
+        default: 'true'
+  push:
+    branches:
+      - 'claude/project-thread-t82x2k-writes-per-action'
+    paths:
+      - '.github/workflows/store-writes-per-action.yml'
+      - 'pod-provider/backend/scripts/store-writes-per-action.js'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-writes-per-action-${{ github.ref }}-${{ github.event.inputs.one_write }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      SAMPLES: "${{ github.event.inputs.samples || '12' }}"
+      ONE_WRITE: "${{ github.event.inputs.one_write == 'false' && 'false' || 'true' }}"
+      RECIPIENTS: '124'
+      STORE_PASSWORD: writes-per-action-local-only-${{ github.run_id }}
+      COMPOSE: >-
+        docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
+        -f docker-compose-oxigraph-measure.yml
+      # Every fix at its app default (on); the profile overlay would otherwise switch them off.
+      APDM_SKIP_NOOP: 'true'
+      APDM_INDEXED_CACHE: 'true'
+      APDM_INBOX_SE: '4'
+      APDM_P9_CONCURRENCY: '4'
+      APDM_SYNC_REUSE: 'true'
+      APDM_COMBINED: 'true'
+      APDM_BATCH_ACCOUNTS: 'true'
+      APDM_MERGE: 'true'
+      APDM_TAG_FIRST: 'true'
+      APDM_EXIST_CACHE: 'true'
+      APDM_INBOUND: 'true'
+      APDM_P8_ENABLED: 'false'
+      APDM_P8_COUNT: 'actions'
+      # 4 signups at once lose a type registration on Oxigraph (see thread notes); one at a time for this measurement.
+      APDM_P8_PROVISION_CONCURRENCY: '1'
+      APDM_FANOUT_PROFILE_ENABLED: 'true'
+      APDM_FANOUT_VARIANT: 'defaults'
+      APDM_FANOUT_PROFILE_ROOTS: 'user-settings-api.create,user-settings-api.remove,user-settings-api.followHashtag'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare our Oxigraph source
+        working-directory: .
+        run: pod-provider/oxigraph/prepare-source.sh "$RUNNER_TEMP/oxigraph-src"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build our Oxigraph image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ runner.temp }}/oxigraph-src
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: activitypods-oxigraph:check
+          cache-from: type=gha,scope=oxigraph
+
+      - name: Point the test stack at Oxigraph
+        run: |
+          set -euo pipefail
+          echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          cat > docker-compose-oxigraph-measure.yml <<'YAML'
+          services:
+            fuseki_test:
+              image: activitypods-oxigraph:check
+              ulimits:
+                nofile: { soft: 1048576, hard: 1048576 }
+              volumes:
+                - ./data/oxigraph_measure:/data
+              environment:
+                ADMIN_PASSWORD: '${STORE_PASSWORD}'
+                MAX_OPEN_DATASETS: '100'
+            backend:
+              environment:
+                SEMAPPS_JENA_PASSWORD: '${STORE_PASSWORD}'
+                APDM_ONE_WRITE_PER_ITEM: '${ONE_WRITE}'
+          YAML
+          cat docker-compose-oxigraph-measure.yml
+
+      - name: Build the backend image
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ${COMPOSE} build backend; then exit 0; fi
+            [[ "${attempt}" -eq 3 ]] && exit 1
+            sleep $((attempt * 10))
+          done
+
+      - name: Start Oxigraph and the backend, provision accounts
+        run: |
+          set -euo pipefail
+          mkdir -p measurements data/oxigraph_measure data/fuseki_test data/redis_test
+          ${COMPOSE} up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://localhost:3040 FUSEKI_PASSWORD="${STORE_PASSWORD}" AUTH_DATASET=settings WAIT_SECONDS=120 \
+            ./scripts/fuseki-bootstrap.sh
+          ${COMPOSE} up -d --no-deps backend
+          for attempt in $(seq 1 240); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+          ${COMPOSE} exec -T backend node scripts/apdm-phase8-real-measure.js provision \
+            /app/backend/measurements/actors.json "${RECIPIENTS}"
+
+      - name: Look at a stuck account in the store
+        if: failure()
+        run: |
+          set -uo pipefail
+          pod=$(${COMPOSE} logs --no-color backend 2>/dev/null | grep -oE 'user http://localhost:3000/[a-z0-9]+ has only' | tail -1 | sed -E 's#.*/([a-z0-9]+) has only#\1#')
+          if [ -z "${pod}" ]; then echo 'No stuck account named in the backend log'; exit 0; fi
+          web="http://localhost:3000/${pod}"
+          echo "Stuck account: ${pod}"
+          curl -sS -u "admin:${STORE_PASSWORD}" "http://localhost:3040/\$/datasets/${pod}"; echo
+          q() {
+            curl -sS -u "admin:${STORE_PASSWORD}" -H 'Accept: text/csv' --data-urlencode "query=$1" "http://localhost:3040/${pod}/query" | head -80
+          }
+          look() {
+            echo "== $1: the WebID document's solid links"
+            q "SELECT ?g ?p ?o WHERE { { <${web}> ?p ?o } UNION { GRAPH ?g { <${web}> ?p ?o } } FILTER(STRSTARTS(STR(?p), 'http://www.w3.org/ns/solid/terms#')) }"
+            echo "== $1: type indexes and registrations"
+            q "PREFIX solid: <http://www.w3.org/ns/solid/terms#> SELECT ?s ?t ?class WHERE { { ?s a ?t OPTIONAL { ?s solid:forClass ?class } } UNION { GRAPH ?g { ?s a ?t OPTIONAL { ?s solid:forClass ?class } } } FILTER(?t IN (solid:TypeIndex, solid:ListedDocument, solid:UnlistedDocument, solid:TypeRegistration)) } ORDER BY ?t ?s"
+            echo "== $1: the WebID document as the backend serves it"
+            curl -sS -H 'Accept: application/ld+json' "${web}" | head -c 3000; echo
+          }
+          look 'before restarting the store'
+          ${COMPOSE} restart fuseki_test >/dev/null 2>&1
+          for i in $(seq 1 60); do curl -sS --max-time 2 -u "admin:${STORE_PASSWORD}" http://localhost:3040/\$/ping >/dev/null 2>&1 && break; sleep 1; done
+          look 'after restarting the store'
+          echo "== backend lines about ${pod} (no stacks)"
+          ${COMPOSE} logs --no-color --timestamps backend 2>/dev/null | grep -F "${pod}" | grep -v '^\S* *at ' | cut -c1-500 | head -150
+
+      - name: Measure each action
+        env:
+          ACTIONS_TO_RUN: ${{ github.event.inputs.actions || 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow quote quote-request mention dm' }}
+        run: |
+          set -euo pipefail
+          posts=$(( SAMPLES / 3 )); [ "${posts}" -lt 3 ] && posts=3
+          : > measurements/disk.tsv
+          for action in ${ACTIONS_TO_RUN}; do
+            n="${SAMPLES}"; case "${action}" in post-*) n="${posts}" ;; esac
+            sync; before=$(sudo du -sb data/oxigraph_measure | cut -f1)
+            ${COMPOSE} exec -T backend node scripts/store-writes-per-action.js \
+              /app/backend/measurements/actors.json "${action}" "${n}" \
+              /app/backend/measurements/apdm-fanout-actions.jsonl "/app/backend/measurements/result-${action}.json" \
+              || echo "::warning::${action} driver failed"
+            sleep 5; sync; after=$(sudo du -sb data/oxigraph_measure | cut -f1)
+            printf '%s\t%s\t%s\t%s\n' "${action}" "${n}" "${before}" "${after}" >> measurements/disk.tsv
+          done
+          # Reopen probe: 124 Pods cycled in order with 100 kept open means every read reopens a Pod.
+          count_old_logs() { sudo find data/oxigraph_measure -type f -name 'LOG.old.*' | wc -l; }
+          sync; logs_before=$(count_old_logs); bytes_before=$(sudo du -sb data/oxigraph_measure | cut -f1)
+          pods=$(node -e 'const m=require("./measurements/actors.json"); console.log([m.sender,...m.recipients].map(a=>a.username).join(" "))')
+          reopens=0
+          for round in 1 2 3; do
+            for pod in ${pods}; do
+              curl -sS -o /dev/null -u "admin:${STORE_PASSWORD}" --data-urlencode 'query=ASK { ?s ?p ?o }' \
+                "http://localhost:3040/${pod}/query" && reopens=$((reopens + 1))
+            done
+          done
+          sleep 5; sync; logs_after=$(count_old_logs); bytes_after=$(sudo du -sb data/oxigraph_measure | cut -f1)
+          echo "=== REOPEN PROBE === reads ${reopens}, old info logs ${logs_before} -> ${logs_after}, bytes ${bytes_before} -> ${bytes_after}"
+          printf 'reopen-probe\t%s\t%s\t%s\n' "${reopens}" "${bytes_before}" "${bytes_after}" >> measurements/disk.tsv
+          echo "=== STORE MEMORY ==="
+          docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
+          echo "=== STORE DISK ==="
+          sudo du -sh data/oxigraph_measure
+          # Where the bytes are: RocksDB info logs (LOG, LOG.old.*, rolled at each reopen), WAL, tables, metadata.
+          sudo find data/oxigraph_measure -type f -printf '%s %f\n' | awk '
+            { k = "other" }
+            $2 ~ /^LOG\.old\./ { k = "LOG.old.* (old info logs)" }
+            $2 == "LOG" { k = "LOG (info log)" }
+            $2 ~ /\.sst$/ { k = "*.sst (tables)" }
+            $2 ~ /^[0-9]+\.log$/ { k = "*.log (WAL)" }
+            $2 ~ /^MANIFEST/ { k = "MANIFEST*" }
+            $2 ~ /^OPTIONS/ { k = "OPTIONS*" }
+            { n[k]++; b[k] += $1 }
+            END { for (k in n) printf "%-28s files %7d  bytes %12d\n", k, n[k], b[k] }' | sort
+          echo "=== MOST OLD INFO LOGS IN ONE POD ==="
+          sudo find data/oxigraph_measure -type f -name 'LOG.old.*' -printf '%h\n' | sort | uniq -c | sort -rn | head -3
+
+      - name: Report
+        if: always()
+        env:
+          ACTIONS_TO_RUN: ${{ github.event.inputs.actions || 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow quote quote-request mention dm' }}
+        run: |
+          set -euo pipefail
+          sudo chmod -R a+r measurements || true
+          node - <<'NODE' | tee -a "$GITHUB_STEP_SUMMARY"
+          const fs = require('fs');
+          const disk = Object.fromEntries(
+            (fs.existsSync('measurements/disk.tsv') ? fs.readFileSync('measurements/disk.tsv', 'utf8') : '')
+              .trim().split('\n').filter(Boolean).map(l => { const [a, n, b, c] = l.split('\t'); return [a, { n: +n, bytes: +c - +b }]; })
+          );
+          const med = xs => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+          console.log('| action | samples | failed | writes | reads | dataset checks | store calls | quads added | ms | disk bytes/action |');
+          console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+          const failures = {};
+          const paths = {};
+          for (const action of (process.env.ACTIONS_TO_RUN || '').split(/\s+/).filter(Boolean)) {
+            const file = `measurements/result-${action}.json`;
+            if (!fs.existsSync(file)) { console.log(`| ${action} | missing | | | | | | | | |`); continue; }
+            const all = JSON.parse(fs.readFileSync(file, 'utf8')).samples;
+            const failed = all.filter(s => s.error);
+            if (failed.length) failures[action] = failed[0].error;
+            const samples = all.filter(s => !s.error);
+            if (!samples.length) { console.log(`| ${action} | ${all.length} | ${failed.length} | | | | | | | |`); continue; }
+            const m = k => med(samples.map(s => s[k]));
+            const quads = med(samples.map(s => s.quadDelta.defaultGraph + s.quadDelta.namedGraphs));
+            const d = disk[action] ? Math.round(disk[action].bytes / disk[action].n) : '';
+            console.log(`| ${action} | ${all.length} | ${failed.length} | ${m('writes')} | ${m('reads')} | ${m('datasetExistChecks')} | ${m('triplestoreCalls')} | ${quads} | ${m('elapsedMs')} | ${d} |`);
+            const last = samples[samples.length - 1];
+            paths[action] = Object.entries(last.writePaths).sort((a, b) => b[1] - a[1]);
+          }
+          if (disk['reopen-probe']) {
+            const p = disk['reopen-probe'];
+            console.log(`\nReopen probe: ${p.n} reads that each reopened a Pod added ${p.bytes} bytes (${Math.round(p.bytes / p.n)} per reopen).`);
+          }
+          for (const [action, error] of Object.entries(failures)) console.log(`\n**${action} failed:** ${error.split('\n')[0].slice(0, 300)}`);
+          console.log('\n### Write paths (last sample)\n');
+          for (const [action, list] of Object.entries(paths)) {
+            console.log(`**${action}**\n`);
+            for (const [p, c] of list) console.log(`- ${c} × \`${p}\``);
+            console.log('');
+          }
+          NODE
+
+      - name: Backend errors
+        if: always()
+        run: ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'ERROR|level":"error|\[ERROR\]' | tail -40 || true
+
+      - name: Follow, unfollow and conversation diagnostics
+        if: always()
+        run: |
+          ${COMPOSE} logs --no-color --timestamps backend 2>/dev/null \
+            | grep -E -A6 'processor\(s\) follow|Cannot (attach|detach)|conversation-context|CONVERSATION_COLLECTION|Conversation collection' \
+            | tail -120 || true
+
+      - name: Save store and backend logs
+        if: always()
+        run: |
+          mkdir -p measurements
+          ${COMPOSE} logs --no-color --timestamps fuseki_test > measurements/store.log 2>&1 || true
+          ${COMPOSE} logs --no-color --timestamps backend > measurements/backend.log 2>&1 || true
+          docker stats --no-stream > measurements/stats.txt 2>&1 || true
+          echo '::group::store log (last 200 lines)'; tail -200 measurements/store.log || true; echo '::endgroup::'
+          echo '::group::backend warnings and errors (last 200, without validation noise)'
+          grep -iE 'warn|error|timeout|timed out|ECONN|socket|SPARQL' measurements/backend.log | grep -v 'VALIDATION_ERROR\|Parameters validation' | cut -c1-400 | tail -200 || true
+          echo '::endgroup::'
+          gzip -f measurements/store.log measurements/backend.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: store-writes-per-action
+          path: |
+            pod-provider/measurements/result-*.json
+            pod-provider/measurements/disk.tsv
+            pod-provider/measurements/*.log.gz
+            pod-provider/measurements/stats.txt
+          retention-days: 14
+
+      - name: Stop the stack
+        if: always()
+        run: ${COMPOSE} down -v || true

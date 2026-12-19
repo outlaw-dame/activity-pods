@@ -947,6 +947,11 @@ export const UserSettingsApiService = {
     routePath: '/api/dashboard',
     mrfAdminBaseUrl: sidecarBaseUrl(process.env, ['MRF_ADMIN_BASE_URL']),
     mrfAdminToken: process.env.MRF_ADMIN_TOKEN || '',
+    // The sidecar keeps the set of followed hashtags (only a hash of each WebID) to follow fedi.buzz tag
+    // relays and match ATProto posts. FOLLOWED_TAGS_SIDECAR_SYNC=false stops telling it.
+    followedTagsSidecarUrl: sidecarBaseUrl(process.env, ['FOLLOWED_TAGS_SIDECAR_URL']),
+    followedTagsSidecarToken: process.env.SIDECAR_TOKEN || '',
+    followedTagsSidecarSync: process.env.FOLLOWED_TAGS_SIDECAR_SYNC !== 'false',
     internalBridgeToken:
       process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     mrfTimeoutMs: Number(process.env.MRF_TIMEOUT_MS) || 5000,
@@ -7112,6 +7117,7 @@ export const UserSettingsApiService = {
           webId
         });
         await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
+        this.syncFollowedTagsToSidecar(webId, nextHashtags);
         return nextHashtags;
       }
 
@@ -7119,7 +7125,36 @@ export const UserSettingsApiService = {
         category: HASHTAG_FOLLOWS_PREF_CATEGORY,
         value: encodePreferenceObject(value)
       });
+      this.syncFollowedTagsToSidecar(webId, nextHashtags);
       return nextHashtags;
+    },
+
+    /**
+     * Tells the sidecar this person's whole followed-tag list, so it follows a fedi.buzz tag relay for each
+     * followed tag and takes in ATProto posts with them. Runs in the background and never fails the save:
+     * the list is sent whole each time, so the next change sets it right.
+     */
+    syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string, hashtags: FollowedHashtag[]) {
+      const { followedTagsSidecarUrl, followedTagsSidecarToken, followedTagsSidecarSync } = this.settings as any;
+      if (!followedTagsSidecarSync || !followedTagsSidecarUrl || !followedTagsSidecarToken) return;
+      const tags = [...new Set(hashtags.map(item => String(item.tag || '').toLowerCase()).filter(Boolean))];
+      const send = () =>
+        fetch(`${followedTagsSidecarUrl}/internal/followed-tags`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${followedTagsSidecarToken}` },
+          body: JSON.stringify({ webId, tags }),
+          signal: AbortSignal.timeout(5000)
+        }).then(response => {
+          if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+        });
+      Promise.resolve()
+        .then(send)
+        .catch(() => new Promise(resolve => setTimeout(resolve, 1000)).then(send))
+        .catch((error: unknown) => {
+          this.logger.warn('[hashtag-follows] Could not tell the sidecar the followed tags', {
+            error: error instanceof Error ? error.message : String(error)
+          });
+        });
     },
 
     async upsertFollowedHashtag(

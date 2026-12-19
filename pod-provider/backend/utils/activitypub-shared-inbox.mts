@@ -26,6 +26,30 @@ export function isSharedInboxEnabled(env: NodeJS.ProcessEnv = process.env): bool
   return !['0', 'false', 'off', 'no'].includes(raw);
 }
 
+export const SHARED_INBOX_URL_ENV = 'APDM_SHARED_INBOX_URL';
+
+/**
+ * Where the provider's actors say their shared inbox is, when it is not the Pod's own `/inbox`: the
+ * federation sidecar's `/sharedInbox`, which verifies each delivery once and passes it to this provider's
+ * shared inbox over the internal bridge, so each Pod still gets its own write. Unset, empty or not a clean
+ * https URL (http only for loopback) whose path ends in /inbox or /sharedInbox: the Pod's own `/inbox`.
+ */
+export function sharedInboxUrlOverride(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = String(env[SHARED_INBOX_URL_ENV] ?? '').trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null;
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (!/\/(inbox|sharedInbox)$/.test(url.pathname)) return null;
+  return url.toString();
+}
+
 function isPlainObject(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

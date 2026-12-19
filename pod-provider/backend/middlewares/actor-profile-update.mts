@@ -113,7 +113,9 @@ export function ActorProfileUpdateMiddleware({ baseUrl, enabled = true, logger =
     const blind = (list: unknown) => asList(list).filter(entry => !PUBLIC_FORMS.has(idOf(entry) ?? '') && !isFollowers(entry));
     const bto = blind(params.bto);
     const bcc = blind(params.bcc);
-    const { bto: _bto, bcc: _bcc, ...rest } = params;
+    const rest: JsonRecord = { ...params };
+    delete rest.bto;
+    delete rest.bcc;
     ctx.params = {
       ...rest,
       to: [AS_PUBLIC],

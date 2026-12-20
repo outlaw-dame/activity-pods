@@ -738,7 +738,12 @@ function harness({
           const owner = Object.keys(approvals).find(webId => q.includes(`"${webId}/data/"`));
           return owner ? [{ value: { value: approvals[owner] }, pref: { value: `${owner}/data/pref` } }] : [];
         }
-        const type = kind === 'authorizations' ? 'FeatureAuthorization' : 'IncomingFeatureRequest';
+        const type =
+          kind === 'authorizations'
+            ? 'FeatureAuthorization'
+            : kind === 'declined'
+              ? 'DeclinedFeature'
+              : 'IncomingFeatureRequest';
         const container = literalAfter(q, 'STR\\(\\?record');
         const packUri = iriAfter(q, `${GTS}interactingObject`);
         const target = iriAfter(q, `${GTS}interactionTarget`);
@@ -1982,6 +1987,58 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     expect(h.records('IncomingFeatureRequest', CAROL)).toEqual([
       [expect.any(String), expect.objectContaining({ featureRequest: `${REMOTE}#feature-requests/2` })]
     ]);
+  });
+
+  test('a member who left or declined a pack elsewhere is not added back automatically', async () => {
+    const collection = { id: COLLECTION, type: 'FeaturedCollection', attributedTo: REMOTE, name: 'Theirs' };
+    const h = harness({ federation: true, remote: { [COLLECTION]: collection } });
+    const request = n => ({
+      id: `${REMOTE}#feature-requests/${n}`,
+      type: 'FeatureRequest',
+      actor: REMOTE,
+      object: BOB,
+      instrument: COLLECTION,
+      to: BOB
+    });
+    await h.receive(request(1), BOB);
+    expect(h.records('FeatureAuthorization', BOB)).toHaveLength(1);
+    await h.run('removeMe', BOB, { packUri: COLLECTION });
+    await settle();
+    // The same request again, or a new one: kept for Bob, no authorization, no Accept.
+    const accepts = of(h, 'Accept').length;
+    await h.receive(request(1), BOB);
+    await h.receive(request(2), BOB);
+    expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
+    expect(of(h, 'Accept')).toHaveLength(accepts);
+    expect((await h.run('listRequests', BOB)).data).toEqual([
+      { uri: COLLECTION, curator: REMOTE, state: 'pending', remote: true }
+    ]);
+    // He accepts it himself: featured again, and later requests are automatic again.
+    await h.run('acceptRequest', BOB, { packUri: COLLECTION });
+    expect(h.records('DeclinedFeature', BOB)).toHaveLength(0);
+    expect(h.records('FeatureAuthorization', BOB)).toHaveLength(1);
+  });
+
+  test('a deleted account leaves packs elsewhere too, and their curators are told', async () => {
+    const collection = { id: COLLECTION, type: 'FeaturedCollection', attributedTo: REMOTE, name: 'Theirs' };
+    const h = harness({ federation: true, remote: { [COLLECTION]: collection } });
+    await h.receive(
+      {
+        id: `${REMOTE}#feature-requests/1`,
+        type: 'FeatureRequest',
+        actor: REMOTE,
+        object: BOB,
+        instrument: COLLECTION,
+        to: BOB
+      },
+      BOB
+    );
+    const [[authUri]] = h.records('FeatureAuthorization', BOB);
+    const result = await h.run('forgetAccount', null, { webId: BOB });
+    await settle();
+    expect(result.memberships).toBe(1);
+    expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
+    expect(of(h, 'Delete').at(-1)).toMatchObject({ actor: BOB, object: authUri, to: REMOTE });
   });
 
   test("actors show their canFeature policy to ActivityPub readers, as the member's setting says", async () => {

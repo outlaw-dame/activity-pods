@@ -107,6 +107,7 @@ import {
   FEATURE_AUTHORIZATION_TYPE,
   FEATURE_REQUEST_PREDICATE,
   FEATURE_REQUEST_RECORD_TYPE,
+  DECLINED_FEATURE_TYPE,
   CURATOR_PREDICATE,
   FEATURE_STATE,
   FEATURES_APPROVAL_VALUES,
@@ -138,6 +139,7 @@ import {
   remoteCollectionCurator,
   featureAuthorizationResource,
   featureRequestRecordResource,
+  declinedFeatureResource,
   featuresApprovalOf,
   findMember,
   hasImageExtension,
@@ -374,6 +376,8 @@ interface Methods {
   preferenceResourceOf(ctx: StarterPacksContext, webId: string): Promise<string | null>;
   localAccountExists(ctx: StarterPacksContext, actorUri: string): Promise<boolean>;
   inboundAllowed(ctx: StarterPacksContext, memberUri: string, actorUri: string): Promise<boolean>;
+  findDeclined(ctx: StarterPacksContext, memberUri: string, packUri: string): Promise<string[]>;
+  rememberDeclined(ctx: StarterPacksContext, curatorUri: string, memberUri: string, packUri: string): Promise<void>;
   blockState(
     ctx: StarterPacksContext,
     curatorUri: string,
@@ -2616,6 +2620,49 @@ export const StarterPacksService = {
         .map(row => (packUri ? { ...row, pack: { value: packUri } } : row));
     },
 
+    /** The member's notes that they declined or left a pack elsewhere. */
+    async findDeclined(this: Self, ctx: StarterPacksContext, memberUri: string, packUri: string) {
+      const containerUri = await this.containerUriOf(ctx, REQUESTS_SERVICE, memberUri);
+      const rows = await this.select(
+        ctx,
+        memberUri,
+        `# starter-packs:declined
+        SELECT ?record WHERE {
+          ?record a <${DECLINED_FEATURE_TYPE}> ;
+            <${INTERACTING_OBJECT}> <${packUri}> ;
+            <${INTERACTION_TARGET}> <${memberUri}> .
+          FILTER(STRSTARTS(STR(?record), ${literal(containerUri)}))
+        }`
+      );
+      return rows.map(row => valueOf(row, 'record')).filter((uri): uri is string => isDirectChild(uri, containerUri));
+    },
+
+    /**
+     * Notes that the member declined or left a pack elsewhere: like a pack here, its curator's later requests are
+     * kept for the member to answer, whatever their approval setting (cleared when they accept again).
+     */
+    async rememberDeclined(
+      this: Self,
+      ctx: StarterPacksContext,
+      curatorUri: string,
+      memberUri: string,
+      packUri: string
+    ) {
+      if (this.isLocal(packUri) || (await this.findDeclined(ctx, memberUri, packUri)).length > 0) return;
+      const containerUri = await this.ensureContainer(ctx, REQUESTS_SERVICE, memberUri);
+      await ctx.call(
+        'ldp.container.post',
+        {
+          containerUri,
+          resource: declinedFeatureResource({ curatorUri, memberUri, packUri, published: new Date().toISOString() }),
+          contentType: MIME_TYPES.JSON,
+          webId: 'system',
+          forcedResourceUri: await this.newResourceUri(ctx, containerUri, memberUri)
+        },
+        this.systemOpts(memberUri)
+      );
+    },
+
     /** The member's FeatureAuthorization for this pack (private until made public): the one there, or a new one. */
     async createAuthorization(
       this: Self,
@@ -2877,8 +2924,9 @@ export const StarterPacksService = {
 
     /**
      * Leaves (revokes) every pack that `memberUri` is in or asked to be in: those of `curatorUri` only (here, or
-     * elsewhere: then its server is told), or every curator's here (null). Found from the member's own consent
-     * records.
+     * elsewhere: then its server is told), or every pack, here and elsewhere (null: the account is deleted, and each
+     * curator elsewhere is told, as its server may not hear the account's own Delete). Found from the member's own
+     * consent records.
      */
     async revokeMembershipsFor(this: Self, ctx: StarterPacksContext, memberUri: string, curatorUri: string | null) {
       const [authorizations, requests] = await Promise.all([
@@ -2891,9 +2939,13 @@ export const StarterPacksService = {
         ...new Set(
           rows
             .filter(row =>
-              remoteCurator
-                ? Boolean(row.pack) && !this.isLocal(row.pack!) && sameIri(row.curator, curatorUri)
-                : Boolean(row.pack) && this.isLocal(row.pack!) && (!curatorUri || isOnActorPod(row.pack, curatorUri))
+              !row.pack
+                ? false
+                : remoteCurator
+                  ? !this.isLocal(row.pack) && sameIri(row.curator, curatorUri)
+                  : curatorUri
+                    ? this.isLocal(row.pack) && isOnActorPod(row.pack, curatorUri)
+                    : true
             )
             .map(row => row.pack!)
         )
@@ -3214,9 +3266,14 @@ export const StarterPacksService = {
           });
           return 'accepted again';
         }
-        // A request already kept for the member stays theirs to answer, whatever the setting is now.
+        // A request already kept for the member stays theirs to answer, whatever the setting is now; so does one
+        // for a pack they declined or left (their choice stands until they accept again themselves).
         const existing = this.consentRows(await this.findRequests(ctx, memberUri, collectionUri))[0];
-        if (existing || (await this.approvalOf(ctx, memberUri)) === 'manual') {
+        if (
+          existing ||
+          (await this.findDeclined(ctx, memberUri, collectionUri)).length > 0 ||
+          (await this.approvalOf(ctx, memberUri)) === 'manual'
+        ) {
           if (existing?.requestId === requestId) return 'kept for the member';
           // A newer request replaces the one kept: the answer must name the newest.
           if (existing) await this.deleteResource(ctx, existing.record);
@@ -3283,6 +3340,8 @@ export const StarterPacksService = {
         const asked = this.consentRows(requests);
         if (event === 'revoke') {
           await this.deleteMemberSide(ctx, memberUri, packUri, null);
+          const curator = [...granted, ...asked].find(row => row.curator)?.curator;
+          if (curator) await this.rememberDeclined(ctx, curator, memberUri, packUri);
           if (this.settings.federation) {
             // Still only asked: the curator's server hears a Reject, so its item does not stay pending.
             for (const row of asked) {
@@ -3340,6 +3399,7 @@ export const StarterPacksService = {
             throw unsent(error);
           }
           for (const row of asked) await this.deleteResource(ctx, row.record);
+          await this.rememberDeclined(ctx, curatorUri, memberUri, packUri);
           return { data: { packUri, state: 'rejected' } };
         }
         // accept: a block made since the request was kept stands (the request is declined instead).
@@ -3362,6 +3422,7 @@ export const StarterPacksService = {
           throw unsent(error);
         }
         for (const row of asked) await this.deleteResource(ctx, row.record);
+        for (const uri of await this.findDeclined(ctx, memberUri, packUri)) await this.deleteResource(ctx, uri);
         return { data: { packUri, state: 'accepted', featureAuthorization: authorization } };
       });
     },

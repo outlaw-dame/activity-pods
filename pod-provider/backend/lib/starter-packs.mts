@@ -61,6 +61,8 @@ export const FEATURED_COLLECTIONS_PREDICATE = `${FEP7AA9}featuredCollections`;
 export const FEATURED_OBJECT = `${FEP7AA9}featuredObject`;
 export const FEATURE_AUTHORIZATION_PREDICATE = `${FEP7AA9}featureAuthorization`;
 export const FEATURE_REQUEST_RECORD_TYPE = `${APODS}IncomingFeatureRequest`;
+/** A member's own note that they declined or left a pack elsewhere: its curator's later requests wait for them. */
+export const DECLINED_FEATURE_TYPE = `${APODS}DeclinedFeature`;
 export const FEATURED_IN = `${APODS}featuredIn`;
 export const FEATURE_STATE = `${APODS}featureState`;
 /** On a remote member's item: the id of the FeatureRequest sent to them (their Accept or Reject names it). */
@@ -161,7 +163,8 @@ export const STARTER_PACK_TERMS = Object.freeze({
   curator: Object.freeze({ '@id': CURATOR_PREDICATE, '@type': '@id' }),
   feeds: 'apods:feeds',
   language: 'dc:language',
-  IncomingFeatureRequest: 'apods:IncomingFeatureRequest'
+  IncomingFeatureRequest: 'apods:IncomingFeatureRequest',
+  DeclinedFeature: 'apods:DeclinedFeature'
 });
 
 /** A fresh copy of the context packs, items and consent records are stored and served with. */
@@ -798,6 +801,28 @@ export function featureAuthorizationResource({
 }
 
 /** A pending request, as kept (privately) in the member's Pod until they answer. */
+/** The member's note that they declined or left a pack elsewhere (private, in their Pod). */
+export function declinedFeatureResource({
+  curatorUri,
+  memberUri,
+  packUri,
+  published
+}: {
+  curatorUri: string;
+  memberUri: string;
+  packUri: string;
+  published: string;
+}): JsonObject {
+  return {
+    '@context': starterPackContext(),
+    type: 'DeclinedFeature',
+    actor: curatorUri,
+    interactingObject: packUri,
+    interactionTarget: memberUri,
+    published
+  };
+}
+
 export function featureRequestRecordResource({
   curatorUri,
   memberUri,

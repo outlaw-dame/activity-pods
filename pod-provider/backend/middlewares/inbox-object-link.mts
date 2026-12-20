@@ -83,8 +83,12 @@ function markerKey(doc: JsonRecord): string | null {
 
 /** The post as it was folded into the activity before: its fields, with `current` in place of its id. */
 export function foldObject(object: JsonRecord): JsonRecord {
-  const { id, '@id': atId, '@context': _context, ...rest } = object;
-  return { ...rest, current: id ?? atId };
+  const rest: JsonRecord = { ...object };
+  const current = rest.id ?? rest['@id'];
+  delete rest.id;
+  delete rest['@id'];
+  delete rest['@context'];
+  return { ...rest, current };
 }
 
 /**
@@ -124,7 +128,8 @@ export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown, ba
   const record = doc as JsonRecord;
   const key = markerKey(record);
   if (!key) return doc;
-  const { [key]: _marker, ...rest } = record;
+  const rest: JsonRecord = { ...record };
+  delete rest[key];
   // A link reads back as the bare id, or as a node with nothing but its id.
   const linked = rest.object;
   const objectId =

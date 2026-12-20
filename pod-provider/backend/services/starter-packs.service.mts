@@ -373,6 +373,7 @@ interface Methods {
   approvalOf(ctx: StarterPacksContext, memberUri: string): Promise<FeaturesApproval>;
   preferenceResourceOf(ctx: StarterPacksContext, webId: string): Promise<string | null>;
   localAccountExists(ctx: StarterPacksContext, actorUri: string): Promise<boolean>;
+  inboundAllowed(ctx: StarterPacksContext, memberUri: string, actorUri: string): Promise<boolean>;
   blockState(
     ctx: StarterPacksContext,
     curatorUri: string,

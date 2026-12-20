@@ -6,6 +6,8 @@ export interface PrepareResult {
 }
 
 export const CURRENT_SCHEMA_VERSION = 1;
+// Same value as FEATURES_PREFERENCE_CATEGORY in lib/starter-packs.mts (kept literal: this module imports nothing).
+export const STARTER_PACK_FEATURES_CATEGORY = 'starter-pack-features';
 
 // write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
@@ -242,6 +244,10 @@ export function validatePreference(data: SettingsData | null | undefined): strin
   }
   if (typeof data.category !== 'string' || data.category.trim().length === 0) {
     return 'preference requires a non-empty category';
+  }
+  // Whether being featured in someone's starter pack needs the owner's approval (services/starter-packs.service.mts).
+  if (data.category === STARTER_PACK_FEATURES_CATEGORY && !['automatic', 'manual'].includes(data.value as string)) {
+    return `${STARTER_PACK_FEATURES_CATEGORY} value must be automatic or manual`;
   }
   return null;
 }

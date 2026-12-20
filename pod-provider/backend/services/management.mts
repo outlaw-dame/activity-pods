@@ -194,6 +194,18 @@ export const ManagementService = {
         // Delete account information settings data.
         await ctx.call('auth.account.setTombstone', { webId: account.webId });
 
+        // Starter packs: the account leaves the packs it is featured in here, and the consent records of its own
+        // packs' members are deleted (bounded; it never throws, and the deletion goes on whatever happens there).
+        if (this.broker.registry.hasService('starter-packs')) {
+          await ctx
+            .call('starter-packs.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(
+                `[management] starter packs not cleared for a deleted account: ${(error as Error)?.message}`
+              )
+            );
+        }
+
         // Delete uploads.
         const uploadsPath = path.join('./uploads/', username);
         await fs.promises.rm(uploadsPath, { recursive: true, force: true });

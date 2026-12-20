@@ -820,18 +820,25 @@ export const StarterPacksService = {
           set?: (key: string, value: string) => Promise<unknown>;
         };
         if (typeof redis.get !== 'function' || typeof redis.set !== 'function') return { removed: 0, skipped: true };
-        let swept: string[] = [];
+        // { domain: when it was first swept }. A domain is swept again until every cell's cached list has had time
+        // to include it (and additions already past their check have landed): one catch-up sweep at least.
+        let swept: Record<string, number> = {};
         try {
-          const parsed = JSON.parse((await redis.get(key)) || '[]');
-          if (Array.isArray(parsed)) swept = parsed.filter((d): d is string => typeof d === 'string');
+          const parsed = JSON.parse((await redis.get(key)) || '{}');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [domain, at] of Object.entries(parsed)) if (typeof at === 'number') swept[domain] = at;
+          }
         } catch {
-          swept = [];
+          swept = {};
         }
-        const fresh = new Set([...domains].filter(d => !swept.includes(d)));
-        const current = JSON.stringify([...domains].sort());
+        const now = Date.now();
+        const settleMs = 2 * this.settings.serverBlocksCacheMs + this.settings.lockWaitMs + 60_000;
+        const fresh = new Set([...domains].filter(d => !(d in swept) || now - swept[d]! < settleMs));
+        // A domain unblocked since is forgotten, so blocking it again sweeps again.
+        const next: Record<string, number> = {};
+        for (const domain of domains) next[domain] = swept[domain] ?? now;
         if (fresh.size === 0) {
-          // A domain unblocked since: forgotten, so blocking it again sweeps again.
-          if (swept.length !== domains.size) await redis.set(key, current);
+          if (Object.keys(swept).length !== domains.size) await redis.set(key, JSON.stringify(next));
           return { removed: 0 };
         }
         try {
@@ -864,7 +871,7 @@ export const StarterPacksService = {
                 });
                 return { removed, retry: true };
               }
-              await redis.set!(key, current);
+              await redis.set!(key, JSON.stringify(next));
               return { removed };
             },
             { ttlMs: 120_000, waitMs: 0, prefix: 'apods:starter-pack-lock:' }

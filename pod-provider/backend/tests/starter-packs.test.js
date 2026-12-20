@@ -1503,7 +1503,19 @@ describe('starter packs service', () => {
     expect(h.itemOf(bob.data.uri, REMOTE)).toBeUndefined();
     for (const kept of [OTHER, BSKY]) expect(h.itemOf(alice.data.uri, kept)).toBeDefined();
     expect(h.itemOf(bob.data.uri, CAROL)).toBeDefined();
+    // A cell whose cached list was older let an account in: the catch-up sweep takes it out; once settled, a sweep
+    // costs nothing.
+    const late = 'https://mastodon.example/users/late';
+    h.self.serverBlocks = { domains: new Set(), at: Date.now() };
+    await h.run('addMembersToPack', BOB, { id: bob.data.id, actorUri: late });
+    expect(h.itemOf(bob.data.uri, late)).toBeDefined();
+    expect((await h.run('sweepServerDomainBlocks', null, {})).removed).toBe(1);
+    expect(h.itemOf(bob.data.uri, late)).toBeUndefined();
+    const key = 'apods:starter-pack-server-blocks:swept';
+    h.redis.keys.set(key, JSON.stringify({ 'mastodon.example': Date.now() - 3_600_000 }));
+    const queries = h.calls.length;
     expect(await h.run('sweepServerDomainBlocks', null, {})).toEqual({ removed: 0 });
+    expect(h.calls.length).toBe(queries);
 
     // The list cannot be read: nothing is added from elsewhere, and the sweep fails without marking anything.
     const h2 = harness({ serverBlocks: 'down' });

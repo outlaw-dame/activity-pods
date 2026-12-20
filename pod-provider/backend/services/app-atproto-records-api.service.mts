@@ -18,6 +18,7 @@
  * Off switch: APP_ATPROTO_RECORDS=false.
  */
 import moleculer from 'moleculer';
+import { resolveActingAccount, type ActingAccountContext } from '../utils/app-acting-account.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -150,25 +151,7 @@ const AppAtprotoRecordsApiService = {
   methods: {
     /** The local account the write is for: the caller itself, or the user behind an app's token. */
     async resolveWriter(this: ServiceThis, ctx: ApiContext): Promise<string> {
-      const caller = String(ctx.meta.webId || '').trim();
-      if (!caller || caller === 'anon' || caller === 'system') {
-        throw new MoleculerError('Authentication required', 401, 'AuthRequired');
-      }
-      const impersonated = typeof ctx.meta.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
-      const account = impersonated || caller;
-      if (!this.settings.baseUrl || !account.startsWith(`${this.settings.baseUrl}/`)) {
-        throw new MoleculerError('Only accounts of this provider can write here', 403, 'Forbidden');
-      }
-      if (impersonated && caller !== impersonated) {
-        // An app acting for the account: it must be registered and allowed to publish for it.
-        const registered = await ctx.call<boolean>('app-registrations.isRegistered', { appUri: caller, podOwner: account });
-        if (!registered) throw new MoleculerError('Only registered applications may write records', 403, 'Forbidden');
-        const rights = await ctx.call<string[]>('access-authorizations.getSpecialRights', { appUri: caller, podOwner: account });
-        if (!Array.isArray(rights) || !rights.includes('apods:PostOutbox')) {
-          throw new MoleculerError('The application has no permission to publish (apods:PostOutbox)', 403, 'Forbidden');
-        }
-      }
-      return account;
+      return resolveActingAccount(ctx as unknown as ActingAccountContext, this.settings.baseUrl);
     },
     async mintSession(this: ServiceThis, canonicalAccountId: string) {
       if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');

@@ -170,6 +170,8 @@ export const LOCK_PREFIX = 'apods:starter-pack-lock:';
 export const FORGET_MAX_PACKS = 200;
 /** DIDs asked about in one call when a curator's members are checked again. */
 const RELATIONSHIPS_BATCH = 50;
+/** user-settings-api's DOMAIN_BLOCKS_CHANGED_EVENT (named here so as not to load that service). */
+export const DOMAIN_BLOCKS_CHANGED_EVENT = 'user-settings.domain-blocks-changed';
 export const FORGET_MAX_RECORDS = 2000;
 
 type JsonObject = Record<string, unknown>;
@@ -275,6 +277,7 @@ interface Methods {
   ): Promise<number>;
   scheduleAtprotoRecheck(accountUri: string): Promise<void>;
   scheduleRetry(action: string, params: Record<string, unknown>, attempt: number): void;
+  domainUrlOf(actorUri: string): string | null;
   atprotoBlockedSet(ctx: StarterPacksContext, curatorUri: string, members: StarterPackMember[]): Promise<Set<string>>;
   resolveLocalDids(ctx: StarterPacksContext, actorUris: string[]): Promise<string[]>;
   atprotoRelationship(
@@ -585,6 +588,39 @@ export const StarterPacksService = {
             error: (error as Error)?.message
           });
           this.scheduleRetry(`${PACKS_SERVICE}.recheckAtprotoMembers`, { curatorUri: accountUri }, attempt + 1);
+          return { removed: 0, retry: true };
+        }
+      }
+    },
+
+    /**
+     * The curator's domain blocklists changed: the accounts elsewhere on a blocked domain (ActivityPub actors, and
+     * did:web Bluesky accounts by their host) leave the curator's packs. Retried when the check cannot run.
+     */
+    removeDomainBlocked: {
+      visibility: 'protected',
+      params: { curatorUri: { type: 'string', min: 1 }, attempt: { type: 'number', optional: true } },
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const curatorUri = ctx.params.curatorUri as string;
+        const attempt = Number(ctx.params.attempt) || 0;
+        if (!isSparqlSafeIri(curatorUri) || !this.isLocal(curatorUri)) return { removed: 0 };
+        try {
+          const removed = await this.removeFromCuratorPacks(ctx, curatorUri, async members => {
+            const going = new Set<string>();
+            for (const member of members) {
+              const url = this.domainUrlOf(member.actorUri);
+              if (!url) continue;
+              if (await findActorDomainBlock(ctx, curatorUri, url, { strict: true })) going.add(member.actorUri);
+            }
+            return going;
+          });
+          return { removed };
+        } catch (error) {
+          this.logger.warn('[starter-packs] removing domain-blocked accounts will run again', {
+            attempt,
+            error: (error as Error)?.message
+          });
+          this.scheduleRetry(`${PACKS_SERVICE}.removeDomainBlocked`, { curatorUri }, attempt + 1);
           return { removed: 0, retry: true };
         }
       }
@@ -1071,6 +1107,15 @@ export const StarterPacksService = {
   },
 
   events: {
+    /** The curator's domain blocklists changed (emitted to one node). */
+    [DOMAIN_BLOCKS_CHANGED_EVENT](this: Self, ctx: { params?: { webId?: unknown } }) {
+      const webId = ctx?.params?.webId;
+      if (typeof webId !== 'string' || !isSparqlSafeIri(webId) || !this.isLocal(webId)) return;
+      Promise.resolve(this.broker.call(`${PACKS_SERVICE}.removeDomainBlocked`, { curatorUri: webId })).catch(
+        (error: unknown) =>
+          this.logger.warn('[starter-packs] could not check domain blocks', { error: (error as Error)?.message })
+      );
+    },
     /** An ATProto block or block-list change of an account here (every node hears it; one recheck runs). */
     'atproto.block-enforcement.invalidate'(this: Self, ctx: { params?: { ownerUri?: unknown } }) {
       const ownerUri = ctx?.params?.ownerUri;
@@ -1554,11 +1599,9 @@ export const StarterPacksService = {
             complete: true
           });
           // A did:web names a host: the curator's domain blocklists apply to it as to an actor there.
-          const host = actorUri.startsWith('did:web:')
-            ? decodeURIComponent(actorUri.slice('did:web:'.length)).replace(/:\d+$/u, '')
-            : null;
+          const hostUrl = this.domainUrlOf(actorUri);
           const domainBlocked =
-            Boolean(host) && Boolean(await findActorDomainBlock(ctx, curatorUri, `https://${host}/`, { strict: true }));
+            Boolean(hostUrl) && Boolean(await findActorDomainBlock(ctx, curatorUri, hostUrl!, { strict: true }));
           return { curatorBlocks: relationship.blocking || domainBlocked, blocksCurator: relationship.blockedBy };
         }
         const curatorBlocks =
@@ -1787,6 +1830,16 @@ export const StarterPacksService = {
       }
       if (failure) throw failure;
       return removedCount;
+    },
+
+    /** The address whose host a domain block is matched against: an actor elsewhere, or a did:web's host. */
+    domainUrlOf(this: Self, actorUri: string) {
+      if (this.isLocal(actorUri)) return null;
+      if (actorUri.startsWith('did:web:')) {
+        const host = decodeURIComponent(actorUri.slice('did:web:'.length)).replace(/:\d+$/u, '');
+        return host ? `https://${host}/` : null;
+      }
+      return isAtprotoMember(actorUri) ? null : actorUri;
     },
 
     /** Runs an action again after a while (further apart each time), up to settings.retryAttempts times. */

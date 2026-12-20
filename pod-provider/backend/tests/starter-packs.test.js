@@ -1359,6 +1359,35 @@ describe('starter packs service', () => {
     expect(h.itemOf(data.uri, REMOTE)).toBeUndefined();
   });
 
+  test("a domain the curator blocks later: its accounts leave the curator's packs (again later if unreadable)", async () => {
+    const domainBlocks = [];
+    const h = harness({ domainBlocks });
+    const OTHER = 'https://other.example/users/x';
+    const WEB = 'did:web:mastodon.example';
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE, OTHER, WEB, BSKY, BOB] });
+    expect(h.itemOf(data.uri, REMOTE)).toBeDefined();
+
+    domainBlocks.push([ALICE, 'mastodon.example']);
+    const get = h.call.getMockImplementation();
+    let failOnce = true;
+    h.call.mockImplementation(async (action, params) => {
+      if (action === 'ldp.resource.get' && params.resourceUri.includes('/data/trust-') && failOnce) {
+        failOnce = false;
+        throw new Error('triplestore busy');
+      }
+      return get(action, params);
+    });
+    service.events['user-settings.domain-blocks-changed'].call(h.self, { params: { webId: ALICE } });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    // The first check could not read a blocklist, so it ran again rather than deciding.
+    expect(h.self.logger.warn.mock.calls.map(([message]) => message)).toContain(
+      '[starter-packs] removing domain-blocked accounts will run again'
+    );
+    expect(h.itemOf(data.uri, REMOTE)).toBeUndefined();
+    expect(h.itemOf(data.uri, WEB)).toBeUndefined();
+    for (const kept of [OTHER, BSKY, BOB]) expect(h.itemOf(data.uri, kept)).toBeDefined();
+  });
+
   test('a pack failing to store its members leaves nothing behind', async () => {
     const h = harness();
     const original = h.call.getMockImplementation();

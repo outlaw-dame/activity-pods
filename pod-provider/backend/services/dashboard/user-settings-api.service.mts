@@ -675,7 +675,11 @@ type UserSettingsApiActions = (typeof UserSettingsApiService)['actions'];
 interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   settings: (typeof UserSettingsApiService)['settings'];
   logger: UserSettingsLogger;
-  broker: { call: CallAction; broadcast?: (event: string, payload: unknown) => Promise<void> | void };
+  broker: {
+    call: CallAction;
+    broadcast?: (event: string, payload: unknown) => Promise<void> | void;
+    emit?: (event: string, payload: unknown) => Promise<void> | void;
+  };
   actions: {
     whoami: LocalAction<Awaited<ReturnType<UserSettingsApiActions['whoami']>>>;
     listProviderInboxEventsInternal: LocalAction<
@@ -713,6 +717,8 @@ type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 const JSON_LD = 'application/ld+json';
 
 const ALLOWED = new Set(['filters', 'blocks', 'mutes', 'preferences', 'app-consents', 'trust-sources']);
+/** Emitted (to one node) when a person's domain blocklists change. */
+export const DOMAIN_BLOCKS_CHANGED_EVENT = 'user-settings.domain-blocks-changed';
 
 const IMMUTABLE_FIELDS = ['@context', '@id', 'id', 'type', '@type', 'createdAt', 'schemaVersion'];
 
@@ -2860,6 +2866,7 @@ export const UserSettingsApiService = {
         this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
       }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
+      if (c === 'trust-sources') this.announceDomainBlocks(webId, [data]);
 
       return { data: created };
     },
@@ -2918,6 +2925,7 @@ export const UserSettingsApiService = {
       ) {
         await this.pushLabelersToPreferences(ctx, webId);
       }
+      if (container === 'trust-sources') this.announceDomainBlocks(webId, [existing, next]);
 
       return { data: next };
     },
@@ -3376,6 +3384,25 @@ export const UserSettingsApiService = {
   },
 
   methods: {
+    /**
+     * A domain blocklist added, changed or switched on: the starter packs service takes the accounts on those
+     * domains out of this person's packs (DOMAIN_BLOCKS_CHANGED_EVENT, handled once). Never fails the save.
+     */
+    announceDomainBlocks(this: UserSettingsApiServiceThis, webId: string, entries: unknown[]) {
+      const touches = entries.some(entry => {
+        const sourceType = (entry as { sourceType?: unknown } | null)?.sourceType;
+        const value =
+          sourceType && typeof sourceType === 'object' ? (sourceType as { '@value'?: unknown })['@value'] : sourceType;
+        return value === 'domain-blocklist';
+      });
+      if (!touches) return;
+      try {
+        Promise.resolve(this.broker.emit?.(DOMAIN_BLOCKS_CHANGED_EVENT, { webId })).catch(() => undefined);
+      } catch {
+        // The packs are checked again on the next change.
+      }
+    },
+
     /**
      * Remove a Settings entry of the owner (webId), with its effect on each protocol (removeSettingsEntry's
      * callers: the owner's remove action, and the app endpoints).

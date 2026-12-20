@@ -176,6 +176,23 @@ function readActivityBody(req: BodyRequest, _res: unknown, next: (err?: unknown)
 
 const baseUrl = String(process.env.SEMAPPS_HOME_URL || '').replace(/\/+$/, '');
 
+/**
+ * An Update or Delete the sidecar built after reading the post again from its own server (origin reconciliation).
+ * It has no id of its own on the author's server, so the sidecar names it `urn:fedify-sidecar:origin-reconcile:…`.
+ * It comes only through the token-protected bridge (never the public /inbox), and the post it carries must be on
+ * its author's server, as the sidecar checked when it read it.
+ */
+export const ORIGIN_RECONCILE_ID_PREFIX = 'urn:fedify-sidecar:origin-reconcile:';
+
+export function isOriginConfirmed(activity: Activity, senderUri: string): boolean {
+  if (typeof activity.id !== 'string' || !activity.id.startsWith(ORIGIN_RECONCILE_ID_PREFIX)) return false;
+  if (!/^[0-9a-f]{64}$/u.test(activity.id.slice(ORIGIN_RECONCILE_ID_PREFIX.length))) return false;
+  const type = (activity as { type?: unknown }).type;
+  if (type !== 'Update' && type !== 'Delete') return false;
+  const objectId = idOf((activity as { object?: unknown }).object as Activity['actor']);
+  return Boolean(objectId) && sameOrigin(objectId as string, senderUri);
+}
+
 export const ActivityPubSharedInboxService = {
   name: 'activitypub-shared-inbox',
 
@@ -277,7 +294,7 @@ export const ActivityPubSharedInboxService = {
         if (idOf(activity.actor) !== senderUri) {
           throw new MoleculerError('activity.actor does not match verifiedActorUri', 400, 'ACTOR_MISMATCH');
         }
-        if (typeof activity.id === 'string' && !sameOrigin(activity.id, senderUri)) {
+        if (typeof activity.id === 'string' && !sameOrigin(activity.id, senderUri) && !isOriginConfirmed(activity, senderUri)) {
           throw new MoleculerError("The activity id is not on its actor's server", 400, 'ID_ORIGIN_MISMATCH');
         }
         return this.fanOut(ctx, activity, senderUri);

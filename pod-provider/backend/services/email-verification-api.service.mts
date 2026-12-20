@@ -10,7 +10,7 @@
  * Memory call these during onboarding instead of keeping their own record of a verified address.
  *
  * Storage: the proven address is one resource per account in the provider's settings dataset (as app passwords
- * are), named by a hash of the WebID and holding the WebID, the address and when it was proven. The generic
+ * are), named by a hash of the WebID and holding the WebID, the account record it was proven for, the address and when it was proven. The generic
  * auth.account.update is closed in production (middlewares/account-enrollment.mts), so it is not kept on the
  * account record.
  */
@@ -49,8 +49,8 @@ interface EmailVerificationThis {
   broker: { call: (action: string, params?: Record<string, unknown>) => Promise<unknown> };
   verificationRedis?: () => VerificationRedis | Promise<VerificationRedis>;
   proofUri: (webId: string) => string;
-  readProof: (ctx: EmailVerificationContext, webId: string) => Promise<{ email: string; at: string } | null>;
-  saveProof: (ctx: EmailVerificationContext, webId: string, email: string, at: string) => Promise<void>;
+  readProof: (ctx: EmailVerificationContext, webId: string, accountId: string) => Promise<{ email: string; at: string } | null>;
+  saveProof: (ctx: EmailVerificationContext, webId: string, accountId: string, email: string, at: string) => Promise<void>;
   triplestore: (ctx: EmailVerificationContext, action: 'triplestore.query' | 'triplestore.update', query: string) => Promise<unknown>;
   ownerWebId: (ctx: EmailVerificationContext) => Promise<string>;
   findAccount: (ctx: EmailVerificationContext, webId: string) => Promise<VerificationAccount | null | undefined>;
@@ -128,7 +128,7 @@ export const EmailVerificationApiService = {
       return confirmVerificationCode(webId, ctx.params?.code, {
         redis: this.verificationRedis || providerInvitationRedis,
         findAccount: id => this.findAccount(ctx, id),
-        markVerified: (_account, email, at) => this.saveProof(ctx, webId, email, at)
+        markVerified: (account, email, at) => this.saveProof(ctx, webId, String(account['@id']), email, at)
       });
     }
   },
@@ -143,19 +143,22 @@ export const EmailVerificationApiService = {
         throw new MoleculerError('Account record is unavailable', 503, 'ACCOUNT_UNAVAILABLE', { retryable: true });
       }
       if (!account) return account;
-      const proof = await this.readProof(ctx, webId);
-      return { ...account, emailVerified: proof?.email, emailVerifiedAt: proof?.at };
+      // The proof names the account record it was made for, so an account made later with the same WebID
+      // starts unverified. A proof kept on the account record itself (before this storage) still counts.
+      const proof = await this.readProof(ctx, webId, account['@id'] as string);
+      return proof ? { ...account, emailVerified: proof.email, emailVerifiedAt: proof.at } : account;
     },
     proofUri(this: EmailVerificationThis, webId: string) {
       const id = createHash('sha256').update(webId).digest('hex');
       return `${String(CONFIG.BASE_URL || 'urn:activitypods').replace(/\/$/, '')}/_email-verifications/${id}`;
     },
-    async readProof(this: EmailVerificationThis, ctx: EmailVerificationContext, webId: string) {
+    async readProof(this: EmailVerificationThis, ctx: EmailVerificationContext, webId: string, accountId: string) {
       const rows = (await this.triplestore(ctx, 'triplestore.query', sanitizeSparqlQuery`
         PREFIX apods: <${APODS}>
         SELECT ?email ?at
         WHERE {
           <${this.proofUri(webId)}> apods:webId ${literal(webId)} ;
+            apods:accountId ${literal(accountId)} ;
             apods:verifiedEmail ?email ;
             apods:verifiedAt ?at .
         }
@@ -169,7 +172,8 @@ export const EmailVerificationApiService = {
       const at = value(row?.at);
       return email && at ? { email, at } : null;
     },
-    async saveProof(this: EmailVerificationThis, ctx: EmailVerificationContext, webId: string, email: string, at: string) {
+    async saveProof(this: EmailVerificationThis, ctx: EmailVerificationContext, webId: string, accountId: string, email: string,
+      at: string) {
       // Replaces any earlier proof for this account; bound to the owner's WebID.
       const uri = this.proofUri(webId);
       await this.triplestore(ctx, 'triplestore.update', `
@@ -178,6 +182,7 @@ export const EmailVerificationApiService = {
         INSERT DATA {
           <${uri}> a apods:EmailVerification ;
             apods:webId ${literal(webId)} ;
+            apods:accountId ${literal(accountId)} ;
             apods:verifiedEmail ${literal(email)} ;
             apods:verifiedAt ${literal(at)} .
         }

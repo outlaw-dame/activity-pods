@@ -45,7 +45,10 @@ const fakeCtx = ({
       if (action === 'activitypub.collection.exist') return exists;
       if (action === 'app-registrations.isRegistered') return registered;
       if (action === 'access-authorizations.getSpecialRights') return rights;
-      if (action === 'ldp.resource.get') return { id: ALICE, icon: { type: 'Image', url: POD_ICON } };
+      if (action === 'ldp.resource.get') {
+        if (p.resourceUri !== ALICE) return { id: p.resourceUri, type: 'Note', icon: 'https://pod.example/x.jpg' };
+        return { id: ALICE, type: ['Person', 'vcard:Individual'], icon: { type: 'Image', url: POD_ICON } };
+      }
       if (action === 'webacl.resource.hasRights') {
         if (!publicFiles.includes(p.resourceUri)) {
           const error = new Error('Not found');
@@ -169,6 +172,28 @@ describe('reading and clearing', () => {
   test('the public read is for this provider’s accounts only', async () => {
     const ctx = fakeCtx({ meta: {}, params: { actor: 'https://remote.example/users/bob', app: APP } });
     await expect(run(instance(), 'resolve', ctx)).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('the public read only answers for an account, never another resource of the Pod', async () => {
+    // A deeper path (a note, a private file) is refused before anything is read.
+    const nested = fakeCtx({ meta: {}, params: { actor: `${ALICE}/data/notes/n1`, app: APP } });
+    await expect(run(instance(), 'resolve', nested)).rejects.toMatchObject({ code: 400 });
+    expect(nested.calls.some(([a]) => a === 'ldp.resource.get')).toBe(false);
+    for (const actor of [`${ALICE}?x=1`, `${ALICE}#k`, `${BASE}/`, `${BASE}/..`]) {
+      await expect(run(instance(), 'resolve', fakeCtx({ meta: {}, params: { actor, app: APP } }))).rejects.toMatchObject({
+        code: 400
+      });
+    }
+    // A top-level resource that is not an actor reads as missing, so neither its pictures nor its existence leak.
+    const notActor = fakeCtx({ meta: {}, params: { actor: `${BASE}/settings`, app: APP } });
+    await expect(run(instance(), 'resolve', notActor)).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('isActorDocument wants the actor itself, with an actor type', () => {
+    expect(svc.isActorDocument({ id: ALICE, type: 'Person' }, ALICE)).toBe(true);
+    expect(svc.isActorDocument({ id: ALICE, type: ['as:Service'] }, ALICE)).toBe(true);
+    expect(svc.isActorDocument({ id: ALICE, type: 'Note' }, ALICE)).toBe(false);
+    expect(svc.isActorDocument({ id: `${ALICE}/other`, type: 'Person' }, ALICE)).toBe(false);
   });
 
   test('another app sees the Pod pictures', async () => {

@@ -104,6 +104,32 @@ export function isInPod(actorUri: string, url: string): boolean {
   }
 }
 
+const ACTOR_TYPES = new Set(['Person', 'Service', 'Organization', 'Group', 'Application']);
+
+/** An account URI of this provider: the base URL and one path segment, with no query or fragment. */
+export function isAccountUri(baseUrl: string, value: string): boolean {
+  const base = String(baseUrl || '').replace(/\/$/u, '');
+  if (!base || !value.startsWith(`${base}/`)) return false;
+  try {
+    const url = new URL(value);
+    const baseUrlObj = new URL(base);
+    if (url.origin !== baseUrlObj.origin || url.search || url.hash) return false;
+    const rest = url.pathname.slice(baseUrlObj.pathname.replace(/\/$/u, '').length);
+    return /^\/[^/]+$/u.test(rest) && !/^\/\.\.?$/u.test(rest);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a document is the actor itself: its own id, with an ActivityStreams actor type. */
+export function isActorDocument(doc: Record<string, unknown>, actorUri: string): boolean {
+  const id = doc.id ?? doc['@id'];
+  if (id !== undefined && id !== actorUri) return false;
+  const raw = doc.type ?? doc['@type'];
+  const types = (Array.isArray(raw) ? raw : [raw]).map(t => String(t ?? '').replace(/^(as:|https:\/\/www\.w3\.org\/ns\/activitystreams#)/u, ''));
+  return types.some(t => ACTOR_TYPES.has(t));
+}
+
 /** The entry that holds one app's pictures, named from the app's URI. */
 export function entryUri(collectionUri: string, appUri: string): string {
   return `${collectionUri}#p-${crypto.createHash('sha256').update(appUri).digest('hex').slice(0, 32)}`;
@@ -352,7 +378,8 @@ const AppProfilesService = {
           { meta: { webId: 'system', dataset: getDatasetFromUri(actorUri) } }
         )
         .catch(() => null);
-      if (!actor) throw new MoleculerError('No such account', 404, 'NotFound');
+      // Only an actor's own pictures, never another resource's: anything that isn't an actor reads as missing.
+      if (!actor || !isActorDocument(actor, actorUri)) throw new MoleculerError('No such account', 404, 'NotFound');
       return { icon: imageUrlOf(actor.icon), image: imageUrlOf(actor.image) };
     },
     /** A picture an app may use: a file in the account's own Pod that anyone can already read, or nothing. */
@@ -375,7 +402,7 @@ const AppProfilesService = {
     },
     requireLocalActor(this: ServiceThis, value: unknown) {
       const base = this.settings.baseUrl;
-      if (!isHttpIri(value) || !base || !value.startsWith(`${base}/`)) {
+      if (!isHttpIri(value) || !isAccountUri(base, value)) {
         throw new MoleculerError('actor must be an account of this provider', 400, 'INVALID_ACTOR');
       }
       return value;

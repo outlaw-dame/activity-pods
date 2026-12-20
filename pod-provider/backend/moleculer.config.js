@@ -216,7 +216,7 @@ function createPodCellMiddlewares() {
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     RemoteProfileMediaMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // A received post is stored once per Pod: its Create links to it, and reads put it back.
-    InboxObjectLinkMiddleware(),
+    InboxObjectLinkMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),

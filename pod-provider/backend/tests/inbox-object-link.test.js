@@ -4,7 +4,8 @@
 const link = require('../middlewares/inbox-object-link.mts');
 
 const POST = 'https://remote.example/notes/1';
-const CREATE = 'https://pod.example/bob/data/activities/1';
+const CREATE = 'https://remote.example/notes/1/activity';
+const BASE = 'https://pod.example';
 
 describe('linkObjectsStoredTogether', () => {
   const note = { id: POST, type: 'Note', content: 'hi' };
@@ -52,7 +53,7 @@ describe('reading a linked Create', () => {
 
   test('puts the post back in the shape it had before, read as the caller', async () => {
     const ctx = ctxWith({ '@context': 'ctx', id: POST, type: 'Note', content: 'edited' });
-    const doc = await link.embedLinkedObject(ctx, stored);
+    const doc = await link.embedLinkedObject(ctx, stored, BASE);
     expect(doc.object).toEqual({ type: 'Note', content: 'edited', current: POST });
     expect(doc).not.toHaveProperty('apods:objectStoredSeparately');
     const [action, params, opts] = ctx.call.mock.calls[0];
@@ -77,7 +78,7 @@ describe('reading a linked Create', () => {
   test('a marker a sender wrote itself cannot pull in the Pod owner’s data or another server’s post', async () => {
     for (const object of ['https://pod.example/bob/data/notes/private', 'https://other.example/notes/9']) {
       const ctx = ctxWith({ id: object, type: 'Note', content: 'secret' });
-      const doc = await link.embedLinkedObject(ctx, { ...stored, object });
+      const doc = await link.embedLinkedObject(ctx, { ...stored, object }, BASE);
       expect(doc.object).toBe(object);
       expect(ctx.call).not.toHaveBeenCalled();
     }
@@ -87,9 +88,22 @@ describe('reading a linked Create', () => {
     expect(ctx.call).not.toHaveBeenCalled();
   });
 
-  test('a post from another Pod of this server is put back when its author sent the Create', () => {
+  test('a post from another Pod of this server is put back only when its own author sent the Create', () => {
     const alice = 'https://pod.example/alice';
-    expect(link.mayEmbed({ id: CREATE, type: 'Create', actor: alice }, `${alice}/data/notes/1`)).toBe(true);
+    const create = { id: `${alice}/data/activities/1`, type: 'Create', actor: alice };
+    expect(link.mayEmbed(create, `${alice}/data/notes/1`, BASE)).toBe(true);
+    expect(link.mayEmbed(create, 'https://pod.example/bob/data/notes/1', BASE)).toBe(false);
+  });
+
+  test('round trip: a remote Create whose id shares a path with its post gets the post back', async () => {
+    // The received activity keeps its sender's id (here under the post's own path).
+    const note = { '@context': 'c', id: POST, type: 'Note', content: 'hi' };
+    const folded = { id: CREATE, type: 'Create', actor: 'https://remote.example/users/carol', object: { type: 'Note', content: 'hi', current: POST } };
+    const [, written] = link.linkObjectsStoredTogether([{ resource: note }, { resource: folded }]);
+    const readBack = { ...written.resource, [link.MARKER]: { '@value': true } };
+    const ctx = ctxWith(note);
+    const doc = await link.embedLinkedObject(ctx, readBack, BASE);
+    expect(doc.object).toEqual({ type: 'Note', content: 'hi', current: POST });
   });
 
   test('leaves unmarked documents untouched', async () => {

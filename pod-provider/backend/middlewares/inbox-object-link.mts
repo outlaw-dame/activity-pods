@@ -87,26 +87,15 @@ export function foldObject(object: JsonRecord): JsonRecord {
   return { ...rest, current: id ?? atId };
 }
 
-/** The Pod an activity lives in: `<base>/<username>` of its own URI. */
-function podOf(uri: string): string | null {
-  try {
-    const url = new URL(uri);
-    const first = url.pathname.split('/')[1];
-    return first ? `${url.origin}/${first}` : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Only what this marker can mean: a Create whose post comes from its sender's own server, never a resource of the
- * Pod that holds the activity. A sender can't use a marker of its own to make a Pod show the owner's other data.
+ * Only what this marker can mean: a Create whose post comes from its sender's own server. A received activity keeps
+ * its sender's id, so the Pod holding it can't be told from that id; instead, a post on this provider must be under
+ * the sender's own Pod. A sender can't use a marker of its own to make a Pod show the owner's (or anyone's) other data.
  */
-export function mayEmbed(activity: JsonRecord, objectId: string): boolean {
+export function mayEmbed(activity: JsonRecord, objectId: string, baseUrl?: string): boolean {
   if (!typesOf(activity).some(t => CREATE_TYPES.has(t))) return false;
-  const activityId = idOf(activity);
   const actorId = idOf(activity.actor);
-  if (!activityId || !actorId) return false;
+  if (!actorId) return false;
   try {
     const object = new URL(objectId);
     if (object.protocol !== 'https:' && object.protocol !== 'http:') return false;
@@ -114,8 +103,9 @@ export function mayEmbed(activity: JsonRecord, objectId: string): boolean {
   } catch {
     return false;
   }
-  const pod = podOf(activityId);
-  return !pod || !(objectId === pod || objectId.startsWith(`${pod}/`)) || objectId.startsWith(`${actorId}/`);
+  const base = String(baseUrl || '').replace(/\/$/u, '');
+  const onThisProvider = Boolean(base) && (objectId === base || objectId.startsWith(`${base}/`));
+  return !onThisProvider || objectId.startsWith(`${actorId.replace(/\/$/u, '')}/`);
 }
 
 interface MiddlewareContext {
@@ -129,7 +119,7 @@ const isJsonAccept = (accept: unknown) =>
   accept === undefined || accept === MIME_TYPES.JSON || (typeof accept === 'string' && accept.includes('json'));
 
 /** Puts the post back into a marked activity, as the caller may read it. */
-export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown): Promise<unknown> {
+export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown, baseUrl?: string): Promise<unknown> {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return doc;
   const record = doc as JsonRecord;
   const key = markerKey(record);
@@ -143,7 +133,7 @@ export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown): P
       : linked && typeof linked === 'object' && !Array.isArray(linked) && Object.keys(linked).every(k => k === 'id' || k === '@id')
         ? idOf(linked)
         : null;
-  if (!objectId || !mayEmbed(rest, objectId)) return rest;
+  if (!objectId || !mayEmbed(rest, objectId, baseUrl)) return rest;
   try {
     // As the caller reads the activity: the same webId, in the same Pod's dataset.
     const webId = ctx.params.webId ?? ctx.meta.webId;
@@ -161,7 +151,7 @@ export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown): P
   return rest;
 }
 
-export function InboxObjectLinkMiddleware() {
+export function InboxObjectLinkMiddleware({ baseUrl }: { baseUrl?: string } = {}) {
   return {
     name: 'InboxObjectLinkMiddleware',
     localAction(next: ActionHandler, action: { name?: string }) {
@@ -170,7 +160,7 @@ export function InboxObjectLinkMiddleware() {
           const result = await next(ctx);
           // JSON reads only: other formats show the stored triples as they are.
           if (!isJsonAccept(ctx.params?.accept)) return result;
-          return embedLinkedObject(ctx, result);
+          return embedLinkedObject(ctx, result, baseUrl);
         };
       }
       return next;

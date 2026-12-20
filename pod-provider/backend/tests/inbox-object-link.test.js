@@ -175,6 +175,35 @@ describe('reading a linked Create', () => {
     expect(doc.object).toEqual({ type: 'Note', content: 'hi', current: POST });
   });
 
+  test('never expands more than one level: no self-reference and no cycle between activities', async () => {
+    // A marker pointing at the activity itself: no read at all.
+    const self = { ...stored, object: CREATE };
+    const selfCtx = ctxWith(self);
+    expect((await link.embedLinkedObject(selfCtx, self, BASE)).object).toBe(CREATE);
+    expect(selfCtx.call).not.toHaveBeenCalled();
+    // Two activities pointing at each other, read through the middleware: the nested read is not expanded.
+    const other = 'https://remote.example/notes/2/activity';
+    const a = { ...stored, object: other };
+    const b = { ...stored, id: other, object: CREATE };
+    const docs = { [CREATE]: a, [other]: b };
+    const handler = link.InboxObjectLinkMiddleware({ baseUrl: BASE }).localAction(
+      async c => docs[c.params.resourceUri],
+      { name: 'ldp.resource.get' }
+    );
+    const reads = [];
+    const ctx = {
+      params: { resourceUri: CREATE, accept: 'application/ld+json' },
+      meta: { webId: 'https://pod.example/bob', dataset: 'bob' },
+      call: jest.fn(async (action, params, opts) => {
+        reads.push(params.resourceUri);
+        return handler({ params, meta: opts.meta, call: ctx.call });
+      })
+    };
+    const doc = await handler(ctx);
+    expect(reads).toEqual([other]);
+    expect(doc.object).toMatchObject({ current: other, object: CREATE });
+  });
+
   test('leaves unmarked documents untouched', async () => {
     const plain = { id: CREATE, type: 'Create', object: { type: 'Note', current: POST } };
     const ctx = ctxWith(null);

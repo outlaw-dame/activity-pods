@@ -25,6 +25,8 @@ type JsonRecord = Record<string, unknown>;
 
 export const ENV = 'POD_INBOX_OBJECT_LINK';
 export const MARKER = 'http://activitypods.org/ns/core#objectStoredSeparately';
+/** Set on the read that fetches a post to embed, so that read is never expanded in turn. */
+export const NESTED = 'inboxObjectLinkNested';
 const MARKER_KEYS = new Set([MARKER, 'apods:objectStoredSeparately', 'objectStoredSeparately']);
 const CURRENT_KEYS = ['current', 'as:current', 'https://www.w3.org/ns/activitystreams#current'];
 // A Create or Update carries the post it creates or changes; the synchronizer stores that post as its own resource.
@@ -167,14 +169,16 @@ export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown, ba
       : linked && typeof linked === 'object' && !Array.isArray(linked) && Object.keys(linked).every(k => k === 'id' || k === '@id')
         ? idOf(linked)
         : null;
-  if (!objectId || !mayEmbed(rest, objectId, baseUrl)) return rest;
+  // One level only: a post read to be embedded is never itself expanded, so a marker pointing at its own activity,
+  // or activities pointing at each other, cost one extra read at most.
+  if (!objectId || objectId === idOf(rest) || ctx.meta[NESTED] === true || !mayEmbed(rest, objectId, baseUrl)) return rest;
   try {
     // As the caller reads the activity: the same webId, in the same Pod's dataset.
     const webId = ctx.params.webId ?? ctx.meta.webId;
     const object = await ctx.call(
       'ldp.resource.get',
       { resourceUri: objectId, accept: MIME_TYPES.JSON, ...(webId !== undefined ? { webId } : {}) },
-      { meta: { webId: ctx.meta.webId, impersonatedUser: ctx.meta.impersonatedUser, dataset: ctx.meta.dataset } }
+      { meta: { webId: ctx.meta.webId, impersonatedUser: ctx.meta.impersonatedUser, dataset: ctx.meta.dataset, [NESTED]: true } }
     );
     if (object && typeof object === 'object' && !Array.isArray(object)) {
       return { ...rest, object: foldObject(object as JsonRecord) };

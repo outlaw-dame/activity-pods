@@ -147,9 +147,7 @@ const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 /** The number of user-perceived characters (Bluesky counts its limits in graphemes). */
 export function graphemeLength(value: string): number {
-  let count = 0;
-  for (const _ of segmenter.segment(value)) count += 1;
-  return count;
+  return Array.from(segmenter.segment(value)).length;
 }
 
 // Control characters other than tab and line breaks; and bidi overrides, which can disguise a name.

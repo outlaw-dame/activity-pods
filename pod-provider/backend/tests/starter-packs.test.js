@@ -2403,6 +2403,32 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     expect(h.remoteAsked).toEqual([AT_PACK]);
   });
 
+  test('an account here named by its DID: its ActivityPub blocks count too, either way', async () => {
+    const BOB_DID = 'did:plc:cdefghijklmnopqrstuvwxyz';
+    const CAROL_DID = 'did:plc:defghijklmnopqrstuvwxyza';
+    const h = harness({
+      dids: { [BOB]: BOB_DID, [CAROL]: CAROL_DID, [DAN]: 'did:plc:efghijklmnopqrstuvwxyzab' },
+      blocks: [
+        [DAN, BOB],
+        [CAROL, DAN]
+      ],
+      remotePacks: { [AT_PACK]: atPack([BOB_DID, CAROL_DID, BSKY2, 'did:plc:efghijklmnopqrstuvwxyzab']) }
+    });
+    const view = (await h.run('viewPack', DAN, { uri: AT_PACK })).data;
+    // Dan's own DID stays: it is the viewer.
+    expect(view.members.map(m => m.id)).toEqual([BSKY2, 'did:plc:efghijklmnopqrstuvwxyzab']);
+    // A curator here, named by their DID, whom the viewer blocks on ActivityPub: the pack is not found.
+    const theirs = `at://${BOB_DID}/app.bsky.graph.starterpack/3kabcdefghijk`;
+    const h2 = harness({
+      dids: { [BOB]: BOB_DID },
+      blocks: [[DAN, BOB]],
+      remotePacks: {
+        [theirs]: { ...atPack([BSKY2]), pack: { ...atPack([BSKY2]).pack, uri: theirs, curator: BOB_DID } }
+      }
+    });
+    await expect(h2.run('viewPack', DAN, { uri: theirs })).rejects.toMatchObject({ code: 404 });
+  });
+
   test('a curator the viewer blocks on Bluesky hides their pack', async () => {
     const h = harness({ atBlocks: [[DAN, BSKY, 'blocking']], remotePacks: { [AT_PACK]: atPack([BSKY2]) } });
     await expect(h.run('viewPack', DAN, { uri: AT_PACK })).rejects.toMatchObject({ code: 404 });

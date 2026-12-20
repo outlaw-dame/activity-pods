@@ -2601,7 +2601,11 @@ export const StarterPacksService = {
       const hidden = new Set<string>();
       const others = [...new Set(ids)].filter(id => !sameIri(id, viewerUri));
       const dids = others.filter(id => isAtprotoMember(id));
-      const actors = others.filter(id => !isAtprotoMember(id));
+      // Accounts to check as ActivityPub accounts: actors, and accounts here that a pack names by their DID (their
+      // ActivityPub blocks count as much as their ATProto ones). The id hidden is the one the pack used.
+      const checks: Array<{ id: string; actorUri: string }> = others
+        .filter(id => !isAtprotoMember(id))
+        .map(id => ({ id, actorUri: id }));
       try {
         for (let start = 0; start < dids.length; start += RELATIONSHIPS_BATCH) {
           const batch = dids.slice(start, start + RELATIONSHIPS_BATCH);
@@ -2617,7 +2621,29 @@ export const StarterPacksService = {
             if (answer.blocking === true || answer.blockedBy === true) hidden.add(did);
           }
         }
-        const webDids = dids.filter(did => did.startsWith('did:web:') && !hidden.has(did));
+        const unblocked = dids.filter(did => !hidden.has(did));
+        for (let start = 0; start < unblocked.length; start += VIEW_CHECK_CONCURRENCY) {
+          const batch = unblocked.slice(start, start + VIEW_CHECK_CONCURRENCY);
+          const webIds = await Promise.all(
+            batch.map(async did => {
+              const binding = (await ctx.call('identitybindings.getByDid', { atprotoDid: did })) as {
+                webId?: unknown;
+                canonicalAccountId?: unknown;
+              } | null;
+              return [binding?.webId, binding?.canonicalAccountId].find(
+                (value): value is string => typeof value === 'string' && isSparqlSafeIri(value) && this.isLocal(value)
+              );
+            })
+          );
+          batch.forEach((did, index) => {
+            const webId = webIds[index];
+            if (!webId) return;
+            // The viewer's own account, by its DID: nothing to hide.
+            if (sameIri(webId, viewerUri)) return;
+            checks.push({ id: did, actorUri: webId });
+          });
+        }
+        const webDids = unblocked.filter(did => did.startsWith('did:web:'));
         if (webDids.length) {
           const serverDomains = await this.serverBlockedDomains();
           for (const did of webDids) {
@@ -2636,14 +2662,17 @@ export const StarterPacksService = {
         throw httpError('Could not check this pack right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
       }
       // blockState answers 503 itself when a check cannot run.
-      for (let start = 0; start < actors.length; start += VIEW_CHECK_CONCURRENCY) {
-        const batch = actors.slice(start, start + VIEW_CHECK_CONCURRENCY);
+      const pending = checks.filter(check => !hidden.has(check.id));
+      for (let start = 0; start < pending.length; start += VIEW_CHECK_CONCURRENCY) {
+        const batch = pending.slice(start, start + VIEW_CHECK_CONCURRENCY);
         const states = await Promise.all(
-          batch.map(actorUri => this.blockState(ctx, viewerUri, actorUri, this.isLocal(actorUri), { fresh: false }))
+          batch.map(check =>
+            this.blockState(ctx, viewerUri, check.actorUri, this.isLocal(check.actorUri), { fresh: false })
+          )
         );
-        batch.forEach((actorUri, index) => {
+        batch.forEach((check, index) => {
           const state = states[index];
-          if (state?.curatorBlocks || state?.blocksCurator) hidden.add(actorUri);
+          if (state?.curatorBlocks || state?.blocksCurator) hidden.add(check.id);
         });
       }
       return hidden;

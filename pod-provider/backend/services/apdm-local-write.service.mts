@@ -18,6 +18,7 @@
 // Kill switch: APDM_COMBINED_LOCAL_WRITE=false.
 import { MIME_TYPES } from '@semapps/mime-types';
 import { getDatasetFromUri } from '@semapps/ldp';
+import { linkObjectsStoredTogether, isEnabled as isInboxObjectLinkEnabled } from '../middlewares/inbox-object-link.mts';
 import {
   getAclUriFromResourceUri,
   processRights,
@@ -291,7 +292,9 @@ export const ApdmLocalWriteService = {
         }
       },
       async handler(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext<StoreItemsParams>) {
-        return this.storeItems(ctx, ctx.params);
+        // A Create stored with its post keeps a link to it, not a second copy (POD_INBOX_OBJECT_LINK=false: off).
+        const items = isInboxObjectLinkEnabled() ? linkObjectsStoredTogether(ctx.params.items) : ctx.params.items;
+        return this.storeItems(ctx, { ...ctx.params, items });
       }
     },
     // One query for the accounts of all local recipients of a post, instead of one

@@ -1,0 +1,113 @@
+/**
+ * One copy of a received post per Pod: the Create links to the post, and reads put the post back.
+ */
+const link = require('../middlewares/inbox-object-link.mts');
+
+const POST = 'https://remote.example/notes/1';
+const CREATE = 'https://pod.example/bob/data/activities/1';
+
+describe('linkObjectsStoredTogether', () => {
+  const note = { id: POST, type: 'Note', content: 'hi' };
+  const folded = { id: CREATE, type: 'Create', object: { type: 'Note', content: 'hi', current: POST } };
+
+  test('a Create stored with its post keeps only a link and the marker', () => {
+    const [, out] = link.linkObjectsStoredTogether([{ resource: note }, { resource: folded }]);
+    expect(out.resource.object).toBe(POST);
+    expect(out.resource[link.MARKER]).toBe(true);
+  });
+
+  test('leaves a Create alone when its post is not written in the same call', () => {
+    const [out] = link.linkObjectsStoredTogether([{ resource: folded }]);
+    expect(out.resource).toBe(folded);
+  });
+
+  test('leaves other activities and unfolded objects alone', () => {
+    const announce = { id: CREATE, type: 'Announce', object: { type: 'Note', current: POST } };
+    const plain = { id: CREATE, type: 'Create', object: POST };
+    const withId = { id: CREATE, type: 'Create', object: { id: POST, type: 'Note' } };
+    for (const resource of [announce, plain, withId]) {
+      const [, out] = link.linkObjectsStoredTogether([{ resource: note }, { resource }]);
+      expect(out.resource).toBe(resource);
+    }
+  });
+});
+
+describe('reading a linked Create', () => {
+  const stored = {
+    '@context': 'ctx',
+    id: CREATE,
+    type: 'Create',
+    actor: 'https://remote.example/users/carol',
+    object: POST,
+    'apods:objectStoredSeparately': true
+  };
+  const ctxWith = (answer, meta = { webId: 'https://pod.example/bob', dataset: 'bob' }) => ({
+    params: { resourceUri: CREATE, accept: 'application/ld+json' },
+    meta,
+    call: jest.fn(async () => {
+      if (answer instanceof Error) throw answer;
+      return answer;
+    })
+  });
+
+  test('puts the post back in the shape it had before, read as the caller', async () => {
+    const ctx = ctxWith({ '@context': 'ctx', id: POST, type: 'Note', content: 'edited' });
+    const doc = await link.embedLinkedObject(ctx, stored);
+    expect(doc.object).toEqual({ type: 'Note', content: 'edited', current: POST });
+    expect(doc).not.toHaveProperty('apods:objectStoredSeparately');
+    const [action, params, opts] = ctx.call.mock.calls[0];
+    expect(action).toBe('ldp.resource.get');
+    expect(params).toMatchObject({ resourceUri: POST, webId: 'https://pod.example/bob' });
+    expect(opts.meta.dataset).toBe('bob');
+  });
+
+  test('also reads a link given as a node with only its id', async () => {
+    const ctx = ctxWith({ id: POST, type: 'Note' });
+    const doc = await link.embedLinkedObject(ctx, { ...stored, object: { id: POST } });
+    expect(doc.object).toEqual({ type: 'Note', current: POST });
+  });
+
+  test('keeps the link when the post is gone or not readable', async () => {
+    const gone = Object.assign(new Error('Not found'), { code: 404 });
+    const doc = await link.embedLinkedObject(ctxWith(gone), stored);
+    expect(doc.object).toBe(POST);
+    expect(doc).not.toHaveProperty('apods:objectStoredSeparately');
+  });
+
+  test('a marker a sender wrote itself cannot pull in the Pod owner’s data or another server’s post', async () => {
+    for (const object of ['https://pod.example/bob/data/notes/private', 'https://other.example/notes/9']) {
+      const ctx = ctxWith({ id: object, type: 'Note', content: 'secret' });
+      const doc = await link.embedLinkedObject(ctx, { ...stored, object });
+      expect(doc.object).toBe(object);
+      expect(ctx.call).not.toHaveBeenCalled();
+    }
+    // Nor on anything but a Create.
+    const ctx = ctxWith({ id: POST, type: 'Note' });
+    expect((await link.embedLinkedObject(ctx, { ...stored, type: 'Announce' })).object).toBe(POST);
+    expect(ctx.call).not.toHaveBeenCalled();
+  });
+
+  test('a post from another Pod of this server is put back when its author sent the Create', () => {
+    const alice = 'https://pod.example/alice';
+    expect(link.mayEmbed({ id: CREATE, type: 'Create', actor: alice }, `${alice}/data/notes/1`)).toBe(true);
+  });
+
+  test('leaves unmarked documents untouched', async () => {
+    const plain = { id: CREATE, type: 'Create', object: { type: 'Note', current: POST } };
+    const ctx = ctxWith(null);
+    expect(await link.embedLinkedObject(ctx, plain)).toBe(plain);
+    expect(ctx.call).not.toHaveBeenCalled();
+  });
+
+  test('the middleware wraps ldp.resource.get only, and only for JSON reads', async () => {
+    const mw = link.InboxObjectLinkMiddleware();
+    const other = jest.fn();
+    expect(mw.localAction(other, { name: 'ldp.resource.put' })).toBe(other);
+    const handler = mw.localAction(async () => stored, { name: 'ldp.resource.get' });
+    const turtle = ctxWith(null);
+    turtle.params.accept = 'text/turtle';
+    expect(await handler(turtle)).toBe(stored);
+    const json = ctxWith({ id: POST, type: 'Note' });
+    expect((await handler(json)).object).toEqual({ type: 'Note', current: POST });
+  });
+});

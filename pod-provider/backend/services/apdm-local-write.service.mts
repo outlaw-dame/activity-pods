@@ -293,7 +293,9 @@ export const ApdmLocalWriteService = {
       },
       async handler(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext<StoreItemsParams>) {
         // A Create stored with its post keeps a link to it, not a second copy (POD_INBOX_OBJECT_LINK=false: off).
-        const items = isInboxObjectLinkEnabled() ? linkObjectsStoredTogether(ctx.params.items) : ctx.params.items;
+        const items = isInboxObjectLinkEnabled()
+          ? linkObjectsStoredTogether(ctx.params.items, this.aclBaseUrl() || undefined)
+          : ctx.params.items;
         return this.storeItems(ctx, { ...ctx.params, items });
       }
     },

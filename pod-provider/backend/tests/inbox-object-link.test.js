@@ -9,7 +9,12 @@ const BASE = 'https://pod.example';
 
 describe('linkObjectsStoredTogether', () => {
   const note = { id: POST, type: 'Note', content: 'hi' };
-  const folded = { id: CREATE, type: 'Create', object: { type: 'Note', content: 'hi', current: POST } };
+  const folded = {
+    id: CREATE,
+    type: 'Create',
+    actor: 'https://remote.example/users/carol',
+    object: { type: 'Note', content: 'hi', current: POST }
+  };
 
   test('a Create stored with its post keeps only a link and the marker', () => {
     const [, out] = link.linkObjectsStoredTogether([{ resource: note }, { resource: folded }]);
@@ -22,14 +27,73 @@ describe('linkObjectsStoredTogether', () => {
     expect(out.resource).toBe(folded);
   });
 
-  test('leaves other activities and unfolded objects alone', () => {
-    const announce = { id: CREATE, type: 'Announce', object: { type: 'Note', current: POST } };
-    const plain = { id: CREATE, type: 'Create', object: POST };
-    const withId = { id: CREATE, type: 'Create', object: { id: POST, type: 'Note' } };
-    for (const resource of [announce, plain, withId]) {
+  test('an Update of a stored post is linked too', () => {
+    const update = { ...folded, type: 'Update' };
+    const [, out] = link.linkObjectsStoredTogether([{ resource: note }, { resource: update }]);
+    expect(out.resource.object).toBe(POST);
+  });
+
+  test('leaves other activities, unfolded objects and posts a read would not put back alone', () => {
+    const actor = 'https://remote.example/users/carol';
+    const announce = { id: CREATE, type: 'Announce', actor, object: { type: 'Note', current: POST } };
+    const plain = { id: CREATE, type: 'Create', actor, object: POST };
+    const withId = { id: CREATE, type: 'Create', actor, object: { id: POST, type: 'Note' } };
+    const foreign = { id: CREATE, type: 'Create', actor: 'https://elsewhere.example/u/x', object: { type: 'Note', current: POST } };
+    for (const resource of [announce, plain, withId, foreign]) {
       const [, out] = link.linkObjectsStoredTogether([{ resource: note }, { resource }]);
       expect(out.resource).toBe(resource);
     }
+  });
+});
+
+describe('the step-by-step writes of a received activity', () => {
+  const actor = 'https://remote.example/users/carol';
+  const folded = { id: CREATE, type: 'Update', actor, object: { type: 'Note', content: 'v2', current: POST } };
+  const writeCtx = ({ stored = true, params = {}, meta = { dataset: 'bob' } } = {}) => ({
+    params: { resource: folded, webId: 'https://pod.example/bob', ...params },
+    meta,
+    call: jest.fn(async action => (action === 'triplestore.query' ? stored : undefined))
+  });
+
+  test.each(['ldp.remote.store', 'apdm.local-write.storeAndLink'])(
+    '%s stores a link when the Pod already holds the post',
+    async name => {
+      const next = jest.fn(async () => 'ok');
+      const handler = link.InboxObjectLinkMiddleware({ baseUrl: 'https://pod.example' }).localAction(next, { name });
+      const ctx = writeCtx();
+      await handler(ctx);
+      const [written] = next.mock.calls[0];
+      expect(written.params.resource.object).toBe(POST);
+      expect(written.params.resource[link.MARKER]).toBe(true);
+      const [action, query] = ctx.call.mock.calls[0];
+      expect(action).toBe('triplestore.query');
+      expect(query).toMatchObject({ dataset: 'bob', webId: 'system' });
+      expect(query.query).toBe(`ASK { <${POST}> a ?type }`);
+    }
+  );
+
+  test('keeps the folded copy when the Pod does not hold the post, in a mirror graph, or when switched off', async () => {
+    const run = async ctx => {
+      const next = jest.fn(async () => 'ok');
+      await link.InboxObjectLinkMiddleware().localAction(next, { name: 'ldp.remote.store' })(ctx);
+      return next.mock.calls[0][0].params.resource;
+    };
+    expect(await run(writeCtx({ stored: false }))).toBe(folded);
+    expect(await run(writeCtx({ params: { mirrorGraph: true } }))).toBe(folded);
+    expect(await run(writeCtx({ meta: {} }))).toBe(folded);
+    process.env.POD_INBOX_OBJECT_LINK = 'false';
+    try {
+      expect(await run(writeCtx())).toBe(folded);
+    } finally {
+      delete process.env.POD_INBOX_OBJECT_LINK;
+    }
+  });
+
+  test('a resource that is not a received activity is stored as given, with no query', async () => {
+    const next = jest.fn(async () => 'ok');
+    const ctx = writeCtx({ params: { resource: { id: POST, type: 'Note' } } });
+    await link.InboxObjectLinkMiddleware().localAction(next, { name: 'ldp.remote.store' })(ctx);
+    expect(ctx.call).not.toHaveBeenCalled();
   });
 });
 
@@ -86,6 +150,11 @@ describe('reading a linked Create', () => {
     const ctx = ctxWith({ id: POST, type: 'Note' });
     expect((await link.embedLinkedObject(ctx, { ...stored, type: 'Announce' })).object).toBe(POST);
     expect(ctx.call).not.toHaveBeenCalled();
+  });
+
+  test('a profile Update of a local account (the object is the actor) is put back', () => {
+    const alice = 'https://pod.example/alice';
+    expect(link.mayEmbed({ id: `${alice}#u`, type: 'Update', actor: alice }, alice, BASE)).toBe(true);
   });
 
   test('a post from another Pod of this server is put back only when its own author sent the Create', () => {

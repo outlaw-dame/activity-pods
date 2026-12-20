@@ -1,15 +1,20 @@
 /**
  * One copy of a received post per Pod: the inbox activity links to the post instead of holding a second copy.
  *
- * When a Pod receives a Create for a post from elsewhere, the synchronizer stores the post as its own resource, and
- * the inbox stored the Create with the whole post folded into it as a blank node (SemApps' objectIdToCurrent), so
- * every post was in the Pod twice. Now, when the post and its Create are written together
- * (apdm.local-write.storeAndLinkMany, the merged inbound write), the Create keeps only a link to the post
- * (`object: <post>`) and a marker saying so. Nothing else changes in what is written.
+ * When a Pod receives a Create or Update for a post from elsewhere, the synchronizer stores the post as its own
+ * resource, and the inbox stored the activity with the whole post folded into it as a blank node (SemApps'
+ * objectIdToCurrent), so every post was in the Pod twice. Now the activity keeps only a link to the post
+ * (`object: <post>`) and a marker saying so, on every write path of a received activity:
+ *  - apdm.local-write.storeAndLinkMany (the merged write of a post and its Create in one update): when the post is
+ *    one of the items;
+ *  - apdm.local-write.storeAndLink and ldp.remote.store (the combined and the step-by-step writes): when the Pod's
+ *    dataset already holds the post, which the synchronizer stored before the inbox stores the activity (one ASK).
+ * A post the Pod doesn't hold keeps its folded copy. Nothing else changes in what is written.
  *
  * Reading puts the post back: an ldp.resource.get of a marked activity, as JSON, embeds the post the Pod holds, in
  * the same shape as before (`object: { current: <post>, ... }`), read with the caller's own rights. So collections,
- * activity.get and apps see the same document, now with the post as it stands after any edit. A post the caller
+ * activity.get and apps see the same document, now with the post as it stands after any edit (an Update shows the
+ * post's current version, not the one it carried). A post the caller
  * can't read, or that is gone, stays a link.
  *
  * Off switch: POD_INBOX_OBJECT_LINK=false (read on every call). Activities already stored keep their copy.
@@ -22,7 +27,17 @@ export const ENV = 'POD_INBOX_OBJECT_LINK';
 export const MARKER = 'http://activitypods.org/ns/core#objectStoredSeparately';
 const MARKER_KEYS = new Set([MARKER, 'apods:objectStoredSeparately', 'objectStoredSeparately']);
 const CURRENT_KEYS = ['current', 'as:current', 'https://www.w3.org/ns/activitystreams#current'];
-const CREATE_TYPES = new Set(['Create', 'as:Create', 'https://www.w3.org/ns/activitystreams#Create']);
+// A Create or Update carries the post it creates or changes; the synchronizer stores that post as its own resource.
+const LINKABLE_TYPES = new Set([
+  'Create',
+  'as:Create',
+  'https://www.w3.org/ns/activitystreams#Create',
+  'Update',
+  'as:Update',
+  'https://www.w3.org/ns/activitystreams#Update'
+]);
+// No character that could end an IRI in SPARQL.
+const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
 
 export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
@@ -55,18 +70,30 @@ export function foldedObjectId(object: unknown): string | null {
   return null;
 }
 
+/** The post a Create or Update folds (objectIdToCurrent), when it can be stored as a link instead. */
+export function linkableObjectId(resource: JsonRecord, baseUrl?: string): string | null {
+  if (!typesOf(resource).some(t => LINKABLE_TYPES.has(t))) return null;
+  const objectId = foldedObjectId(resource.object);
+  if (!objectId || objectId === idOf(resource) || !IRI_BODY.test(objectId)) return null;
+  // Only a link that a read will put back: otherwise the folded copy stays.
+  return mayEmbed(resource, objectId, baseUrl) ? objectId : null;
+}
+
+/** The activity with its folded post replaced by a link to it, and the marker. */
+export function withObjectLink(resource: JsonRecord, objectId: string): JsonRecord {
+  return { ...resource, object: objectId, [MARKER]: true };
+}
+
 /**
- * The items of a storeAndLinkMany call, with each Create that folds a post stored in the same call reduced to a link
- * to it plus the marker. Items are not changed in place; anything else is returned as it was.
+ * The items of a storeAndLinkMany call, with each Create or Update that folds a post stored in the same call reduced
+ * to a link to it plus the marker. Items are not changed in place; anything else is returned as it was.
  */
-export function linkObjectsStoredTogether<T extends { resource: JsonRecord }>(items: T[]): T[] {
+export function linkObjectsStoredTogether<T extends { resource: JsonRecord }>(items: T[], baseUrl?: string): T[] {
   const storedIds = new Set(items.map(item => idOf(item.resource)).filter((id): id is string => Boolean(id)));
   return items.map(item => {
-    const resource = item.resource;
-    if (!typesOf(resource).some(t => CREATE_TYPES.has(t))) return item;
-    const objectId = foldedObjectId(resource.object);
-    if (!objectId || objectId === idOf(resource) || !storedIds.has(objectId)) return item;
-    return { ...item, resource: { ...resource, object: objectId, [MARKER]: true } };
+    const objectId = linkableObjectId(item.resource, baseUrl);
+    if (!objectId || !storedIds.has(objectId)) return item;
+    return { ...item, resource: withObjectLink(item.resource, objectId) };
   });
 }
 
@@ -92,12 +119,13 @@ export function foldObject(object: JsonRecord): JsonRecord {
 }
 
 /**
- * Only what this marker can mean: a Create whose post comes from its sender's own server. A received activity keeps
+ * Only what this marker can mean: a Create or Update whose post (or, for a profile Update, the actor itself) comes from
+ * its sender's own server. A received activity keeps
  * its sender's id, so the Pod holding it can't be told from that id; instead, a post on this provider must be under
  * the sender's own Pod. A sender can't use a marker of its own to make a Pod show the owner's (or anyone's) other data.
  */
 export function mayEmbed(activity: JsonRecord, objectId: string, baseUrl?: string): boolean {
-  if (!typesOf(activity).some(t => CREATE_TYPES.has(t))) return false;
+  if (!typesOf(activity).some(t => LINKABLE_TYPES.has(t))) return false;
   const actorId = idOf(activity.actor);
   if (!actorId) return false;
   try {
@@ -109,11 +137,12 @@ export function mayEmbed(activity: JsonRecord, objectId: string, baseUrl?: strin
   }
   const base = String(baseUrl || '').replace(/\/$/u, '');
   const onThisProvider = Boolean(base) && (objectId === base || objectId.startsWith(`${base}/`));
-  return !onThisProvider || objectId.startsWith(`${actorId.replace(/\/$/u, '')}/`);
+  const actorBase = actorId.replace(/\/$/u, '');
+  return !onThisProvider || objectId === actorBase || objectId.startsWith(`${actorBase}/`);
 }
 
 interface MiddlewareContext {
-  params: JsonRecord & { resourceUri?: unknown; accept?: unknown; webId?: unknown };
+  params: JsonRecord & { resourceUri?: unknown; accept?: unknown; webId?: unknown; resource?: unknown; dataset?: unknown; mirrorGraph?: unknown };
   meta: JsonRecord & { webId?: string; impersonatedUser?: string; dataset?: string };
   call: (action: string, params?: object, opts?: object) => Promise<unknown>;
 }
@@ -156,10 +185,50 @@ export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown, ba
   return rest;
 }
 
+/** Whether the Pod's dataset already holds the post as a resource of its own (it has a type there). */
+export async function isStoredInPod(ctx: MiddlewareContext, objectId: string, dataset: string): Promise<boolean> {
+  if (!IRI_BODY.test(objectId)) return false;
+  try {
+    const answer = await ctx.call('triplestore.query', {
+      query: `ASK { <${objectId}> a ?type }`,
+      accept: MIME_TYPES.JSON,
+      dataset,
+      webId: 'system'
+    });
+    return answer === true || (answer as { boolean?: unknown } | null)?.boolean === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The step-by-step writes of a received activity (apdm.local-write.storeAndLink, ldp.remote.store): the synchronizer
+ * stored the post before the inbox stores the activity, so when the Pod holds it the activity keeps only a link.
+ */
+export async function linkWhenStored(ctx: MiddlewareContext, baseUrl?: string): Promise<void> {
+  const params = ctx.params;
+  const resource = params?.resource;
+  if (!resource || typeof resource !== 'object' || Array.isArray(resource) || params.mirrorGraph) return;
+  const objectId = linkableObjectId(resource as JsonRecord, baseUrl);
+  const dataset = typeof params.dataset === 'string' ? params.dataset : ctx.meta.dataset;
+  if (!objectId || typeof dataset !== 'string' || !dataset) return;
+  if (await isStoredInPod(ctx, objectId, dataset)) {
+    ctx.params = { ...params, resource: withObjectLink(resource as JsonRecord, objectId) };
+  }
+}
+
+const WRITE_ACTIONS = new Set(['apdm.local-write.storeAndLink', 'ldp.remote.store']);
+
 export function InboxObjectLinkMiddleware({ baseUrl }: { baseUrl?: string } = {}) {
   return {
     name: 'InboxObjectLinkMiddleware',
     localAction(next: ActionHandler, action: { name?: string }) {
+      if (action?.name && WRITE_ACTIONS.has(action.name)) {
+        return async (ctx: MiddlewareContext) => {
+          if (isEnabled()) await linkWhenStored(ctx, baseUrl);
+          return next(ctx);
+        };
+      }
       if (action?.name === 'ldp.resource.get') {
         return async (ctx: MiddlewareContext) => {
           const result = await next(ctx);

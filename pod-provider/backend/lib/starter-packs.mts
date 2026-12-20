@@ -42,6 +42,7 @@
 import moleculer from 'moleculer';
 import { featuredCollectionsJsonldTerms } from '../utils/featured-collections-jsonld-terms.mts';
 import { isOnActorPod, isSparqlSafeIri, parseHttpUri, sameIri } from './actor-binding.mts';
+import { isDid } from './atproto-block-enforcement.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -336,7 +337,22 @@ export function prepareMetadata(
  * An account to feature: an http(s) actor URI, without credentials, query or fragment, that can be written in a
  * query. Plain http only on this provider's own origin (a local development setup).
  */
+/**
+ * An ATProto account as a member: its DID (did:plc or did:web, as Bluesky starter packs name them). An
+ * ActivityPub account is its actor URI.
+ */
+export const ATPROTO_MEMBER_RE = /^did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3A[0-9]{1,5})?)$/u;
+export const isAtprotoMember = (value: unknown): value is string =>
+  typeof value === 'string' && isDid(value) && ATPROTO_MEMBER_RE.test(value);
+
 export function normalizeActorUri(value: unknown, localOrigin: string | null): string {
+  if (typeof value === 'string' && value.trim().startsWith('did:')) {
+    const did = value.trim();
+    if (!isAtprotoMember(did)) {
+      throw new StarterPackInputError('actorUri', 'an ATProto account must be named by its did:plc or did:web');
+    }
+    return did;
+  }
   const url = typeof value === 'string' ? parseHttpUri(value.trim()) : null;
   if (!url || url.search || url.hash || !isSparqlSafeIri(url.href) || url.href.length > 2048) {
     throw new StarterPackInputError('actorUri', 'actorUri must be the https URI of an account');
@@ -397,17 +413,20 @@ export type AdditionDecision =
   | { action: 'accept' }
   | { action: 'request' }
   | { action: 'skip'; reason: 'already_member' }
-  | { action: 'refuse'; reason: 'declined' | 'blocked' | 'limit' | 'unknown_account' };
+  | { action: 'refuse'; reason: 'declined' | 'blocked' | 'limit' | 'unknown_account' | 'not_discoverable' };
 
 /**
  * What adding `actorUri` to a pack does, given what is known of the account:
  *  - the curator: accepted (but only once);
  *  - already pending or accepted: nothing;
  *  - declined or revoked: refused, until the member accepts again themselves;
- *  - blocks the curator: refused;
+ *  - a block either way (on ActivityPub or ATProto, a block list the curator subscribes to, or a domain the
+ *    curator blocks): refused;
  *  - no room left (150 pending or accepted): refused;
  *  - on this provider: accepted at once, or a request when the member reviews features (preference manual);
- *  - elsewhere: a request (their server's FeatureRequest flow decides; nothing is fetched here).
+ *  - elsewhere, only when the account asked to be found (indexable on ActivityPub, not hidden from logged-out
+ *    viewers on ATProto, no no-indexing tag): on ActivityPub a request (their server's FeatureRequest flow
+ *    decides); on ATProto accepted, since Bluesky starter packs ask nobody and that check stands in for it.
  */
 export function decideAddition({
   actorUri,
@@ -417,6 +436,8 @@ export function decideAddition({
   isLocal,
   localAccountExists = true,
   blocksCurator = false,
+  curatorBlocks = false,
+  discoverable = false,
   approval = DEFAULT_FEATURES_APPROVAL
 }: {
   actorUri: string;
@@ -426,6 +447,8 @@ export function decideAddition({
   isLocal: boolean;
   localAccountExists?: boolean;
   blocksCurator?: boolean;
+  curatorBlocks?: boolean;
+  discoverable?: boolean;
   approval?: FeaturesApproval;
 }): AdditionDecision {
   if (existing && ACTIVE_STATES.has(existing.state)) return { action: 'skip', reason: 'already_member' };
@@ -433,8 +456,11 @@ export function decideAddition({
   if (isLocal && !localAccountExists) return { action: 'refuse', reason: 'unknown_account' };
   if (activeCount >= MEMBERS_MAX) return { action: 'refuse', reason: 'limit' };
   if (sameIri(actorUri, curatorUri)) return { action: 'accept' };
-  if (blocksCurator) return { action: 'refuse', reason: 'blocked' };
-  if (!isLocal) return { action: 'request' };
+  if (blocksCurator || curatorBlocks) return { action: 'refuse', reason: 'blocked' };
+  if (!isLocal) {
+    if (!discoverable) return { action: 'refuse', reason: 'not_discoverable' };
+    return isAtprotoMember(actorUri) ? { action: 'accept' } : { action: 'request' };
+  }
   return approval === 'manual' ? { action: 'request' } : { action: 'accept' };
 }
 
@@ -667,7 +693,8 @@ export function packDocument(
   { baseUrl = null, everyone = false }: { baseUrl?: string | null; everyone?: boolean } = {}
 ): JsonObject {
   const document = packToResource({ ...pack, updatedAt: lastUpdateOf(pack, members) }, { baseUrl });
-  const accepted = members.filter(member => member.state === 'accepted');
+  // ActivityPub readers get ActivityPub accounts only: an ATProto-only member is in the Bluesky copy.
+  const accepted = members.filter(member => member.state === 'accepted' && !isAtprotoMember(member.actorUri));
   document.totalItems = accepted.length;
   const listed = everyone ? members : accepted;
   document.orderedItems = listed.map(member =>

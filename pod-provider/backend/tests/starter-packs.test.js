@@ -40,6 +40,8 @@ const BOB = `${BASE}bob`;
 const CAROL = `${BASE}carol`;
 const DAN = `${BASE}dan`;
 const REMOTE = 'https://mastodon.example/users/erin';
+const BSKY = 'did:plc:abcdefghijklmnopqrstuvwx';
+const BSKY2 = 'did:plc:bcdefghijklmnopqrstuvwxy';
 const FEP = 'https://w3id.org/fep/7aa9#';
 const GTS = 'https://gotosocial.org/ns#';
 
@@ -128,6 +130,11 @@ describe('starter pack input', () => {
   test('actor URIs: https (http only on this provider), no fragment or query, at most 50', () => {
     const local = new URL(BASE).origin;
     expect(lib.normalizeActorUri(REMOTE, local)).toBe(REMOTE);
+    expect(lib.normalizeActorUri(` ${BSKY} `, local)).toBe(BSKY);
+    expect(lib.normalizeActorUri('did:web:alice.example', local)).toBe('did:web:alice.example');
+    for (const bad of ['did:plc:short', 'did:key:z6Mk', 'did:plc:ABCDEFGHIJKLMNOPQRSTUVWX', 'did:web:a/b']) {
+      expect(() => lib.normalizeActorUri(bad, local)).toThrow(lib.StarterPackInputError);
+    }
     expect(lib.normalizeActorUri('http://localhost:3000/alice', 'http://localhost:3000')).toBe(
       'http://localhost:3000/alice'
     );
@@ -176,8 +183,32 @@ describe('consent decisions and state changes', () => {
     expect(lib.decideAddition({ ...base, actorUri: BOB, existing: undefined, approval: 'manual' })).toEqual({
       action: 'request'
     });
+    expect(
+      lib.decideAddition({ ...base, actorUri: REMOTE, existing: undefined, isLocal: false, discoverable: true })
+    ).toEqual({ action: 'request' });
     expect(lib.decideAddition({ ...base, actorUri: REMOTE, existing: undefined, isLocal: false })).toEqual({
-      action: 'request'
+      action: 'refuse',
+      reason: 'not_discoverable'
+    });
+    // A Bluesky account: no consent flow there, so the discovery check stands in and it is accepted.
+    expect(
+      lib.decideAddition({ ...base, actorUri: BSKY, existing: undefined, isLocal: false, discoverable: true })
+    ).toEqual({ action: 'accept' });
+    for (const blocks of [{ curatorBlocks: true }, { blocksCurator: true }]) {
+      expect(
+        lib.decideAddition({
+          ...base,
+          actorUri: BSKY,
+          existing: undefined,
+          isLocal: false,
+          discoverable: true,
+          ...blocks
+        })
+      ).toEqual({ action: 'refuse', reason: 'blocked' });
+    }
+    expect(lib.decideAddition({ ...base, actorUri: BOB, existing: undefined, curatorBlocks: true })).toEqual({
+      action: 'refuse',
+      reason: 'blocked'
     });
     expect(lib.decideAddition({ ...base, actorUri: BOB, existing: undefined, blocksCurator: true })).toEqual({
       action: 'refuse',
@@ -469,7 +500,16 @@ function harness({
   blocks = [],
   approvals = {},
   deleted = [],
-  redis = fakeRedis()
+  redis = fakeRedis(),
+  // What the sidecar's discovery consent check answers for accounts elsewhere (true, or the reason it says no).
+  consent = {},
+  consentDown = false,
+  // ATProto blocks: [ownerWebId, did, 'blocking' | 'blockedBy'] (block records, Settings entries, block lists).
+  atBlocks = [],
+  // The curator's domain blocklists: [ownerWebId, host].
+  domainBlocks = [],
+  // DIDs of accounts here: { webId: did }.
+  dids = {}
 } = {}) {
   const store = new Map();
   const anon = new Set();
@@ -477,19 +517,46 @@ function harness({
   const writes = [];
   const events = [];
   const blockSet = new Set(blocks.map(([owner, actor]) => `${owner} ${actor}`));
+  const consentAsked = [];
+  global.fetch = jest.fn(async (url, init) => {
+    if (!String(url).endsWith('/internal/discovery/consent')) throw new Error(`unexpected fetch ${url}`);
+    if (consentDown) return { ok: false, status: 503, json: async () => ({}) };
+    const { accounts } = JSON.parse(init.body);
+    consentAsked.push(...accounts);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        results: accounts.map(account => {
+          const id = account.did || account.actorUri;
+          const answer = id in consent ? consent[id] : true;
+          return answer === true ? { ...account, ok: true } : { ...account, ok: false, reason: answer };
+        })
+      })
+    };
+  });
   const containerOf = uri => uri.slice(0, uri.lastIndexOf('/') + 1);
   const ownerOf = uri => `${BASE}${uri.slice(BASE.length).split('/')[0]}`;
   const podRootOf = uri => `${ownerOf(uri)}/data/`;
   let counter = 0;
 
   const self = {
-    settings: { ...service.settings, baseUrl: BASE, accept: 'application/ld+json', distributedLock: true },
+    settings: {
+      ...service.settings,
+      baseUrl: BASE,
+      accept: 'application/ld+json',
+      distributedLock: true,
+      consentSidecarUrl: 'http://sidecar.test',
+      consentSidecarToken: 'token',
+      atprotoRecheckDelayMs: 1
+    },
     logger: { info: jest.fn(), warn: jest.fn() },
     broker: { call: jest.fn() },
     locks: new Map(),
     lockRedisClient: redis,
     knownContainers: new Set(),
     knownCollections: new Set(),
+    atprotoRechecks: new Map(),
     actions: { getContainerUri: async ({ webId }) => `${webId}/data/starter-packs/` }
   };
   for (const [name, fn] of Object.entries(service.methods)) self[name] = fn.bind(self);
@@ -536,6 +603,10 @@ function harness({
         writes.push({ action: 'delete', uri: params.resourceUri });
         return null;
       case 'ldp.resource.get': {
+        if (params.resourceUri.includes('/data/trust-')) {
+          const host = params.resourceUri.split('/data/trust-')[1];
+          return { sourceType: 'domain-blocklist', scopes: ['filter:actor'], source: host, enabled: true };
+        }
         if (params.resourceUri.includes('/data/files/'))
           return { 'semapps:mimeType': params.resourceUri.endsWith('.gif') ? 'image/gif' : 'image/png' };
         const r = store.get(params.resourceUri);
@@ -556,8 +627,20 @@ function harness({
           : { webId: params.webId };
       case 'activitypub.block-enforcement.isBlocked':
         return blockSet.has(`${params.ownerUri} ${params.actorUri}`);
+      case 'identitybindings.getByCanonicalAccountId':
+        return dids[params.canonicalAccountId] ? { atprotoDid: dids[params.canonicalAccountId] } : null;
+      case 'atproto.block-enforcement.relationship':
+        return {
+          blocking: atBlocks.some(([o, d, k]) => o === params.ownerUri && d === params.did && k === 'blocking'),
+          blockedBy: atBlocks.some(([o, d, k]) => o === params.ownerUri && d === params.did && k === 'blockedBy')
+        };
       case 'triplestore.query': {
         const q = params.query;
+        if (q.includes('TrustSource')) {
+          return domainBlocks
+            .filter(([owner]) => q.includes(`${owner}/data/`))
+            .map(([owner, host]) => ({ resource: { value: `${owner}/data/trust-${host}` } }));
+        }
         const kind = /# starter-packs:([a-z]+)/.exec(q)?.[1];
         if (kind === 'packs') {
           const container = literalAfter(q, 'STR\\(\\?pack');
@@ -636,7 +719,12 @@ function harness({
     [...store.entries()].find(
       ([, r]) => r.type === 'FeaturedItem' && r.featuredIn === packUri && r.featuredObject === actorUri
     );
-  return { self, store, anon, calls, writes, events, run, get, ctxFor, records, itemOf, call, redis };
+  self.broker.call = jest.fn((action, params) => {
+    const name = action.replace(/^starter-packs\./u, '');
+    if (!service.actions[name]) return call(action, params);
+    return service.actions[name].handler.call(self, ctxFor(null, params));
+  });
+  return { self, store, anon, calls, writes, events, run, get, ctxFor, records, itemOf, call, redis, consentAsked };
 }
 
 describe('starter packs service', () => {
@@ -1054,6 +1142,116 @@ describe('starter packs service', () => {
     expect(h.records('FeaturedItem', ALICE)).toHaveLength(0);
     expect(h.records('FeatureAuthorization', CAROL)).toHaveLength(0);
     expect(h.writes.slice(before).filter(w => w.action === 'post')).toHaveLength(0);
+  });
+
+  test('a Bluesky account: asked about by its DID, accepted, and left out of the ActivityPub shape', async () => {
+    const h = harness();
+    const { data, members } = await h.run('createPack', ALICE, {
+      name: 'P',
+      discoverable: true,
+      members: [BSKY, REMOTE]
+    });
+    expect(h.consentAsked).toEqual([{ did: BSKY }, { actorUri: REMOTE }]);
+    expect(members).toEqual(
+      expect.arrayContaining([
+        { actorUri: BSKY, result: 'accepted' },
+        { actorUri: REMOTE, result: 'pending' }
+      ])
+    );
+    const owner = await h.run('getMine', ALICE, { id: data.id });
+    expect(owner.data.members.map(m => m.actorUri)).toEqual(expect.arrayContaining([BSKY]));
+    const served = await h.get('anon', data.uri);
+    expect(served.orderedItems.map(item => item.featuredObject)).toEqual([ALICE]);
+    expect(served.totalItems).toBe(1);
+  });
+
+  test('blocks either way, on both protocols, keep an account out', async () => {
+    const h = harness({
+      blocks: [
+        [ALICE, BOB], // the curator blocks a local account
+        [CAROL, ALICE], // a local account blocks the curator
+        [ALICE, REMOTE] // the curator blocks an ActivityPub account elsewhere
+      ],
+      atBlocks: [
+        [ALICE, BSKY, 'blocking'], // the curator's block record, Settings entry or block list
+        [ALICE, BSKY2, 'blockedBy'] // the Bluesky account blocks the curator
+      ],
+      domainBlocks: [[ALICE, 'blocked.example']]
+    });
+    const { members } = await h.run('createPack', ALICE, {
+      name: 'P',
+      members: [BOB, CAROL, REMOTE, BSKY, BSKY2, 'https://blocked.example/users/x', DAN]
+    });
+    const byActor = Object.fromEntries(members.map(m => [m.actorUri, m]));
+    for (const actor of [BOB, CAROL, REMOTE, BSKY, BSKY2, 'https://blocked.example/users/x']) {
+      expect(byActor[actor]).toEqual({ actorUri: actor, result: 'refused', reason: 'blocked' });
+    }
+    expect(byActor[DAN].result).toBe('accepted');
+    expect(h.records('FeaturedItem', ALICE)).toHaveLength(2); // the curator and Dan
+  });
+
+  test('accounts elsewhere must have asked to be found; a check that cannot run adds nobody', async () => {
+    const h = harness({ consent: { [REMOTE]: 'not_indexable', [BSKY]: 'opt_out_tag', [BSKY2]: 'unreadable' } });
+    const { members } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE, BSKY, BSKY2] });
+    const byActor = Object.fromEntries(members.map(m => [m.actorUri, m]));
+    expect(byActor[REMOTE]).toEqual({ actorUri: REMOTE, result: 'refused', reason: 'not_discoverable' });
+    expect(byActor[BSKY]).toEqual({ actorUri: BSKY, result: 'refused', reason: 'not_discoverable' });
+    expect(byActor[BSKY2]).toEqual({ actorUri: BSKY2, result: 'refused', reason: 'unavailable' });
+
+    const down = harness({ consentDown: true });
+    const { data } = await down.run('createPack', ALICE, { name: 'Q' });
+    await expect(down.run('addMembersToPack', ALICE, { id: data.id, actorUri: BSKY })).rejects.toMatchObject({
+      code: 503
+    });
+    expect(down.records('FeaturedItem', ALICE)).toHaveLength(1);
+    // Local accounts need no check there.
+    expect((await down.run('addMembersToPack', ALICE, { id: data.id, actorUri: BOB })).members[0].result).toBe(
+      'accepted'
+    );
+  });
+
+  test("a block made later takes the account out of the curator's packs", async () => {
+    const atBlocks = [];
+    const h = harness({ atBlocks });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE, BSKY, BSKY2, BOB] });
+    expect(h.itemOf(data.uri, REMOTE)).toBeDefined();
+
+    // The curator blocks an ActivityPub account.
+    await service.activities.revokeOnBlock.onEmit.call(
+      h.self,
+      h.ctxFor(ALICE),
+      { type: 'Block', actor: ALICE, object: REMOTE },
+      ALICE
+    );
+    expect(h.itemOf(data.uri, REMOTE)).toBeUndefined();
+
+    // An ATProto block (here: the Bluesky account blocks the curator) is checked again shortly after.
+    atBlocks.push([ALICE, BSKY, 'blockedBy']);
+    service.events['atproto.block-enforcement.invalidate'].call(h.self, { params: { ownerUri: ALICE } });
+    service.events['atproto.block-enforcement.invalidate'].call(h.self, { params: { ownerUri: ALICE } });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(h.itemOf(data.uri, BSKY)).toBeUndefined();
+    expect(h.itemOf(data.uri, BSKY2)).toBeDefined();
+    expect(h.itemOf(data.uri, BOB)).toBeDefined();
+    expect(h.self.broker.call.mock.calls.filter(([a]) => a === 'starter-packs.recheckAtprotoMembers')).toHaveLength(1);
+  });
+
+  test('two accounts here: an ATProto block between their DIDs counts, when adding and later', async () => {
+    const ALICE_DID = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+    const atBlocks = [[CAROL, ALICE_DID, 'blocking']]; // Carol blocks Alice in a Bluesky app (or a block list)
+    const h = harness({ atBlocks, dids: { [ALICE]: ALICE_DID } });
+    const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
+    const byActor = Object.fromEntries(members.map(m => [m.actorUri, m]));
+    expect(byActor[CAROL]).toEqual({ actorUri: CAROL, result: 'refused', reason: 'blocked' });
+    expect(byActor[BOB].result).toBe('accepted');
+    expect(h.calls.filter(a => a === 'atproto.block-enforcement.relationship').length).toBeGreaterThan(0);
+
+    // Later Bob blocks Alice there too: his change is checked again, as a member of Alice's pack.
+    atBlocks.push([BOB, ALICE_DID, 'blocking']);
+    service.events['atproto.block-enforcement.invalidate'].call(h.self, { params: { ownerUri: BOB } });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const owner = await h.run('getMine', ALICE, { id: data.id });
+    expect(owner.data.members.find(m => m.actorUri === BOB).state).toBe('revoked');
   });
 
   test('a pack failing to store its members leaves nothing behind', async () => {

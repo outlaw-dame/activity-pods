@@ -139,7 +139,7 @@ interface AtprotoBlockEnforcementServiceThis {
     ctx: AtprotoBlockEnforcementContext,
     ownerUri: string,
     did: string,
-    options?: { fresh?: boolean }
+    options?: { fresh?: boolean; complete?: boolean }
   ) => Promise<Relationship>;
   blockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
   unblockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
@@ -266,11 +266,13 @@ export const AtprotoBlockEnforcementService = {
       params: {
         ownerUri: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 },
-        fresh: { type: 'boolean', optional: true }
+        fresh: { type: 'boolean', optional: true },
+        // Throw rather than answer from part of the sources (for a caller that must not fail open).
+        complete: { type: 'boolean', optional: true }
       },
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
-        const { ownerUri, did, fresh } = ctx.params;
-        return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true });
+        const { ownerUri, did, fresh, complete } = ctx.params;
+        return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true, complete: complete === true });
       }
     },
     filterRecipients: {
@@ -609,7 +611,7 @@ export const AtprotoBlockEnforcementService = {
       ctx: AtprotoBlockEnforcementContext,
       ownerUri: string,
       did: string,
-      { fresh = false }: { fresh?: boolean } = {}
+      { fresh = false, complete = false }: { fresh?: boolean; complete?: boolean } = {}
     ) {
       const none: Relationship = { blocking: false, blockedBy: false };
       if (!isHttpUri(ownerUri) || !isDid(did)) return none;
@@ -643,6 +645,7 @@ export const AtprotoBlockEnforcementService = {
         else failure = error;
       }
       if (!remote && !listedKnown) throw failure;
+      if (complete && failure) throw failure;
 
       const value = {
         blocking: listed || Boolean(remote && remote.blocking),

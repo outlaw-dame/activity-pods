@@ -1930,6 +1930,60 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     expect(of(h, 'Delete').at(-1)).toMatchObject({ actor: BOB, object: authUri, to: REMOTE });
   });
 
+  test('a visibility change that failed half-way is announced once it is repaired', async () => {
+    const h = harness({ federation: true });
+    const original = h.call.getMockImplementation();
+    let failing = false;
+    h.call.mockImplementation(async (action, params) => {
+      if (failing && /^activitypub\.collection\.(add|remove)$/u.test(action)) throw new Error('collection down');
+      return original(action, params);
+    });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', discoverable: false, members: [REMOTE] });
+    await settle();
+    expect(h.sent).toHaveLength(0);
+
+    // Made public, failing half-way: nothing sent; saved again, the Add and the FeatureRequest go out.
+    failing = true;
+    await expect(h.run('updatePack', ALICE, { id: data.id, discoverable: true })).rejects.toMatchObject({ code: 503 });
+    await settle();
+    expect(h.sent).toHaveLength(0);
+    failing = false;
+    await h.run('updatePack', ALICE, { id: data.id, discoverable: true });
+    await settle();
+    expect(of(h, 'Add')).toHaveLength(1);
+    expect(of(h, 'FeatureRequest').map(a => a.object)).toEqual([REMOTE]);
+
+    // Made private, failing half-way: other servers are told at once (Remove and Delete).
+    failing = true;
+    await expect(h.run('updatePack', ALICE, { id: data.id, discoverable: false })).rejects.toMatchObject({ code: 503 });
+    await settle();
+    expect(of(h, 'Remove')).toHaveLength(1);
+    expect(of(h, 'Delete')).toEqual([expect.objectContaining({ object: data.uri })]);
+  });
+
+  test('a request kept for the member stays theirs after they switch to automatic', async () => {
+    const collection = { id: COLLECTION, type: 'FeaturedCollection', attributedTo: REMOTE, name: 'Theirs' };
+    const approvals = { [CAROL]: 'manual' };
+    const h = harness({ federation: true, approvals, remote: { [COLLECTION]: collection } });
+    const request = n => ({
+      id: `${REMOTE}#feature-requests/${n}`,
+      type: 'FeatureRequest',
+      actor: REMOTE,
+      object: CAROL,
+      instrument: COLLECTION,
+      to: CAROL
+    });
+    await h.receive(request(1), CAROL);
+    approvals[CAROL] = 'automatic';
+    await h.receive(request(1), CAROL);
+    await h.receive(request(2), CAROL);
+    expect(h.records('FeatureAuthorization', CAROL)).toHaveLength(0);
+    expect(h.sent).toHaveLength(0);
+    expect(h.records('IncomingFeatureRequest', CAROL)).toEqual([
+      [expect.any(String), expect.objectContaining({ featureRequest: `${REMOTE}#feature-requests/2` })]
+    ]);
+  });
+
   test("actors show their canFeature policy to ActivityPub readers, as the member's setting says", async () => {
     const { FeaturePolicyMiddleware } = require('../middlewares/feature-policy.mts');
     const middleware = FeaturePolicyMiddleware({ baseUrl: BASE, enabled: true });

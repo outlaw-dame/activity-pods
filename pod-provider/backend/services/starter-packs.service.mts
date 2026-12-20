@@ -1192,14 +1192,19 @@ export const StarterPacksService = {
               packUri: pack.uri,
               error: (error as Error)?.message
             });
+            // Made private: other servers are told now, whatever is left to repair here.
+            if (wasDiscoverable && !pack.discoverable) this.emitChanged(ctx, webId, pack.uri!, 'updated', 'remove');
             throw httpError(VISIBILITY_WARNING.message, 503, VISIBILITY_WARNING.code, { retryable: true });
           }
           // Followers are told: a pack made public is added, one made private removed, any other change updated.
+          // Saving again with the same visibility repairs a change that failed half-way (its flag already written),
+          // so naming `discoverable` announces it again: Add (with the FeatureRequests owed) or Remove and Delete.
+          const named = Object.prototype.hasOwnProperty.call(changes!, 'discoverable');
           const announcement: Announcement | null = pack.discoverable
-            ? wasDiscoverable
-              ? 'update'
-              : 'add'
-            : wasDiscoverable
+            ? !wasDiscoverable || named
+              ? 'add'
+              : 'update'
+            : wasDiscoverable || named
               ? 'remove'
               : null;
           this.emitChanged(ctx, webId, pack.uri!, 'updated', announcement);
@@ -3209,8 +3214,9 @@ export const StarterPacksService = {
           });
           return 'accepted again';
         }
-        if ((await this.approvalOf(ctx, memberUri)) === 'manual') {
-          const existing = this.consentRows(await this.findRequests(ctx, memberUri, collectionUri))[0];
+        // A request already kept for the member stays theirs to answer, whatever the setting is now.
+        const existing = this.consentRows(await this.findRequests(ctx, memberUri, collectionUri))[0];
+        if (existing || (await this.approvalOf(ctx, memberUri)) === 'manual') {
           if (existing?.requestId === requestId) return 'kept for the member';
           // A newer request replaces the one kept: the answer must name the newest.
           if (existing) await this.deleteResource(ctx, existing.record);

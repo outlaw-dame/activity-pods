@@ -13,8 +13,10 @@
  * - One account gets at most SEND_LIMIT codes per SEND_WINDOW_SECONDS, and the provider sends at most
  *   dailyLimit verification mails a day in all (APODS_EMAIL_VERIFICATION_DAILY_LIMIT), so a burst of
  *   sign-ups cannot use up a small mail quota that password resets share.
- * - The proof is the address itself (emailVerified on the account), not a flag, so a later change of email
- *   makes the account unverified without any extra step.
+ * - The proof is the address itself (emailVerified), not a flag, so a later change of email makes the
+ *   account unverified without any extra step. The provider keeps it beside the account, in its settings
+ *   dataset, because the generic account update is closed in production (middlewares/account-enrollment.mts).
+ * - A right code is spent only once the proof is saved, so a failed save can be retried with the same code.
  * - Reserved test addresses (utils/mail-recipient.mts) get no mail.
  */
 import { createHash, randomInt } from 'node:crypto';
@@ -64,7 +66,8 @@ return 1
 
 /**
  * KEYS[1] code, KEYS[2] attempts. ARGV[1] code ttl, ARGV[2] attempt limit, ARGV[3] given hash.
- * 1 matched (both keys deleted), 0 wrong, -1 no code, -2 too many tries (code deleted).
+ * 1 matched (tries reset; the caller forgets the code once the proof is saved), 0 wrong, -1 no code,
+ * -2 too many tries (code deleted).
  */
 const CHECK_SCRIPT = `
 local stored = redis.call('GET', KEYS[1])
@@ -76,13 +79,14 @@ if tries > tonumber(ARGV[2]) then
   return -2
 end
 if stored == ARGV[3] then
-  redis.call('DEL', KEYS[1], KEYS[2])
+  redis.call('DEL', KEYS[2])
   return 1
 end
 return 0
 `;
 
-/** KEYS[1] code. Used when the mail could not be sent, so no code waits that nobody received. */
+/** KEYS[1] code. Used when the mail could not be sent, so no code waits that nobody received, and to spend
+ * a right code once its proof is saved. */
 const FORGET_SCRIPT = `
 redis.call('DEL', KEYS[1])
 return 1
@@ -187,7 +191,7 @@ export interface ConfirmCodeDeps {
   now?: () => Date;
 }
 
-/** Checks a code. On a match the account records the address as proven. */
+/** Checks a code. On a match the provider records the address as proven, then spends the code. */
 export async function confirmVerificationCode(webId: string, code: unknown, deps: ConfirmCodeDeps) {
   const given = typeof code === 'string' ? code.trim() : '';
   if (!CODE_PATTERN.test(given)) {
@@ -210,6 +214,8 @@ export async function confirmVerificationCode(webId: string, code: unknown, deps
   }
 
   const at = (deps.now ?? (() => new Date()))().toISOString();
+  // If saving fails the code stays, so the person can try the same code again.
   await deps.markVerified(account, email, at);
+  await redis.eval(FORGET_SCRIPT, 1, k.code).catch(() => undefined);
   return verificationStatus({ ...account, emailVerified: email, emailVerifiedAt: at });
 }

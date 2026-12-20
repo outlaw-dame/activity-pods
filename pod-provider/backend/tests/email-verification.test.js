@@ -44,7 +44,7 @@ function fakeRedis() {
         const tries = num(attempts) + 1;
         store.set(attempts, tries);
         if (tries > Number(limit)) { store.delete(code); store.delete(attempts); return -2; }
-        if (store.get(code) === given) { store.delete(code); store.delete(attempts); return 1; }
+        if (store.get(code) === given) { store.delete(attempts); return 1; }
         return 0;
       }
       store.delete(keys[0]);
@@ -104,6 +104,17 @@ describe('email verification', () => {
     await confirmVerificationCode(WEBID, '123456', deps);
     delete account.emailVerified;
     await expect(confirmVerificationCode(WEBID, '123456', deps)).rejects.toMatchObject({ code: 410 });
+  });
+
+  test('a failed save keeps the code, so the same code works on retry', async () => {
+    const { account, deps } = setup();
+    await sendVerificationCode(WEBID, deps);
+    const save = deps.markVerified;
+    deps.markVerified = async () => { throw new Error('triplestore down'); };
+    await expect(confirmVerificationCode(WEBID, '123456', deps)).rejects.toThrow('triplestore down');
+    expect(account.emailVerified).toBeUndefined();
+    deps.markVerified = save;
+    await expect(confirmVerificationCode(WEBID, '123456', deps)).resolves.toMatchObject({ verified: true });
   });
 
   test('a wrong code fails, and too many tries delete the code', async () => {

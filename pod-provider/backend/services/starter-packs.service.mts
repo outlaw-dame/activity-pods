@@ -276,6 +276,9 @@ interface StarterPacksThis {
     atprotoRecheckDelayMs: number;
     serverBlocksCacheMs: number;
     serverBlocksSweepMs: number;
+    atprotoSync: boolean;
+    atprotoSyncDelayMs: number;
+    atprotoSyncTimeoutMs: number;
     retryDelayMs: number;
     retryAttempts: number;
     federation: boolean;
@@ -296,6 +299,7 @@ interface StarterPacksThis {
   retryTimers: Set<ReturnType<typeof setTimeout>>;
   announcements: Map<string, { kind: Announcement; curatorUri: string; timer: ReturnType<typeof setTimeout> }>;
   answersInFlight: Set<string>;
+  atprotoSyncs: Map<string, ReturnType<typeof setTimeout>>;
   serverBlocks: { domains: Set<string>; at: number } | null;
   serverBlocksTimer: ReturnType<typeof setInterval> | null;
   approvalCache: Map<string, { approval: FeaturesApproval; expires: number }>;
@@ -381,6 +385,8 @@ interface Methods {
   localAccountExists(ctx: StarterPacksContext, actorUri: string): Promise<boolean>;
   inboundAllowed(ctx: StarterPacksContext, memberUri: string, actorUri: string): Promise<boolean>;
   serverBlockedDomains(fresh?: boolean): Promise<Set<string>>;
+  queueAtprotoSync(curatorUri: string, packUri: string): void;
+  atprotoSyncBody(ctx: StarterPacksContext, curatorUri: string, packUri: string): Promise<JsonObject>;
   serverBlocksHost(actorUri: string, domains: Set<string>): boolean;
   findDeclined(ctx: StarterPacksContext, memberUri: string, packUri: string): Promise<string[]>;
   rememberDeclined(ctx: StarterPacksContext, curatorUri: string, memberUri: string, packUri: string): Promise<void>;
@@ -511,6 +517,12 @@ export const StarterPacksService = {
     // and checked every few minutes for new ones, whose accounts leave every pack. 0 turns the sweep off
     // (POD_STARTER_PACK_SERVER_BLOCK_SWEEP_MS); the check when adding stays.
     serverBlocksCacheMs: 60_000,
+    // The ATProto form of a public pack (a Bluesky list, its items and a starter pack) in the curator's own repo,
+    // written by the sidecar. Off switch: POD_STARTER_PACK_ATPROTO=false.
+    atprotoSync: process.env.POD_STARTER_PACK_ATPROTO !== 'false',
+    atprotoSyncDelayMs: 3_000,
+    // A first sync can look up many bridged accounts.
+    atprotoSyncTimeoutMs: 90_000,
     serverBlocksSweepMs:
       Number.parseInt(process.env.POD_STARTER_PACK_SERVER_BLOCK_SWEEP_MS || '', 10) >= 0
         ? Number.parseInt(process.env.POD_STARTER_PACK_SERVER_BLOCK_SWEEP_MS || '', 10)
@@ -544,6 +556,7 @@ export const StarterPacksService = {
     this.retryTimers = new Set();
     this.announcements = new Map();
     this.answersInFlight = new Set();
+    this.atprotoSyncs = new Map();
     this.approvalCache = new Map();
     this.serverBlocks = null;
     this.serverBlocksTimer = null;
@@ -555,6 +568,8 @@ export const StarterPacksService = {
     this.atprotoRechecks.clear();
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
+    for (const timer of this.atprotoSyncs.values()) clearTimeout(timer);
+    this.atprotoSyncs.clear();
     if (this.serverBlocksTimer) clearInterval(this.serverBlocksTimer);
     this.serverBlocksTimer = null;
   },
@@ -810,6 +825,86 @@ export const StarterPacksService = {
      * pass over the accounts. When the list or any curator's packs cannot be read, nothing is marked swept and the
      * next run tries again; with Valkey/Redis down the sweep waits (adding an account still checks the list).
      */
+    /**
+     * Writes a pack's ATProto form (a Bluesky list, its items and a starter pack in the curator's own repo), or
+     * removes it, through the sidecar. Retried when the sidecar or the repo cannot be reached; a request the
+     * sidecar refuses as malformed is logged and not retried.
+     */
+    syncPackToAtproto: {
+      visibility: 'protected',
+      params: {
+        curatorUri: { type: 'string', min: 1 },
+        packUri: { type: 'string', min: 1 },
+        attempt: { type: 'number', optional: true }
+      },
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const curatorUri = ctx.params.curatorUri as string;
+        const packUri = ctx.params.packUri as string;
+        const attempt = Number(ctx.params.attempt) || 0;
+        if (!this.settings.atprotoSync || !this.isLocal(curatorUri) || !isSparqlSafeIri(packUri)) {
+          return { state: 'skipped' };
+        }
+        const { consentSidecarUrl, consentSidecarToken, atprotoSyncTimeoutMs } = this.settings;
+        const retry = (reason: string) => {
+          this.logger.warn('[starter-packs] writing a pack to ATProto will run again', { packUri, attempt, reason });
+          this.scheduleRetry(`${PACKS_SERVICE}.syncPackToAtproto`, { curatorUri, packUri }, attempt + 1);
+          return { state: 'retry' };
+        };
+        if (!consentSidecarUrl || !consentSidecarToken) return { state: 'skipped', reason: 'no sidecar token' };
+        // One sync of a pack at a time, on every cell: the pack is read and sent under the same lock, so an older
+        // read can never be sent after a newer one (a pack made private stays removed). A busy lock runs it later.
+        let outcome: { state: string; reason?: unknown } | { retry: string };
+        try {
+          outcome = await withRedisLock(
+            () => this.lockRedis(),
+            `atproto-sync:${packUri}`,
+            async () => {
+              let body: JsonObject;
+              try {
+                body = await this.atprotoSyncBody(ctx, curatorUri, packUri);
+              } catch (error) {
+                return { retry: (error as Error)?.message || 'pack unreadable' };
+              }
+              let response: Response;
+              try {
+                response = await fetch(`${consentSidecarUrl}/internal/starter-packs/atproto`, {
+                  method: 'PUT',
+                  headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
+                  body: JSON.stringify(body),
+                  signal: AbortSignal.timeout(atprotoSyncTimeoutMs)
+                });
+              } catch (error) {
+                return { retry: (error as Error)?.message || 'request failed' };
+              }
+              if (response.status === 400 || response.status === 401) {
+                this.logger.warn('[starter-packs] the sidecar refused a pack for ATProto', {
+                  packUri,
+                  status: response.status
+                });
+                return { state: 'refused' };
+              }
+              if (!response.ok) return { retry: `sidecar answered ${response.status}` };
+              const answer = (await response.json().catch(() => ({}))) as { state?: unknown; reason?: unknown };
+              return { state: typeof answer.state === 'string' ? answer.state : 'unknown', reason: answer.reason };
+            },
+            {
+              ttlMs: atprotoSyncTimeoutMs + 30_000,
+              waitMs: this.settings.lockWaitMs,
+              prefix: 'apods:starter-pack-lock:'
+            }
+          );
+        } catch (error) {
+          if (error instanceof RedisLockBusyError || error instanceof RedisLockUnavailableError) {
+            return retry(
+              error instanceof RedisLockBusyError ? 'another sync of the pack is running' : 'lock store down'
+            );
+          }
+          throw error;
+        }
+        return 'retry' in outcome ? retry(outcome.retry) : outcome;
+      }
+    },
+
     sweepServerDomainBlocks: {
       visibility: 'protected',
       async handler(this: Self, ctx: StarterPacksContext) {
@@ -1903,6 +1998,49 @@ export const StarterPacksService = {
               ? 'update'
               : null;
       if (kind) this.queueAnnouncement(curatorWebId, packUri, kind);
+      this.queueAtprotoSync(curatorWebId, packUri);
+    },
+
+    /** The pack's ATProto form is written again a moment after its last change (several changes: one sync). */
+    queueAtprotoSync(this: Self, curatorUri: string, packUri: string) {
+      if (!this.settings.atprotoSync || !this.isLocal(curatorUri)) return;
+      const waiting = this.atprotoSyncs.get(packUri);
+      if (waiting) clearTimeout(waiting);
+      const timer = setTimeout(() => {
+        this.atprotoSyncs.delete(packUri);
+        this.queueAction(`${PACKS_SERVICE}.syncPackToAtproto`, { curatorUri, packUri });
+      }, this.settings.atprotoSyncDelayMs);
+      (timer as { unref?: () => void }).unref?.();
+      this.atprotoSyncs.set(packUri, timer);
+    },
+
+    /**
+     * What the sidecar is sent for a pack: its ATProto form when it is public (its accepted members, the curator
+     * among them), or its removal when it is gone or private. Read as it is when the sync runs.
+     */
+    async atprotoSyncBody(this: Self, ctx: StarterPacksContext, curatorUri: string, packUri: string) {
+      const pack = await this.readPack(ctx, packUri);
+      if (!pack || !pack.discoverable || !sameIri(pack.curator, curatorUri)) {
+        return { curatorWebId: curatorUri, packUri, deleted: true };
+      }
+      const members = (await this.listMembers(ctx, pack))
+        .filter(member => member.state === 'accepted')
+        .map(member => member.actorUri);
+      const body: JsonObject = {
+        curatorWebId: curatorUri,
+        packUri,
+        deleted: false,
+        name: pack.name,
+        members: [...new Set(members)].slice(0, MEMBERS_MAX),
+        createdAt: pack.createdAt
+      };
+      if (pack.description) body.description = pack.description;
+      // The avatar is an image in the curator's own Pod, readable by anyone while the pack is discoverable: the
+      // sidecar has it fetched and puts it on the ATProto list record (the image Bluesky shows for the pack).
+      if (pack.avatar) body.avatar = pack.avatar;
+      const feeds = (pack.feeds || []).filter(feed => typeof feed === 'string' && feed.startsWith('at://'));
+      if (feeds.length > 0) body.feeds = feeds.slice(0, 3);
+      return body;
     },
 
     /**

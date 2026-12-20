@@ -530,8 +530,12 @@ function harness({
   // Feature requests one server may send one account here in an hour (the starter_pack_inbound bucket).
   inboundLimit = Infinity,
   // Domains the whole server blocks, as the sidecar lists them ('down': the list cannot be read).
-  serverBlocks = []
+  serverBlocks = [],
+  // Writing packs to ATProto through the sidecar (off unless a test is about it); the status it answers with.
+  atproto = false,
+  atprotoStatus = 200
 } = {}) {
+  const atprotoSent = [];
   const inboundCounts = new Map();
   const store = new Map();
   const anon = new Set();
@@ -551,6 +555,15 @@ function harness({
       : { blocking: has('blocking'), blockedBy: has('blockedBy') };
   };
   global.fetch = jest.fn(async (url, init) => {
+    if (String(url).endsWith('/internal/starter-packs/atproto')) {
+      atprotoSent.push({ method: init.method, auth: init.headers.authorization, body: JSON.parse(init.body) });
+      const status = typeof atprotoStatus === 'function' ? atprotoStatus() : atprotoStatus;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => (status === 200 ? { state: 'published' } : { error: 'unavailable' })
+      };
+    }
     if (String(url).endsWith('/internal/moderation/domain-blocks')) {
       if (serverBlocks === 'down') return { ok: false, status: 503, json: async () => ({}) };
       return { ok: true, status: 200, json: async () => ({ domains: [...serverBlocks] }) };
@@ -583,6 +596,8 @@ function harness({
       accept: 'application/ld+json',
       distributedLock: true,
       consentSidecarUrl: 'http://sidecar.test',
+      atprotoSync: atproto,
+      atprotoSyncDelayMs: 5,
       consentSidecarToken: 'token',
       atprotoRecheckDelayMs: 1,
       retryDelayMs: 5,
@@ -590,7 +605,7 @@ function harness({
       federation,
       announceDelayMs: 1
     },
-    logger: { info: jest.fn(), warn: jest.fn() },
+    logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
     broker: { call: jest.fn() },
     locks: new Map(),
     lockRedisClient: redis,
@@ -602,6 +617,7 @@ function harness({
     answersInFlight: new Set(),
     serverBlocks: null,
     serverBlocksTimer: null,
+    atprotoSyncs: new Map(),
     approvalCache: new Map(),
     actions: { getContainerUri: async ({ webId }) => `${webId}/data/starter-packs/` }
   };
@@ -841,7 +857,8 @@ function harness({
     consentAsked,
     sent,
     receive,
-    blockSet
+    blockSet,
+    atprotoSent
   };
 }
 
@@ -1521,6 +1538,95 @@ describe('starter packs service', () => {
     const h2 = harness({ serverBlocks: 'down' });
     await expect(h2.run('createPack', ALICE, { name: 'P', members: [REMOTE] })).rejects.toMatchObject({ code: 503 });
     await expect(h2.run('sweepServerDomainBlocks', null, {})).rejects.toThrow('503');
+  });
+
+  test("a public pack's ATProto form: its accepted members, sent once after a burst of changes; private or gone, removed", async () => {
+    const settle = () => new Promise(resolve => setTimeout(resolve, 40));
+    const h = harness({ atproto: true, approvals: { [CAROL]: 'manual' } });
+    const { data } = await h.run('createPack', ALICE, {
+      name: 'Gardeners',
+      description: 'People who grow things',
+      members: [BOB, CAROL, BSKY]
+    });
+    await h.run('updatePack', ALICE, { id: data.id, name: 'Gardeners 2' });
+    await settle();
+    expect(h.atprotoSent).toHaveLength(1);
+    const [sent] = h.atprotoSent;
+    expect(sent.method).toBe('PUT');
+    expect(sent.auth).toMatch(/^Bearer /u);
+    expect(sent.body).toMatchObject({
+      curatorWebId: ALICE,
+      packUri: data.uri,
+      deleted: false,
+      name: 'Gardeners 2',
+      description: 'People who grow things'
+    });
+    // Carol has not answered (her setting asks first): not in the ATProto copy until she accepts.
+    expect(sent.body.members).toEqual(expect.arrayContaining([BOB, BSKY]));
+    expect(sent.body.members).not.toContain(CAROL);
+    expect(sent.body.feeds).toBeUndefined();
+    expect(sent.body.avatar).toBeUndefined();
+
+    // A new avatar goes with the next sync.
+    await h.run('updatePack', ALICE, { id: data.id, avatar: `${ALICE}/data/files/a.png` });
+    await settle();
+    expect(h.atprotoSent.at(-1).body).toMatchObject({ deleted: false, avatar: `${ALICE}/data/files/a.png` });
+
+    await h.run('updatePack', ALICE, { id: data.id, discoverable: false });
+    await settle();
+    expect(h.atprotoSent.at(-1).body).toEqual({ curatorWebId: ALICE, packUri: data.uri, deleted: true });
+    await h.run('removePack', ALICE, { id: data.id });
+    await settle();
+    expect(h.atprotoSent.at(-1).body).toEqual({ curatorWebId: ALICE, packUri: data.uri, deleted: true });
+  });
+
+  test('two syncs of one pack run one after the other: an older read is never sent after a newer one', async () => {
+    const h = harness({ atproto: true });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB] });
+    for (const timer of h.self.atprotoSyncs.values()) clearTimeout(timer);
+    h.self.atprotoSyncs.clear();
+    // The first sync reads the public pack, then stalls reading its members.
+    let release;
+    const gate = new Promise(resolve => {
+      release = resolve;
+    });
+    const listMembers = h.self.listMembers;
+    let stalled = false;
+    h.self.listMembers = async (...args) => {
+      if (!stalled) {
+        stalled = true;
+        await gate;
+      }
+      return listMembers.apply(h.self, args);
+    };
+    const first = h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    // Meanwhile the pack is made private, and a second sync starts: it waits for the first.
+    await h.run('updatePack', ALICE, { id: data.id, discoverable: false });
+    for (const timer of h.self.atprotoSyncs.values()) clearTimeout(timer);
+    const second = h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(h.atprotoSent).toHaveLength(0);
+    release();
+    await Promise.all([first, second]);
+    expect(h.atprotoSent.map(sent => sent.body.deleted)).toEqual([false, true]);
+  });
+
+  test('writing a pack to ATProto runs again when the sidecar cannot take it, and stops on a refusal', async () => {
+    let status = 503;
+    const h = harness({ atproto: true, atprotoStatus: () => status });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB] });
+    const first = await h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri });
+    expect(first.state).toBe('retry');
+    expect(h.self.retryTimers.size).toBeGreaterThan(0);
+    for (const timer of h.self.retryTimers) clearTimeout(timer);
+    h.self.retryTimers.clear();
+    status = 400;
+    expect((await h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri })).state).toBe('refused');
+    expect(h.self.retryTimers.size).toBe(0);
+    status = 200;
+    expect((await h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri })).state).toBe('published');
+    for (const timer of h.self.atprotoSyncs.values()) clearTimeout(timer);
   });
 
   test('a pack failing to store its members leaves nothing behind', async () => {

@@ -2603,7 +2603,7 @@ export const StarterPacksService = {
       const dids = others.filter(id => isAtprotoMember(id));
       // Accounts to check as ActivityPub accounts: actors, and accounts here that a pack names by their DID (their
       // ActivityPub blocks count as much as their ATProto ones). The id hidden is the one the pack used.
-      const checks: Array<{ id: string; actorUri: string }> = others
+      const checks: { id: string; actorUri: string }[] = others
         .filter(id => !isAtprotoMember(id))
         .map(id => ({ id, actorUri: id }));
       try {

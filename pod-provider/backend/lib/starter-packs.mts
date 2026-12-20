@@ -1144,7 +1144,7 @@ export interface StarterPackView {
   /** What the pack says it holds (it may say more than could be checked, or than the viewer is shown). */
   memberCount: number;
   /** Members in the pack's order: an ActivityPub actor URI or a DID each. */
-  members: Array<{ id: string; featuredAt: string | null }>;
+  members: { id: string; featuredAt: string | null }[];
   feeds: string[];
   /** False when the origin could not check every member just now. */
   complete: boolean;

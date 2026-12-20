@@ -1123,3 +1123,150 @@ export function withFeaturePolicy(actor: JsonObject, approval: FeaturesApproval)
     interactionPolicy: { ...existing, canFeature: { [key]: [AS_PUBLIC] } }
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Viewing any pack (one here, or one read from its origin through the sidecar)
+
+/** A pack as anyone signed in here may view it: what Paper shows, from a pack here or one read from its origin. */
+export interface StarterPackView {
+  source: 'local' | 'activitypub' | 'atproto';
+  uri: string;
+  curator: string;
+  name: string;
+  description: string | null;
+  topic: string | null;
+  language: string | null;
+  sensitive: boolean;
+  avatar: string | null;
+  banner: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  /** What the pack says it holds (it may say more than could be checked, or than the viewer is shown). */
+  memberCount: number;
+  /** Members in the pack's order: an ActivityPub actor URI or a DID each. */
+  members: Array<{ id: string; featuredAt: string | null }>;
+  feeds: string[];
+  /** False when the origin could not check every member just now. */
+  complete: boolean;
+}
+
+/** The longest pack address taken: the sidecar takes no more either. */
+export const MAX_PACK_ADDRESS = 2048;
+const VIEW_MAX_MEMBERS = 150;
+const VIEW_MAX_FEEDS = 3;
+const VIEW_MAX_TEXT = 3000;
+const AT_STARTER_PACK_URI =
+  /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})\/app\.bsky\.graph\.starterpack\/[A-Za-z0-9._:~-]{1,512}$/u;
+
+/** The address of a pack to view: an at:// starter pack URI or an https (or local http) URI, else null. */
+export function normalizePackAddress(value: unknown, localOrigin: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const uri = value.trim();
+  if (uri.length === 0 || uri.length > MAX_PACK_ADDRESS) return null;
+  if (uri.startsWith('at://')) return AT_STARTER_PACK_URI.test(uri) ? uri : null;
+  const url = parseHttpUri(uri);
+  if (!url || url.hash || !isSparqlSafeIri(uri)) return null;
+  if (url.protocol === 'http:' && url.origin !== localOrigin) return null;
+  return uri;
+}
+
+const text = (value: unknown, max = VIEW_MAX_TEXT): string | null =>
+  typeof value === 'string' && value.trim().length > 0 ? value.slice(0, max) : null;
+
+const httpsUrl = (value: unknown): string | null => {
+  if (typeof value !== 'string' || value.length > MAX_PACK_ADDRESS) return null;
+  return parseHttpUri(value)?.protocol === 'https:' ? value : null;
+};
+
+const timestamp = (value: unknown): string | null =>
+  typeof value === 'string' && value.length <= 64 && !Number.isNaN(Date.parse(value)) ? value : null;
+
+const memberId = (value: unknown): string | null => {
+  if (isAtprotoMember(value)) return value;
+  const url = typeof value === 'string' ? parseHttpUri(value) : null;
+  return url && url.protocol === 'https:' && isSparqlSafeIri(value as string) && (value as string).length <= 2048
+    ? (value as string)
+    : null;
+};
+
+export class StarterPackViewError extends Error {
+  readonly state: 'absent' | 'refused' | 'unavailable';
+  constructor(state: 'absent' | 'refused' | 'unavailable') {
+    super(`starter pack ${state}`);
+    this.name = 'StarterPackViewError';
+    this.state = state;
+  }
+}
+
+/**
+ * The sidecar's answer for a pack elsewhere, checked again here (it is another service's output): a found pack
+ * becomes a view, anything else a StarterPackViewError. A pack whose own address or curator does not match what
+ * was asked for counts as unavailable.
+ */
+export function viewFromRemoteResult(body: unknown, requested: string): StarterPackView {
+  const result = (body && typeof body === 'object' ? body : {}) as JsonObject;
+  if (result.state === 'absent') throw new StarterPackViewError('absent');
+  if (result.state === 'refused') throw new StarterPackViewError('refused');
+  const pack = (
+    result.state === 'found' && result.pack && typeof result.pack === 'object' ? result.pack : null
+  ) as JsonObject | null;
+  if (!pack) throw new StarterPackViewError('unavailable');
+  const source = pack.source === 'activitypub' || pack.source === 'atproto' ? pack.source : null;
+  const curator = memberId(pack.curator);
+  const name = text(pack.name, 300);
+  if (!source || pack.uri !== requested || !curator || !name) throw new StarterPackViewError('unavailable');
+  const members: StarterPackView['members'] = [];
+  const seen = new Set<string>();
+  for (const entry of Array.isArray(pack.members) ? pack.members : []) {
+    const id = memberId((entry as JsonObject | null)?.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    members.push({ id, featuredAt: timestamp((entry as JsonObject).featuredAt) });
+    if (members.length >= VIEW_MAX_MEMBERS) break;
+  }
+  const feeds = (Array.isArray(pack.feeds) ? pack.feeds : [])
+    .filter((feed): feed is string => typeof feed === 'string' && AT_FEED_URI.test(feed))
+    .slice(0, VIEW_MAX_FEEDS);
+  const count = typeof pack.memberCount === 'number' && Number.isFinite(pack.memberCount) ? pack.memberCount : 0;
+  return {
+    source,
+    uri: requested,
+    curator,
+    name,
+    description: text(pack.description),
+    topic: text(pack.topic, 100),
+    language: text(pack.language, 35),
+    sensitive: pack.sensitive === true,
+    avatar: httpsUrl(pack.avatar),
+    banner: httpsUrl(pack.banner),
+    createdAt: timestamp(pack.createdAt),
+    updatedAt: timestamp(pack.updatedAt),
+    memberCount: Math.max(members.length, Math.min(Math.floor(count), 100_000)),
+    members,
+    feeds,
+    complete: pack.complete === true
+  };
+}
+
+/** A pack here as a viewer sees it: its accepted members, ATProto accounts included. */
+export function viewFromLocalPack(pack: StarterPack, members: readonly StarterPackMember[]): StarterPackView {
+  const accepted = members.filter(member => member.state === 'accepted');
+  return {
+    source: 'local',
+    uri: pack.uri || '',
+    curator: pack.curator,
+    name: pack.name,
+    description: pack.description,
+    topic: pack.topic,
+    language: pack.language,
+    sensitive: pack.sensitive,
+    avatar: pack.avatar,
+    banner: pack.banner,
+    createdAt: pack.createdAt,
+    updatedAt: lastUpdateOf(pack, members),
+    memberCount: accepted.length,
+    members: accepted.map(member => ({ id: member.actorUri, featuredAt: member.addedAt || null })),
+    feeds: [...pack.feeds],
+    complete: true
+  };
+}

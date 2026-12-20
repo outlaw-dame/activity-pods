@@ -522,8 +522,11 @@ function harness({
   // Sending and answering over ActivityPub (FEP-7aa9); off unless a test is about it.
   federation = false,
   // Documents on other servers, as ldp.remote.get fetches them: { uri: document } (missing: the fetch fails).
-  remote = {}
+  remote = {},
+  // Feature requests one server may send one account here in an hour (the starter_pack_inbound bucket).
+  inboundLimit = Infinity
 } = {}) {
+  const inboundCounts = new Map();
   const store = new Map();
   const anon = new Set();
   const calls = [];
@@ -586,6 +589,7 @@ function harness({
     atprotoRechecks: new Map(),
     retryTimers: new Set(),
     announcements: new Map(),
+    answersInFlight: new Set(),
     approvalCache: new Map(),
     actions: { getContainerUri: async ({ webId }) => `${webId}/data/starter-packs/` }
   };
@@ -596,8 +600,12 @@ function harness({
   const call = jest.fn(async (action, params = {}) => {
     calls.push(action);
     switch (action) {
-      case 'rate-limiter.check':
-        return { allowed: true };
+      case 'rate-limiter.check': {
+        if (params.bucket !== 'starter_pack_inbound') return { allowed: true };
+        const count = (inboundCounts.get(params.identifier) || 0) + 1;
+        inboundCounts.set(params.identifier, count);
+        return { allowed: count <= inboundLimit };
+      }
       case 'starter-pack-items.getContainerUri':
         return `${params.webId}/data/starter-pack-items/`;
       case 'starter-pack-feature-authorizations.getContainerUri':
@@ -813,7 +821,8 @@ function harness({
     redis,
     consentAsked,
     sent,
-    receive
+    receive,
+    blockSet
   };
 }
 
@@ -1808,6 +1817,117 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
       object: accepted.data.featureAuthorization,
       to: REMOTE
     });
+  });
+
+  test('nothing from another server makes a Pod fetch elsewhere, and one server cannot flood an account', async () => {
+    const collection = { id: COLLECTION, type: 'FeaturedCollection', attributedTo: REMOTE, name: 'Theirs' };
+    const h = harness({ federation: true, remote: { [COLLECTION]: collection }, inboundLimit: 2 });
+    const fetched = () => h.calls.filter(c => c === 'ldp.remote.get').length;
+    const request = (n, extra = {}) => ({
+      id: `${REMOTE}#feature-requests/${n}`,
+      type: 'FeatureRequest',
+      actor: REMOTE,
+      object: BOB,
+      instrument: COLLECTION,
+      to: BOB,
+      ...extra
+    });
+    // A pack, or a request id, on another server than the sender's: refused before any fetch.
+    await h.receive(request(1, { instrument: 'http://169.254.169.254/latest/meta-data' }), BOB);
+    await h.receive(request(2, { id: 'https://elsewhere.example/r/2' }), BOB);
+    await h.receive(request(3, { actor: undefined }), BOB);
+    expect(fetched()).toBe(0);
+    expect(h.sent).toHaveLength(0);
+    // Two an hour from one server to one account; the third is dropped unread.
+    await h.receive(request(4), BOB);
+    await h.receive(request(5), BOB);
+    await h.receive(request(6), BOB);
+    expect(fetched()).toBe(2);
+
+    // An Accept whose authorization is on another server than the member's is ignored unread.
+    const h2 = harness({ federation: true });
+    const { itemUri, requestId } = await remotePack(h2);
+    await h2.receive(
+      { type: 'Accept', actor: REMOTE, object: requestId, result: 'http://10.0.0.1/feature_authorizations/1' },
+      ALICE
+    );
+    expect(h2.calls.filter(c => c === 'ldp.remote.get')).toHaveLength(0);
+    expect(h2.store.get(itemUri).featureState).toBe('pending');
+    expect(h2.self.retryTimers.size).toBe(0);
+  });
+
+  test('an Accept after the curator blocked the account is not taken; a repeated Accept adds no checks', async () => {
+    const docs = {};
+    const h = harness({ federation: true, remote: docs });
+    const { packUri, itemUri, requestId } = await remotePack(h);
+    docs[AUTH] = authorization(packUri);
+    h.blockSet.add(`${ALICE} ${REMOTE}`);
+    await h.receive({ type: 'Accept', actor: REMOTE, object: requestId, result: AUTH }, ALICE);
+    await settle();
+    expect(h.calls.filter(c => c === 'ldp.remote.get')).toHaveLength(0);
+    expect(h.itemOf(packUri, REMOTE)).toBeUndefined();
+    expect(h.store.get(itemUri)).toBeUndefined();
+
+    // Unreachable member server: one check runs again later, however often the Accept arrives.
+    const h2 = harness({ federation: true });
+    const second = await remotePack(h2);
+    const accept = { type: 'Accept', actor: REMOTE, object: second.requestId, result: AUTH };
+    await h2.receive(accept, ALICE);
+    await h2.receive(accept, ALICE);
+    await h2.receive(accept, ALICE);
+    expect(h2.self.retryTimers.size).toBe(1);
+    for (const timer of h2.self.retryTimers) clearTimeout(timer);
+  });
+
+  test('leaving a pack elsewhere that only asked sends a Reject; Deletes are ignored with federation off', async () => {
+    const collection = { id: COLLECTION, type: 'FeaturedCollection', attributedTo: REMOTE, name: 'Theirs' };
+    const h = harness({ federation: true, approvals: { [CAROL]: 'manual' }, remote: { [COLLECTION]: collection } });
+    await h.receive(
+      {
+        id: `${REMOTE}#feature-requests/9`,
+        type: 'FeatureRequest',
+        actor: REMOTE,
+        object: CAROL,
+        instrument: COLLECTION,
+        to: CAROL
+      },
+      CAROL
+    );
+    expect(h.sent).toHaveLength(0);
+    await h.run('removeMe', CAROL, { packUri: COLLECTION });
+    await settle();
+    expect(of(h, 'Reject')).toEqual([
+      expect.objectContaining({ actor: CAROL, object: `${REMOTE}#feature-requests/9`, to: REMOTE })
+    ]);
+    expect(h.records('IncomingFeatureRequest', CAROL)).toHaveLength(0);
+
+    const h2 = harness({ federation: false });
+    const before = h2.calls.length;
+    await h2.receive({ type: 'Delete', actor: REMOTE, object: AUTH }, ALICE);
+    expect(h2.calls.length).toBe(before);
+  });
+
+  test("a domain the member blocks later: they leave that domain's packs and its curators are told", async () => {
+    const collection = { id: COLLECTION, type: 'FeaturedCollection', attributedTo: REMOTE, name: 'Theirs' };
+    const domainBlocks = [];
+    const h = harness({ federation: true, domainBlocks, remote: { [COLLECTION]: collection } });
+    await h.receive(
+      {
+        id: `${REMOTE}#feature-requests/1`,
+        type: 'FeatureRequest',
+        actor: REMOTE,
+        object: BOB,
+        instrument: COLLECTION,
+        to: BOB
+      },
+      BOB
+    );
+    const [[authUri]] = h.records('FeatureAuthorization', BOB);
+    domainBlocks.push([BOB, 'mastodon.example']);
+    service.events['user-settings.domain-blocks-changed'].call(h.self, { params: { webId: BOB } });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
+    expect(of(h, 'Delete').at(-1)).toMatchObject({ actor: BOB, object: authUri, to: REMOTE });
   });
 
   test("actors show their canFeature policy to ActivityPub readers, as the member's setting says", async () => {

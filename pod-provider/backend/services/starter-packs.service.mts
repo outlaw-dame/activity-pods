@@ -168,7 +168,7 @@ import type {
   StarterPackMember,
   StarterPackMetadata
 } from '../lib/starter-packs.mts';
-import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
+import { enforceUserRateLimit, hashIdentifier } from '../utils/user-rate-limit.mts';
 import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import { RedisLockBusyError, RedisLockUnavailableError, withRedisLock } from '../utils/redis-lock.mts';
@@ -196,6 +196,14 @@ const AS_ACTOR = `${AS}actor`;
 const SEMAPPS_MIME_TYPE = ['semapps:mimeType', 'http://semapps.org/ns/core#mimeType', 'mimeType'];
 export const CHANGED_EVENT = 'starter-packs.changed';
 export const RATE_LIMIT_BUCKET = 'starter_pack_write';
+export const INBOUND_RATE_LIMIT_BUCKET = 'starter_pack_inbound';
+const parseHost = (uri: string): string | null => {
+  try {
+    return new URL(uri).host || null;
+  } catch {
+    return null;
+  }
+};
 export const LOCK_PREFIX = 'apods:starter-pack-lock:';
 /** At most this many packs and consent records are handled when an account is deleted. */
 export const FORGET_MAX_PACKS = 200;
@@ -283,6 +291,7 @@ interface StarterPacksThis {
   atprotoRechecks: Map<string, ReturnType<typeof setTimeout>>;
   retryTimers: Set<ReturnType<typeof setTimeout>>;
   announcements: Map<string, { kind: Announcement; curatorUri: string; timer: ReturnType<typeof setTimeout> }>;
+  answersInFlight: Set<string>;
   approvalCache: Map<string, { approval: FeaturesApproval; expires: number }>;
   actions: { getContainerUri: (params: { webId: string }, opts: { parentCtx: unknown }) => Promise<unknown> };
 }
@@ -515,6 +524,7 @@ export const StarterPacksService = {
     this.atprotoRechecks = new Map();
     this.retryTimers = new Set();
     this.announcements = new Map();
+    this.answersInFlight = new Set();
     this.approvalCache = new Map();
   },
   stopped(this: Self) {
@@ -723,7 +733,7 @@ export const StarterPacksService = {
         const attempt = Number(ctx.params.attempt) || 0;
         if (!isSparqlSafeIri(curatorUri) || !this.isLocal(curatorUri)) return { removed: 0 };
         try {
-          const removed = await this.removeFromCuratorPacks(ctx, curatorUri, async members => {
+          let removed = await this.removeFromCuratorPacks(ctx, curatorUri, async members => {
             const going = new Set<string>();
             for (const member of members) {
               const url = this.domainUrlOf(member.actorUri);
@@ -732,6 +742,23 @@ export const StarterPacksService = {
             }
             return going;
           });
+          // As a member: packs on a blocked domain they are in (or asked to be in) are left, and their curators told.
+          const [authorizations, requests] = await Promise.all([
+            this.findAuthorizations(ctx, curatorUri),
+            this.findRequests(ctx, curatorUri)
+          ]);
+          const packs = [
+            ...new Set(
+              [...authorizations, ...requests]
+                .map(row => valueOf(row, 'pack'))
+                .filter((uri): uri is string => Boolean(uri) && isSparqlSafeIri(uri!) && !this.isLocal(uri!))
+            )
+          ].slice(0, FORGET_MAX_PACKS);
+          for (const packUri of packs) {
+            if (!(await findActorDomainBlock(ctx, curatorUri, packUri, { strict: true }))) continue;
+            await this.memberAnswer(ctx, curatorUri, packUri, 'revoke');
+            removed += 1;
+          }
           return { removed };
         } catch (error) {
           this.logger.warn('[starter-packs] removing domain-blocked accounts will run again', {
@@ -937,15 +964,24 @@ export const StarterPacksService = {
           authorizationUri: (ctx.params.authorizationUri as string | null | undefined) ?? null
         };
         const attempt = Number(ctx.params.attempt) || 0;
+        // One check (and its retries) per Accept at a time: repeating an Accept adds no fetches. A Reject fetches
+        // nothing and is always handled, also while an Accept of the same request waits to be checked again.
+        const key = input.type === 'Accept' ? `${input.curatorUri} ${input.requestId} ${input.authorizationUri}` : null;
+        if (key && attempt === 0 && this.answersInFlight.has(key)) return { result: 'already being checked' };
+        if (key) this.answersInFlight.add(key);
         try {
-          return { result: await this.receiveFeatureAnswer(ctx, input) };
+          const result = await this.receiveFeatureAnswer(ctx, input);
+          if (key) this.answersInFlight.delete(key);
+          return { result };
         } catch (error) {
           this.logger.warn('[starter-packs] checking an answer to a feature request will run again', {
             requestId: input.requestId,
             attempt,
             error: (error as Error)?.message
           });
-          this.scheduleRetry(`${PACKS_SERVICE}.receiveFeatureAnswer`, input, attempt + 1);
+          if (attempt + 1 > this.settings.retryAttempts) {
+            if (key) this.answersInFlight.delete(key);
+          } else this.scheduleRetry(`${PACKS_SERVICE}.receiveFeatureAnswer`, input, attempt + 1);
           return { result: 'retry' };
         }
       }
@@ -1585,6 +1621,7 @@ export const StarterPacksService = {
         return { match: typesOf(activity).includes(ACTIVITY_TYPES.DELETE), dereferencedActivity: activity };
       },
       async onReceive(this: Self, ctx: StarterPacksContext, activity: JsonObject, recipientUri: string) {
+        if (!this.settings.federation) return;
         const memberUri = idOf(activity?.actor);
         const object = activity?.object;
         const objectId = idOf(object);
@@ -1760,7 +1797,10 @@ export const StarterPacksService = {
       if (!this.settings.federation) return;
       const waiting = this.announcements.get(packUri);
       if (waiting) clearTimeout(waiting.timer);
-      const next: Announcement = waiting?.kind === 'add' && kind === 'update' ? 'add' : kind;
+      // An Update never replaces a waiting Add or Remove: both say more (Remove: a pack made private stays
+      // private whatever changed in it since, and nothing about it may be lost).
+      const next: Announcement =
+        kind === 'update' && (waiting?.kind === 'add' || waiting?.kind === 'remove') ? waiting.kind : kind;
       const timer = setTimeout(() => {
         this.announcements.delete(packUri);
         this.queueAction(`${PACKS_SERVICE}.announcePack`, { curatorUri, packUri, kind: next });
@@ -2079,6 +2119,22 @@ export const StarterPacksService = {
     },
 
     /** An account of this provider that exists and is not being deleted. */
+    /** At most 20 feature requests an hour from one server to one account here (fails open if the limiter is down). */
+    async inboundAllowed(this: Self, ctx: StarterPacksContext, memberUri: string, actorUri: string) {
+      const host = parseHost(actorUri);
+      if (!host) return false;
+      try {
+        const result = (await ctx.call('rate-limiter.check', {
+          bucket: INBOUND_RATE_LIMIT_BUCKET,
+          identifier: hashIdentifier(`${memberUri} ${host}`)
+        })) as { allowed?: unknown } | null;
+        return result?.allowed !== false;
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not count feature requests', { error: (error as Error)?.message });
+        return true;
+      }
+    },
+
     async localAccountExists(this: Self, ctx: StarterPacksContext, actorUri: string) {
       try {
         const actor = await ctx.call<JsonObject>('activitypub.actor.get', { actorUri }, this.systemOpts(actorUri));
@@ -3055,6 +3111,14 @@ export const StarterPacksService = {
 
       if (type === 'Accept') {
         if (!authorizationUri) return 'ignored: no authorization';
+        // Only the member's own server is asked: an Accept cannot make the Pod fetch elsewhere.
+        if (!sameOrigin(authorizationUri, memberUri)) return "ignored: the authorization is not on the member's server";
+        // A block made since the request (whatever became of its removal) stands: no Accept goes through it.
+        const blocks = await this.blockState(ctx, curatorUri, memberUri, false);
+        if (blocks.curatorBlocks || blocks.blocksCurator) {
+          this.queueAction(`${PACKS_SERVICE}.removeBlockedAccount`, { curatorUri, actorUri: memberUri });
+          return 'ignored: blocked';
+        }
         const document = await this.fetchRemote(ctx, authorizationUri, curatorUri);
         const refusal = authorizationRefusal(document, { authorizationUri, memberUri, packUri });
         if (refusal) {
@@ -3108,10 +3172,16 @@ export const StarterPacksService = {
         return 'unusable ids';
       }
       // A pack here is asked about through the dashboard, never by a FeatureRequest.
-      if (this.isLocal(collectionUri) || (actorUri && (this.isLocal(actorUri) || !isSparqlSafeIri(actorUri)))) {
+      if (!actorUri || this.isLocal(collectionUri) || this.isLocal(actorUri) || !isSparqlSafeIri(actorUri)) {
         return 'not from elsewhere';
       }
+      // Nothing is fetched for a request whose pack or id is on another server than its sender's: a request
+      // cannot make a Pod fetch an address of the sender's choosing elsewhere.
+      if (!sameOrigin(collectionUri, actorUri) || !sameOrigin(requestId, actorUri)) {
+        return "unverified: the pack or the request is not on the sender's server";
+      }
       if (!(await this.localAccountExists(ctx, memberUri))) return 'no such account';
+      if (!(await this.inboundAllowed(ctx, memberUri, actorUri))) return 'too many requests';
       const found = remoteCollectionCurator(await this.fetchRemote(ctx, collectionUri, memberUri), {
         collectionUri,
         actorUri
@@ -3207,6 +3277,20 @@ export const StarterPacksService = {
         if (event === 'revoke') {
           await this.deleteMemberSide(ctx, memberUri, packUri, null);
           if (this.settings.federation) {
+            // Still only asked: the curator's server hears a Reject, so its item does not stay pending.
+            for (const row of asked) {
+              if (!row.curator || !row.requestId || this.isLocal(row.curator)) continue;
+              await this.sendAnswer(ctx, {
+                type: 'Reject',
+                memberUri,
+                curatorUri: row.curator,
+                requestId: row.requestId
+              }).catch(error =>
+                this.logger.warn('[starter-packs] could not tell a curator elsewhere about a declined request', {
+                  error: (error as Error)?.message
+                })
+              );
+            }
             for (const row of granted) {
               if (!row.curator || this.isLocal(row.curator)) continue;
               this.queueAction(`${PACKS_SERVICE}.sendRevocation`, {

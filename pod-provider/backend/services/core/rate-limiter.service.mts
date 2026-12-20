@@ -30,6 +30,7 @@
  *   passkey_change          10 / user / hour   (add or remove a passkey)
  *   app_password_change     10 / user / hour   (add or remove an app password)
  *   starter_pack_write     300 / user / hour   (create, change or delete a starter pack, answer a feature request)
+ *   starter_pack_inbound    20 / account and server / hour (feature requests one server sends one account)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -95,7 +96,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Each one reads the DID's audit log from the PLC directory, which rate-limits this provider as a whole.
   atproto_identity_status: { windowSec: 3_600, max: 120 }, // 120 identity status reads / user / hour
   // Starter packs (services/starter-packs.service.mts): each write rewrites a pack and may write in members' Pods.
-  starter_pack_write: { windowSec: 3_600, max: 300 } // 300 starter pack changes / user / hour
+  starter_pack_write: { windowSec: 3_600, max: 300 }, // 300 starter pack changes / user / hour
+  // Feature requests from one server to one account: a server cannot fill an account's requests or its fetches.
+  starter_pack_inbound: { windowSec: 3_600, max: 20 } // 20 / account and sending server / hour
 };
 
 // Backoff configuration for Redis pipeline retries

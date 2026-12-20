@@ -479,6 +479,7 @@ function harness({
   const blockSet = new Set(blocks.map(([owner, actor]) => `${owner} ${actor}`));
   const containerOf = uri => uri.slice(0, uri.lastIndexOf('/') + 1);
   const ownerOf = uri => `${BASE}${uri.slice(BASE.length).split('/')[0]}`;
+  const podRootOf = uri => `${ownerOf(uri)}/data/`;
   let counter = 0;
 
   const self = {
@@ -509,10 +510,14 @@ function harness({
       case 'ldp.container.exist':
       case 'ldp.container.createAndAttach':
         return true;
+      // Like production (resourcesWithContainerPath: false): a generated id sits at the Pod's storage root,
+      // never inside the container, so only forcedResourceUri keeps a resource in its container.
       case 'ldp.resource.generateId':
-        return `${params.containerUri}pack${++counter}`;
+        return `${podRootOf(params.containerUri)}pack${++counter}`;
+      case 'ldp.resource.exist':
+        return store.has(params.resourceUri);
       case 'ldp.container.post': {
-        const uri = params.forcedResourceUri || `${params.containerUri}r${++counter}`;
+        const uri = params.forcedResourceUri || `${podRootOf(params.containerUri)}r${++counter}`;
         expect(params.resource.id).toBeUndefined();
         store.set(uri, JSON.parse(JSON.stringify({ ...params.resource, id: uri })));
         writes.push({ action: 'post', uri });
@@ -1016,6 +1021,39 @@ describe('starter packs service', () => {
     expect(h.records('IncomingFeatureRequest', CAROL)).toHaveLength(0);
     expect(h.calls).toContain('activitypub.collection.remove');
     expect(h.events.map(e => e.payload.change)).toEqual(['created', 'deleted']);
+  });
+
+  test('packs, items and consent records are stored inside their own containers', async () => {
+    const h = harness({ approvals: { [CAROL]: 'manual' } });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
+    expect(data.uri.startsWith(`${ALICE}/data/starter-packs/`)).toBe(true);
+    for (const [uri] of h.records('FeaturedItem', ALICE))
+      expect(uri.startsWith(`${ALICE}/data/starter-pack-items/`)).toBe(true);
+    for (const [uri] of h.records('FeatureAuthorization', BOB))
+      expect(uri.startsWith(`${BOB}/data/feature-authorizations/`)).toBe(true);
+    for (const [uri] of h.records('IncomingFeatureRequest', CAROL))
+      expect(uri.startsWith(`${CAROL}/data/feature-requests/`)).toBe(true);
+    expect(h.calls).not.toContain('ldp.resource.generateId');
+  });
+
+  test('a pack deleted while a change waited for its lock is not written to', async () => {
+    const h = harness();
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB] });
+    const before = h.writes.length;
+    const withPackLock = h.self.withPackLock;
+    // The deletion holds the lock first and finishes before the waiting change runs.
+    h.self.withPackLock = async (packUri, fn) => {
+      h.self.withPackLock = withPackLock;
+      await h.run('removePack', ALICE, { id: data.id });
+      return withPackLock.call(h.self, packUri, fn);
+    };
+    await expect(h.run('addMembersToPack', ALICE, { id: data.id, actorUri: CAROL })).rejects.toMatchObject({
+      code: 404
+    });
+    expect(h.store.has(data.uri)).toBe(false);
+    expect(h.records('FeaturedItem', ALICE)).toHaveLength(0);
+    expect(h.records('FeatureAuthorization', CAROL)).toHaveLength(0);
+    expect(h.writes.slice(before).filter(w => w.action === 'post')).toHaveLength(0);
   });
 
   test('a pack failing to store its members leaves nothing behind', async () => {

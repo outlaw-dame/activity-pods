@@ -59,6 +59,7 @@
  * Writes are rate-limited per user (bucket starter_pack_write).
  */
 
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import urlJoin from 'url-join';
 import moleculer from 'moleculer';
@@ -214,6 +215,8 @@ interface Methods {
   select(ctx: StarterPacksContext, datasetOf: string, query: string): Promise<SparqlRow[]>;
   listPackUris(ctx: StarterPacksContext, curatorUri: string): Promise<string[]>;
   readPack(ctx: StarterPacksContext, packUri: string): Promise<StarterPack | null>;
+  packUnderLock(ctx: StarterPacksContext, packUri: string): Promise<StarterPack>;
+  newResourceUri(ctx: StarterPacksContext, containerUri: string, ownerWebId: string): Promise<string>;
   isPackOf(ctx: StarterPacksContext, packUri: string, curatorUri: string): Promise<boolean>;
   listMembers(ctx: StarterPacksContext, pack: StarterPack): Promise<StarterPackMember[]>;
   resolveOwnPack(ctx: StarterPacksContext, curatorUri: string, id: unknown): Promise<StarterPack>;
@@ -527,10 +530,7 @@ export const StarterPacksService = {
             );
           }
           const containerUri = await this.ensureContainer(ctx, PACKS_SERVICE, webId);
-          const packUri = await ctx.call<string>('ldp.resource.generateId', { containerUri }, this.systemOpts(webId));
-          if (!isDirectChild(packUri, containerUri)) {
-            throw httpError('The starter pack could not be stored', 500, 'STARTER_PACK_STORE');
-          }
+          const packUri = await this.newResourceUri(ctx, containerUri, webId);
           const now = new Date().toISOString();
           const pack: StarterPack = {
             ...(metadata! as StarterPackMetadata),
@@ -604,7 +604,7 @@ export const StarterPacksService = {
         await this.checkImages(ctx, webId, changes!);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
-          const pack = (await this.readPack(ctx, found.uri!)) || found;
+          const pack = await this.packUnderLock(ctx, found.uri!);
           Object.assign(pack, changes!, { updatedAt: new Date().toISOString() });
           await this.writePack(ctx, pack);
           const members = await this.listMembers(ctx, pack);
@@ -635,7 +635,7 @@ export const StarterPacksService = {
         await this.rateLimit(ctx, webId);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
-          const pack = (await this.readPack(ctx, found.uri!)) || found;
+          const pack = await this.packUnderLock(ctx, found.uri!);
           const members = await this.listMembers(ctx, pack);
           if (pack.discoverable) {
             // Unlisted first; the pack's own rights go with it.
@@ -691,7 +691,7 @@ export const StarterPacksService = {
         await this.rateLimit(ctx, webId);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
-          const pack = (await this.readPack(ctx, found.uri!)) || found;
+          const pack = await this.packUnderLock(ctx, found.uri!);
           const members = await this.listMembers(ctx, pack);
           const now = new Date().toISOString();
           const created: CreatedRecords = { items: [], authorizations: [], requests: [] };
@@ -722,7 +722,7 @@ export const StarterPacksService = {
         await this.rateLimit(ctx, webId);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
-          const pack = (await this.readPack(ctx, found.uri!)) || found;
+          const pack = await this.packUnderLock(ctx, found.uri!);
           let members = await this.listMembers(ctx, pack);
           const removed: StarterPackMember[] = [];
           const results = actorUris!.map(actorUri => {
@@ -1178,6 +1178,35 @@ export const StarterPacksService = {
       );
     },
 
+    /**
+     * The pack as stored now, read after its lock is taken. A deletion that held the lock first leaves nothing to
+     * change, so this answers 404 rather than writing items or consent records for a pack that is gone.
+     */
+    async packUnderLock(this: Self, ctx: StarterPacksContext, packUri: string) {
+      const pack = await this.readPack(ctx, packUri);
+      if (!pack) throw httpError('Not found', 404, 'NOT_FOUND');
+      return pack;
+    },
+
+    /**
+     * A free URI directly inside `containerUri`. The provider runs with resourcesWithContainerPath: false, so
+     * ldp.resource.generateId would place a new resource at the storage root; packs, items and consent records must
+     * live in their own containers (isDirectChild), so their ids are made here and passed as forcedResourceUri.
+     */
+    async newResourceUri(this: Self, ctx: StarterPacksContext, containerUri: string, ownerWebId: string) {
+      const container = containerUri.endsWith('/') ? containerUri : `${containerUri}/`;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const uri = `${container}${randomUUID()}`;
+        const taken = await ctx.call<boolean>(
+          'ldp.resource.exist',
+          { resourceUri: uri, webId: 'system' },
+          this.systemOpts(ownerWebId)
+        );
+        if (!taken && isDirectChild(uri, containerUri)) return uri;
+      }
+      throw httpError('The starter pack could not be stored', 500, 'STARTER_PACK_STORE');
+    },
+
     /** A new member's item (one small resource), in the curator's items container. */
     async createItem(this: Self, ctx: StarterPacksContext, pack: StarterPack, member: StarterPackMember) {
       const containerUri = await this.ensureContainer(ctx, ITEMS_SERVICE, pack.curator);
@@ -1187,7 +1216,8 @@ export const StarterPacksService = {
           containerUri,
           resource: itemToResource({ ...member, itemUri: null }, { curator: pack.curator, packUri: pack.uri! }),
           contentType: MIME_TYPES.JSON,
-          webId: 'system'
+          webId: 'system',
+          forcedResourceUri: await this.newResourceUri(ctx, containerUri, pack.curator)
         },
         this.systemOpts(pack.curator)
       );
@@ -1233,7 +1263,8 @@ export const StarterPacksService = {
           throw httpError(`${field} must be an image stored in your own Pod`, 400, 'VALIDATION_ERROR', { field });
         }
         const mimeType = SEMAPPS_MIME_TYPE.map(key => file![key]).find(value => typeof value === 'string') as
-          string | undefined;
+          | string
+          | undefined;
         const ok = mimeType ? IMAGE_MEDIA_TYPES.has(mimeType.toLowerCase()) : hasImageExtension(url);
         if (!ok) throw httpError(`${field} must be a PNG, JPEG or WebP image`, 400, 'VALIDATION_ERROR', { field });
       }
@@ -1456,7 +1487,8 @@ export const StarterPacksService = {
           containerUri,
           resource: featureAuthorizationResource({ memberUri, packUri }),
           contentType: MIME_TYPES.JSON,
-          webId: 'system'
+          webId: 'system',
+          forcedResourceUri: await this.newResourceUri(ctx, containerUri, memberUri)
         },
         this.systemOpts(memberUri)
       );
@@ -1481,7 +1513,8 @@ export const StarterPacksService = {
           containerUri,
           resource: featureRequestRecordResource({ curatorUri, memberUri, packUri, published: now }),
           contentType: MIME_TYPES.JSON,
-          webId: 'system'
+          webId: 'system',
+          forcedResourceUri: await this.newResourceUri(ctx, containerUri, memberUri)
         },
         this.systemOpts(memberUri)
       );

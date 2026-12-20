@@ -1574,6 +1574,38 @@ describe('starter packs service', () => {
     expect(h.atprotoSent.at(-1).body).toEqual({ curatorWebId: ALICE, packUri: data.uri, deleted: true });
   });
 
+  test('two syncs of one pack run one after the other: an older read is never sent after a newer one', async () => {
+    const h = harness({ atproto: true });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB] });
+    for (const timer of h.self.atprotoSyncs.values()) clearTimeout(timer);
+    h.self.atprotoSyncs.clear();
+    // The first sync reads the public pack, then stalls reading its members.
+    let release;
+    const gate = new Promise(resolve => {
+      release = resolve;
+    });
+    const listMembers = h.self.listMembers;
+    let stalled = false;
+    h.self.listMembers = async (...args) => {
+      if (!stalled) {
+        stalled = true;
+        await gate;
+      }
+      return listMembers.apply(h.self, args);
+    };
+    const first = h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    // Meanwhile the pack is made private, and a second sync starts: it waits for the first.
+    await h.run('updatePack', ALICE, { id: data.id, discoverable: false });
+    for (const timer of h.self.atprotoSyncs.values()) clearTimeout(timer);
+    const second = h.run('syncPackToAtproto', null, { curatorUri: ALICE, packUri: data.uri });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(h.atprotoSent).toHaveLength(0);
+    release();
+    await Promise.all([first, second]);
+    expect(h.atprotoSent.map(sent => sent.body.deleted)).toEqual([false, true]);
+  });
+
   test('writing a pack to ATProto runs again when the sidecar cannot take it, and stops on a refusal', async () => {
     let status = 503;
     const h = harness({ atproto: true, atprotoStatus: () => status });

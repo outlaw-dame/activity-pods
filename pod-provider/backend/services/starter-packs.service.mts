@@ -851,33 +851,57 @@ export const StarterPacksService = {
           return { state: 'retry' };
         };
         if (!consentSidecarUrl || !consentSidecarToken) return { state: 'skipped', reason: 'no sidecar token' };
-        let body: JsonObject;
+        // One sync of a pack at a time, on every cell: the pack is read and sent under the same lock, so an older
+        // read can never be sent after a newer one (a pack made private stays removed). A busy lock runs it later.
+        let outcome: { state: string; reason?: unknown } | { retry: string };
         try {
-          body = await this.atprotoSyncBody(ctx, curatorUri, packUri);
+          outcome = await withRedisLock(
+            () => this.lockRedis(),
+            `atproto-sync:${packUri}`,
+            async () => {
+              let body: JsonObject;
+              try {
+                body = await this.atprotoSyncBody(ctx, curatorUri, packUri);
+              } catch (error) {
+                return { retry: (error as Error)?.message || 'pack unreadable' };
+              }
+              let response: Response;
+              try {
+                response = await fetch(`${consentSidecarUrl}/internal/starter-packs/atproto`, {
+                  method: 'PUT',
+                  headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
+                  body: JSON.stringify(body),
+                  signal: AbortSignal.timeout(atprotoSyncTimeoutMs)
+                });
+              } catch (error) {
+                return { retry: (error as Error)?.message || 'request failed' };
+              }
+              if (response.status === 400 || response.status === 401) {
+                this.logger.warn('[starter-packs] the sidecar refused a pack for ATProto', {
+                  packUri,
+                  status: response.status
+                });
+                return { state: 'refused' };
+              }
+              if (!response.ok) return { retry: `sidecar answered ${response.status}` };
+              const answer = (await response.json().catch(() => ({}))) as { state?: unknown; reason?: unknown };
+              return { state: typeof answer.state === 'string' ? answer.state : 'unknown', reason: answer.reason };
+            },
+            {
+              ttlMs: atprotoSyncTimeoutMs + 30_000,
+              waitMs: this.settings.lockWaitMs,
+              prefix: 'apods:starter-pack-lock:'
+            }
+          );
         } catch (error) {
-          return retry((error as Error)?.message || 'pack unreadable');
+          if (error instanceof RedisLockBusyError || error instanceof RedisLockUnavailableError) {
+            return retry(
+              error instanceof RedisLockBusyError ? 'another sync of the pack is running' : 'lock store down'
+            );
+          }
+          throw error;
         }
-        let response: Response;
-        try {
-          response = await fetch(`${consentSidecarUrl}/internal/starter-packs/atproto`, {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(atprotoSyncTimeoutMs)
-          });
-        } catch (error) {
-          return retry((error as Error)?.message || 'request failed');
-        }
-        if (response.status === 400 || response.status === 401) {
-          this.logger.warn('[starter-packs] the sidecar refused a pack for ATProto', {
-            packUri,
-            status: response.status
-          });
-          return { state: 'refused' };
-        }
-        if (!response.ok) return retry(`sidecar answered ${response.status}`);
-        const answer = (await response.json().catch(() => ({}))) as { state?: unknown; reason?: unknown };
-        return { state: typeof answer.state === 'string' ? answer.state : 'unknown', reason: answer.reason };
+        return 'retry' in outcome ? retry(outcome.retry) : outcome;
       }
     },
 

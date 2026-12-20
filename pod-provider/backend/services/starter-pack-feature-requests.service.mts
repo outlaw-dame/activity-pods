@@ -34,7 +34,9 @@ export const StarterPackFeatureRequestsService = {
     acceptedTypes: [FEATURE_REQUEST_RECORD_TYPE],
     excludeFromMirror: true,
     permissions: {},
-    newResourcesPermissions: {}
+    newResourcesPermissions: {},
+    // Made on first use (middlewares/pod-container-bootstrap.mts skips it at sign-up).
+    createOnFirstUse: true
   },
   actions: {
     get: {

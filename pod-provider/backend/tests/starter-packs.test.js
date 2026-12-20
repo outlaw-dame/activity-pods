@@ -1,6 +1,8 @@
 /**
- * Starter packs (lib/starter-packs.mts, services/starter-packs.service.mts): the input rules, the consent decisions
- * and state changes, the stored and public shapes, and the owner and member actions against an in-memory store.
+ * Starter packs (lib/starter-packs.mts, services/starter-packs.service.mts, services/starter-pack-items.service.mts):
+ * the input rules, the consent decisions and state changes, the stored and served shapes (Mastodon 4.6), and the
+ * owner and member actions against an in-memory store: forged packs and items refused, one write per member change,
+ * only accepted items public, the lock across cells, the discoverable repair and the account-deletion cleanup.
  */
 jest.mock(
   '@semapps/ldp',
@@ -21,6 +23,12 @@ jest.mock(
 );
 jest.mock('@semapps/mime-types', () => ({ MIME_TYPES: { JSON: 'application/ld+json' } }), { virtual: true });
 jest.mock('../config/config.js', () => ({ BASE_URL: 'https://pods.example.org/' }));
+// The lock store is a double in these tests (each harness gives its own).
+jest.mock('../utils/provider-invitations.mts', () => ({
+  providerInvitationRedis: jest.fn(async () => {
+    throw new Error('no Redis in unit tests');
+  })
+}));
 
 const lib = require('../lib/starter-packs.mts');
 const { StarterPacksService: service, CHANGED_EVENT } = require('../services/starter-packs.service.mts');
@@ -32,6 +40,8 @@ const BOB = `${BASE}bob`;
 const CAROL = `${BASE}carol`;
 const DAN = `${BASE}dan`;
 const REMOTE = 'https://mastodon.example/users/erin';
+const FEP = 'https://w3id.org/fep/7aa9#';
+const GTS = 'https://gotosocial.org/ns#';
 
 describe('starter pack input', () => {
   test('name: trimmed, one line, 1 to 50 graphemes', () => {
@@ -215,7 +225,7 @@ describe('consent decisions and state changes', () => {
   });
 });
 
-describe('JSON-LD shapes', () => {
+describe('JSON-LD shapes (Mastodon 4.6 FeaturedCollection / FeaturedItem)', () => {
   const pack = {
     uri: `${ALICE}/data/starter-packs/p1`,
     curator: ALICE,
@@ -228,64 +238,128 @@ describe('JSON-LD shapes', () => {
     sensitive: false,
     discoverable: true,
     feeds: ['at://did:plc:abc/app.bsky.feed.generator/x'],
-    members: [
-      {
-        actorUri: ALICE,
-        state: 'accepted',
-        addedAt: '2026-01-01T00:00:00.000Z',
-        featureAuthorization: `${ALICE}/data/feature-authorizations/1`
-      },
-      { actorUri: BOB, state: 'pending', addedAt: '2026-01-01T00:00:01.000Z', featureAuthorization: null },
-      { actorUri: CAROL, state: 'revoked', addedAt: '2026-01-01T00:00:02.000Z', featureAuthorization: null }
-    ],
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-02T00:00:00.000Z'
   };
+  const members = [
+    {
+      itemUri: `${ALICE}/data/starter-pack-items/i1`,
+      actorUri: ALICE,
+      state: 'accepted',
+      addedAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      featureAuthorization: `${ALICE}/data/feature-authorizations/1`
+    },
+    {
+      itemUri: `${ALICE}/data/starter-pack-items/i2`,
+      actorUri: BOB,
+      state: 'pending',
+      addedAt: '2026-01-01T00:00:01.000Z',
+      updatedAt: '2026-01-01T00:00:01.000Z',
+      featureAuthorization: null
+    },
+    {
+      itemUri: `${ALICE}/data/starter-pack-items/i3`,
+      actorUri: CAROL,
+      state: 'revoked',
+      addedAt: '2026-01-01T00:00:02.000Z',
+      updatedAt: '2026-01-03T00:00:00.000Z',
+      featureAuthorization: null
+    }
+  ];
 
-  test('stored and read back unchanged', () => {
-    const resource = lib.packToResource(pack);
+  test("Mastodon's context terms, exactly", () => {
+    const [as, terms] = lib.starterPackContext();
+    expect(as).toBe('https://www.w3.org/ns/activitystreams');
+    expect(terms).toMatchObject({
+      FeaturedCollection: `${FEP}FeaturedCollection`,
+      FeaturedItem: `${FEP}FeaturedItem`,
+      FeatureRequest: `${FEP}FeatureRequest`,
+      FeatureAuthorization: `${FEP}FeatureAuthorization`,
+      topic: { '@id': `${FEP}topic`, '@type': '@id' },
+      featuredObject: { '@id': `${FEP}featuredObject`, '@type': '@id' },
+      featureAuthorization: { '@id': `${FEP}featureAuthorization`, '@type': '@id' },
+      featuredCollections: { '@id': `${FEP}featuredCollections`, '@type': '@id' },
+      discoverable: 'toot:discoverable',
+      toot: 'http://joinmastodon.org/ns#',
+      sensitive: 'as:sensitive',
+      Hashtag: 'as:Hashtag',
+      interactingObject: { '@id': `${GTS}interactingObject`, '@type': '@id' },
+      interactionTarget: { '@id': `${GTS}interactionTarget`, '@type': '@id' }
+    });
+  });
+
+  test('the pack is stored as metadata only: topic a Hashtag, description in summaryMap by language', () => {
+    const resource = lib.packToResource(pack, { baseUrl: BASE });
     expect(resource).toMatchObject({
       type: 'FeaturedCollection',
       attributedTo: ALICE,
       name: 'Pack',
-      summary: 'About',
+      summaryMap: { en: 'About' },
       icon: pack.avatar,
-      topic: 'rust',
+      topic: { type: 'Hashtag', name: '#rust', href: `${BASE}tags/rust` },
       language: 'en',
       sensitive: false,
       discoverable: true,
       published: pack.createdAt,
       updated: pack.updatedAt
     });
-    expect(resource.items[0]).toEqual({
-      type: 'FeaturedItem',
-      featuredObject: ALICE,
-      featureState: 'accepted',
-      addedAt: '2026-01-01T00:00:00.000Z',
-      featureAuthorization: `${ALICE}/data/feature-authorizations/1`
-    });
-    expect(resource['@context'][0]).toBe('https://www.w3.org/ns/activitystreams');
-    expect(resource['@context'][1].FeaturedCollection).toBe('fep7aa9:FeaturedCollection');
-    expect(resource['@context'][1].fep7aa9).toBe('https://w3id.org/fep/7aa9#');
+    expect(resource.summary).toBeUndefined();
+    expect(resource.items).toBeUndefined();
+    expect(resource.orderedItems).toBeUndefined();
     expect(lib.packFromResource(resource)).toEqual(pack);
+    // Without a language, `summary` (as Mastodon).
+    const plain = lib.packToResource({ ...pack, language: null });
+    expect(plain.summary).toBe('About');
+    expect(plain.summaryMap).toBeUndefined();
+    expect(lib.packFromResource(plain).description).toBe('About');
+    // Something else is not a pack.
+    expect(lib.packFromResource({ ...resource, type: 'Note' })).toBeNull();
   });
 
-  test('a one-item list and stray entries are read', () => {
-    const resource = { ...lib.packToResource(pack), items: lib.packToResource(pack).items[0], feeds: pack.feeds[0] };
-    resource.items = [resource.items, { type: 'FeaturedItem', featuredObject: BOB, featureState: 'bogus' }];
-    const read = lib.packFromResource(resource);
-    expect(read.members.map(m => m.actorUri)).toEqual([ALICE]);
-    expect(read.feeds).toEqual(pack.feeds);
+  test('an item: its own id, published, featuredObject, featureAuthorization; read back', () => {
+    const resource = lib.itemToResource(members[0], { curator: ALICE, packUri: pack.uri });
+    expect(resource).toMatchObject({
+      id: members[0].itemUri,
+      type: 'FeaturedItem',
+      attributedTo: ALICE,
+      featuredIn: pack.uri,
+      featuredObject: ALICE,
+      featureAuthorization: members[0].featureAuthorization,
+      featureState: 'accepted',
+      published: members[0].addedAt,
+      updated: members[0].updatedAt
+    });
+    expect(lib.memberFromItem(resource, { curator: ALICE, packUri: pack.uri })).toEqual(members[0]);
+    // An item of another pack or curator, or of another type, is none.
+    expect(lib.memberFromItem(resource, { packUri: `${ALICE}/data/starter-packs/other` })).toBeNull();
+    expect(lib.memberFromItem(resource, { curator: BOB })).toBeNull();
+    expect(lib.memberFromItem({ ...resource, type: 'Note' })).toBeNull();
   });
 
-  test('anyone else sees the accepted members only, without state', () => {
-    const view = lib.publicPackView(lib.packToResource(pack));
+  test('served: orderedItems of accepted members only, each with id and published, and totalItems', () => {
+    const view = lib.packDocument(pack, members, { baseUrl: BASE });
+    expect(view.type).toBe('FeaturedCollection');
     expect(view.totalItems).toBe(1);
-    expect(view.items).toEqual([
-      { type: 'FeaturedItem', featuredObject: ALICE, featureAuthorization: `${ALICE}/data/feature-authorizations/1` }
+    expect(view.orderedItems).toEqual([
+      {
+        id: members[0].itemUri,
+        type: 'FeaturedItem',
+        featuredObject: ALICE,
+        featureAuthorization: members[0].featureAuthorization,
+        published: members[0].addedAt
+      }
     ]);
+    expect(view.items).toBeUndefined();
     expect(JSON.stringify(view)).not.toContain(BOB);
     expect(JSON.stringify(view)).not.toContain(CAROL);
+    expect(JSON.stringify(view.orderedItems)).not.toContain('featureState');
+    // `updated` covers the members' changes too.
+    expect(view.updated).toBe('2026-01-03T00:00:00.000Z');
+    // The curator's own read lists every item with its state.
+    const own = lib.packDocument(pack, members, { everyone: true });
+    expect(own.orderedItems.map(item => item.featureState)).toEqual(['accepted', 'pending', 'revoked']);
+    expect(own.totalItems).toBe(1);
   });
 
   test('a FeatureAuthorization', () => {
@@ -297,42 +371,137 @@ describe('JSON-LD shapes', () => {
       interactionTarget: BOB
     });
   });
+
+  test('only a direct child of the container, shaped like an id, can be a pack or an item', () => {
+    const container = `${ALICE}/data/starter-packs/`;
+    expect(lib.isDirectChild(`${container}abc`, container)).toBe(true);
+    expect(lib.isDirectChild(`${container}abc`, container.slice(0, -1))).toBe(true);
+    expect(lib.isDirectChild(`${ALICE}/data/notes/abc`, container)).toBe(false);
+    expect(lib.isDirectChild(`${container}a/b`, container)).toBe(false);
+    expect(lib.isDirectChild(container, container)).toBe(false);
+    expect(lib.isDirectChild(`${container}abc?x=1`, container)).toBe(false);
+    expect(lib.isDirectChild(`${container}abc#x`, container)).toBe(false);
+    expect(lib.isDirectChild(`${BASE}alice2/data/starter-packs/abc`, container)).toBe(false);
+  });
+
+  test("the provider's global context gets the FEP-7aa9 terms, so actors show featuredCollections", () => {
+    let ProviderOntologiesService;
+    let featuredCollectionsTerms;
+    jest.isolateModules(() => {
+      // Only the list of ontologies is looked at here (the SemApps service itself is not started).
+      const names = [
+        'as',
+        'sec',
+        'dc',
+        'did',
+        'pair',
+        'void',
+        'interop',
+        'notify',
+        'oidc',
+        'solid',
+        'apods',
+        'pim',
+        'vcard'
+      ];
+      jest.doMock(
+        '@semapps/ontologies',
+        () => ({ OntologiesService: {}, ...Object.fromEntries(names.map(prefix => [prefix, { prefix }])) }),
+        { virtual: true }
+      );
+      ({ ProviderOntologiesService } = require('../services/core/ontologies.mts'));
+      ({ featuredCollectionsTerms } = require('../utils/featured-collections-jsonld-terms.mts'));
+    });
+    expect(ProviderOntologiesService.settings.ontologies).toContain(featuredCollectionsTerms);
+    expect(featuredCollectionsTerms.jsonldContext).toMatchObject({
+      featuredCollections: { '@id': `${FEP}featuredCollections`, '@type': '@id' },
+      FeaturedCollection: `${FEP}FeaturedCollection`,
+      FeaturedItem: `${FEP}FeaturedItem`,
+      FeatureAuthorization: `${FEP}FeatureAuthorization`,
+      featuredObject: { '@id': `${FEP}featuredObject`, '@type': '@id' },
+      featureAuthorization: { '@id': `${FEP}featureAuthorization`, '@type': '@id' },
+      topic: { '@id': `${FEP}topic`, '@type': '@id' }
+    });
+    const prefixes = ProviderOntologiesService.settings.ontologies.map(ontology => ontology.prefix);
+    expect(new Set(prefixes).size).toBe(prefixes.length);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
 // The service, against an in-memory store
 // ---------------------------------------------------------------------------------------------------------------
 
-const FEP = 'https://w3id.org/fep/7aa9#';
-const GTS = 'https://gotosocial.org/ns#';
-
-function harness({ actors = [ALICE, BOB, CAROL, DAN], blocks = [], approvals = {} } = {}) {
-  const store = new Map();
+/** A Redis double for the lock scripts (SET NX PX, compare-and-delete, compare-and-pexpire). */
+function fakeRedis() {
+  const keys = new Map();
   const calls = [];
+  const redis = {
+    keys,
+    calls,
+    down: false,
+    async eval(script, _n, key, token) {
+      if (redis.down) throw new Error('connection refused');
+      if (script.includes("'NX'")) {
+        calls.push('acquire');
+        if (keys.has(key)) return 0;
+        keys.set(key, token);
+        return 1;
+      }
+      if (script.includes("'DEL'")) {
+        calls.push('release');
+        if (keys.get(key) !== token) return 0;
+        keys.delete(key);
+        return 1;
+      }
+      calls.push('renew');
+      return keys.get(key) === token ? 1 : 0;
+    }
+  };
+  return redis;
+}
+
+const literalAfter = (q, marker) => new RegExp(`${marker}\\), "([^"]+)"\\)`).exec(q)?.[1];
+const iriAfter = (q, predicate) =>
+  new RegExp(`<${predicate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}> <([^>]+)>`).exec(q)?.[1];
+
+function harness({
+  actors = [ALICE, BOB, CAROL, DAN],
+  blocks = [],
+  approvals = {},
+  deleted = [],
+  redis = fakeRedis()
+} = {}) {
+  const store = new Map();
+  const anon = new Set();
+  const calls = [];
+  const writes = [];
   const events = [];
   const blockSet = new Set(blocks.map(([owner, actor]) => `${owner} ${actor}`));
   const containerOf = uri => uri.slice(0, uri.lastIndexOf('/') + 1);
+  const ownerOf = uri => `${BASE}${uri.slice(BASE.length).split('/')[0]}`;
   let counter = 0;
 
   const self = {
-    settings: { ...service.settings, baseUrl: BASE, accept: 'application/ld+json' },
+    settings: { ...service.settings, baseUrl: BASE, accept: 'application/ld+json', distributedLock: true },
     logger: { info: jest.fn(), warn: jest.fn() },
     broker: { call: jest.fn() },
     locks: new Map(),
+    lockRedisClient: redis,
     knownContainers: new Set(),
     knownCollections: new Set(),
     actions: { getContainerUri: async ({ webId }) => `${webId}/data/starter-packs/` }
   };
   for (const [name, fn] of Object.entries(service.methods)) self[name] = fn.bind(self);
 
-  const listContainer = (containerUri, type) =>
-    [...store.entries()].filter(([uri, r]) => containerOf(uri) === containerUri && r.type === type);
+  const typed = type => [...store.entries()].filter(([, r]) => r.type === type);
 
   const call = jest.fn(async (action, params = {}) => {
     calls.push(action);
     switch (action) {
       case 'rate-limiter.check':
         return { allowed: true };
+      case 'starter-pack-items.getContainerUri':
+        return `${params.webId}/data/starter-pack-items/`;
       case 'starter-pack-feature-authorizations.getContainerUri':
         return `${params.webId}/data/feature-authorizations/`;
       case 'starter-pack-feature-requests.getContainerUri':
@@ -346,55 +515,100 @@ function harness({ actors = [ALICE, BOB, CAROL, DAN], blocks = [], approvals = {
         const uri = params.forcedResourceUri || `${params.containerUri}r${++counter}`;
         expect(params.resource.id).toBeUndefined();
         store.set(uri, JSON.parse(JSON.stringify({ ...params.resource, id: uri })));
+        writes.push({ action: 'post', uri });
         return uri;
       }
       case 'ldp.resource.put': {
         const uri = params.resource.id;
         if (!store.has(uri)) throw Object.assign(new Error('not found'), { code: 404 });
         store.set(uri, JSON.parse(JSON.stringify(params.resource)));
+        writes.push({ action: 'put', uri });
         return null;
       }
       case 'ldp.resource.delete':
         if (!store.delete(params.resourceUri)) throw Object.assign(new Error('not found'), { code: 404 });
+        anon.delete(params.resourceUri);
+        writes.push({ action: 'delete', uri: params.resourceUri });
         return null;
       case 'ldp.resource.get': {
         if (params.resourceUri.includes('/data/files/'))
           return { 'semapps:mimeType': params.resourceUri.endsWith('.gif') ? 'image/gif' : 'image/png' };
         const r = store.get(params.resourceUri);
         if (!r) throw Object.assign(new Error('not found'), { code: 404 });
+        // The reader's own rights (when the call names a reader).
+        const reader = params.webId;
+        if (reader && reader !== 'system' && reader !== ownerOf(params.resourceUri) && !anon.has(params.resourceUri)) {
+          throw Object.assign(new Error('forbidden'), { code: 403 });
+        }
         return JSON.parse(JSON.stringify(r));
       }
       case 'activitypub.actor.get':
         if (!actors.includes(params.actorUri)) throw Object.assign(new Error('not found'), { code: 404 });
         return { id: params.actorUri, inbox: `${params.actorUri}/inbox` };
+      case 'auth.account.findByWebId':
+        return deleted.includes(params.webId)
+          ? { webId: params.webId, deletedAt: '2026-01-01' }
+          : { webId: params.webId };
       case 'activitypub.block-enforcement.isBlocked':
         return blockSet.has(`${params.ownerUri} ${params.actorUri}`);
       case 'triplestore.query': {
         const q = params.query;
-        if (q.includes(`${FEP}FeaturedCollection`)) {
-          const container = /<([^>]+)> <http:\/\/www.w3.org\/ns\/ldp#contains>/.exec(q)[1];
-          return listContainer(container, 'FeaturedCollection').map(([uri]) => ({ pack: { value: uri } }));
+        const kind = /# starter-packs:([a-z]+)/.exec(q)?.[1];
+        if (kind === 'packs') {
+          const container = literalAfter(q, 'STR\\(\\?pack');
+          return typed('FeaturedCollection')
+            .filter(([uri]) => uri.startsWith(container))
+            .map(([uri]) => ({ pack: { value: uri } }));
         }
-        if (q.includes('https://activitypods.org/ns/core#Preference')) {
+        if (kind === 'items') {
+          const container = literalAfter(q, 'STR\\(\\?item');
+          const packUri = iriAfter(q, 'http://activitypods.org/ns/core#featuredIn');
+          const curator = iriAfter(q, 'https://www.w3.org/ns/activitystreams#attributedTo');
+          return typed('FeaturedItem')
+            .filter(([uri, r]) => uri.startsWith(container) && r.featuredIn === packUri && r.attributedTo === curator)
+            .map(([uri, r]) => ({
+              item: { value: uri },
+              actor: { value: r.featuredObject },
+              state: { value: r.featureState },
+              ...(r.featureAuthorization ? { authorization: { value: r.featureAuthorization } } : {}),
+              published: { value: r.published },
+              updated: { value: r.updated }
+            }));
+        }
+        if (kind === 'approval') {
           const owner = Object.keys(approvals).find(webId => q.includes(`"${webId}/data/"`));
           return owner ? [{ value: { value: approvals[owner] }, pref: { value: `${owner}/data/pref` } }] : [];
         }
-        const type = q.includes(`${FEP}FeatureAuthorization`) ? 'FeatureAuthorization' : 'IncomingFeatureRequest';
-        const container = /<([^>]+)> <http:\/\/www.w3.org\/ns\/ldp#contains>/.exec(q)[1];
-        const packMatch = new RegExp(`<${GTS}interactingObject> <([^>]+)>`).exec(q);
-        const target = new RegExp(`<${GTS}interactionTarget> <([^>]+)>`).exec(q)[1];
-        return listContainer(container, type)
-          .filter(([, r]) => r.interactionTarget === target && (!packMatch || r.interactingObject === packMatch[1]))
+        const type = kind === 'authorizations' ? 'FeatureAuthorization' : 'IncomingFeatureRequest';
+        const container = literalAfter(q, 'STR\\(\\?record');
+        const packUri = iriAfter(q, `${GTS}interactingObject`);
+        const target = iriAfter(q, `${GTS}interactionTarget`);
+        return typed(type)
+          .filter(
+            ([uri, r]) =>
+              uri.startsWith(container) &&
+              r.interactionTarget === target &&
+              (!packUri || r.interactingObject === packUri)
+          )
           .map(([uri, r]) => ({
             record: { value: uri },
-            ...(packMatch ? {} : { pack: { value: r.interactingObject } })
+            ...(packUri ? {} : { pack: { value: r.interactingObject } })
           }));
       }
       case 'webacl.resource.addRights':
+        anon.add(params.resourceUri);
+        writes.push({ action: 'acl+', uri: params.resourceUri });
+        return null;
       case 'webacl.resource.removeRights':
+        anon.delete(params.resourceUri);
+        writes.push({ action: 'acl-', uri: params.resourceUri });
+        return null;
+      case 'webacl.resource.hasRights':
+        return { read: anon.has(params.resourceUri) };
       case 'activitypub.collection.add':
       case 'activitypub.collection.remove':
       case 'activitypub.collections-registry.createAndAttachCollection':
+        writes.push({ action, uri: params.itemUri || params.objectUri });
         return null;
       case 'activitypub.collection.exist':
         return false;
@@ -410,9 +624,14 @@ function harness({ actors = [ALICE, BOB, CAROL, DAN], blocks = [], approvals = {
     emit: (event, payload) => events.push({ event, payload })
   });
   const run = (name, webId, params) => service.actions[name].handler.call(self, ctxFor(webId, params));
+  const get = (webId, uri) => service.actions.get.handler.call(self, ctxFor(webId, { resourceUri: uri, webId }));
   const records = (type, owner) =>
     [...store.entries()].filter(([uri, r]) => r.type === type && uri.startsWith(`${owner}/`));
-  return { self, store, calls, events, run, ctxFor, records, call };
+  const itemOf = (packUri, actorUri) =>
+    [...store.entries()].find(
+      ([, r]) => r.type === 'FeaturedItem' && r.featuredIn === packUri && r.featuredObject === actorUri
+    );
+  return { self, store, anon, calls, writes, events, run, get, ctxFor, records, itemOf, call, redis };
 }
 
 describe('starter packs service', () => {
@@ -438,7 +657,7 @@ describe('starter packs service', () => {
     expect(own).toEqual(['delete', 'get', 'patch', 'post', 'put']);
   });
 
-  test('create: the curator is the first accepted member, members are added with their consent', async () => {
+  test('create: the curator first, one item per member, consent in each member Pod, public when discoverable', async () => {
     const h = harness({ approvals: { [CAROL]: 'manual' }, blocks: [[DAN, ALICE]] });
     const result = await h.run('createPack', ALICE, {
       name: ' Friends ',
@@ -448,6 +667,7 @@ describe('starter packs service', () => {
     });
     expect(result.data.name).toBe('Friends');
     expect(result.data.topic).toBe('rust');
+    expect(result.warning).toBeUndefined();
     expect(result.members).toEqual([
       { actorUri: BOB, result: 'accepted' },
       { actorUri: CAROL, result: 'pending' },
@@ -456,6 +676,14 @@ describe('starter packs service', () => {
     ]);
     const states = Object.fromEntries(result.data.members.map(m => [m.actorUri, m.state]));
     expect(states).toEqual({ [ALICE]: 'accepted', [BOB]: 'accepted', [CAROL]: 'pending', [REMOTE]: 'pending' });
+
+    // The pack holds metadata only; each member is an item of its own in the curator's items container.
+    const stored = h.store.get(result.data.uri);
+    expect(stored.items).toBeUndefined();
+    expect(stored.topic).toEqual({ type: 'Hashtag', name: '#rust', href: `${BASE}tags/rust` });
+    const items = h.records('FeaturedItem', ALICE);
+    expect(items).toHaveLength(4);
+    expect(items.every(([uri]) => uri.startsWith(`${ALICE}/data/starter-pack-items/`))).toBe(true);
 
     // Consent lives in each member's own Pod: an authorization for Bob (and Alice), a request for Carol.
     const bobAuth = h.records('FeatureAuthorization', BOB);
@@ -470,14 +698,19 @@ describe('starter packs service', () => {
     expect(h.records('IncomingFeatureRequest', CAROL)).toHaveLength(1);
     expect(h.records('FeatureAuthorization', CAROL)).toHaveLength(0);
 
-    // One write of the pack, made public (discoverable by default) and listed, and the change announced.
-    expect(h.calls.filter(a => a === 'ldp.container.post')).toHaveLength(4);
-    expect(h.calls.filter(a => a === 'ldp.resource.put')).toHaveLength(0);
-    expect(h.calls).toContain('webacl.resource.addRights');
+    // Discoverable (by default): the pack, the accepted items, their authorizations and the avatar are public;
+    // the pending items are not. Listed, and the change announced.
+    expect(h.anon.has(result.data.uri)).toBe(true);
+    expect(h.anon.has(h.itemOf(result.data.uri, BOB)[0])).toBe(true);
+    expect(h.anon.has(bobAuth[0][0])).toBe(true);
+    expect(h.anon.has(h.itemOf(result.data.uri, CAROL)[0])).toBe(false);
+    expect(h.anon.has(h.itemOf(result.data.uri, REMOTE)[0])).toBe(false);
+    expect(h.anon.has(`${ALICE}/data/files/a.png`)).toBe(true);
     expect(h.calls).toContain('activitypub.collection.add');
     expect(h.events).toEqual([
       { event: CHANGED_EVENT, payload: { curatorWebId: ALICE, packUri: result.data.uri, change: 'created' } }
     ]);
+    expect(h.writes.filter(w => w.action === 'put')).toHaveLength(0);
   });
 
   test('create: refuses bad input, foreign images and non-images; an undiscoverable pack stays private', async () => {
@@ -491,27 +724,79 @@ describe('starter packs service', () => {
     });
     await expect(h.run('createPack', 'anon', { name: 'P' })).rejects.toMatchObject({ code: 401 });
     await expect(h.run('createPack', REMOTE, { name: 'P' })).rejects.toMatchObject({ code: 401 });
-    const result = await h.run('createPack', ALICE, { name: 'P', discoverable: false });
+    const result = await h.run('createPack', ALICE, { name: 'P', discoverable: false, members: [BOB] });
     expect(result.data.discoverable).toBe(false);
-    expect(h.calls).not.toContain('webacl.resource.addRights');
+    expect(h.anon.size).toBe(0);
     expect(h.calls).not.toContain('activitypub.collection.add');
+    // Bob's authorization for a private pack says nothing to anyone else.
+    expect(h.anon.has(h.records('FeatureAuthorization', BOB)[0][0])).toBe(false);
   });
 
-  test('a pack read by anyone else: accepted members only; undiscoverable: not found', async () => {
+  test('a pack read by anyone else: accepted members only (Mastodon shape); undiscoverable: not found', async () => {
     const h = harness({ approvals: { [CAROL]: 'manual' } });
     const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
-    const get = webId => service.actions.get.handler.call(h.self, h.ctxFor(webId, { resourceUri: data.uri }));
-    const own = await get(ALICE);
-    expect(own.items).toHaveLength(3);
-    const anon = await get('anon');
-    expect(anon.items.map(i => i.featuredObject)).toEqual([ALICE, BOB]);
-    expect(anon.items.every(item => item.featureState === undefined && item.addedAt === undefined)).toBe(true);
+    const own = await h.get(ALICE, data.uri);
+    expect(own.orderedItems).toHaveLength(3);
+    const anon = await h.get('anon', data.uri);
+    expect(anon.type).toBe('FeaturedCollection');
+    expect(anon.totalItems).toBe(2);
+    expect(anon.orderedItems.map(i => i.featuredObject)).toEqual([ALICE, BOB]);
+    expect(anon.orderedItems.every(item => item.id && item.published && item.featureState === undefined)).toBe(true);
     await h.run('updatePack', ALICE, { id: data.id, discoverable: false });
     expect(h.calls).toContain('webacl.resource.removeRights');
-    await expect(get(BOB)).rejects.toMatchObject({ code: 404 });
+    await expect(h.get(BOB, data.uri)).rejects.toMatchObject({ code: 403 });
+    // Even with rights left behind, an undiscoverable pack is not served to anyone else.
+    h.anon.add(data.uri);
+    await expect(h.get(BOB, data.uri)).rejects.toMatchObject({ code: 404 });
   });
 
-  test('the LDP API cannot write packs or consent records directly', async () => {
+  test('only accepted items of a discoverable pack are public, and they follow discoverable both ways', async () => {
+    const h = harness({ approvals: { [CAROL]: 'manual' } });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL, REMOTE] });
+    const item = actor => h.itemOf(data.uri, actor)[0];
+    const bobAuth = () => h.records('FeatureAuthorization', BOB)[0]?.[0];
+    expect([item(ALICE), item(BOB), bobAuth()].every(uri => h.anon.has(uri))).toBe(true);
+    expect([item(CAROL), item(REMOTE)].some(uri => h.anon.has(uri))).toBe(false);
+
+    await h.run('updatePack', ALICE, { id: data.id, discoverable: false });
+    expect([data.uri, item(ALICE), item(BOB), bobAuth()].some(uri => h.anon.has(uri))).toBe(false);
+    await h.run('updatePack', ALICE, { id: data.id, discoverable: true });
+    expect([data.uri, item(ALICE), item(BOB), bobAuth()].every(uri => h.anon.has(uri))).toBe(true);
+
+    // Carol accepts: her item and authorization become public. Bob leaves: his item becomes private.
+    await h.run('acceptRequest', CAROL, { packUri: data.uri });
+    expect(h.anon.has(item(CAROL))).toBe(true);
+    expect(h.anon.has(h.records('FeatureAuthorization', CAROL)[0][0])).toBe(true);
+    await h.run('removeMe', BOB, { packUri: data.uri });
+    expect(h.anon.has(item(BOB))).toBe(false);
+    expect(bobAuth()).toBeUndefined();
+  });
+
+  test('the items container serves an item to anyone else only when accepted, in the FeaturedItem shape', async () => {
+    const { StarterPackItemsService: items } = require('../services/starter-pack-items.service.mts');
+    const h = harness({ approvals: { [CAROL]: 'manual' } });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
+    const read = (webId, actor) =>
+      items.actions.get.handler.call(
+        { settings: { accept: 'application/ld+json' } },
+        { params: { resourceUri: h.itemOf(data.uri, actor)[0] }, meta: { webId }, call: h.call }
+      );
+    const bob = await read('anon', BOB);
+    expect(Object.keys(bob).sort()).toEqual([
+      '@context',
+      'featureAuthorization',
+      'featuredObject',
+      'id',
+      'published',
+      'type'
+    ]);
+    expect((await read(ALICE, CAROL)).featureState).toBe('pending');
+    // Pending: not anyone else's, even if rights were left on it.
+    h.anon.add(h.itemOf(data.uri, CAROL)[0]);
+    await expect(read('anon', CAROL)).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('the LDP API cannot write packs, items or consent records directly', async () => {
     const { refuseDirectWrites } = lib;
     const actions = refuseDirectWrites();
     const call = jest.fn();
@@ -520,6 +805,110 @@ describe('starter packs service', () => {
     }
     actions.delete.handler({ params: { resourceUri: 'x' }, meta: { webId: 'system' }, call });
     expect(call).toHaveBeenCalledWith('ldp.resource.delete', { resourceUri: 'x' });
+    const { StarterPackItemsService: items } = require('../services/starter-pack-items.service.mts');
+    expect(() => items.actions.put.handler({ params: {}, meta: { webId: ALICE }, call })).toThrow(/dashboard/);
+    expect(items.settings).toMatchObject({ newResourcesPermissions: {}, createOnFirstUse: true });
+  });
+
+  test('forged packs are refused: outside the packs container, or of the wrong type', async () => {
+    const h = harness();
+    const { data } = await h.run('createPack', ALICE, { name: 'P' });
+    // A FeaturedCollection the curator posted elsewhere in their Pod, claiming a member who never consented.
+    const forged = `${ALICE}/data/notes/forged`;
+    h.store.set(forged, { ...h.store.get(data.uri), id: forged, name: 'Forged' });
+    h.store.set(`${ALICE}/data/starter-pack-items/forged-item`, {
+      type: 'FeaturedItem',
+      id: `${ALICE}/data/starter-pack-items/forged-item`,
+      attributedTo: ALICE,
+      featuredIn: forged,
+      featuredObject: BOB,
+      featureState: 'accepted',
+      published: '2026-01-01T00:00:00.000Z'
+    });
+    expect((await h.run('listMine', ALICE)).data.map(p => p.uri)).toEqual([data.uri]);
+    expect(await h.self.readPack(h.ctxFor(ALICE), forged)).toBeNull();
+    await expect(h.get('anon', forged)).rejects.toMatchObject({ code: 403 });
+    h.anon.add(forged);
+    await expect(h.get('anon', forged)).rejects.toMatchObject({ code: 404 });
+    await expect(h.run('acceptRequest', BOB, { packUri: forged })).rejects.toMatchObject({ code: 404 });
+    // A resource in the packs container that is not a FeaturedCollection.
+    const wrongType = `${ALICE}/data/starter-packs/note1`;
+    h.store.set(wrongType, { type: 'Note', id: wrongType, attributedTo: ALICE });
+    expect(await h.self.readPack(h.ctxFor(ALICE), wrongType)).toBeNull();
+    await expect(h.run('getMine', ALICE, { id: 'note1' })).rejects.toMatchObject({ code: 404 });
+    // A pack in Alice's container cannot claim Bob as its curator.
+    const stolen = `${ALICE}/data/starter-packs/stolen`;
+    h.store.set(stolen, { ...h.store.get(data.uri), id: stolen, attributedTo: BOB });
+    expect(await h.self.readPack(h.ctxFor(ALICE), stolen)).toBeNull();
+  });
+
+  test('forged items are refused: outside the items container, or naming another pack or curator', async () => {
+    const h = harness();
+    const { data } = await h.run('createPack', ALICE, { name: 'P' });
+    const fake = (uri, extra = {}) =>
+      h.store.set(uri, {
+        type: 'FeaturedItem',
+        id: uri,
+        attributedTo: ALICE,
+        featuredIn: data.uri,
+        featuredObject: BOB,
+        featureState: 'accepted',
+        published: '2026-01-01T00:00:00.000Z',
+        ...extra
+      });
+    fake(`${ALICE}/data/notes/item`); // outside the items container
+    fake(`${ALICE}/data/starter-pack-items/sub/item`); // not a direct child
+    fake(`${ALICE}/data/starter-pack-items/x`, { attributedTo: CAROL }); // another curator
+    const anon = await h.get('anon', data.uri);
+    expect(anon.orderedItems.map(i => i.featuredObject)).toEqual([ALICE]);
+    expect((await h.run('getMine', ALICE, { id: data.id })).data.members.map(m => m.actorUri)).toEqual([ALICE]);
+    // And for publishing, an item saying accepted is not enough: the member's own authorization must exist.
+    fake(`${ALICE}/data/starter-pack-items/y`);
+    const verified = await service.actions.verifiedMembers.handler.call(
+      h.self,
+      h.ctxFor('system', { packUri: data.uri })
+    );
+    expect(verified.data.map(m => m.actorUri)).toEqual([ALICE]);
+    expect(verified.data[0]).toMatchObject({
+      local: true,
+      featureAuthorization: h.records('FeatureAuthorization', ALICE)[0][0]
+    });
+  });
+
+  test('a member change writes that member item and consent record only, never the pack', async () => {
+    const h = harness({ approvals: { [BOB]: 'manual' } });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', discoverable: false });
+    const onlyFor = (from, actor) => {
+      const done = h.writes.slice(from);
+      expect(done.some(w => w.uri === data.uri)).toBe(false);
+      return done.map(w => `${w.action} ${w.uri.slice(BASE.length).split('/').slice(0, 3).join('/')}`);
+    };
+    let from = h.writes.length;
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUri: BOB });
+    expect(onlyFor(from)).toEqual(['post bob/data/feature-requests', 'post alice/data/starter-pack-items']);
+    from = h.writes.length;
+    await h.run('acceptRequest', BOB, { packUri: data.uri });
+    expect(onlyFor(from)).toEqual([
+      'post bob/data/feature-authorizations',
+      'put alice/data/starter-pack-items',
+      'delete bob/data/feature-requests'
+    ]);
+    from = h.writes.length;
+    await h.run('removeMe', BOB, { packUri: data.uri });
+    expect(onlyFor(from)).toEqual(['delete bob/data/feature-authorizations', 'put alice/data/starter-pack-items']);
+    from = h.writes.length;
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUri: CAROL });
+    await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUri: CAROL });
+    expect(onlyFor(from)).toEqual([
+      'post carol/data/feature-authorizations',
+      'post alice/data/starter-pack-items',
+      'delete alice/data/starter-pack-items',
+      'delete carol/data/feature-authorizations'
+    ]);
+    // A metadata edit is one write of the pack, and touches no item.
+    from = h.writes.length;
+    await h.run('updatePack', ALICE, { id: data.id, name: 'Renamed' });
+    expect(h.writes.slice(from)).toEqual([{ action: 'put', uri: data.uri }]);
   });
 
   test('members: added, kept when declined, removed by the curator with their records', async () => {
@@ -532,23 +921,25 @@ describe('starter packs service', () => {
       { actorUri: `${BASE}nobody`, result: 'refused', reason: 'unknown_account' }
     ]);
     // Adding again changes nothing (and writes nothing).
-    const puts = h.calls.filter(a => a === 'ldp.resource.put').length;
+    const writes = h.writes.length;
     const again = await h.run('addMembersToPack', ALICE, { id: data.id, actorUri: BOB });
     expect(again.members).toEqual([{ actorUri: BOB, result: 'already_member' }]);
-    expect(h.calls.filter(a => a === 'ldp.resource.put')).toHaveLength(puts);
+    expect(h.writes).toHaveLength(writes);
 
-    // Carol declines: her request goes, her entry stays as rejected, and she is not asked again.
+    // Carol declines: her request goes, her item stays as rejected, and she is not asked again.
     await h.run('declineRequest', CAROL, { packUri: data.uri });
     expect(h.records('IncomingFeatureRequest', CAROL)).toHaveLength(0);
+    expect(h.itemOf(data.uri, CAROL)[1].featureState).toBe('rejected');
     const reAsk = await h.run('addMembersToPack', ALICE, { id: data.id, actorUri: CAROL });
     expect(reAsk.members).toEqual([{ actorUri: CAROL, result: 'refused', reason: 'declined' }]);
     const kept = await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUri: CAROL });
     expect(kept.members).toEqual([{ actorUri: CAROL, result: 'kept' }]);
 
-    // The curator removes Bob: his entry and his authorization go.
+    // The curator removes Bob: his item and his authorization go.
     const removed = await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUri: BOB });
     expect(removed.members).toEqual([{ actorUri: BOB, result: 'removed' }]);
     expect(removed.data.members.map(m => m.actorUri)).toEqual([ALICE, CAROL]);
+    expect(h.itemOf(data.uri, BOB)).toBeUndefined();
     expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
   });
 
@@ -576,6 +967,9 @@ describe('starter packs service', () => {
     expect((await h.run('featuringMe', BOB)).data).toEqual([
       expect.objectContaining({ uri: data.uri, state: 'accepted' })
     ]);
+    const item = h.itemOf(data.uri, BOB)[1];
+    // The item keeps its creation time; its updated moves.
+    expect(item.published <= item.updated).toBe(true);
 
     await h.run('removeMe', BOB, { packUri: data.uri });
     expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
@@ -587,6 +981,7 @@ describe('starter packs service', () => {
     await h.run('acceptRequest', BOB, { packUri: data.uri });
     pack = (await h.run('getMine', ALICE, { id: data.id })).data;
     expect(pack.members.find(m => m.actorUri === BOB).state).toBe('accepted');
+    expect(pack.members.find(m => m.actorUri === BOB).addedAt).toBe(item.published);
 
     // Someone never asked cannot add themselves.
     await expect(h.run('acceptRequest', CAROL, { packUri: data.uri })).rejects.toMatchObject({ code: 404 });
@@ -611,27 +1006,57 @@ describe('starter packs service', () => {
     expect(await service.activities.revokeOnBlock.match({ type: 'Block' })).toMatchObject({ match: true });
   });
 
-  test("deleting a pack deletes the members' records and unlists it", async () => {
+  test("deleting a pack deletes its items, the members' records, and unlists it", async () => {
     const h = harness({ approvals: { [CAROL]: 'manual' } });
     const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
     await h.run('removePack', ALICE, { id: data.id });
     expect(h.store.has(data.uri)).toBe(false);
+    expect(h.records('FeaturedItem', ALICE)).toHaveLength(0);
     expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
     expect(h.records('IncomingFeatureRequest', CAROL)).toHaveLength(0);
     expect(h.calls).toContain('activitypub.collection.remove');
     expect(h.events.map(e => e.payload.change)).toEqual(['created', 'deleted']);
   });
 
-  test('a pack failing to store leaves no consent records behind', async () => {
+  test('a pack failing to store its members leaves nothing behind', async () => {
     const h = harness();
     const original = h.call.getMockImplementation();
     h.call.mockImplementation(async (action, params) => {
-      if (action === 'ldp.container.post' && params.forcedResourceUri) throw new Error('store down');
+      if (action === 'ldp.container.post' && params.containerUri.includes('starter-pack-items'))
+        throw new Error('store down');
       return original(action, params);
     });
     await expect(h.run('createPack', ALICE, { name: 'P', members: [BOB] })).rejects.toThrow('store down');
     expect(h.records('FeatureAuthorization', BOB)).toHaveLength(0);
     expect(h.records('FeatureAuthorization', ALICE)).toHaveLength(0);
+    expect(h.records('FeaturedCollection', ALICE)).toHaveLength(0);
+  });
+
+  test('a failed discoverable change is repaired by saving it again', async () => {
+    const h = harness();
+    const original = h.call.getMockImplementation();
+    let failing = true;
+    h.call.mockImplementation(async (action, params) => {
+      if (failing && action === 'activitypub.collection.add') throw new Error('collection down');
+      return original(action, params);
+    });
+    // On create: the pack is kept, and the answer says it is not public yet.
+    const created = await h.run('createPack', ALICE, { name: 'P', members: [BOB] });
+    expect(created.warning).toMatchObject({ code: 'STARTER_PACK_VISIBILITY' });
+    expect(h.store.has(created.data.uri)).toBe(true);
+    // On update: refused with a retryable error; then the same request repairs it (idempotent).
+    await expect(h.run('updatePack', ALICE, { id: created.data.id, discoverable: true })).rejects.toMatchObject({
+      code: 503,
+      type: 'STARTER_PACK_VISIBILITY'
+    });
+    failing = false;
+    await h.run('updatePack', ALICE, { id: created.data.id, discoverable: true });
+    expect(h.writes.filter(w => w.action === 'activitypub.collection.add')).toHaveLength(1);
+    expect(h.anon.has(created.data.uri)).toBe(true);
+    expect(h.anon.has(h.itemOf(created.data.uri, BOB)[0])).toBe(true);
+    // Saving discoverable: true again (no change) still re-applies it.
+    await h.run('updatePack', ALICE, { id: created.data.id, discoverable: true });
+    expect(h.writes.filter(w => w.action === 'activitypub.collection.add')).toHaveLength(2);
   });
 
   test('the 150 cap', async () => {
@@ -645,10 +1070,159 @@ describe('starter packs service', () => {
     expect(last.data.members).toHaveLength(150);
   });
 
-  test('the approval setting', async () => {
+  test('the pack-count limit is checked inside the lock', async () => {
+    const h = harness();
+    h.self.settings = { ...h.self.settings, maxPacksPerCurator: 1 };
+    const results = await Promise.allSettled([
+      h.run('createPack', ALICE, { name: 'A' }),
+      h.run('createPack', ALICE, { name: 'B' })
+    ]);
+    expect(results.map(r => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(results.find(r => r.status === 'rejected').reason).toMatchObject({ code: 422 });
+    expect(h.records('FeaturedCollection', ALICE)).toHaveLength(1);
+  });
+
+  test('the approval setting keeps the other fields of the preference', async () => {
     const h = harness({ approvals: { [BOB]: 'manual' } });
     expect((await h.run('getApproval', BOB)).data.approval).toBe('manual');
     expect((await h.run('getApproval', CAROL)).data.approval).toBe('automatic');
     await expect(h.run('setApproval', CAROL, { approval: 'sometimes' })).rejects.toMatchObject({ code: 400 });
+    h.store.set(`${BOB}/data/pref`, {
+      id: `${BOB}/data/pref`,
+      type: 'apods:Preference',
+      category: 'starter-pack-features',
+      value: 'manual',
+      schemaVersion: 1,
+      createdAt: '2025-01-01T00:00:00.000Z',
+      'https://example.org/ns#note': 'kept'
+    });
+    await h.run('setApproval', BOB, { approval: 'automatic' });
+    expect(h.store.get(`${BOB}/data/pref`)).toMatchObject({
+      value: 'automatic',
+      createdAt: '2025-01-01T00:00:00.000Z',
+      'https://example.org/ns#note': 'kept'
+    });
+  });
+
+  test('account deletion: a deleted member leaves packs here; a deleted curator clears its members records', async () => {
+    const h = harness();
+    const { data: alicePack } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
+    const { data: bobPack } = await h.run('createPack', BOB, { name: 'Q', members: [CAROL, DAN] });
+
+    // Bob is deleted.
+    const result = await service.actions.forgetAccount.handler.call(h.self, h.ctxFor('system', { webId: BOB }));
+    expect(result).toEqual({ memberships: 2, packs: 1 });
+    // In Alice's pack he is revoked (and no longer public); in his own pack, his members' consent is gone.
+    expect(h.itemOf(alicePack.uri, BOB)[1].featureState).toBe('revoked');
+    expect(h.anon.has(h.itemOf(alicePack.uri, BOB)[0])).toBe(false);
+    expect(h.records('FeatureAuthorization', CAROL).map(([, r]) => r.interactingObject)).toEqual([alicePack.uri]);
+    expect(h.records('FeatureAuthorization', DAN)).toHaveLength(0);
+    expect(h.anon.has(bobPack.uri)).toBe(false);
+    // A deleted account (its actor still served for a day) cannot be added.
+    const h2 = harness({ deleted: [BOB] });
+    const { data } = await h2.run('createPack', ALICE, { name: 'P' });
+    expect((await h2.run('addMembersToPack', ALICE, { id: data.id, actorUri: BOB })).members[0]).toMatchObject({
+      result: 'refused',
+      reason: 'unknown_account'
+    });
+    // It never throws.
+    const failing = harness();
+    failing.call.mockImplementation(async () => {
+      throw new Error('everything down');
+    });
+    await expect(
+      service.actions.forgetAccount.handler.call(failing.self, failing.ctxFor('system', { webId: BOB }))
+    ).resolves.toEqual({ memberships: 0, packs: 0 });
+  });
+
+  test('management calls the starter packs cleanup after the tombstone, and goes on if it fails', () => {
+    const source = require('fs').readFileSync(require('path').join(__dirname, '../services/management.mts'), 'utf8');
+    const tombstone = source.indexOf("'auth.account.setTombstone'");
+    const cleanup = source.indexOf("'starter-packs.forgetAccount'");
+    expect(tombstone).toBeGreaterThan(0);
+    expect(cleanup).toBeGreaterThan(tombstone);
+    expect(source.slice(cleanup, cleanup + 200)).toContain('.catch(');
+  });
+});
+
+describe('the pack lock across cells (Valkey/Redis)', () => {
+  test('two cells changing one pack run one after the other, and each releases its own lock', async () => {
+    const redis = fakeRedis();
+    const cellA = harness({ redis });
+    const cellB = harness({ redis });
+    const order = [];
+    const slow = (label, ms) => async () => {
+      order.push(`${label} start`);
+      await new Promise(resolve => setTimeout(resolve, ms));
+      order.push(`${label} end`);
+      return label;
+    };
+    const results = await Promise.all([
+      cellA.self.withPackLock(`${ALICE}/data/starter-packs/p`, slow('a', 30)),
+      cellB.self.withPackLock(`${ALICE}/data/starter-packs/p`, slow('b', 5))
+    ]);
+    expect(results).toEqual(['a', 'b']);
+    expect(order).toEqual(['a start', 'a end', 'b start', 'b end']);
+    expect(redis.keys.size).toBe(0);
+    expect(redis.calls.filter(c => c === 'release')).toHaveLength(2);
+  });
+
+  test('a lock held elsewhere past the wait is refused (409); a store that is down refuses the change (503)', async () => {
+    const redis = fakeRedis();
+    const h = harness({ redis });
+    h.self.settings = { ...h.self.settings, lockWaitMs: 30 };
+    const { lockKey } = require('../utils/redis-lock.mts');
+    redis.keys.set(lockKey('apods:starter-pack-lock:', 'pack:x'), 'someone else');
+    const task = jest.fn(async () => 'done');
+    await expect(h.self.withPackLock('x', task)).rejects.toMatchObject({ code: 409, type: 'STARTER_PACK_BUSY' });
+    expect(task).not.toHaveBeenCalled();
+    // Their lock is left alone.
+    expect(redis.keys.get(lockKey('apods:starter-pack-lock:', 'pack:x'))).toBe('someone else');
+    redis.down = true;
+    await expect(h.self.withPackLock('y', task)).rejects.toMatchObject({ code: 503, type: 'STARTER_PACK_LOCK' });
+    expect(task).not.toHaveBeenCalled();
+  });
+
+  test('the lock is released when the task fails, and compare-and-delete never frees another holder', async () => {
+    const { withRedisLock, lockKey, RELEASE_SCRIPT } = require('../utils/redis-lock.mts');
+    const redis = fakeRedis();
+    await expect(
+      withRedisLock(
+        async () => redis,
+        'k',
+        async () => {
+          throw new Error('task failed');
+        }
+      )
+    ).rejects.toThrow('task failed');
+    expect(redis.keys.size).toBe(0);
+    redis.keys.set(lockKey('apods:lock:', 'k'), 'theirs');
+    expect(await redis.eval(RELEASE_SCRIPT, 1, lockKey('apods:lock:', 'k'), 'mine')).toBe(0);
+    expect(redis.keys.size).toBe(1);
+  });
+});
+
+describe('containers made on first use', () => {
+  test('sign-up skips the starter packs containers and featuredCollections is not attached to every actor', () => {
+    const { containerLevels } = require('../middlewares/pod-container-bootstrap.mts');
+    const levels = containerLevels([
+      { path: '/as/note' },
+      { path: '/starter-packs', createOnFirstUse: true },
+      { path: '/starter-pack-items', createOnFirstUse: true }
+    ]);
+    const paths = levels.flat().map(options => options.path);
+    expect(paths).toContain('/as/note');
+    expect(paths).not.toContain('/starter-packs');
+    expect(paths).not.toContain('/starter-pack-items');
+    expect(service.settings.createOnFirstUse).toBe(true);
+    expect(service.settings.featuredCollectionsOptions.attachToTypes).toBeUndefined();
+    const {
+      StarterPackFeatureAuthorizationsService: auths
+    } = require('../services/starter-pack-feature-authorizations.service.mts');
+    const {
+      StarterPackFeatureRequestsService: requests
+    } = require('../services/starter-pack-feature-requests.service.mts');
+    expect(auths.settings).toMatchObject({ createOnFirstUse: true, newResourcesPermissions: {} });
+    expect(requests.settings.createOnFirstUse).toBe(true);
   });
 });

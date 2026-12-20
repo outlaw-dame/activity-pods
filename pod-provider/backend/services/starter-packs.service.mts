@@ -3,27 +3,42 @@
  * packs, kept in their own Pod, and the consent of the accounts featured in them. lib/starter-packs.mts gives the
  * shapes, limits and rules.
  *
- * Storage
- *  - A pack is one resource of type FeaturedCollection in <pod>/data/starter-packs/ (this container). Its members
- *    are FeaturedItems inside it, each with its state (pending, accepted, rejected, revoked) and, when accepted on
- *    this provider, the URI of the member's FeatureAuthorization. Every change of a pack is one write of it.
- *  - A discoverable pack is readable by anyone (anonymous read, added when it is made or made discoverable, removed
- *    when it is made undiscoverable) and listed in the curator's featuredCollections collection (attached to new
- *    actors, made and attached on the first discoverable pack of an older one). Anyone but the curator is served the
- *    accepted members only (the `get` of this container), without their state.
- *  - A member on this provider consents in their own Pod: a FeatureAuthorization (public, FEP-7aa9) when they are
- *    featured, a private request record while they have not answered. One write or delete there per consent change.
+ * Storage (each thing that changes on its own is its own small resource, so that a change writes only it)
+ *  - A pack is one resource of type FeaturedCollection in <pod>/data/starter-packs/ (this container): its metadata
+ *    only. A metadata change is one write of it (SemApps writes only the triples that changed).
+ *  - Each member is one FeaturedItem in <pod>/data/starter-pack-items/ (services/starter-pack-items.service.mts),
+ *    naming the pack, with its state (pending, accepted, rejected, revoked), when it was added (published) and,
+ *    when accepted on this provider, the URI of the member's FeatureAuthorization. Adding, answering or removing
+ *    one member writes that item only (and the member's consent record), never the pack.
+ *  - A member on this provider consents in their own Pod: a FeatureAuthorization when they are featured, a private
+ *    request record while they have not answered. One write or delete there per consent change.
+ *  - A pack or an item counts only when it is a direct child of the curator's own container and has the right type
+ *    (lib/starter-packs.mts isDirectChild); nothing else in the Pod can pose as one.
+ *
+ * Visibility (follows `discoverable`, idempotent both ways, re-applied whenever a request sets `discoverable`)
+ *  - A discoverable pack is readable by anyone (anonymous read) and listed in the curator's featuredCollections
+ *    collection (made and put on the actor the first time it is needed). So are its accepted items, their
+ *    FeatureAuthorizations and its avatar and banner. Pending, rejected and revoked items, and everything of an
+ *    undiscoverable pack, are the curator's (and the member's) only.
+ *  - Anyone but the curator is served the pack in Mastodon's shape (orderedItems of the accepted members, without
+ *    their state; built when served, never stored).
  *
  * Consent (the product owner's rule): a local member is added and accepted at once, unless their moderation
- * preference starter-pack-features is "manual": then it is a request, which they accept or decline. Anyone can
- * remove themselves from any pack at any time (revoked), and is not added again unless they accept again
+ * preference starter-pack-features is "manual": then it is a request, which they accept or decline. Turning that
+ * preference from manual back to automatic leaves requests already made pending: the member answers them. Anyone
+ * can remove themselves from any pack at any time (revoked), and is not added again unless they accept again
  * themselves. An account that blocks the curator cannot be added, and blocking the curator later revokes the
  * memberships in the curator's packs. An account on another server is added as pending, with nothing fetched or
- * sent (its FeatureRequest is a later change).
+ * sent (its FeatureRequest is a later change). When an account is deleted, its memberships here are revoked, and
+ * the consent records of its own packs' members are deleted (`forgetAccount`, called by management.deleteAccount).
+ *
+ * Concurrency: the changes of one pack (and the creation of a curator's packs) run one at a time across every
+ * cell of the provider: a lock in Valkey/Redis (utils/redis-lock.mts), held only while the change runs.
+ * POD_STARTER_PACK_DISTRIBUTED_LOCK=false falls back to a lock per process.
  *
  * Seams for the later changes (publishing on ATProto and ActivityPub, remote members): `starter-packs.changed`
  * { curatorWebId, packUri, change } is emitted after every change (created, updated, members, member-answer,
- * deleted).
+ * deleted), and `starter-packs.verifiedMembers` { packUri } gives the members to publish.
  *
  * Owner API, under /api/dashboard/starter-packs (the signed-in owner, ctx.meta.webId):
  *   GET    /                      my packs
@@ -38,8 +53,8 @@
  *   PUT    /settings              { approval }
  *   GET    /:id                   one of my packs, with every member and their state
  *   PATCH  /:id                   change its metadata (any field above but members; null clears one)
- *   DELETE /:id                   delete it (and the members' consent records on this provider)
- *   POST   /:id/members           { actorUri } or { actorUris: [...] } (up to 50 at once, one write of the pack)
+ *   DELETE /:id                   delete it (its items, and the members' consent records on this provider)
+ *   POST   /:id/members           { actorUri } or { actorUris: [...] } (up to 50 at once)
  *   DELETE /:id/members           { actorUri } or { actorUris }
  * Writes are rate-limited per user (bucket starter_pack_write).
  */
@@ -47,22 +62,29 @@
 import { createRequire } from 'node:module';
 import urlJoin from 'url-join';
 import moleculer from 'moleculer';
-import { ActivitiesHandlerMixin, ACTIVITY_TYPES, ACTOR_TYPES } from '@semapps/activitypub';
+import { ActivitiesHandlerMixin, ACTIVITY_TYPES } from '@semapps/activitypub';
 import { ControlledContainerMixin, getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { idOf, isOnActorPod, isSparqlSafeIri, sameIri, sameOrigin, typesOf } from '../lib/actor-binding.mts';
 import {
+  AS,
   AUTHORIZATIONS_SERVICE,
   FEATURED_COLLECTIONS_PATH,
   FEATURED_COLLECTIONS_PREDICATE,
   FEATURED_COLLECTION_TYPE,
+  FEATURED_IN,
+  FEATURED_ITEM_TYPE,
+  FEATURED_OBJECT,
+  FEATURE_AUTHORIZATION_PREDICATE,
   FEATURE_AUTHORIZATION_TYPE,
   FEATURE_REQUEST_RECORD_TYPE,
+  FEATURE_STATE,
   FEATURES_APPROVAL_VALUES,
   FEATURES_PREFERENCE_CATEGORY,
   IMAGE_MEDIA_TYPES,
   INTERACTING_OBJECT,
   INTERACTION_TARGET,
+  ITEMS_SERVICE,
   MEMBERS_MAX,
   PACKS_PATH,
   PACKS_SERVICE,
@@ -77,17 +99,21 @@ import {
   featuresApprovalOf,
   findMember,
   hasImageExtension,
+  isDirectChild,
+  isMemberState,
   isPackId,
+  itemToResource,
   nextMemberState,
   normalizeActorUris,
+  packDocument,
   packForMember,
   packForOwner,
   packFromResource,
   packIdOf,
   packToResource,
   prepareMetadata,
-  publicPackView,
   refuseDirectWrites,
+  sortMembers,
   starterPackContext
 } from '../lib/starter-packs.mts';
 import type {
@@ -100,16 +126,25 @@ import type {
   StarterPackMetadata
 } from '../lib/starter-packs.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
+import { providerInvitationRedis } from '../utils/provider-invitations.mts';
+import { RedisLockBusyError, RedisLockUnavailableError, withRedisLock } from '../utils/redis-lock.mts';
+import type { LockRedis } from '../utils/redis-lock.mts';
 
 const { MoleculerError } = moleculer.Errors;
 const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as { BASE_URL?: string };
 
-const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 const DC = 'http://purl.org/dc/terms/';
+const AS_ATTRIBUTED_TO = `${AS}attributedTo`;
+const AS_PUBLISHED = `${AS}published`;
+const AS_UPDATED = `${AS}updated`;
 const SEMAPPS_MIME_TYPE = ['semapps:mimeType', 'http://semapps.org/ns/core#mimeType', 'mimeType'];
 export const CHANGED_EVENT = 'starter-packs.changed';
 export const RATE_LIMIT_BUCKET = 'starter_pack_write';
+export const LOCK_PREFIX = 'apods:starter-pack-lock:';
+/** At most this many packs and consent records are handled when an account is deleted. */
+export const FORGET_MAX_PACKS = 200;
+export const FORGET_MAX_RECORDS = 2000;
 
 type JsonObject = Record<string, unknown>;
 type SparqlRow = Record<string, { value?: string } | undefined>;
@@ -134,7 +169,9 @@ interface AdditionResult {
   result: 'accepted' | 'pending' | 'already_member' | 'refused';
   reason?: string;
 }
-interface MemberSideRecords {
+/** What an addition made, so that it can be undone if a later step fails. */
+interface CreatedRecords {
+  items: string[];
   authorizations: string[];
   requests: string[];
 }
@@ -144,11 +181,17 @@ interface StarterPacksThis {
     routePath: string;
     baseUrl: string | null;
     maxPacksPerCurator: number;
+    distributedLock: boolean;
+    lockTtlMs: number;
+    lockWaitMs: number;
     featuredCollectionsOptions: Record<string, unknown> & { path: string };
   };
-  broker: Caller & { emit?: (event: string, payload: object) => unknown };
+  broker: Caller & {
+    emit?: (event: string, payload: object) => unknown;
+  };
   logger: Logger;
   locks: Map<string, Promise<unknown>>;
+  lockRedisClient: LockRedis | null;
   knownContainers: Set<string>;
   knownCollections: Set<string>;
   actions: { getContainerUri: (params: { webId: string }, opts: { parentCtx: unknown }) => Promise<unknown> };
@@ -158,9 +201,12 @@ interface Methods {
   systemOpts(uri: string): CallOpts;
   localOrigin(): string | null;
   isLocal(uri: string): boolean;
+  podOwnerOf(uri: string): string | null;
   requireWebId(ctx: StarterPacksContext): string;
   rateLimit(ctx: StarterPacksContext, webId: string): Promise<void>;
   inputError(error: unknown): never;
+  lockRedis(): Promise<LockRedis>;
+  withLock<T>(name: string, task: () => Promise<T>): Promise<T>;
   withPackLock<T>(packUri: string, task: () => Promise<T>): Promise<T>;
   emitChanged(ctx: StarterPacksContext, curatorWebId: string, packUri: string, change: string): void;
   containerUriOf(ctx: StarterPacksContext, service: string, webId: string): Promise<string>;
@@ -168,9 +214,14 @@ interface Methods {
   select(ctx: StarterPacksContext, datasetOf: string, query: string): Promise<SparqlRow[]>;
   listPackUris(ctx: StarterPacksContext, curatorUri: string): Promise<string[]>;
   readPack(ctx: StarterPacksContext, packUri: string): Promise<StarterPack | null>;
+  isPackOf(ctx: StarterPacksContext, packUri: string, curatorUri: string): Promise<boolean>;
+  listMembers(ctx: StarterPacksContext, pack: StarterPack): Promise<StarterPackMember[]>;
   resolveOwnPack(ctx: StarterPacksContext, curatorUri: string, id: unknown): Promise<StarterPack>;
   writePack(ctx: StarterPacksContext, pack: StarterPack): Promise<void>;
+  createItem(ctx: StarterPacksContext, pack: StarterPack, member: StarterPackMember): Promise<string>;
+  writeItem(ctx: StarterPacksContext, pack: StarterPack, member: StarterPackMember): Promise<void>;
   checkImages(ctx: StarterPacksContext, curatorUri: string, metadata: Partial<StarterPackMetadata>): Promise<void>;
+  publishImages(ctx: StarterPacksContext, pack: StarterPack): Promise<void>;
   approvalOf(ctx: StarterPacksContext, memberUri: string): Promise<FeaturesApproval>;
   preferenceResourceOf(ctx: StarterPacksContext, webId: string): Promise<string | null>;
   localAccountExists(ctx: StarterPacksContext, actorUri: string): Promise<boolean>;
@@ -178,9 +229,11 @@ interface Methods {
   addMembers(
     ctx: StarterPacksContext,
     pack: StarterPack,
+    members: StarterPackMember[],
     actorUris: string[],
     now: string,
-    created: MemberSideRecords
+    created: CreatedRecords,
+    publish: boolean
   ): Promise<AdditionResult[]>;
   findAuthorizations(ctx: StarterPacksContext, memberUri: string, packUri?: string): Promise<SparqlRow[]>;
   findRequests(ctx: StarterPacksContext, memberUri: string, packUri?: string): Promise<SparqlRow[]>;
@@ -194,12 +247,20 @@ interface Methods {
   ): Promise<string>;
   deleteResource(ctx: StarterPacksContext, resourceUri: string): Promise<void>;
   deleteMemberSide(ctx: StarterPacksContext, memberUri: string, packUri: string, known?: string | null): Promise<void>;
-  rollback(ctx: StarterPacksContext, created: MemberSideRecords): Promise<void>;
-  setPublic(ctx: StarterPacksContext, pack: StarterPack, discoverable: boolean): Promise<void>;
+  rollback(ctx: StarterPacksContext, created: CreatedRecords): Promise<void>;
+  setAnonRead(ctx: StarterPacksContext, resourceUri: string, readable: boolean): Promise<void>;
+  setMemberPublic(ctx: StarterPacksContext, member: StarterPackMember, readable: boolean): Promise<void>;
+  setPublic(
+    ctx: StarterPacksContext,
+    pack: StarterPack,
+    members: StarterPackMember[],
+    discoverable: boolean
+  ): Promise<void>;
   featuredCollectionsUri(actorUri: string): string;
   ensureFeaturedCollections(ctx: StarterPacksContext, actorUri: string): Promise<string>;
   memberAnswer(ctx: StarterPacksContext, memberUri: string, packUri: unknown, event: MemberEvent): Promise<JsonObject>;
-  revokeMembershipsFor(ctx: StarterPacksContext, memberUri: string, curatorUri: string): Promise<number>;
+  revokeMembershipsFor(ctx: StarterPacksContext, memberUri: string, curatorUri: string | null): Promise<number>;
+  forgetCuratorPacks(ctx: StarterPacksContext, curatorUri: string, budget: { left: number }): Promise<number>;
 }
 type Self = StarterPacksThis & Methods;
 
@@ -227,6 +288,14 @@ const valueOf = (row: SparqlRow | undefined, name: string): string | null => {
   return typeof value === 'string' && value ? value : null;
 };
 
+/** A string as a SPARQL literal (JSON's escaping is valid SPARQL string escaping for these characters). */
+const literal = (value: string) => JSON.stringify(value);
+
+const VISIBILITY_WARNING = Object.freeze({
+  code: 'STARTER_PACK_VISIBILITY',
+  message: 'The starter pack is saved but could not be made public yet; save it again with discoverable to retry.'
+});
+
 export const StarterPacksService = {
   name: PACKS_SERVICE,
   mixins: [ControlledContainerMixin, ActivitiesHandlerMixin],
@@ -237,12 +306,17 @@ export const StarterPacksService = {
     // The container listing and the packs are the curator's only; a discoverable pack gets anonymous read.
     permissions: {},
     newResourcesPermissions: {},
+    // Made on first use (middlewares/pod-container-bootstrap.mts skips it at sign-up).
+    createOnFirstUse: true,
     routePath: '/api/dashboard/starter-packs',
     baseUrl: CONFIG.BASE_URL || null,
     maxPacksPerCurator: Math.max(1, Number.parseInt(process.env.POD_STARTER_PACKS_MAX || '', 10) || 100),
+    distributedLock: process.env.POD_STARTER_PACK_DISTRIBUTED_LOCK !== 'false',
+    lockTtlMs: 30_000,
+    lockWaitMs: 10_000,
     featuredCollectionsOptions: {
       path: FEATURED_COLLECTIONS_PATH,
-      attachToTypes: Object.values(ACTOR_TYPES || {}),
+      // No attachToTypes: made and put on the actor with the curator's first discoverable pack, not at sign-up.
       attachPredicate: FEATURED_COLLECTIONS_PREDICATE,
       ordered: false,
       // Items are pack URIs: a reader dereferences each and is served what its rights allow (see `get`).
@@ -253,6 +327,7 @@ export const StarterPacksService = {
   dependencies: ['api', 'triplestore', 'activitypub.collection', 'activitypub.collections-registry'],
   created(this: Self) {
     this.locks = new Map();
+    this.lockRedisClient = null;
     this.knownContainers = new Set();
     this.knownCollections = new Set();
   },
@@ -290,8 +365,9 @@ export const StarterPacksService = {
 
   actions: {
     /**
-     * A GET of a pack (LDP API, featuredCollections readers): the curator (and system) get it whole; anyone else
-     * only a discoverable pack, with its accepted members and without their state, as JSON-LD.
+     * A GET of a pack (LDP API, featuredCollections readers), with the reader's own rights: the curator gets it
+     * with every item and its state; anyone else only a discoverable pack, with its accepted members, in Mastodon's
+     * FeaturedCollection shape. System gets the stored resource.
      */
     get: {
       async handler(this: Self, ctx: StarterPacksContext) {
@@ -304,21 +380,102 @@ export const StarterPacksService = {
             jsonContext: _ignored || starterPackContext()
           });
         }
+        // Read with the reader's rights first (an undiscoverable pack is no one else's to read).
         const resource = await ctx.call<JsonObject>('ldp.resource.get', {
           ...params,
           accept: MIME_TYPES.JSON,
           jsonContext: starterPackContext()
         });
-        // Always JSON-LD here (the members' states are filtered from it), whatever the request asked for.
+        // Always JSON-LD here (states are filtered from it), whatever the request asked for.
         ctx.meta.$responseType = MIME_TYPES.JSON;
+        const resourceUri = (params.resourceUri as string) || idOf(resource) || '';
         const pack = packFromResource(resource);
-        if (pack && sameIri(pack.curator, reader)) return resource;
+        if (!pack || !(await this.isPackOf(ctx, resourceUri, pack.curator))) {
+          throw httpError('Not found', 404, 'NOT_FOUND');
+        }
+        pack.uri = resourceUri;
+        const everyone = sameIri(pack.curator, reader);
         // Rights should already keep an undiscoverable pack from anyone else; this does not rely on them alone.
-        if (!pack || !pack.discoverable) throw httpError('Not found', 404, 'NOT_FOUND');
-        return publicPackView(resource);
+        if (!everyone && !pack.discoverable) throw httpError('Not found', 404, 'NOT_FOUND');
+        const members = await this.listMembers(ctx, pack);
+        return packDocument(pack, members, { baseUrl: this.settings.baseUrl, everyone });
       }
     },
     ...refuseDirectWrites(),
+
+    // ----- for the publishing changes ---------------------------------------------------------------------------
+
+    /**
+     * The members of a pack that may be published as featured: accepted, and, for an account on this provider,
+     * backed by a FeatureAuthorization for this pack in the member's OWN Pod (an item saying accepted is not
+     * enough). An accepted account on another server is listed only when its featureAuthorization is on its own
+     * server (`local: false`); the publishing change must dereference it before trusting it.
+     */
+    verifiedMembers: {
+      visibility: 'public',
+      params: { packUri: { type: 'string', min: 1 } },
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const packUri = requirePackUri(ctx.params.packUri);
+        const pack = await this.readPack(ctx, packUri);
+        if (!pack) return { data: [] };
+        const members = await this.listMembers(ctx, pack);
+        const data: JsonObject[] = [];
+        for (const member of members) {
+          if (member.state !== 'accepted') continue;
+          if (this.isLocal(member.actorUri)) {
+            const record = valueOf((await this.findAuthorizations(ctx, member.actorUri, packUri))[0], 'record');
+            if (record) {
+              data.push({
+                actorUri: member.actorUri,
+                itemUri: member.itemUri,
+                featureAuthorization: record,
+                local: true
+              });
+            }
+          } else if (member.featureAuthorization && sameOrigin(member.featureAuthorization, member.actorUri)) {
+            data.push({
+              actorUri: member.actorUri,
+              itemUri: member.itemUri,
+              featureAuthorization: member.featureAuthorization,
+              local: false
+            });
+          }
+        }
+        return { data };
+      }
+    },
+
+    /**
+     * An account of this provider is being deleted (management.deleteAccount, after its tombstone): its
+     * memberships in packs here are revoked and its own consent records deleted; the members' consent records of
+     * its own packs are deleted and its packs stop being public. Bounded (FORGET_MAX_PACKS, FORGET_MAX_RECORDS),
+     * and never throws: what fails is logged.
+     */
+    forgetAccount: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const webId = ctx.params.webId as string;
+        const result = { memberships: 0, packs: 0 };
+        if (!isSparqlSafeIri(webId) || !this.isLocal(webId)) return result;
+        const budget = { left: FORGET_MAX_RECORDS };
+        try {
+          result.memberships = await this.revokeMembershipsFor(ctx, webId, null);
+        } catch (error) {
+          this.logger.warn('[starter-packs] could not revoke the memberships of a deleted account', {
+            error: (error as Error)?.message
+          });
+        }
+        try {
+          result.packs = await this.forgetCuratorPacks(ctx, webId, budget);
+        } catch (error) {
+          this.logger.warn('[starter-packs] could not clear the packs of a deleted account', {
+            error: (error as Error)?.message
+          });
+        }
+        return result;
+      }
+    },
 
     // ----- the curator's packs ---------------------------------------------------------------------------------
 
@@ -330,14 +487,16 @@ export const StarterPacksService = {
           (pack): pack is StarterPack => Boolean(pack) && sameIri(pack!.curator, webId)
         );
         packs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        return { data: packs.map(packForOwner) };
+        const data = await Promise.all(packs.map(async pack => packForOwner(pack, await this.listMembers(ctx, pack))));
+        return { data };
       }
     },
 
     getMine: {
       async handler(this: Self, ctx: StarterPacksContext) {
         const webId = this.requireWebId(ctx);
-        return { data: packForOwner(await this.resolveOwnPack(ctx, webId, ctx.params.id)) };
+        const pack = await this.resolveOwnPack(ctx, webId, ctx.params.id);
+        return { data: packForOwner(pack, await this.listMembers(ctx, pack)) };
       }
     },
 
@@ -345,82 +504,89 @@ export const StarterPacksService = {
       async handler(this: Self, ctx: StarterPacksContext) {
         const webId = this.requireWebId(ctx);
         let metadata: Partial<StarterPackMetadata>;
-        let members: string[] = [];
+        let actorUris: string[] = [];
         try {
           metadata = prepareMetadata(ctx.params, webId, { allowedExtra: ['members'] });
           if (ctx.params.members !== undefined && ctx.params.members !== null) {
-            members = normalizeActorUris({ actorUris: ctx.params.members }, this.localOrigin());
+            actorUris = normalizeActorUris({ actorUris: ctx.params.members }, this.localOrigin());
           }
         } catch (error) {
           this.inputError(error);
         }
         await this.rateLimit(ctx, webId);
         await this.checkImages(ctx, webId, metadata!);
-        const existing = await this.listPackUris(ctx, webId);
-        if (existing.length >= this.settings.maxPacksPerCurator) {
-          throw httpError(
-            `You can have up to ${this.settings.maxPacksPerCurator} starter packs`,
-            422,
-            'STARTER_PACK_LIMIT_REACHED'
-          );
-        }
 
-        const containerUri = await this.ensureContainer(ctx, PACKS_SERVICE, webId);
-        // The pack's URI is chosen first, so that the members' authorizations can name it before it is stored
-        // (the pack is then written once, with them).
-        const packUri = await ctx.call<string>('ldp.resource.generateId', { containerUri }, this.systemOpts(webId));
-        if (typeof packUri !== 'string' || !isSparqlSafeIri(packUri) || !isOnActorPod(packUri, webId)) {
-          throw httpError('The starter pack could not be stored', 500, 'STARTER_PACK_STORE');
-        }
-        const now = new Date().toISOString();
-        const pack: StarterPack = {
-          ...(metadata! as StarterPackMetadata),
-          uri: packUri,
-          curator: webId,
-          members: [],
-          createdAt: now,
-          updatedAt: now
-        };
-
-        return this.withPackLock(packUri, async () => {
-          const created: MemberSideRecords = { authorizations: [], requests: [] };
-          let results: AdditionResult[];
-          try {
-            // The curator first: Bluesky lists the creator in their own pack.
-            results = await this.addMembers(
-              ctx,
-              pack,
-              [webId, ...members.filter(uri => !sameIri(uri, webId))],
-              now,
-              created
+        // One creation at a time per curator, so that two cannot both pass the limit.
+        return this.withLock(`curator:${webId}`, async () => {
+          const existing = await this.listPackUris(ctx, webId);
+          if (existing.length >= this.settings.maxPacksPerCurator) {
+            throw httpError(
+              `You can have up to ${this.settings.maxPacksPerCurator} starter packs`,
+              422,
+              'STARTER_PACK_LIMIT_REACHED'
             );
-            await ctx.call(
-              'ldp.container.post',
-              {
-                containerUri,
-                resource: packToResource({ ...pack, uri: null }),
-                contentType: MIME_TYPES.JSON,
-                webId: 'system',
-                forcedResourceUri: packUri
-              },
-              this.systemOpts(webId)
-            );
-          } catch (error) {
-            await this.rollback(ctx, created);
-            throw error;
           }
-          if (pack.discoverable) {
+          const containerUri = await this.ensureContainer(ctx, PACKS_SERVICE, webId);
+          const packUri = await ctx.call<string>('ldp.resource.generateId', { containerUri }, this.systemOpts(webId));
+          if (!isDirectChild(packUri, containerUri)) {
+            throw httpError('The starter pack could not be stored', 500, 'STARTER_PACK_STORE');
+          }
+          const now = new Date().toISOString();
+          const pack: StarterPack = {
+            ...(metadata! as StarterPackMetadata),
+            uri: packUri,
+            curator: webId,
+            createdAt: now,
+            updatedAt: now
+          };
+
+          return this.withPackLock(packUri, async () => {
+            const created: CreatedRecords = { items: [], authorizations: [], requests: [] };
+            const members: StarterPackMember[] = [];
+            let results: AdditionResult[];
             try {
-              await this.setPublic(ctx, pack, true);
+              await ctx.call(
+                'ldp.container.post',
+                {
+                  containerUri,
+                  resource: packToResource({ ...pack, uri: null }, { baseUrl: this.settings.baseUrl }),
+                  contentType: MIME_TYPES.JSON,
+                  webId: 'system',
+                  forcedResourceUri: packUri
+                },
+                this.systemOpts(webId)
+              );
+              // The curator first: Bluesky lists the creator in their own pack.
+              results = await this.addMembers(
+                ctx,
+                pack,
+                members,
+                [webId, ...actorUris.filter(uri => !sameIri(uri, webId))],
+                now,
+                created,
+                false
+              );
             } catch (error) {
-              this.logger.warn('[starter-packs] could not make a new pack public', {
-                packUri,
-                error: (error as Error)?.message
-              });
+              await this.rollback(ctx, created);
+              await this.deleteResource(ctx, packUri).catch(() => undefined);
+              throw error;
             }
-          }
-          this.emitChanged(ctx, webId, packUri, 'created');
-          return { data: packForOwner(pack), members: results.slice(1) };
+            const response: JsonObject = { data: packForOwner(pack, members), members: results.slice(1) };
+            if (pack.discoverable) {
+              try {
+                await this.setPublic(ctx, pack, members, true);
+              } catch (error) {
+                // The pack is kept (private): saving it again with discoverable repairs it.
+                this.logger.warn('[starter-packs] could not make a new pack public', {
+                  packUri,
+                  error: (error as Error)?.message
+                });
+                response.warning = { ...VISIBILITY_WARNING };
+              }
+            }
+            this.emitChanged(ctx, webId, packUri, 'created');
+            return response;
+          });
         });
       }
     },
@@ -439,12 +605,26 @@ export const StarterPacksService = {
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = (await this.readPack(ctx, found.uri!)) || found;
-          const wasDiscoverable = pack.discoverable;
           Object.assign(pack, changes!, { updatedAt: new Date().toISOString() });
           await this.writePack(ctx, pack);
-          if (pack.discoverable !== wasDiscoverable) await this.setPublic(ctx, pack, pack.discoverable);
+          const members = await this.listMembers(ctx, pack);
+          try {
+            if (Object.prototype.hasOwnProperty.call(changes!, 'discoverable')) {
+              // Re-applied whenever the request names it (idempotent): a change that failed half-way is repaired
+              // by saving the pack again.
+              await this.setPublic(ctx, pack, members, pack.discoverable);
+            } else if (pack.discoverable && (changes!.avatar || changes!.banner)) {
+              await this.publishImages(ctx, pack);
+            }
+          } catch (error) {
+            this.logger.warn('[starter-packs] could not change the visibility of a pack', {
+              packUri: pack.uri,
+              error: (error as Error)?.message
+            });
+            throw httpError(VISIBILITY_WARNING.message, 503, VISIBILITY_WARNING.code, { retryable: true });
+          }
           this.emitChanged(ctx, webId, pack.uri!, 'updated');
-          return { data: packForOwner(pack) };
+          return { data: packForOwner(pack, members) };
         });
       }
     },
@@ -456,25 +636,42 @@ export const StarterPacksService = {
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = (await this.readPack(ctx, found.uri!)) || found;
+          const members = await this.listMembers(ctx, pack);
           if (pack.discoverable) {
-            await this.setPublic(ctx, pack, false).catch(error =>
-              this.logger.warn('[starter-packs] could not unlist a deleted pack', {
-                packUri: pack.uri,
-                error: (error as Error)?.message
-              })
-            );
+            // Unlisted first; the pack's own rights go with it.
+            const collectionUri = this.featuredCollectionsUri(pack.curator);
+            await ctx
+              .call(
+                'activitypub.collection.remove',
+                { collectionUri, itemUri: pack.uri },
+                this.systemOpts(pack.curator)
+              )
+              .catch(error =>
+                this.logger.warn('[starter-packs] could not unlist a deleted pack', {
+                  packUri: pack.uri,
+                  error: (error as Error)?.message
+                })
+              );
           }
           await ctx.call('ldp.resource.delete', { resourceUri: pack.uri, webId: 'system' }, this.systemOpts(webId));
-          // The members' consent records on this provider go with it (nothing to keep them for).
-          for (const member of pack.members) {
-            if (!this.isLocal(member.actorUri)) continue;
-            await this.deleteMemberSide(ctx, member.actorUri, pack.uri!, member.featureAuthorization).catch(error =>
-              this.logger.warn('[starter-packs] could not delete a member record of a deleted pack', {
-                packUri: pack.uri,
-                memberUri: member.actorUri,
-                error: (error as Error)?.message
-              })
-            );
+          for (const member of members) {
+            // The members' consent records on this provider go with it (nothing to keep them for).
+            if (this.isLocal(member.actorUri)) {
+              await this.deleteMemberSide(ctx, member.actorUri, pack.uri!, member.featureAuthorization).catch(error =>
+                this.logger.warn('[starter-packs] could not delete a member record of a deleted pack', {
+                  packUri: pack.uri,
+                  error: (error as Error)?.message
+                })
+              );
+            }
+            if (member.itemUri) {
+              await this.deleteResource(ctx, member.itemUri).catch(error =>
+                this.logger.warn('[starter-packs] could not delete an item of a deleted pack', {
+                  packUri: pack.uri,
+                  error: (error as Error)?.message
+                })
+              );
+            }
           }
           this.emitChanged(ctx, webId, pack.uri!, 'deleted');
           return { deleted: true, id: packIdOf(pack.uri!) };
@@ -495,15 +692,12 @@ export const StarterPacksService = {
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = (await this.readPack(ctx, found.uri!)) || found;
+          const members = await this.listMembers(ctx, pack);
           const now = new Date().toISOString();
-          const created: MemberSideRecords = { authorizations: [], requests: [] };
+          const created: CreatedRecords = { items: [], authorizations: [], requests: [] };
           let results: AdditionResult[];
           try {
-            results = await this.addMembers(ctx, pack, actorUris!, now, created);
-            if (results.some(result => result.result === 'accepted' || result.result === 'pending')) {
-              pack.updatedAt = now;
-              await this.writePack(ctx, pack);
-            }
+            results = await this.addMembers(ctx, pack, members, actorUris!, now, created, pack.discoverable);
           } catch (error) {
             await this.rollback(ctx, created);
             throw error;
@@ -511,7 +705,7 @@ export const StarterPacksService = {
           if (results.some(result => result.result === 'accepted' || result.result === 'pending')) {
             this.emitChanged(ctx, webId, pack.uri!, 'members');
           }
-          return { data: packForOwner(pack), members: results };
+          return { data: packForOwner(pack, members), members: results };
         });
       }
     },
@@ -529,32 +723,33 @@ export const StarterPacksService = {
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = (await this.readPack(ctx, found.uri!)) || found;
+          let members = await this.listMembers(ctx, pack);
           const removed: StarterPackMember[] = [];
           const results = actorUris!.map(actorUri => {
-            const member = findMember(pack.members, actorUri);
+            const member = findMember(members, actorUri);
             if (!member) return { actorUri, result: 'not_member' };
             // Declined and revoked entries stay, so that the account is not asked again.
             if (member.state === 'rejected' || member.state === 'revoked') return { actorUri, result: 'kept' };
             removed.push(member);
             return { actorUri, result: 'removed' };
           });
-          if (removed.length > 0) {
-            pack.members = pack.members.filter(member => !removed.includes(member));
-            pack.updatedAt = new Date().toISOString();
-            await this.writePack(ctx, pack);
-            for (const member of removed) {
-              if (!this.isLocal(member.actorUri)) continue;
+          for (const member of removed) {
+            // The item first: a failure in between leaves the member unfeatured, never featured without consent.
+            if (member.itemUri) await this.deleteResource(ctx, member.itemUri);
+            if (this.isLocal(member.actorUri)) {
               await this.deleteMemberSide(ctx, member.actorUri, pack.uri!, member.featureAuthorization).catch(error =>
                 this.logger.warn('[starter-packs] could not delete the record of a removed member', {
                   packUri: pack.uri,
-                  memberUri: member.actorUri,
                   error: (error as Error)?.message
                 })
               );
             }
+          }
+          if (removed.length > 0) {
+            members = members.filter(member => !removed.includes(member));
             this.emitChanged(ctx, webId, pack.uri!, 'members');
           }
-          return { data: packForOwner(pack), members: results };
+          return { data: packForOwner(pack, members), members: results };
         });
       }
     },
@@ -582,7 +777,7 @@ export const StarterPacksService = {
           await Promise.all(
             entries.map(async ([packUri, state]) => {
               const pack = this.isLocal(packUri) ? await this.readPack(ctx, packUri) : null;
-              return pack ? packForMember(pack, webId, state) : null;
+              return pack ? packForMember(pack, await this.listMembers(ctx, pack), webId, state) : null;
             })
           )
         ).filter(Boolean);
@@ -601,8 +796,10 @@ export const StarterPacksService = {
           await Promise.all(
             packUris.slice(0, 200).map(async packUri => {
               const pack = this.isLocal(packUri) ? await this.readPack(ctx, packUri) : null;
-              if (!pack || findMember(pack.members, webId)?.state !== 'pending') return null;
-              return packForMember(pack, webId, 'pending');
+              if (!pack) return null;
+              const members = await this.listMembers(ctx, pack);
+              if (findMember(members, webId)?.state !== 'pending') return null;
+              return packForMember(pack, members, webId, 'pending');
             })
           )
         ).filter(Boolean);
@@ -641,6 +838,10 @@ export const StarterPacksService = {
       }
     },
 
+    /**
+     * The member's approval preference. Changing it from manual to automatic leaves the requests already made
+     * pending (the member answers them; nothing is accepted on their behalf).
+     */
     setApproval: {
       async handler(this: Self, ctx: StarterPacksContext) {
         const webId = this.requireWebId(ctx);
@@ -652,43 +853,44 @@ export const StarterPacksService = {
         const now = new Date().toISOString();
         const existing = await this.preferenceResourceOf(ctx, webId);
         // The same resource the Settings API keeps preferences as (apods:Preference in <pod>/data/).
-        const resource: JsonObject = {
-          '@context': {
-            apods: SETTINGS_APODS,
-            dc: DC,
-            type: '@type',
-            id: '@id',
-            category: 'apods:category',
-            value: 'apods:value',
-            schemaVersion: 'apods:schemaVersion',
-            createdAt: 'dc:created',
-            updatedAt: 'dc:modified'
-          },
-          type: 'apods:Preference',
-          category: FEATURES_PREFERENCE_CATEGORY,
-          value: approval,
-          schemaVersion: 1,
-          updatedAt: now
+        const context = {
+          apods: SETTINGS_APODS,
+          dc: DC,
+          type: '@type',
+          id: '@id',
+          category: 'apods:category',
+          value: 'apods:value',
+          schemaVersion: 'apods:schemaVersion',
+          createdAt: 'dc:created',
+          updatedAt: 'dc:modified'
         };
         if (existing) {
-          const current = await ctx
-            .call<JsonObject>('ldp.resource.get', {
-              resourceUri: existing,
-              accept: MIME_TYPES.JSON,
-              jsonContext: resource['@context'],
-              webId
-            })
-            .catch(() => null);
+          // Read, change the value, write back: every other field of the preference is kept as it is (SemApps then
+          // writes only the triples that changed).
+          const current = await ctx.call<JsonObject>('ldp.resource.get', {
+            resourceUri: existing,
+            accept: MIME_TYPES.JSON,
+            jsonContext: context,
+            webId
+          });
           if (current?.value === approval) return { data: { approval } };
           await ctx.call('ldp.resource.put', {
-            resource: { ...resource, id: existing, createdAt: current?.createdAt || now },
+            resource: { ...current, '@context': context, id: existing, value: approval, updatedAt: now },
             contentType: MIME_TYPES.JSON,
             webId
           });
         } else {
           await ctx.call('ldp.container.post', {
             containerUri: `${podBaseOf(webId)}data/`,
-            resource: { ...resource, createdAt: now },
+            resource: {
+              '@context': context,
+              type: 'apods:Preference',
+              category: FEATURES_PREFERENCE_CATEGORY,
+              value: approval,
+              schemaVersion: 1,
+              createdAt: now,
+              updatedAt: now
+            },
             contentType: MIME_TYPES.JSON,
             webId
           });
@@ -738,6 +940,16 @@ export const StarterPacksService = {
       return Boolean(this.settings.baseUrl) && sameOrigin(uri, this.settings.baseUrl);
     },
 
+    /** The WebID of the Pod a URI of this provider is in (<base><username>), or null. */
+    podOwnerOf(this: Self, uri: string) {
+      const base = this.settings.baseUrl;
+      if (!base || !this.isLocal(uri)) return null;
+      const root = base.endsWith('/') ? base : `${base}/`;
+      if (!uri.startsWith(root)) return null;
+      const username = uri.slice(root.length).split('/')[0];
+      return username ? `${root}${username}` : null;
+    },
+
     requireWebId(this: Self, ctx: StarterPacksContext) {
       const webId = ctx.meta.webId;
       if (!webId || webId === 'anon' || webId === 'system' || !isSparqlSafeIri(webId) || !this.isLocal(webId)) {
@@ -757,17 +969,53 @@ export const StarterPacksService = {
       throw error;
     },
 
-    /** Runs the changes of one pack one at a time on this node (each reads, changes and writes the whole pack). */
-    async withPackLock<T>(this: Self, packUri: string, task: () => Promise<T>): Promise<T> {
-      const previous = this.locks.get(packUri) || Promise.resolve();
-      const run = previous.catch(() => undefined).then(task);
+    lockRedis(this: Self) {
+      return this.lockRedisClient ? Promise.resolve(this.lockRedisClient) : providerInvitationRedis();
+    },
+
+    /**
+     * Runs `task` holding the lock `name`: one at a time on this node (a queue), and one at a time across the
+     * provider's cells (Valkey/Redis). Refused (409) when another holder keeps it past lockWaitMs, and (503) when
+     * the lock store cannot be reached: a change is not made without it.
+     */
+    async withLock<T>(this: Self, name: string, task: () => Promise<T>): Promise<T> {
+      const guarded = this.settings.distributedLock
+        ? () =>
+            withRedisLock(() => this.lockRedis(), name, task, {
+              ttlMs: this.settings.lockTtlMs,
+              waitMs: this.settings.lockWaitMs,
+              prefix: LOCK_PREFIX
+            }).catch(error => {
+              if (error instanceof RedisLockBusyError) {
+                throw httpError('This starter pack is being changed, try again in a moment', 409, 'STARTER_PACK_BUSY');
+              }
+              if (error instanceof RedisLockUnavailableError) {
+                this.logger.warn('[starter-packs] lock store unavailable', { error: error.message });
+                throw httpError(
+                  'Starter packs are unavailable right now, try again shortly',
+                  503,
+                  'STARTER_PACK_LOCK',
+                  {
+                    retryable: true
+                  }
+                );
+              }
+              throw error;
+            })
+        : task;
+      const previous = this.locks.get(name) || Promise.resolve();
+      const run = previous.catch(() => undefined).then(guarded);
       const tail = run.catch(() => undefined);
-      this.locks.set(packUri, tail);
+      this.locks.set(name, tail);
       try {
         return await run;
       } finally {
-        if (this.locks.get(packUri) === tail) this.locks.delete(packUri);
+        if (this.locks.get(name) === tail) this.locks.delete(name);
       }
+    },
+
+    withPackLock<T>(this: Self, packUri: string, task: () => Promise<T>): Promise<T> {
+      return this.withLock(`pack:${packUri}`, task);
     },
 
     emitChanged(this: Self, ctx: StarterPacksContext, curatorWebId: string, packUri: string, change: string) {
@@ -788,10 +1036,10 @@ export const StarterPacksService = {
       if (typeof containerUri !== 'string' || !isSparqlSafeIri(containerUri) || !isOnActorPod(containerUri, webId)) {
         throw httpError('The starter pack storage is unavailable', 503, 'STARTER_PACK_STORE');
       }
-      return containerUri;
+      return containerUri.endsWith('/') ? containerUri : `${containerUri}/`;
     },
 
-    /** The container of `service` in `webId`'s Pod, created if the Pod predates it. */
+    /** The container of `service` in `webId`'s Pod, made the first time it is needed. */
     async ensureContainer(this: Self, ctx: StarterPacksContext, service: string, webId: string) {
       const containerUri = await this.containerUriOf(ctx, service, webId);
       if (this.knownContainers.has(containerUri)) return containerUri;
@@ -812,18 +1060,41 @@ export const StarterPacksService = {
       return Array.isArray(rows) ? rows : [];
     },
 
+    /**
+     * The curator's packs: FeaturedCollections that are direct children of their packs container. Read by type and
+     * URI, not by the container's ldp:contains, which the Pod owner can change.
+     */
     async listPackUris(this: Self, ctx: StarterPacksContext, curatorUri: string) {
       const containerUri = await this.containerUriOf(ctx, PACKS_SERVICE, curatorUri);
       const rows = await this.select(
         ctx,
         curatorUri,
-        `SELECT DISTINCT ?pack WHERE { <${containerUri}> <${LDP_CONTAINS}> ?pack . ?pack a <${FEATURED_COLLECTION_TYPE}> . }`
+        `# starter-packs:packs
+        SELECT DISTINCT ?pack WHERE {
+          ?pack a <${FEATURED_COLLECTION_TYPE}> .
+          FILTER(STRSTARTS(STR(?pack), ${literal(containerUri)}))
+        }`
       );
-      return rows.map(row => valueOf(row, 'pack')).filter((uri): uri is string => Boolean(uri) && isSparqlSafeIri(uri));
+      return rows
+        .map(row => valueOf(row, 'pack'))
+        .filter((uri): uri is string => Boolean(uri) && isDirectChild(uri, containerUri));
     },
 
+    /** Whether `packUri` is a direct child of `curatorUri`'s packs container (so made by this service). */
+    async isPackOf(this: Self, ctx: StarterPacksContext, packUri: string, curatorUri: string) {
+      if (!isSparqlSafeIri(packUri) || !this.isLocal(packUri) || !sameIri(this.podOwnerOf(packUri), curatorUri)) {
+        return false;
+      }
+      return isDirectChild(packUri, await this.containerUriOf(ctx, PACKS_SERVICE, curatorUri));
+    },
+
+    /**
+     * A pack of this provider, or null: its URI must be a direct child of the packs container of the Pod it is in,
+     * the resource a FeaturedCollection, and its curator the owner of that Pod.
+     */
     async readPack(this: Self, ctx: StarterPacksContext, packUri: string) {
-      if (!isSparqlSafeIri(packUri) || !this.isLocal(packUri)) return null;
+      const owner = this.podOwnerOf(packUri);
+      if (!owner || !(await this.isPackOf(ctx, packUri, owner))) return null;
       try {
         const resource = await ctx.call<JsonObject>(
           'ldp.resource.get',
@@ -831,27 +1102,109 @@ export const StarterPacksService = {
           this.systemOpts(packUri)
         );
         const pack = packFromResource(resource);
-        if (pack) pack.uri = packUri;
-        return pack && isOnActorPod(packUri, pack.curator) ? pack : null;
+        if (!pack || !sameIri(pack.curator, owner)) return null;
+        pack.uri = packUri;
+        return pack;
       } catch (error) {
         if ((error as { code?: number })?.code === 404) return null;
         throw error;
       }
     },
 
+    /**
+     * The members of a pack: its FeaturedItems that are direct children of the curator's items container and name
+     * this pack and curator (one query). One item per account (the first added, if there were ever two).
+     */
+    async listMembers(this: Self, ctx: StarterPacksContext, pack: StarterPack) {
+      const containerUri = await this.containerUriOf(ctx, ITEMS_SERVICE, pack.curator);
+      const rows = await this.select(
+        ctx,
+        pack.curator,
+        `# starter-packs:items
+        SELECT ?item ?actor ?state ?authorization ?published ?updated WHERE {
+          ?item a <${FEATURED_ITEM_TYPE}> ;
+            <${FEATURED_IN}> <${pack.uri}> ;
+            <${AS_ATTRIBUTED_TO}> <${pack.curator}> ;
+            <${FEATURED_OBJECT}> ?actor ;
+            <${FEATURE_STATE}> ?state .
+          OPTIONAL { ?item <${FEATURE_AUTHORIZATION_PREDICATE}> ?authorization . }
+          OPTIONAL { ?item <${AS_PUBLISHED}> ?published . }
+          OPTIONAL { ?item <${AS_UPDATED}> ?updated . }
+          FILTER(STRSTARTS(STR(?item), ${literal(containerUri)}))
+        }`
+      );
+      const members: StarterPackMember[] = [];
+      const seenItems = new Set<string>();
+      for (const row of rows) {
+        const itemUri = valueOf(row, 'item');
+        const actorUri = valueOf(row, 'actor');
+        const state = valueOf(row, 'state');
+        if (!itemUri || !actorUri || seenItems.has(itemUri) || !isDirectChild(itemUri, containerUri)) continue;
+        if (!isMemberState(state)) continue;
+        seenItems.add(itemUri);
+        const addedAt = valueOf(row, 'published') || '';
+        members.push({
+          itemUri,
+          actorUri,
+          state,
+          addedAt,
+          updatedAt: valueOf(row, 'updated') || addedAt,
+          featureAuthorization: valueOf(row, 'authorization')
+        });
+      }
+      sortMembers(members);
+      return members.filter((member, index) => members.findIndex(m => sameIri(m.actorUri, member.actorUri)) === index);
+    },
+
     /** The curator's own pack with this id, or 404 (also for anyone else's pack). */
     async resolveOwnPack(this: Self, ctx: StarterPacksContext, curatorUri: string, id: unknown) {
       if (!isPackId(id)) throw httpError('Not found', 404, 'NOT_FOUND');
-      const packUri = (await this.listPackUris(ctx, curatorUri)).find(uri => packIdOf(uri) === id);
-      const pack = packUri ? await this.readPack(ctx, packUri) : null;
+      const containerUri = await this.containerUriOf(ctx, PACKS_SERVICE, curatorUri);
+      const pack = await this.readPack(ctx, `${containerUri}${id}`);
       if (!pack || !sameIri(pack.curator, curatorUri)) throw httpError('Not found', 404, 'NOT_FOUND');
       return pack;
     },
 
+    /** The pack's own resource (metadata only): SemApps writes the triples that changed. */
     async writePack(this: Self, ctx: StarterPacksContext, pack: StarterPack) {
       await ctx.call(
         'ldp.resource.put',
-        { resource: packToResource(pack), contentType: MIME_TYPES.JSON, webId: 'system' },
+        {
+          resource: packToResource(pack, { baseUrl: this.settings.baseUrl }),
+          contentType: MIME_TYPES.JSON,
+          webId: 'system'
+        },
+        this.systemOpts(pack.curator)
+      );
+    },
+
+    /** A new member's item (one small resource), in the curator's items container. */
+    async createItem(this: Self, ctx: StarterPacksContext, pack: StarterPack, member: StarterPackMember) {
+      const containerUri = await this.ensureContainer(ctx, ITEMS_SERVICE, pack.curator);
+      const uri = await ctx.call<string>(
+        'ldp.container.post',
+        {
+          containerUri,
+          resource: itemToResource({ ...member, itemUri: null }, { curator: pack.curator, packUri: pack.uri! }),
+          contentType: MIME_TYPES.JSON,
+          webId: 'system'
+        },
+        this.systemOpts(pack.curator)
+      );
+      if (!isDirectChild(uri, containerUri))
+        throw httpError('The member could not be stored', 500, 'STARTER_PACK_STORE');
+      return uri;
+    },
+
+    /** A member's changed state: a write of their item only (the few triples that changed). */
+    async writeItem(this: Self, ctx: StarterPacksContext, pack: StarterPack, member: StarterPackMember) {
+      await ctx.call(
+        'ldp.resource.put',
+        {
+          resource: itemToResource(member, { curator: pack.curator, packUri: pack.uri! }),
+          contentType: MIME_TYPES.JSON,
+          webId: 'system'
+        },
         this.systemOpts(pack.curator)
       );
     },
@@ -880,10 +1233,25 @@ export const StarterPacksService = {
           throw httpError(`${field} must be an image stored in your own Pod`, 400, 'VALIDATION_ERROR', { field });
         }
         const mimeType = SEMAPPS_MIME_TYPE.map(key => file![key]).find(value => typeof value === 'string') as
-          | string
-          | undefined;
+          string | undefined;
         const ok = mimeType ? IMAGE_MEDIA_TYPES.has(mimeType.toLowerCase()) : hasImageExtension(url);
         if (!ok) throw httpError(`${field} must be a PNG, JPEG or WebP image`, 400, 'VALIDATION_ERROR', { field });
+      }
+    },
+
+    /**
+     * A discoverable pack's avatar and banner are shown to anyone who sees the pack: each gets anonymous read if
+     * it has not (the curator chose it for a public pack; nothing else of theirs changes).
+     */
+    async publishImages(this: Self, ctx: StarterPacksContext, pack: StarterPack) {
+      for (const url of [pack.avatar, pack.banner]) {
+        if (!url || !isOnActorPod(url, pack.curator)) continue;
+        const rights = await ctx.call<{ read?: unknown } | null>(
+          'webacl.resource.hasRights',
+          { resourceUri: url, rights: { read: true }, webId: 'anon' },
+          this.systemOpts(pack.curator)
+        );
+        if (rights?.read !== true) await this.setAnonRead(ctx, url, true);
       }
     },
 
@@ -893,12 +1261,13 @@ export const StarterPacksService = {
       const rows = await this.select(
         ctx,
         memberUri,
-        `SELECT ?value ?modified WHERE {
+        `# starter-packs:approval
+        SELECT ?pref ?value ?modified WHERE {
           ?pref a <${SETTINGS_PREFERENCE_TYPE}> ;
             <${SETTINGS_APODS}category> "${FEATURES_PREFERENCE_CATEGORY}" ;
             <${SETTINGS_APODS}value> ?value .
           OPTIONAL { ?pref <${DC}modified> ?modified . }
-          FILTER(STRSTARTS(STR(?pref), "${dataBase}"))
+          FILTER(STRSTARTS(STR(?pref), ${literal(dataBase)}))
         } ORDER BY DESC(STR(?modified)) LIMIT 1`
       );
       return featuresApprovalOf(valueOf(rows[0], 'value'));
@@ -909,21 +1278,33 @@ export const StarterPacksService = {
       const rows = await this.select(
         ctx,
         webId,
-        `SELECT ?pref ?modified WHERE {
+        `# starter-packs:approval
+        SELECT ?pref ?value ?modified WHERE {
           ?pref a <${SETTINGS_PREFERENCE_TYPE}> ;
             <${SETTINGS_APODS}category> "${FEATURES_PREFERENCE_CATEGORY}" .
+          OPTIONAL { ?pref <${SETTINGS_APODS}value> ?value . }
           OPTIONAL { ?pref <${DC}modified> ?modified . }
-          FILTER(STRSTARTS(STR(?pref), "${dataBase}"))
+          FILTER(STRSTARTS(STR(?pref), ${literal(dataBase)}))
         } ORDER BY DESC(STR(?modified)) LIMIT 1`
       );
       const uri = valueOf(rows[0], 'pref');
       return uri && isSparqlSafeIri(uri) ? uri : null;
     },
 
+    /** An account of this provider that exists and is not being deleted. */
     async localAccountExists(this: Self, ctx: StarterPacksContext, actorUri: string) {
       try {
         const actor = await ctx.call<JsonObject>('activitypub.actor.get', { actorUri }, this.systemOpts(actorUri));
-        return Boolean(actor) && sameIri(idOf(actor), actorUri) && Boolean(idOf(actor.inbox));
+        if (!actor || !sameIri(idOf(actor), actorUri) || !idOf(actor.inbox)) return false;
+      } catch {
+        return false;
+      }
+      try {
+        // A deleted account keeps its actor for a day (so that others can check its Delete); it is not featured.
+        const account = await ctx.call<{ deletedAt?: unknown } | null>('auth.account.findByWebId', {
+          webId: actorUri
+        });
+        return Boolean(account) && (account!.deletedAt === undefined || account!.deletedAt === null);
       } catch {
         return false;
       }
@@ -946,28 +1327,31 @@ export const StarterPacksService = {
     },
 
     /**
-     * Adds accounts to `pack` (in memory; the caller writes the pack once), making each local member's consent
-     * record in their Pod: a FeatureAuthorization when accepted, a request when they review features. What is
-     * made is listed in `created`, so that the caller can undo it if the pack cannot be written.
+     * Adds accounts to a pack: one item each, and each local member's consent record in their Pod (a
+     * FeatureAuthorization when accepted, a request when they review features). `members` (the pack's current
+     * members) is updated. What is made is listed in `created`, so that the caller can undo it. With `publish` (a
+     * discoverable pack), an accepted item and its authorization get anonymous read.
      */
     async addMembers(
       this: Self,
       ctx: StarterPacksContext,
       pack: StarterPack,
+      members: StarterPackMember[],
       actorUris: string[],
       now: string,
-      created: MemberSideRecords
+      created: CreatedRecords,
+      publish: boolean
     ) {
       const results: AdditionResult[] = [];
       for (const actorUri of actorUris) {
-        const existing = findMember(pack.members, actorUri);
+        const existing = findMember(members, actorUri);
         const isLocal = this.isLocal(actorUri);
         const isCurator = sameIri(actorUri, pack.curator);
         let decision: AdditionDecision = decideAddition({
           actorUri,
           curatorUri: pack.curator,
           existing,
-          activeCount: activeMemberCount(pack.members),
+          activeCount: activeMemberCount(members),
           isLocal
         });
         if (decision.action !== 'skip' && decision.action !== 'refuse' && isLocal && !isCurator) {
@@ -978,7 +1362,7 @@ export const StarterPacksService = {
             actorUri,
             curatorUri: pack.curator,
             existing,
-            activeCount: activeMemberCount(pack.members),
+            activeCount: activeMemberCount(members),
             isLocal,
             localAccountExists: exists,
             blocksCurator: blocks,
@@ -993,58 +1377,75 @@ export const StarterPacksService = {
           results.push({ actorUri, result: 'refused', reason: decision.reason });
           continue;
         }
-        const member: StarterPackMember = { actorUri, state: 'pending', addedAt: now, featureAuthorization: null };
-        if (decision.action === 'accept') {
-          member.state = 'accepted';
-          if (isLocal) {
-            member.featureAuthorization = await this.createAuthorization(ctx, actorUri, pack.uri!);
-            created.authorizations.push(member.featureAuthorization);
-          }
+        const member: StarterPackMember = {
+          itemUri: null,
+          actorUri,
+          state: decision.action === 'accept' ? 'accepted' : 'pending',
+          addedAt: now,
+          updatedAt: now,
+          featureAuthorization: null
+        };
+        // The consent record first, so that an item never says accepted without one behind it.
+        if (member.state === 'accepted' && isLocal) {
+          member.featureAuthorization = await this.createAuthorization(ctx, actorUri, pack.uri!);
+          created.authorizations.push(member.featureAuthorization);
         } else if (isLocal) {
           created.requests.push(await this.createRequest(ctx, pack.curator, actorUri, pack.uri!, now));
         }
-        pack.members.push(member);
+        member.itemUri = await this.createItem(ctx, pack, member);
+        created.items.push(member.itemUri);
+        if (publish && member.state === 'accepted') await this.setMemberPublic(ctx, member, true);
+        members.push(member);
         results.push({ actorUri, result: member.state === 'accepted' ? 'accepted' : 'pending' });
       }
-      if (activeMemberCount(pack.members) > MEMBERS_MAX) {
+      if (activeMemberCount(members) > MEMBERS_MAX) {
         throw httpError(`A starter pack can feature up to ${MEMBERS_MAX} accounts`, 422, 'STARTER_PACK_MEMBER_LIMIT');
       }
       return results;
     },
 
+    /** The member's FeatureAuthorizations (for one pack, or all), direct children of their own container. */
     async findAuthorizations(this: Self, ctx: StarterPacksContext, memberUri: string, packUri?: string) {
       const containerUri = await this.containerUriOf(ctx, AUTHORIZATIONS_SERVICE, memberUri);
       const pack = packUri ? `<${packUri}>` : '?pack';
       const rows = await this.select(
         ctx,
         memberUri,
-        `SELECT ?record ${packUri ? '' : '?pack'} WHERE {
-          <${containerUri}> <${LDP_CONTAINS}> ?record .
+        `# starter-packs:authorizations
+        SELECT ?record ${packUri ? '' : '?pack'} WHERE {
           ?record a <${FEATURE_AUTHORIZATION_TYPE}> ;
+            <${AS_ATTRIBUTED_TO}> <${memberUri}> ;
             <${INTERACTING_OBJECT}> ${pack} ;
             <${INTERACTION_TARGET}> <${memberUri}> .
+          FILTER(STRSTARTS(STR(?record), ${literal(containerUri)}))
         }`
       );
-      return packUri ? rows.map(row => ({ ...row, pack: { value: packUri } })) : rows;
+      return rows
+        .filter(row => isDirectChild(valueOf(row, 'record'), containerUri))
+        .map(row => (packUri ? { ...row, pack: { value: packUri } } : row));
     },
 
+    /** The member's pending requests (for one pack, or all), direct children of their own container. */
     async findRequests(this: Self, ctx: StarterPacksContext, memberUri: string, packUri?: string) {
       const containerUri = await this.containerUriOf(ctx, REQUESTS_SERVICE, memberUri);
       const pack = packUri ? `<${packUri}>` : '?pack';
       const rows = await this.select(
         ctx,
         memberUri,
-        `SELECT ?record ${packUri ? '' : '?pack'} WHERE {
-          <${containerUri}> <${LDP_CONTAINS}> ?record .
+        `# starter-packs:requests
+        SELECT ?record ${packUri ? '' : '?pack'} WHERE {
           ?record a <${FEATURE_REQUEST_RECORD_TYPE}> ;
             <${INTERACTING_OBJECT}> ${pack} ;
             <${INTERACTION_TARGET}> <${memberUri}> .
+          FILTER(STRSTARTS(STR(?record), ${literal(containerUri)}))
         }`
       );
-      return packUri ? rows.map(row => ({ ...row, pack: { value: packUri } })) : rows;
+      return rows
+        .filter(row => isDirectChild(valueOf(row, 'record'), containerUri))
+        .map(row => (packUri ? { ...row, pack: { value: packUri } } : row));
     },
 
-    /** The member's FeatureAuthorization for this pack: the one already there, or a new one. */
+    /** The member's FeatureAuthorization for this pack (private until made public): the one there, or a new one. */
     async createAuthorization(this: Self, ctx: StarterPacksContext, memberUri: string, packUri: string) {
       const containerUri = await this.ensureContainer(ctx, AUTHORIZATIONS_SERVICE, memberUri);
       const existing = valueOf((await this.findAuthorizations(ctx, memberUri, packUri))[0], 'record');
@@ -1059,8 +1460,7 @@ export const StarterPacksService = {
         },
         this.systemOpts(memberUri)
       );
-      if (typeof uri !== 'string' || !isSparqlSafeIri(uri))
-        throw httpError('Consent not stored', 500, 'STARTER_PACK_STORE');
+      if (!isDirectChild(uri, containerUri)) throw httpError('Consent not stored', 500, 'STARTER_PACK_STORE');
       return uri;
     },
 
@@ -1085,8 +1485,7 @@ export const StarterPacksService = {
         },
         this.systemOpts(memberUri)
       );
-      if (typeof uri !== 'string' || !isSparqlSafeIri(uri))
-        throw httpError('Request not stored', 500, 'STARTER_PACK_STORE');
+      if (!isDirectChild(uri, containerUri)) throw httpError('Request not stored', 500, 'STARTER_PACK_STORE');
       return uri;
     },
 
@@ -1119,34 +1518,59 @@ export const StarterPacksService = {
       for (const uri of uris) await this.deleteResource(ctx, uri);
     },
 
-    async rollback(this: Self, ctx: StarterPacksContext, created: MemberSideRecords) {
-      for (const uri of [...created.authorizations, ...created.requests]) {
+    async rollback(this: Self, ctx: StarterPacksContext, created: CreatedRecords) {
+      for (const uri of [...created.items, ...created.authorizations, ...created.requests]) {
         await this.deleteResource(ctx, uri).catch(error =>
-          this.logger.warn('[starter-packs] could not undo a consent record', {
-            uri,
-            error: (error as Error)?.message
-          })
+          this.logger.warn('[starter-packs] could not undo a record', { uri, error: (error as Error)?.message })
         );
       }
     },
 
-    /** Anonymous read and the featuredCollections listing follow `discoverable`. */
-    async setPublic(this: Self, ctx: StarterPacksContext, pack: StarterPack, discoverable: boolean) {
-      const opts = this.systemOpts(pack.curator);
-      if (discoverable) {
+    async setAnonRead(this: Self, ctx: StarterPacksContext, resourceUri: string, readable: boolean) {
+      const opts = this.systemOpts(resourceUri);
+      if (readable) {
         await ctx.call(
           'webacl.resource.addRights',
-          { resourceUri: pack.uri, additionalRights: { anon: { read: true } }, webId: 'system' },
+          { resourceUri, additionalRights: { anon: { read: true } }, webId: 'system' },
           opts
         );
-        const collectionUri = await this.ensureFeaturedCollections(ctx, pack.curator);
-        await ctx.call('activitypub.collection.add', { collectionUri, itemUri: pack.uri }, opts);
       } else {
         await ctx.call(
           'webacl.resource.removeRights',
-          { resourceUri: pack.uri, rights: { anon: { read: true } }, webId: 'system' },
+          { resourceUri, rights: { anon: { read: true } }, webId: 'system' },
           opts
         );
+      }
+    },
+
+    /** An accepted member of a discoverable pack: their item and their FeatureAuthorization are readable by all. */
+    async setMemberPublic(this: Self, ctx: StarterPacksContext, member: StarterPackMember, readable: boolean) {
+      if (member.itemUri) await this.setAnonRead(ctx, member.itemUri, readable);
+      if (member.featureAuthorization && this.isLocal(member.featureAuthorization)) {
+        await this.setAnonRead(ctx, member.featureAuthorization, readable);
+      }
+    },
+
+    /**
+     * Anonymous read and the featuredCollections listing follow `discoverable`: the pack, its accepted items, their
+     * authorizations, and (when public) its images. Idempotent both ways, so it can be run again to repair a change
+     * that failed half-way.
+     */
+    async setPublic(
+      this: Self,
+      ctx: StarterPacksContext,
+      pack: StarterPack,
+      members: StarterPackMember[],
+      discoverable: boolean
+    ) {
+      const opts = this.systemOpts(pack.curator);
+      if (discoverable) {
+        await this.setAnonRead(ctx, pack.uri!, true);
+        for (const member of members) if (member.state === 'accepted') await this.setMemberPublic(ctx, member, true);
+        await this.publishImages(ctx, pack);
+        const collectionUri = await this.ensureFeaturedCollections(ctx, pack.curator);
+        await ctx.call('activitypub.collection.add', { collectionUri, itemUri: pack.uri }, opts);
+      } else {
         const collectionUri = this.featuredCollectionsUri(pack.curator);
         if (
           this.knownCollections.has(collectionUri) ||
@@ -1154,6 +1578,8 @@ export const StarterPacksService = {
         ) {
           await ctx.call('activitypub.collection.remove', { collectionUri, itemUri: pack.uri }, opts);
         }
+        await this.setAnonRead(ctx, pack.uri!, false);
+        for (const member of members) if (member.state === 'accepted') await this.setMemberPublic(ctx, member, false);
       }
     },
 
@@ -1161,7 +1587,7 @@ export const StarterPacksService = {
       return urlJoin(actorUri, this.settings.featuredCollectionsOptions.path);
     },
 
-    /** The actor's featuredCollections collection, made and attached if the actor predates it. */
+    /** The actor's featuredCollections collection, made and put on the actor the first time it is needed. */
     async ensureFeaturedCollections(this: Self, ctx: StarterPacksContext, actorUri: string) {
       const uri = this.featuredCollectionsUri(actorUri);
       if (this.knownCollections.has(uri)) return uri;
@@ -1179,9 +1605,9 @@ export const StarterPacksService = {
 
     /**
      * A member's own answer about a pack they are in or asked to be in: accept (also after declining or leaving),
-     * decline a request, or remove themselves. Their consent record changes in their Pod, and their entry in the
-     * pack (one write each). Leaving deletes the authorization before the pack is written, so a failure in between
-     * leaves them unfeatured rather than featured.
+     * decline a request, or remove themselves. Their consent record changes in their Pod, and their item in the
+     * curator's Pod (one write each; the pack itself is not written). Leaving deletes the authorization before the
+     * item is written, so a failure in between leaves them unfeatured rather than featured.
      */
     async memberAnswer(
       this: Self,
@@ -1193,17 +1619,29 @@ export const StarterPacksService = {
       const packUri = requirePackUri(rawPackUri);
       return this.withPackLock(packUri, async () => {
         const pack = await this.readPack(ctx, packUri);
-        const member = pack ? findMember(pack.members, memberUri) : undefined;
+        const members = pack ? await this.listMembers(ctx, pack) : [];
+        const member = findMember(members, memberUri);
         const next = member ? nextMemberState(member.state, event) : null;
+        const now = new Date().toISOString();
 
         if (event === 'revoke') {
           // Whatever the pack says (or if it is gone), nothing of the member's own consent stays.
           await this.deleteMemberSide(ctx, memberUri, packUri, member?.featureAuthorization);
           if (pack && member && next) {
+            const wasPublic = pack.discoverable && member.state === 'accepted';
             member.state = next;
             member.featureAuthorization = null;
-            pack.updatedAt = new Date().toISOString();
-            await this.writePack(ctx, pack);
+            member.updatedAt = now;
+            await this.writeItem(ctx, pack, member);
+            if (wasPublic && member.itemUri) {
+              await this.setAnonRead(ctx, member.itemUri, false).catch(error =>
+                // The item's `get` serves only accepted items to anyone but the curator, whatever its rights.
+                this.logger.warn('[starter-packs] could not make a revoked item private', {
+                  packUri,
+                  error: (error as Error)?.message
+                })
+              );
+            }
             this.emitChanged(ctx, pack.curator, packUri, 'member-answer');
           }
           return { data: { packUri, state: member ? member.state : null } };
@@ -1214,49 +1652,109 @@ export const StarterPacksService = {
 
         if (event === 'decline') {
           member.state = next;
-          pack.updatedAt = new Date().toISOString();
-          await this.writePack(ctx, pack);
+          member.updatedAt = now;
+          await this.writeItem(ctx, pack, member);
           await this.deleteMemberSide(ctx, memberUri, packUri, null);
           this.emitChanged(ctx, pack.curator, packUri, 'member-answer');
           return { data: { packUri, state: member.state } };
         }
 
         // accept
-        if (member.state !== 'pending' && activeMemberCount(pack.members) >= MEMBERS_MAX) {
+        if (member.state !== 'pending' && activeMemberCount(members) >= MEMBERS_MAX) {
           throw httpError('This starter pack is full', 409, 'STARTER_PACK_MEMBER_LIMIT');
         }
         const authorization = await this.createAuthorization(ctx, memberUri, packUri);
+        const previous = { ...member };
         member.state = 'accepted';
         member.featureAuthorization = authorization;
-        pack.updatedAt = new Date().toISOString();
+        member.updatedAt = now;
         try {
-          await this.writePack(ctx, pack);
+          await this.writeItem(ctx, pack, member);
         } catch (error) {
-          await this.rollback(ctx, { authorizations: [authorization], requests: [] });
+          Object.assign(member, previous);
+          await this.rollback(ctx, { items: [], authorizations: [authorization], requests: [] });
           throw error;
         }
         for (const row of await this.findRequests(ctx, memberUri, packUri)) {
           const uri = valueOf(row, 'record');
           if (uri) await this.deleteResource(ctx, uri);
         }
+        if (pack.discoverable) {
+          await this.setMemberPublic(ctx, member, true).catch(error =>
+            this.logger.warn('[starter-packs] could not make an accepted member public', {
+              packUri,
+              error: (error as Error)?.message
+            })
+          );
+        }
         this.emitChanged(ctx, pack.curator, packUri, 'member-answer');
         return { data: { packUri, state: member.state, featureAuthorization: authorization } };
       });
     },
 
-    /** Leaves (revokes) every pack of `curatorUri` that `memberUri` is in or asked to be in. */
-    async revokeMembershipsFor(this: Self, ctx: StarterPacksContext, memberUri: string, curatorUri: string) {
+    /**
+     * Leaves (revokes) every pack on this provider that `memberUri` is in or asked to be in: those of
+     * `curatorUri` only, or every curator's (null). Found from the member's own consent records.
+     */
+    async revokeMembershipsFor(this: Self, ctx: StarterPacksContext, memberUri: string, curatorUri: string | null) {
       const [authorizations, requests] = await Promise.all([
         this.findAuthorizations(ctx, memberUri),
         this.findRequests(ctx, memberUri)
       ]);
-      const packs = new Set(
-        [...authorizations, ...requests]
-          .map(row => valueOf(row, 'pack'))
-          .filter((uri): uri is string => Boolean(uri) && isOnActorPod(uri, curatorUri))
-      );
+      const packs = [
+        ...new Set(
+          [...authorizations, ...requests]
+            .map(row => valueOf(row, 'pack'))
+            .filter(
+              (uri): uri is string =>
+                Boolean(uri) && this.isLocal(uri!) && (!curatorUri || isOnActorPod(uri, curatorUri))
+            )
+        )
+      ].slice(0, FORGET_MAX_PACKS);
       for (const packUri of packs) await this.memberAnswer(ctx, memberUri, packUri, 'revoke');
-      return packs.size;
+      return packs.length;
+    },
+
+    /**
+     * A deleted curator's packs: the members' consent records on this provider are deleted and each pack stops
+     * being public (its own data goes with the Pod's dataset). At most `budget.left` records are deleted.
+     */
+    async forgetCuratorPacks(this: Self, ctx: StarterPacksContext, curatorUri: string, budget: { left: number }) {
+      const packUris = (await this.listPackUris(ctx, curatorUri)).slice(0, FORGET_MAX_PACKS);
+      let count = 0;
+      for (const packUri of packUris) {
+        await this.withPackLock(packUri, async () => {
+          const pack = await this.readPack(ctx, packUri);
+          if (!pack) return;
+          const members = await this.listMembers(ctx, pack);
+          if (pack.discoverable) {
+            await this.setAnonRead(ctx, packUri, false).catch(error =>
+              this.logger.warn('[starter-packs] could not make a deleted curator pack private', {
+                error: (error as Error)?.message
+              })
+            );
+          }
+          for (const member of members) {
+            if (budget.left <= 0) break;
+            if (!this.isLocal(member.actorUri) || sameIri(member.actorUri, curatorUri)) continue;
+            budget.left -= 1;
+            await this.deleteMemberSide(ctx, member.actorUri, packUri, member.featureAuthorization).catch(error =>
+              this.logger.warn('[starter-packs] could not delete a member record of a deleted curator', {
+                error: (error as Error)?.message
+              })
+            );
+          }
+          count += 1;
+          this.emitChanged(ctx, curatorUri, packUri, 'deleted');
+        });
+        if (budget.left <= 0) {
+          this.logger.warn('[starter-packs] stopped clearing a deleted curator packs (limit reached)', {
+            packs: packUris.length
+          });
+          break;
+        }
+      }
+      return count;
     }
   }
 };

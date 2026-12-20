@@ -1,33 +1,46 @@
 // Starter packs (Bluesky's app.bsky.graph.starterpack, Mastodon 4.6's FEP-7aa9 FeaturedCollection): what the
-// curator's packs container, the members' consent containers and the dashboard API share. Pure functions only.
+// curator's containers, the members' consent containers and the dashboard API share. Pure functions only.
 //
-// A pack is one resource in its curator's Pod, of type FeaturedCollection. Its members are FeaturedItems (blank
-// nodes of the pack) naming the account featured, with a state the curator's Pod keeps:
+// Storage (one small resource per thing that changes on its own, so that a change writes only what changed):
+//
+//   <curator pod>/data/starter-packs/<id>        the pack: its metadata only, of type FeaturedCollection
+//   <curator pod>/data/starter-pack-items/<id>   one FeaturedItem per account featured or asked, naming its pack
+//                                                (apods:featuredIn) and the state the curator's Pod keeps
+//   <member pod>/data/feature-authorizations/<id> a local member's consent (FEP-7aa9 FeatureAuthorization)
+//   <member pod>/data/feature-requests/<id>       a request waiting for a local member's answer (private)
+//
+// A member's state:
 //
 //   pending   asked, not answered (a local account that reviews features, or any account on another server)
 //   accepted  featured; for a local account, a FeatureAuthorization in the member's own Pod backs it
 //   rejected  the member declined
-//   revoked   the member removed themselves (or blocked the curator)
+//   revoked   the member removed themselves (or blocked the curator, or their account was deleted)
 //
-// Rejected and revoked entries are kept so that the same account is not asked again, and are shown to no one but
+// Rejected and revoked items are kept so that the same account is not asked again, and are shown to no one but
 // the curator. Only accepted members count as featured; pending and accepted ones count toward the cap of 150
 // (Bluesky's), the curator included (added, accepted, when the pack is made, as Bluesky does).
 //
-// Stored shape (compacted with starterPackContext()):
+// Trust: a pack or an item counts only when its URI is a direct child of the curator's own packs or items
+// container (only this provider, as system, can create one there; the LDP API refuses every write to them) and it
+// has the right type. Whatever else claims to be a pack or an item (a FeaturedCollection posted elsewhere in the
+// Pod, an ldp:contains added to the container by hand) is ignored. For publishing, a local member counts only when
+// their FeatureAuthorization for the pack exists in their own Pod (the `verifiedMembers` action).
 //
-//   { "@context": [AS, { FEP-7aa9 terms, apods terms }], "type": "FeaturedCollection", "attributedTo": <curator>,
-//     "name", "summary", "icon": <avatar>, "image": <banner>, "topic", "language", "sensitive", "discoverable",
-//     "feeds": [..], "published", "updated",
-//     "items": [{ "type": "FeaturedItem", "featuredObject": <actor>, "featureAuthorization": <uri>,
-//                 "featureState": "accepted", "addedAt": <iso> }] }
+// Shapes, as Mastodon 4.6 serves them (app/serializers/activitypub/featured_collection_serializer.rb,
+// featured_item_serializer.rb; terms as app/helpers/context_helper.rb defines them):
 //
-// A member's consent record, in the member's own Pod (anonymous read, so that other servers can check it):
+//   pack   { "type": "FeaturedCollection", "id", "attributedTo", "name", "summary" | "summaryMap": { <lang> },
+//            "topic": { "type": "Hashtag", "name": "#tag", "href" }, "sensitive", "discoverable", "published",
+//            "updated", "totalItems", "orderedItems": [ item, ... ] }   (+ icon, image, feeds, language: ours)
+//   item   { "type": "FeaturedItem", "id", "featuredObject", "featureAuthorization", "published" }
+//   consent { "type": "FeatureAuthorization", "id", "attributedTo": <member>, "interactingObject": <pack>,
+//            "interactionTarget": <member> }
 //
-//   { "@context": [AS, { FeatureAuthorization, gts, interactingObject, interactionTarget }],
-//     "type": "FeatureAuthorization", "attributedTo": <member>, "interactingObject": <pack>,
-//     "interactionTarget": <member> }
+// orderedItems is never stored (an ordered list is an RDF list of blank nodes, rewritten whole on every change):
+// it is built when a pack is served, from the accepted items, in the order they were added (published).
 
 import moleculer from 'moleculer';
+import { featuredCollectionsJsonldTerms } from '../utils/featured-collections-jsonld-terms.mts';
 import { isOnActorPod, isSparqlSafeIri, parseHttpUri, sameIri } from './actor-binding.mts';
 
 const { MoleculerError } = moleculer.Errors;
@@ -44,13 +57,19 @@ export const FEATURED_COLLECTION_TYPE = `${FEP7AA9}FeaturedCollection`;
 export const FEATURED_ITEM_TYPE = `${FEP7AA9}FeaturedItem`;
 export const FEATURE_AUTHORIZATION_TYPE = `${FEP7AA9}FeatureAuthorization`;
 export const FEATURED_COLLECTIONS_PREDICATE = `${FEP7AA9}featuredCollections`;
+export const FEATURED_OBJECT = `${FEP7AA9}featuredObject`;
+export const FEATURE_AUTHORIZATION_PREDICATE = `${FEP7AA9}featureAuthorization`;
 export const FEATURE_REQUEST_RECORD_TYPE = `${APODS}IncomingFeatureRequest`;
+export const FEATURED_IN = `${APODS}featuredIn`;
+export const FEATURE_STATE = `${APODS}featureState`;
 export const INTERACTING_OBJECT = `${GTS}interactingObject`;
 export const INTERACTION_TARGET = `${GTS}interactionTarget`;
 
-// The containers (one each per Pod) and the services that keep them.
+// The containers (one each per Pod, made the first time one is needed) and the services that keep them.
 export const PACKS_SERVICE = 'starter-packs';
 export const PACKS_PATH = '/starter-packs';
+export const ITEMS_SERVICE = 'starter-pack-items';
+export const ITEMS_PATH = '/starter-pack-items';
 export const AUTHORIZATIONS_SERVICE = 'starter-pack-feature-authorizations';
 export const AUTHORIZATIONS_PATH = '/feature-authorizations';
 export const REQUESTS_SERVICE = 'starter-pack-feature-requests';
@@ -81,10 +100,15 @@ export type MemberState = (typeof MEMBER_STATES)[number];
 /** States that hold a place in the pack (count toward the cap). */
 export const ACTIVE_STATES: ReadonlySet<MemberState> = new Set<MemberState>(['pending', 'accepted']);
 
+/** One account in a pack: its FeaturedItem. */
 export interface StarterPackMember {
+  itemUri: string | null;
   actorUri: string;
   state: MemberState;
+  /** When the account was added (the item's `published`; it never changes). */
   addedAt: string;
+  /** When the item's state last changed. */
+  updatedAt: string;
   featureAuthorization: string | null;
 }
 
@@ -100,42 +124,36 @@ export interface StarterPackMetadata {
   feeds: string[];
 }
 
+/** A pack's own resource: its metadata (members are items of their own). */
 export interface StarterPack extends StarterPackMetadata {
   uri: string | null;
   curator: string;
-  members: StarterPackMember[];
   createdAt: string;
   updatedAt: string;
 }
 
 type JsonObject = Record<string, unknown>;
 
-/** The terms a pack is stored and served with, after the ActivityStreams context. */
+/** The terms a pack, its items and the consent records are stored and served with, after ActivityStreams. */
 export const STARTER_PACK_TERMS = Object.freeze({
-  fep7aa9: FEP7AA9,
   gts: GTS,
   toot: TOOT,
   apods: APODS,
   dc: DC,
-  FeaturedCollection: 'fep7aa9:FeaturedCollection',
-  FeaturedItem: 'fep7aa9:FeaturedItem',
-  FeatureAuthorization: 'fep7aa9:FeatureAuthorization',
-  featuredObject: Object.freeze({ '@id': 'fep7aa9:featuredObject', '@type': '@id' }),
-  featureAuthorization: Object.freeze({ '@id': 'fep7aa9:featureAuthorization', '@type': '@id' }),
-  featuredCollections: Object.freeze({ '@id': 'fep7aa9:featuredCollections', '@type': '@id' }),
-  topic: 'fep7aa9:topic',
-  discoverable: 'toot:discoverable',
+  ...featuredCollectionsJsonldTerms,
+  Hashtag: 'as:Hashtag',
   sensitive: 'as:sensitive',
-  interactingObject: Object.freeze({ '@id': 'gts:interactingObject', '@type': '@id' }),
-  interactionTarget: Object.freeze({ '@id': 'gts:interactionTarget', '@type': '@id' }),
-  featureState: 'apods:featureState',
-  addedAt: 'apods:addedAt',
+  discoverable: 'toot:discoverable',
+  interactingObject: Object.freeze({ '@id': INTERACTING_OBJECT, '@type': '@id' }),
+  interactionTarget: Object.freeze({ '@id': INTERACTION_TARGET, '@type': '@id' }),
+  featuredIn: Object.freeze({ '@id': FEATURED_IN, '@type': '@id' }),
+  featureState: FEATURE_STATE,
   feeds: 'apods:feeds',
   language: 'dc:language',
   IncomingFeatureRequest: 'apods:IncomingFeatureRequest'
 });
 
-/** A fresh copy of the context packs and consent records are stored and served with. */
+/** A fresh copy of the context packs, items and consent records are stored and served with. */
 export const starterPackContext = (): [string, JsonObject] =>
   JSON.parse(JSON.stringify([AS_CONTEXT, STARTER_PACK_TERMS]));
 
@@ -436,6 +454,29 @@ export function nextMemberState(current: MemberState, event: MemberEvent): Membe
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Where packs and items may live
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Whether `uri` is a resource directly inside `containerUri` (one path segment, shaped like an id this provider
+ * generates), with no query or fragment. Only such a URI can be a pack or an item: the LDP API cannot create one
+ * there, and a resource elsewhere that an ldp:contains claims for the container is not one.
+ */
+export function isDirectChild(uri: unknown, containerUri: unknown): boolean {
+  if (typeof uri !== 'string' || typeof containerUri !== 'string') return false;
+  const container = containerUri.endsWith('/') ? containerUri : `${containerUri}/`;
+  const url = parseHttpUri(uri);
+  if (!url || url.search || url.hash || !uri.startsWith(container) || !isSparqlSafeIri(uri)) return false;
+  return isPackId(uri.slice(container.length));
+}
+
+/** The Hashtag page of a topic on this provider (as utils/hashtags.mts builds them for posts). */
+export function topicHref(baseUrl: string | null | undefined, topic: string): string | undefined {
+  if (!baseUrl) return undefined;
+  return `${baseUrl.replace(/\/$/u, '')}/tags/${encodeURIComponent(topic)}`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // JSON-LD
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -460,50 +501,71 @@ const booleanOf = (value: unknown, fallback: boolean): boolean => {
   return fallback;
 };
 
-/** A pack as stored (compacted with starterPackContext()), read into its model. Tolerant of one-item lists. */
+const typeNamesOf = (resource: JsonObject): string[] =>
+  listOf(resource.type ?? resource['@type'])
+    .filter((type): type is string => typeof type === 'string')
+    .map(type => (type.startsWith(FEP7AA9) ? type.slice(FEP7AA9.length) : type.replace(/^fep7aa9:/u, '')));
+
+/** Whether a stored resource has the type `name` (FeaturedCollection, FeaturedItem, ...). */
+export const hasType = (resource: unknown, name: string): boolean =>
+  Boolean(resource && typeof resource === 'object') && typeNamesOf(resource as JsonObject).includes(name);
+
+/** The topic's name, without '#', from the stored Hashtag (or a bare string). */
+function topicOf(value: unknown): string | null {
+  const first = listOf(value)[0];
+  const name =
+    first && typeof first === 'object'
+      ? stringOf((first as JsonObject).name)
+      : typeof first === 'string'
+        ? first
+        : null;
+  return name ? name.replace(/^#/u, '') || null : null;
+}
+
+/** The description and its language, from `summary` or `summaryMap` (Mastodon sends one or the other). */
+function descriptionOf(resource: JsonObject): { description: string | null; language: string | null } {
+  const plain = stringOf(listOf(resource.summary)[0]);
+  if (plain) return { description: plain, language: null };
+  const map = resource.summaryMap;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    for (const [language, text] of Object.entries(map as JsonObject)) {
+      const value = stringOf(listOf(text)[0]);
+      if (value) return { description: value, language };
+    }
+  }
+  return { description: null, language: null };
+}
+
+/** A pack's resource as stored (compacted with starterPackContext()), read into its model; null if it is none. */
 export function packFromResource(resource: unknown): StarterPack | null {
   if (!resource || typeof resource !== 'object') return null;
   const r = resource as JsonObject;
+  if (!hasType(r, 'FeaturedCollection')) return null;
   const curator = stringOf(r.attributedTo);
   if (!curator) return null;
-  const members: StarterPackMember[] = [];
-  for (const item of listOf(r.items)) {
-    if (!item || typeof item !== 'object') continue;
-    const entry = item as JsonObject;
-    const actorUri = stringOf(entry.featuredObject);
-    const state = stringOf(entry.featureState);
-    if (!actorUri || !isMemberState(state) || findMember(members, actorUri)) continue;
-    members.push({
-      actorUri,
-      state,
-      addedAt: stringOf(entry.addedAt) || '',
-      featureAuthorization: stringOf(entry.featureAuthorization)
-    });
-  }
-  members.sort((a, b) => a.addedAt.localeCompare(b.addedAt) || a.actorUri.localeCompare(b.actorUri));
+  const { description, language: summaryLanguage } = descriptionOf(r);
   return {
     uri: stringOf(r.id) || stringOf(r['@id']),
     curator,
     name: stringOf(r.name) || '',
-    description: stringOf(r.summary),
+    description,
     avatar: stringOf(r.icon),
     banner: stringOf(r.image),
-    topic: stringOf(r.topic),
-    language: stringOf(r.language),
+    topic: topicOf(r.topic),
+    language: stringOf(r.language) || summaryLanguage,
     sensitive: booleanOf(r.sensitive, false),
     discoverable: booleanOf(r.discoverable, true),
     feeds: listOf(r.feeds)
       .map(stringOf)
       .filter((feed): feed is string => Boolean(feed))
       .sort(),
-    members,
     createdAt: stringOf(r.published) || '',
     updatedAt: stringOf(r.updated) || stringOf(r.published) || ''
   };
 }
 
-/** The resource a pack is stored as (its id is given by the store). */
-export function packToResource(pack: StarterPack): JsonObject {
+/** The resource a pack is stored as: its metadata only (its id is given by the store when it is created). */
+export function packToResource(pack: StarterPack, { baseUrl = null }: { baseUrl?: string | null } = {}): JsonObject {
   const resource: JsonObject = {
     '@context': starterPackContext(),
     type: 'FeaturedCollection',
@@ -515,49 +577,121 @@ export function packToResource(pack: StarterPack): JsonObject {
     updated: pack.updatedAt
   };
   if (pack.uri) resource.id = pack.uri;
-  if (pack.description) resource.summary = pack.description;
+  if (pack.description) {
+    if (pack.language) resource.summaryMap = { [pack.language]: pack.description };
+    else resource.summary = pack.description;
+  }
   if (pack.avatar) resource.icon = pack.avatar;
   if (pack.banner) resource.image = pack.banner;
-  if (pack.topic) resource.topic = pack.topic;
+  if (pack.topic) {
+    const topic: JsonObject = { type: 'Hashtag', name: `#${pack.topic}` };
+    const href = topicHref(baseUrl, pack.topic);
+    if (href) topic.href = href;
+    resource.topic = topic;
+  }
   if (pack.language) resource.language = pack.language;
   if (pack.feeds.length > 0) resource.feeds = [...pack.feeds];
-  if (pack.members.length > 0) {
-    resource.items = pack.members.map(member => {
-      const item: JsonObject = {
-        type: 'FeaturedItem',
-        featuredObject: member.actorUri,
-        featureState: member.state,
-        addedAt: member.addedAt
-      };
-      if (member.featureAuthorization) item.featureAuthorization = member.featureAuthorization;
-      return item;
-    });
-  }
   return resource;
 }
 
-/**
- * A pack as anyone but its curator may see it: only accepted members, without their state (who declined, left or
- * has not answered is the curator's business), in the order they were added, and the count of them.
- */
-export function publicPackView(resource: JsonObject): JsonObject {
-  const pack = packFromResource(resource);
-  const view: JsonObject = { ...resource };
-  delete view.items;
-  const accepted = (pack?.members || []).filter(member => member.state === 'accepted');
-  view.totalItems = accepted.length;
-  if (accepted.length > 0) {
-    view.items = accepted.map(member => {
-      const item: JsonObject = { type: 'FeaturedItem', featuredObject: member.actorUri };
-      if (member.featureAuthorization) item.featureAuthorization = member.featureAuthorization;
-      return item;
-    });
-  }
-  return view;
+/** The resource one member is stored as, in the curator's items container. */
+export function itemToResource(
+  member: StarterPackMember,
+  { curator, packUri }: { curator: string; packUri: string }
+): JsonObject {
+  const resource: JsonObject = {
+    '@context': starterPackContext(),
+    type: 'FeaturedItem',
+    attributedTo: curator,
+    featuredIn: packUri,
+    featuredObject: member.actorUri,
+    featureState: member.state,
+    published: member.addedAt,
+    updated: member.updatedAt
+  };
+  if (member.itemUri) resource.id = member.itemUri;
+  if (member.featureAuthorization) resource.featureAuthorization = member.featureAuthorization;
+  return resource;
 }
 
+/** A stored item read into its model, or null when it is none (or names another pack or curator). */
+export function memberFromItem(
+  resource: unknown,
+  { curator, packUri }: { curator?: string; packUri?: string } = {}
+): StarterPackMember | null {
+  if (!resource || typeof resource !== 'object') return null;
+  const r = resource as JsonObject;
+  if (!hasType(r, 'FeaturedItem')) return null;
+  const actorUri = stringOf(r.featuredObject);
+  const state = stringOf(r.featureState);
+  if (!actorUri || !isMemberState(state)) return null;
+  if (curator && !sameIri(stringOf(r.attributedTo), curator)) return null;
+  if (packUri && !sameIri(stringOf(r.featuredIn), packUri)) return null;
+  const addedAt = stringOf(r.published) || '';
+  return {
+    itemUri: stringOf(r.id) || stringOf(r['@id']),
+    actorUri,
+    state,
+    addedAt,
+    updatedAt: stringOf(r.updated) || addedAt,
+    featureAuthorization: stringOf(r.featureAuthorization)
+  };
+}
+
+/** Members in the order they were added (then by account, so that the order is stable). */
+export function sortMembers(members: StarterPackMember[]): StarterPackMember[] {
+  return members.sort((a, b) => a.addedAt.localeCompare(b.addedAt) || a.actorUri.localeCompare(b.actorUri));
+}
+
+/** When the pack last changed: its metadata, or any member's state. */
+export function lastUpdateOf(pack: StarterPack, members: readonly StarterPackMember[]): string {
+  return members.reduce((latest, member) => (member.updatedAt > latest ? member.updatedAt : latest), pack.updatedAt);
+}
+
+/** One item as Mastodon serves it (FeaturedItemSerializer). */
+export function publicItem(member: StarterPackMember): JsonObject {
+  const item: JsonObject = { type: 'FeaturedItem', featuredObject: member.actorUri, published: member.addedAt };
+  if (member.itemUri) item.id = member.itemUri;
+  if (member.featureAuthorization) item.featureAuthorization = member.featureAuthorization;
+  return item;
+}
+
+/**
+ * A pack as it is served: Mastodon's FeaturedCollection shape, with its accepted members only, in the order they
+ * were added, without their state (who declined, left or has not answered is the curator's business). With
+ * `everyone` (the curator's own read), every item is listed, with its featureState.
+ */
+export function packDocument(
+  pack: StarterPack,
+  members: readonly StarterPackMember[],
+  { baseUrl = null, everyone = false }: { baseUrl?: string | null; everyone?: boolean } = {}
+): JsonObject {
+  const document = packToResource({ ...pack, updatedAt: lastUpdateOf(pack, members) }, { baseUrl });
+  const accepted = members.filter(member => member.state === 'accepted');
+  document.totalItems = accepted.length;
+  const listed = everyone ? members : accepted;
+  document.orderedItems = listed.map(member =>
+    everyone ? { ...publicItem(member), featureState: member.state } : publicItem(member)
+  );
+  return document;
+}
+
+/** An item as anyone but the curator may read it on its own (only an accepted one is readable by them). */
+export function publicItemDocument(member: StarterPackMember): JsonObject {
+  return { '@context': starterPackContext(), ...publicItem(member) };
+}
+
+const memberForApi = (member: StarterPackMember): JsonObject => ({
+  itemUri: member.itemUri,
+  actorUri: member.actorUri,
+  state: member.state,
+  addedAt: member.addedAt,
+  updatedAt: member.updatedAt,
+  featureAuthorization: member.featureAuthorization
+});
+
 /** The pack as the dashboard API answers its curator. */
-export function packForOwner(pack: StarterPack): JsonObject {
+export function packForOwner(pack: StarterPack, members: readonly StarterPackMember[]): JsonObject {
   return {
     id: pack.uri ? packIdOf(pack.uri) : null,
     uri: pack.uri,
@@ -571,16 +705,21 @@ export function packForOwner(pack: StarterPack): JsonObject {
     sensitive: pack.sensitive,
     discoverable: pack.discoverable,
     feeds: [...pack.feeds],
-    memberCount: pack.members.filter(member => member.state === 'accepted').length,
-    pendingCount: pack.members.filter(member => member.state === 'pending').length,
-    members: pack.members.map(member => ({ ...member })),
+    memberCount: members.filter(member => member.state === 'accepted').length,
+    pendingCount: members.filter(member => member.state === 'pending').length,
+    members: members.map(memberForApi),
     createdAt: pack.createdAt,
-    updatedAt: pack.updatedAt
+    updatedAt: lastUpdateOf(pack, members)
   };
 }
 
 /** A pack as a member sees it in their own lists: what it is and who made it, not who else said no. */
-export function packForMember(pack: StarterPack, memberUri: string, state: MemberState | null): JsonObject {
+export function packForMember(
+  pack: StarterPack,
+  members: readonly StarterPackMember[],
+  memberUri: string,
+  state: MemberState | null
+): JsonObject {
   return {
     id: pack.uri ? packIdOf(pack.uri) : null,
     uri: pack.uri,
@@ -590,8 +729,8 @@ export function packForMember(pack: StarterPack, memberUri: string, state: Membe
     avatar: pack.avatar,
     topic: pack.topic,
     discoverable: pack.discoverable,
-    memberCount: pack.members.filter(member => member.state === 'accepted').length,
-    state: state ?? findMember(pack.members, memberUri)?.state ?? null
+    memberCount: members.filter(member => member.state === 'accepted').length,
+    state: state ?? findMember(members, memberUri)?.state ?? null
   };
 }
 
@@ -645,10 +784,10 @@ interface ForwardContext {
 }
 
 /**
- * Controlled actions for the containers of packs, authorizations and requests: what the LDP API would write there
- * (POST, PUT, PATCH, DELETE by the Pod owner or an app) is refused, since it would skip the checks and the other
- * side of the consent (a deleted authorization behind an accepted member, a member marked accepted with none).
- * The starter-packs service writes them as system, through ldp.* directly.
+ * Controlled actions for the containers of packs, items, authorizations and requests: what the LDP API would
+ * write there (POST, PUT, PATCH, DELETE by the Pod owner or an app) is refused, since it would skip the checks and
+ * the other side of the consent (a deleted authorization behind an accepted member, a member marked accepted with
+ * none). The starter-packs service writes them as system, through ldp.* directly.
  */
 export function refuseDirectWrites() {
   const guard = (action: string) => ({

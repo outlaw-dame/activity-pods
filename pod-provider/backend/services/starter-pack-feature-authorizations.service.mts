@@ -4,14 +4,16 @@
  *
  *  - One per (pack, member), made when a local member is added to a pack and accepts (at once, or later when they
  *    review features), deleted when they remove themselves or the curator removes them or deletes the pack.
- *  - Readable by anyone (anonymous read, newResourcesPermissions), so a server showing the pack can check it; the
- *    pack's FeaturedItem names it (featureAuthorization).
+ *  - Private when made; readable by anyone (anonymous read) while the pack is discoverable, so that a server
+ *    showing the pack can check it (the pack's FeaturedItem names it, featureAuthorization). The starter-packs
+ *    service adds and removes that right with the pack's `discoverable`: an authorization for a private pack
+ *    says nothing to anyone but the member.
  *  - Served with the FEP-7aa9 terms (the `get` of this container frames it with lib/starter-packs' context unless
  *    the request asks for another one).
  *  - Written only by the starter-packs service (as system): a write through the LDP API is refused, since deleting
  *    one there would leave the pack saying the member accepted.
  *
- * The container is created for new Pods when they register, and for older Pods the first time one is stored.
+ * The container is made the first time one is stored (not at sign-up).
  */
 
 import { ControlledContainerMixin } from '@semapps/ldp';
@@ -36,13 +38,11 @@ export const StarterPackFeatureAuthorizationsService = {
     path: AUTHORIZATIONS_PATH,
     acceptedTypes: [FEATURE_AUTHORIZATION_TYPE],
     excludeFromMirror: true,
-    // The listing is the owner's only; each authorization is public.
+    // The listing is the owner's only; an authorization is public only while its pack is discoverable.
     permissions: {},
-    newResourcesPermissions: {
-      anon: {
-        read: true
-      }
-    }
+    newResourcesPermissions: {},
+    // Made on first use (middlewares/pod-container-bootstrap.mts skips it at sign-up).
+    createOnFirstUse: true
   },
   actions: {
     get: {

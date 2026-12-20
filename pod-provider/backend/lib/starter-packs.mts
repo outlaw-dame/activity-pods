@@ -41,7 +41,7 @@
 
 import moleculer from 'moleculer';
 import { featuredCollectionsJsonldTerms } from '../utils/featured-collections-jsonld-terms.mts';
-import { isOnActorPod, isSparqlSafeIri, parseHttpUri, sameIri } from './actor-binding.mts';
+import { isOnActorPod, isSparqlSafeIri, parseHttpUri, sameIri, sameOrigin } from './actor-binding.mts';
 import { isDid } from './atproto-block-enforcement.mts';
 
 const { MoleculerError } = moleculer.Errors;
@@ -63,6 +63,12 @@ export const FEATURE_AUTHORIZATION_PREDICATE = `${FEP7AA9}featureAuthorization`;
 export const FEATURE_REQUEST_RECORD_TYPE = `${APODS}IncomingFeatureRequest`;
 export const FEATURED_IN = `${APODS}featuredIn`;
 export const FEATURE_STATE = `${APODS}featureState`;
+/** On a remote member's item: the id of the FeatureRequest sent to them (their Accept or Reject names it). */
+export const FEATURE_REQUEST_PREDICATE = `${APODS}featureRequest`;
+/** On a local member's consent for a pack elsewhere: the curator who asked (their server is told of a revocation). */
+export const CURATOR_PREDICATE = `${APODS}curator`;
+export const FEATURE_REQUEST_TYPE = `${FEP7AA9}FeatureRequest`;
+export const AS_PUBLIC = `${AS}Public`;
 export const INTERACTING_OBJECT = `${GTS}interactingObject`;
 export const INTERACTION_TARGET = `${GTS}interactionTarget`;
 
@@ -111,6 +117,8 @@ export interface StarterPackMember {
   /** When the item's state last changed. */
   updatedAt: string;
   featureAuthorization: string | null;
+  /** For an account elsewhere: the id of the FeatureRequest sent to it. */
+  featureRequest?: string | null;
 }
 
 export interface StarterPackMetadata {
@@ -149,6 +157,8 @@ export const STARTER_PACK_TERMS = Object.freeze({
   interactionTarget: Object.freeze({ '@id': INTERACTION_TARGET, '@type': '@id' }),
   featuredIn: Object.freeze({ '@id': FEATURED_IN, '@type': '@id' }),
   featureState: FEATURE_STATE,
+  featureRequest: Object.freeze({ '@id': FEATURE_REQUEST_PREDICATE, '@type': '@id' }),
+  curator: Object.freeze({ '@id': CURATOR_PREDICATE, '@type': '@id' }),
   feeds: 'apods:feeds',
   language: 'dc:language',
   IncomingFeatureRequest: 'apods:IncomingFeatureRequest'
@@ -637,6 +647,7 @@ export function itemToResource(
   };
   if (member.itemUri) resource.id = member.itemUri;
   if (member.featureAuthorization) resource.featureAuthorization = member.featureAuthorization;
+  if (member.featureRequest) resource.featureRequest = member.featureRequest;
   return resource;
 }
 
@@ -654,7 +665,7 @@ export function memberFromItem(
   if (curator && !sameIri(stringOf(r.attributedTo), curator)) return null;
   if (packUri && !sameIri(stringOf(r.featuredIn), packUri)) return null;
   const addedAt = stringOf(r.published) || '';
-  return {
+  const member: StarterPackMember = {
     itemUri: stringOf(r.id) || stringOf(r['@id']),
     actorUri,
     state,
@@ -662,6 +673,9 @@ export function memberFromItem(
     updatedAt: stringOf(r.updated) || addedAt,
     featureAuthorization: stringOf(r.featureAuthorization)
   };
+  const featureRequest = stringOf(r.featureRequest);
+  if (featureRequest) member.featureRequest = featureRequest;
+  return member;
 }
 
 /** Members in the order they were added (then by account, so that the order is stable). */
@@ -764,18 +778,23 @@ export function packForMember(
 /** A member's FeatureAuthorization, as stored in their Pod (its id is given by the store). */
 export function featureAuthorizationResource({
   memberUri,
-  packUri
+  packUri,
+  curatorUri = null
 }: {
   memberUri: string;
   packUri: string;
+  /** For a pack elsewhere: its curator, so that their server can be told when the member leaves. */
+  curatorUri?: string | null;
 }): JsonObject {
-  return {
+  const resource: JsonObject = {
     '@context': starterPackContext(),
     type: 'FeatureAuthorization',
     attributedTo: memberUri,
     interactingObject: packUri,
     interactionTarget: memberUri
   };
+  if (curatorUri) resource.curator = curatorUri;
+  return resource;
 }
 
 /** A pending request, as kept (privately) in the member's Pod until they answer. */
@@ -783,14 +802,17 @@ export function featureRequestRecordResource({
   curatorUri,
   memberUri,
   packUri,
-  published
+  published,
+  requestId = null
 }: {
   curatorUri: string;
   memberUri: string;
   packUri: string;
   published: string;
+  /** For a pack elsewhere: the id of the curator's FeatureRequest, which the answer names. */
+  requestId?: string | null;
 }): JsonObject {
-  return {
+  const resource: JsonObject = {
     '@context': starterPackContext(),
     type: 'IncomingFeatureRequest',
     actor: curatorUri,
@@ -798,6 +820,8 @@ export function featureRequestRecordResource({
     interactionTarget: memberUri,
     published
   };
+  if (requestId) resource.featureRequest = requestId;
+  return resource;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -835,5 +859,242 @@ export function refuseDirectWrites() {
     put: guard('ldp.resource.put'),
     patch: guard('ldp.resource.patch'),
     delete: guard('ldp.resource.delete')
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Federation (FEP-7aa9, as Mastodon 4.6 and Fedify 2.4 implement it)
+// ---------------------------------------------------------------------------------------------------------------
+//
+// The curator's server sends, from the curator's outbox:
+//   Add { object: <pack>, target: <featuredCollections> }     when a pack is made public (created discoverable)
+//   Update { object: <pack> }                                   when its metadata or accepted members change
+//   Remove { object: <pack>, target: <featuredCollections> } and Delete { object: <pack> }
+//                                                               when it is deleted or stops being discoverable
+//   FeatureRequest { object: <account>, instrument: <pack>, to: <account> }   to each account elsewhere it adds
+// The featured account's server answers Accept { object: <FeatureRequest id>, result: <FeatureAuthorization> } or
+// Reject { object: <FeatureRequest id> }, and revokes with Delete { object: <FeatureAuthorization id> } (ID only).
+// A FeatureAuthorization is { attributedTo: <account>, interactingObject: <pack>, interactionTarget: <account> },
+// readable by anyone on the account's own server. Nothing read from another server is trusted on its word: the
+// authorization and the pack are fetched from their own origin and checked before anything changes.
+
+/** POD_STARTER_PACK_FEDERATION=false: nothing is sent or answered over ActivityPub (remote accounts stay pending). */
+export const isFederationEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  env.POD_STARTER_PACK_FEDERATION !== 'false';
+
+/** The values of one property of a document from another server, in its compact, prefixed or expanded form. */
+function propertyValues(doc: unknown, keys: readonly string[]): unknown[] {
+  if (!doc || typeof doc !== 'object') return [];
+  return keys.flatMap(key => listOf((doc as JsonObject)[key]));
+}
+const ATTRIBUTED_TO_KEYS = ['attributedTo', 'as:attributedTo', `${AS}attributedTo`];
+const INTERACTING_OBJECT_KEYS = ['interactingObject', 'gts:interactingObject', INTERACTING_OBJECT];
+const INTERACTION_TARGET_KEYS = ['interactionTarget', 'gts:interactionTarget', INTERACTION_TARGET];
+const idsIn = (doc: unknown, keys: readonly string[]): string[] =>
+  propertyValues(doc, keys)
+    .map(stringOf)
+    .filter((id): id is string => Boolean(id));
+const docIdOf = (doc: unknown): string | null =>
+  doc && typeof doc === 'object' ? stringOf((doc as JsonObject).id) || stringOf((doc as JsonObject)['@id']) : null;
+
+/** Whether an activity is a FEP-7aa9 FeatureRequest (compact, prefixed or expanded type). */
+export const isFeatureRequest = (activity: unknown): boolean =>
+  Boolean(activity && typeof activity === 'object') &&
+  listOf((activity as JsonObject).type ?? (activity as JsonObject)['@type']).some(
+    type => type === 'FeatureRequest' || type === FEATURE_REQUEST_TYPE || type === 'fep7aa9:FeatureRequest'
+  );
+
+/** The id of a FeatureRequest sent by `curatorUri` (a fragment of the curator's actor: never stored on its own). */
+export const featureRequestIdFor = (curatorUri: string, nonce: string): string =>
+  `${curatorUri}#feature-request-${nonce}`;
+
+/** Whether `id` names a FeatureRequest this provider sent for `curatorUri` (so an answer may be about it). */
+export const isFeatureRequestIdOf = (id: unknown, curatorUri: string): id is string =>
+  typeof id === 'string' && id.startsWith(`${curatorUri}#feature-request-`) && isSparqlSafeIri(id);
+
+/**
+ * Why a FeatureAuthorization fetched from another server does not back `memberUri`'s place in `packUri`, or null
+ * when it does: it must be served under its own id, on the member's own server, be a FeatureAuthorization
+ * attributed to the member alone, and name this pack (interactingObject) and the member (interactionTarget).
+ */
+export function authorizationRefusal(
+  doc: unknown,
+  { authorizationUri, memberUri, packUri }: { authorizationUri: string; memberUri: string; packUri: string }
+): string | null {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return 'the authorization could not be read';
+  if (!sameIri(docIdOf(doc), authorizationUri)) return 'the authorization is not served under its id';
+  if (!sameOrigin(authorizationUri, memberUri)) return "the authorization is not on the member's server";
+  if (!hasType(doc, 'FeatureAuthorization')) return 'not a FeatureAuthorization';
+  const authors = idsIn(doc, ATTRIBUTED_TO_KEYS);
+  if (authors.length === 0 || !authors.every(author => sameIri(author, memberUri))) {
+    return 'the authorization is not attributed to the member';
+  }
+  const objects = idsIn(doc, INTERACTING_OBJECT_KEYS);
+  if (objects.length !== 1 || !sameIri(objects[0], packUri)) return 'the authorization is for another collection';
+  const targets = idsIn(doc, INTERACTION_TARGET_KEYS);
+  if (targets.length !== 1 || !sameIri(targets[0], memberUri)) return 'the authorization is for another account';
+  return null;
+}
+
+/**
+ * The curator of a FeaturedCollection fetched from its own server, or why it is not one: served under its id, of
+ * type FeaturedCollection, attributed to one account on the collection's own server and, when the request names
+ * an actor (Mastodon may leave it out), to that actor.
+ */
+export function remoteCollectionCurator(
+  doc: unknown,
+  { collectionUri, actorUri }: { collectionUri: string; actorUri: string | null }
+): { curator: string } | { refusal: string } {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { refusal: 'the collection could not be read' };
+  if (!sameIri(docIdOf(doc), collectionUri)) return { refusal: 'the collection is not served under its id' };
+  if (!hasType(doc, 'FeaturedCollection')) return { refusal: 'not a FeaturedCollection' };
+  const curators = idsIn(doc, ATTRIBUTED_TO_KEYS);
+  if (curators.length !== 1) return { refusal: 'the collection names no single curator' };
+  const curator = curators[0]!;
+  if (!sameOrigin(curator, collectionUri) || !isSparqlSafeIri(curator)) {
+    return { refusal: "the collection is not on its curator's server" };
+  }
+  if (actorUri && !sameIri(actorUri, curator)) return { refusal: 'the request is not from the curator' };
+  return { curator };
+}
+
+type PackActivityType = 'Add' | 'Update' | 'Remove' | 'Delete';
+
+/**
+ * An announcement of a pack to the curator's followers (and the public, unlisted: as pins are sent). Add and Update
+ * carry the pack as anyone may read it (receivers fetch it again from its id); Remove and Delete name it only.
+ */
+export function packActivity({
+  type,
+  id,
+  curatorUri,
+  packUri,
+  document = null,
+  featuredCollectionsUri,
+  followersUri
+}: {
+  type: PackActivityType;
+  id: string;
+  curatorUri: string;
+  packUri: string;
+  document?: JsonObject | null;
+  featuredCollectionsUri: string;
+  followersUri: string | null;
+}): JsonObject {
+  const activity: JsonObject = {
+    '@context': starterPackContext(),
+    id,
+    type,
+    actor: curatorUri,
+    object: packUri,
+    ...(followersUri ? { to: followersUri } : {}),
+    cc: AS_PUBLIC
+  };
+  if ((type === 'Add' || type === 'Update') && document) {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the activity carries the context
+    const { '@context': _context, ...object } = document;
+    activity.object = object;
+  }
+  if (type === 'Add' || type === 'Remove') activity.target = featuredCollectionsUri;
+  return activity;
+}
+
+/** The FeatureRequest sent to an account elsewhere that a curator here adds to a pack. */
+export function featureRequestActivity({
+  id,
+  curatorUri,
+  memberUri,
+  packUri
+}: {
+  id: string;
+  curatorUri: string;
+  memberUri: string;
+  packUri: string;
+}): JsonObject {
+  return {
+    '@context': starterPackContext(),
+    id,
+    type: 'FeatureRequest',
+    actor: curatorUri,
+    object: memberUri,
+    instrument: packUri,
+    to: memberUri
+  };
+}
+
+/** A member's answer to a curator elsewhere: Accept (with their FeatureAuthorization) or Reject. */
+export function featureAnswerActivity({
+  type,
+  id,
+  memberUri,
+  curatorUri,
+  requestId,
+  authorizationUri = null
+}: {
+  type: 'Accept' | 'Reject';
+  /** Its own id, on the member's server (an answer is not stored on its own). */
+  id: string;
+  memberUri: string;
+  curatorUri: string;
+  requestId: string;
+  authorizationUri?: string | null;
+}): JsonObject {
+  return {
+    '@context': starterPackContext(),
+    id,
+    type,
+    actor: memberUri,
+    object: requestId,
+    ...(type === 'Accept' && authorizationUri ? { result: authorizationUri } : {}),
+    to: curatorUri
+  };
+}
+
+/** A member's revocation, sent to the curator elsewhere: Delete of their FeatureAuthorization, by its id only. */
+export function authorizationDeleteActivity({
+  memberUri,
+  curatorUri,
+  authorizationUri
+}: {
+  memberUri: string;
+  curatorUri: string;
+  authorizationUri: string;
+}): JsonObject {
+  return {
+    '@context': AS_CONTEXT,
+    id: `${authorizationUri}#delete`,
+    type: 'Delete',
+    actor: memberUri,
+    object: authorizationUri,
+    to: curatorUri
+  };
+}
+
+/** The terms an actor's canFeature policy is presented with (as Mastodon and GoToSocial name them). */
+export const FEATURE_POLICY_CONTEXT = Object.freeze({
+  gts: GTS,
+  interactionPolicy: Object.freeze({ '@id': `${GTS}interactionPolicy`, '@type': '@id' }),
+  canFeature: Object.freeze({ '@id': `${FEP7AA9}canFeature`, '@type': '@id' }),
+  automaticApproval: Object.freeze({ '@id': `${GTS}automaticApproval`, '@type': '@id' }),
+  manualApproval: Object.freeze({ '@id': `${GTS}manualApproval`, '@type': '@id' })
+});
+
+/**
+ * An actor document with its canFeature policy: anyone may ask to feature the account, and the answer is automatic
+ * or the member's own (manual), as their starter-pack-features preference says. Mastodon reads a missing canFeature
+ * as "no one may": every account here can be asked, as it can on this provider. Other policies are kept.
+ */
+export function withFeaturePolicy(actor: JsonObject, approval: FeaturesApproval): JsonObject {
+  const key = approval === 'manual' ? 'manualApproval' : 'automaticApproval';
+  const existing =
+    actor.interactionPolicy && typeof actor.interactionPolicy === 'object' && !Array.isArray(actor.interactionPolicy)
+      ? (actor.interactionPolicy as JsonObject)
+      : {};
+  const contexts = listOf(actor['@context']);
+  return {
+    ...actor,
+    // A document with no context (expanded, or framed elsewhere) is left as it is but for the policy.
+    ...(contexts.length > 0 ? { '@context': [...contexts, { ...FEATURE_POLICY_CONTEXT }] } : {}),
+    interactionPolicy: { ...existing, canFeature: { [key]: [AS_PUBLIC] } }
   };
 }

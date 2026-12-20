@@ -274,6 +274,8 @@ interface StarterPacksThis {
     consentSidecarToken: string;
     consentTimeoutMs: number;
     atprotoRecheckDelayMs: number;
+    serverBlocksCacheMs: number;
+    serverBlocksSweepMs: number;
     retryDelayMs: number;
     retryAttempts: number;
     federation: boolean;
@@ -294,6 +296,8 @@ interface StarterPacksThis {
   retryTimers: Set<ReturnType<typeof setTimeout>>;
   announcements: Map<string, { kind: Announcement; curatorUri: string; timer: ReturnType<typeof setTimeout> }>;
   answersInFlight: Set<string>;
+  serverBlocks: { domains: Set<string>; at: number } | null;
+  serverBlocksTimer: ReturnType<typeof setInterval> | null;
   approvalCache: Map<string, { approval: FeaturesApproval; expires: number }>;
   actions: { getContainerUri: (params: { webId: string }, opts: { parentCtx: unknown }) => Promise<unknown> };
 }
@@ -376,6 +380,8 @@ interface Methods {
   preferenceResourceOf(ctx: StarterPacksContext, webId: string): Promise<string | null>;
   localAccountExists(ctx: StarterPacksContext, actorUri: string): Promise<boolean>;
   inboundAllowed(ctx: StarterPacksContext, memberUri: string, actorUri: string): Promise<boolean>;
+  serverBlockedDomains(fresh?: boolean): Promise<Set<string>>;
+  serverBlocksHost(actorUri: string, domains: Set<string>): boolean;
   findDeclined(ctx: StarterPacksContext, memberUri: string, packUri: string): Promise<string[]>;
   rememberDeclined(ctx: StarterPacksContext, curatorUri: string, memberUri: string, packUri: string): Promise<void>;
   blockState(
@@ -501,6 +507,14 @@ export const StarterPacksService = {
     consentSidecarToken: process.env.SIDECAR_TOKEN || '',
     consentTimeoutMs: 15_000,
     atprotoRecheckDelayMs: 2_000,
+    // Domains the whole server blocks (the sidecar's moderation rules): read for every account added from elsewhere,
+    // and checked every few minutes for new ones, whose accounts leave every pack. 0 turns the sweep off
+    // (POD_STARTER_PACK_SERVER_BLOCK_SWEEP_MS); the check when adding stays.
+    serverBlocksCacheMs: 60_000,
+    serverBlocksSweepMs:
+      Number.parseInt(process.env.POD_STARTER_PACK_SERVER_BLOCK_SWEEP_MS || '', 10) >= 0
+        ? Number.parseInt(process.env.POD_STARTER_PACK_SERVER_BLOCK_SWEEP_MS || '', 10)
+        : 300_000,
     retryDelayMs: 15_000,
     retryAttempts: 6,
     // Packs, their members' requests and answers over ActivityPub (FEP-7aa9). Off switch:
@@ -531,6 +545,8 @@ export const StarterPacksService = {
     this.announcements = new Map();
     this.answersInFlight = new Set();
     this.approvalCache = new Map();
+    this.serverBlocks = null;
+    this.serverBlocksTimer = null;
   },
   stopped(this: Self) {
     for (const { timer } of this.announcements.values()) clearTimeout(timer);
@@ -539,9 +555,21 @@ export const StarterPacksService = {
     this.atprotoRechecks.clear();
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
+    if (this.serverBlocksTimer) clearInterval(this.serverBlocksTimer);
+    this.serverBlocksTimer = null;
   },
   async started(this: Self) {
     await this.broker.call('activitypub.collections-registry.register', this.settings.featuredCollectionsOptions);
+    if (this.settings.serverBlocksSweepMs > 0) {
+      this.serverBlocksTimer = setInterval(() => {
+        Promise.resolve(this.broker.call(`${PACKS_SERVICE}.sweepServerDomainBlocks`, {})).catch((error: unknown) =>
+          this.logger.warn('[starter-packs] the server-wide domain block sweep failed', {
+            error: (error as Error)?.message
+          })
+        );
+      }, this.settings.serverBlocksSweepMs);
+      (this.serverBlocksTimer as { unref?: () => void }).unref?.();
+    }
     const action = (name: string) => `${PACKS_SERVICE}.${name}`;
     await this.broker.call('api.addRoute', {
       route: {
@@ -772,6 +800,78 @@ export const StarterPacksService = {
           });
           this.scheduleRetry(`${PACKS_SERVICE}.removeDomainBlocked`, { curatorUri }, attempt + 1);
           return { removed: 0, retry: true };
+        }
+      }
+    },
+
+    /**
+     * Accounts on a domain the whole server newly blocks leave every pack here (every curator's). Runs every few
+     * minutes on one cell at a time: the domains already swept are kept in Valkey/Redis, so only new ones cost a
+     * pass over the accounts. When the list or any curator's packs cannot be read, nothing is marked swept and the
+     * next run tries again; with Valkey/Redis down the sweep waits (adding an account still checks the list).
+     */
+    sweepServerDomainBlocks: {
+      visibility: 'protected',
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const domains = await this.serverBlockedDomains(true);
+        const key = 'apods:starter-pack-server-blocks:swept';
+        const redis = (await this.lockRedis()) as unknown as {
+          get?: (key: string) => Promise<string | null>;
+          set?: (key: string, value: string) => Promise<unknown>;
+        };
+        if (typeof redis.get !== 'function' || typeof redis.set !== 'function') return { removed: 0, skipped: true };
+        let swept: string[] = [];
+        try {
+          const parsed = JSON.parse((await redis.get(key)) || '[]');
+          if (Array.isArray(parsed)) swept = parsed.filter((d): d is string => typeof d === 'string');
+        } catch {
+          swept = [];
+        }
+        const fresh = new Set([...domains].filter(d => !swept.includes(d)));
+        const current = JSON.stringify([...domains].sort());
+        if (fresh.size === 0) {
+          // A domain unblocked since: forgotten, so blocking it again sweeps again.
+          if (swept.length !== domains.size) await redis.set(key, current);
+          return { removed: 0 };
+        }
+        try {
+          return await withRedisLock(
+            () => this.lockRedis(),
+            'server-domain-block-sweep',
+            async () => {
+              const accounts = ((await ctx.call('auth.account.find')) as { webId?: unknown }[] | null) || [];
+              let removed = 0;
+              const failures: unknown[] = [];
+              for (const account of accounts) {
+                const webId = typeof account?.webId === 'string' ? account.webId : null;
+                if (!webId || !isSparqlSafeIri(webId) || !this.isLocal(webId)) continue;
+                try {
+                  removed += await this.removeFromCuratorPacks(ctx, webId, async members => {
+                    const going = new Set<string>();
+                    for (const member of members) {
+                      if (this.serverBlocksHost(member.actorUri, fresh)) going.add(member.actorUri);
+                    }
+                    return going;
+                  });
+                } catch (error) {
+                  failures.push(error);
+                }
+              }
+              if (failures.length > 0) {
+                this.logger.warn('[starter-packs] the server-wide domain block sweep will run again', {
+                  failed: failures.length,
+                  error: (failures[0] as Error)?.message
+                });
+                return { removed, retry: true };
+              }
+              await redis.set!(key, current);
+              return { removed };
+            },
+            { ttlMs: 120_000, waitMs: 0, prefix: 'apods:starter-pack-lock:' }
+          );
+        } catch (error) {
+          if (error instanceof RedisLockBusyError) return { removed: 0, busy: true };
+          throw error;
         }
       }
     },
@@ -2181,7 +2281,9 @@ export const StarterPacksService = {
           // A did:web names a host: the curator's domain blocklists apply to it as to an actor there.
           const hostUrl = this.domainUrlOf(actorUri);
           const domainBlocked =
-            Boolean(hostUrl) && Boolean(await findActorDomainBlock(ctx, curatorUri, hostUrl!, { strict: true }));
+            Boolean(hostUrl) &&
+            (this.serverBlocksHost(actorUri, await this.serverBlockedDomains()) ||
+              Boolean(await findActorDomainBlock(ctx, curatorUri, hostUrl!, { strict: true })));
           return { curatorBlocks: relationship.blocking || domainBlocked, blocksCurator: relationship.blockedBy };
         }
         const curatorBlocks =
@@ -2192,7 +2294,9 @@ export const StarterPacksService = {
               fresh: true
             })
           ) ||
-          (!isLocal && Boolean(await findActorDomainBlock(ctx, curatorUri, actorUri, { strict: true })));
+          (!isLocal &&
+            (this.serverBlocksHost(actorUri, await this.serverBlockedDomains()) ||
+              Boolean(await findActorDomainBlock(ctx, curatorUri, actorUri, { strict: true }))));
         const blocksCurator =
           isLocal &&
           Boolean(
@@ -2421,6 +2525,41 @@ export const StarterPacksService = {
         return host ? `https://${host}/` : null;
       }
       return isAtprotoMember(actorUri) ? null : actorUri;
+    },
+
+    /**
+     * The domains the whole server blocks, as the sidecar's moderation rules say (kept a minute). Throws when they
+     * cannot be read: an unreadable list is never taken for an empty one.
+     */
+    async serverBlockedDomains(this: Self, fresh = false) {
+      const cached = this.serverBlocks;
+      if (!fresh && cached && Date.now() - cached.at < this.settings.serverBlocksCacheMs) return cached.domains;
+      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
+      if (!consentSidecarUrl || !consentSidecarToken) throw new Error('no sidecar token for server-wide domain blocks');
+      const response = await fetch(`${consentSidecarUrl}/internal/moderation/domain-blocks`, {
+        headers: { authorization: `Bearer ${consentSidecarToken}` },
+        signal: AbortSignal.timeout(consentTimeoutMs)
+      });
+      if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+      const body = (await response.json()) as { domains?: unknown };
+      if (!Array.isArray(body?.domains)) throw new Error('sidecar answered without a list');
+      const domains = new Set(
+        body.domains.filter((d): d is string => typeof d === 'string' && d.length > 0).map(d => d.toLowerCase())
+      );
+      this.serverBlocks = { domains, at: Date.now() };
+      return domains;
+    },
+
+    /** Whether an account elsewhere (an actor, or a did:web) is on a domain the whole server blocks. */
+    serverBlocksHost(this: Self, actorUri: string, domains: Set<string>) {
+      if (domains.size === 0) return false;
+      const url = this.domainUrlOf(actorUri);
+      if (!url) return false;
+      try {
+        return domains.has(new URL(url).hostname.toLowerCase());
+      } catch {
+        return false;
+      }
     },
 
     /** Runs an action again after a while (further apart each time), up to settings.retryAttempts times. */

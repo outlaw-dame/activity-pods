@@ -487,6 +487,10 @@ function fakeRedis() {
       calls.push('renew');
       return keys.get(key) === token ? 1 : 0;
     },
+    async get(key) {
+      if (redis.down) throw new Error('connection refused');
+      return keys.has(key) ? keys.get(key) : null;
+    },
     async set(key, value, _px, _ms, nx) {
       if (redis.down) throw new Error('connection refused');
       calls.push('set');
@@ -524,7 +528,9 @@ function harness({
   // Documents on other servers, as ldp.remote.get fetches them: { uri: document } (missing: the fetch fails).
   remote = {},
   // Feature requests one server may send one account here in an hour (the starter_pack_inbound bucket).
-  inboundLimit = Infinity
+  inboundLimit = Infinity,
+  // Domains the whole server blocks, as the sidecar lists them ('down': the list cannot be read).
+  serverBlocks = []
 } = {}) {
   const inboundCounts = new Map();
   const store = new Map();
@@ -545,6 +551,10 @@ function harness({
       : { blocking: has('blocking'), blockedBy: has('blockedBy') };
   };
   global.fetch = jest.fn(async (url, init) => {
+    if (String(url).endsWith('/internal/moderation/domain-blocks')) {
+      if (serverBlocks === 'down') return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ domains: [...serverBlocks] }) };
+    }
     if (!String(url).endsWith('/internal/discovery/consent')) throw new Error(`unexpected fetch ${url}`);
     if (consentDown) return { ok: false, status: 503, json: async () => ({}) };
     const { accounts } = JSON.parse(init.body);
@@ -590,6 +600,8 @@ function harness({
     retryTimers: new Set(),
     announcements: new Map(),
     answersInFlight: new Set(),
+    serverBlocks: null,
+    serverBlocksTimer: null,
     approvalCache: new Map(),
     actions: { getContainerUri: async ({ webId }) => `${webId}/data/starter-packs/` }
   };
@@ -600,6 +612,8 @@ function harness({
   const call = jest.fn(async (action, params = {}) => {
     calls.push(action);
     switch (action) {
+      case 'auth.account.find':
+        return actors.map(webId => ({ webId }));
       case 'rate-limiter.check': {
         if (params.bucket !== 'starter_pack_inbound') return { allowed: true };
         const count = (inboundCounts.get(params.identifier) || 0) + 1;
@@ -1467,6 +1481,34 @@ describe('starter packs service', () => {
     expect(h.itemOf(data.uri, REMOTE)).toBeUndefined();
     expect(h.itemOf(data.uri, WEB)).toBeUndefined();
     for (const kept of [OTHER, BSKY, BOB]) expect(h.itemOf(data.uri, kept)).toBeDefined();
+  });
+
+  test('a domain the whole server blocks: kept out of packs, and its accounts leave every pack once swept', async () => {
+    const serverBlocks = [];
+    const h = harness({ serverBlocks });
+    const OTHER = 'https://other.example/users/x';
+    const WEB = 'did:web:mastodon.example';
+    const alice = await h.run('createPack', ALICE, { name: 'A', members: [REMOTE, OTHER, WEB, BSKY] });
+    const bob = await h.run('createPack', BOB, { name: 'B', members: [REMOTE, CAROL] });
+
+    // Blocked by an admin: not added; and swept out of Alice's and Bob's packs (once: the next run sweeps nothing).
+    serverBlocks.push('mastodon.example');
+    h.self.serverBlocks = null;
+    const finn = 'https://mastodon.example/users/finn';
+    await h.run('addMembersToPack', BOB, { id: bob.data.id, actorUri: finn }).catch(() => null);
+    expect(h.itemOf(bob.data.uri, finn)).toBeUndefined();
+    const first = await h.run('sweepServerDomainBlocks', null, {});
+    expect(first.removed).toBe(3);
+    for (const gone of [REMOTE, WEB]) expect(h.itemOf(alice.data.uri, gone)).toBeUndefined();
+    expect(h.itemOf(bob.data.uri, REMOTE)).toBeUndefined();
+    for (const kept of [OTHER, BSKY]) expect(h.itemOf(alice.data.uri, kept)).toBeDefined();
+    expect(h.itemOf(bob.data.uri, CAROL)).toBeDefined();
+    expect(await h.run('sweepServerDomainBlocks', null, {})).toEqual({ removed: 0 });
+
+    // The list cannot be read: nothing is added from elsewhere, and the sweep fails without marking anything.
+    const h2 = harness({ serverBlocks: 'down' });
+    await expect(h2.run('createPack', ALICE, { name: 'P', members: [REMOTE] })).rejects.toMatchObject({ code: 503 });
+    await expect(h2.run('sweepServerDomainBlocks', null, {})).rejects.toThrow('503');
   });
 
   test('a pack failing to store its members leaves nothing behind', async () => {

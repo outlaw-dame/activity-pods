@@ -1565,6 +1565,12 @@ describe('starter packs service', () => {
     expect(sent.body.members).toEqual(expect.arrayContaining([BOB, BSKY]));
     expect(sent.body.members).not.toContain(CAROL);
     expect(sent.body.feeds).toBeUndefined();
+    expect(sent.body.avatar).toBeUndefined();
+
+    // A new avatar goes with the next sync.
+    await h.run('updatePack', ALICE, { id: data.id, avatar: `${ALICE}/data/files/a.png` });
+    await settle();
+    expect(h.atprotoSent.at(-1).body).toMatchObject({ deleted: false, avatar: `${ALICE}/data/files/a.png` });
 
     await h.run('updatePack', ALICE, { id: data.id, discoverable: false });
     await settle();

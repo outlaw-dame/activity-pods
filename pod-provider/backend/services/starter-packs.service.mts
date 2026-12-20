@@ -2035,6 +2035,9 @@ export const StarterPacksService = {
         createdAt: pack.createdAt
       };
       if (pack.description) body.description = pack.description;
+      // The avatar is an image in the curator's own Pod, readable by anyone while the pack is discoverable: the
+      // sidecar has it fetched and puts it on the ATProto list record (the image Bluesky shows for the pack).
+      if (pack.avatar) body.avatar = pack.avatar;
       const feeds = (pack.feeds || []).filter(feed => typeof feed === 'string' && feed.startsWith('at://'));
       if (feeds.length > 0) body.feeds = feeds.slice(0, 3);
       return body;

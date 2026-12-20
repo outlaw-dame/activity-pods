@@ -275,6 +275,32 @@ export const AtprotoBlockEnforcementService = {
         return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true, complete: complete === true });
       }
     },
+    /** relationship for many DIDs of one owner (at most 100): { [did]: { blocking, blockedBy } }. */
+    relationships: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        dids: { type: 'array', items: 'string', max: 100 },
+        fresh: { type: 'boolean', optional: true },
+        complete: { type: 'boolean', optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const { ownerUri, dids, fresh, complete } = ctx.params as unknown as {
+          ownerUri: string;
+          dids: string[];
+          fresh?: boolean;
+          complete?: boolean;
+        };
+        const answers: Record<string, Relationship> = {};
+        for (const did of [...new Set(dids)]) {
+          answers[did] = await this.relationshipOf(ctx, ownerUri, did, {
+            fresh: fresh === true,
+            complete: complete === true
+          });
+        }
+        return answers;
+      }
+    },
     filterRecipients: {
       visibility: 'public',
       params: {

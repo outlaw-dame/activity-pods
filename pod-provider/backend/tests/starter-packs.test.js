@@ -486,6 +486,13 @@ function fakeRedis() {
       }
       calls.push('renew');
       return keys.get(key) === token ? 1 : 0;
+    },
+    async set(key, value, _px, _ms, nx) {
+      if (redis.down) throw new Error('connection refused');
+      calls.push('set');
+      if (nx === 'NX' && keys.has(key)) return null;
+      keys.set(key, value);
+      return 'OK';
     }
   };
   return redis;
@@ -509,7 +516,9 @@ function harness({
   // The curator's domain blocklists: [ownerWebId, host].
   domainBlocks = [],
   // DIDs of accounts here: { webId: did }.
-  dids = {}
+  dids = {},
+  // Owners whose ATProto block check can only answer from part of its sources (the sidecar unreachable).
+  atPartial = new Set()
 } = {}) {
   const store = new Map();
   const anon = new Set();
@@ -518,6 +527,14 @@ function harness({
   const events = [];
   const blockSet = new Set(blocks.map(([owner, actor]) => `${owner} ${actor}`));
   const consentAsked = [];
+  // Like atproto.block-enforcement: a partial check (Settings entries only) throws when every source must answer.
+  const relationshipOf = (ownerUri, did, complete) => {
+    if (atPartial.has(ownerUri) && complete) throw Object.assign(new Error('sidecar unreachable'), { code: 503 });
+    const has = kind => atBlocks.some(([o, d, k]) => o === ownerUri && d === did && k === kind);
+    return atPartial.has(ownerUri)
+      ? { blocking: false, blockedBy: false }
+      : { blocking: has('blocking'), blockedBy: has('blockedBy') };
+  };
   global.fetch = jest.fn(async (url, init) => {
     if (!String(url).endsWith('/internal/discovery/consent')) throw new Error(`unexpected fetch ${url}`);
     if (consentDown) return { ok: false, status: 503, json: async () => ({}) };
@@ -548,7 +565,9 @@ function harness({
       distributedLock: true,
       consentSidecarUrl: 'http://sidecar.test',
       consentSidecarToken: 'token',
-      atprotoRecheckDelayMs: 1
+      atprotoRecheckDelayMs: 1,
+      retryDelayMs: 5,
+      retryAttempts: 3
     },
     logger: { info: jest.fn(), warn: jest.fn() },
     broker: { call: jest.fn() },
@@ -557,6 +576,7 @@ function harness({
     knownContainers: new Set(),
     knownCollections: new Set(),
     atprotoRechecks: new Map(),
+    retryTimers: new Set(),
     actions: { getContainerUri: async ({ webId }) => `${webId}/data/starter-packs/` }
   };
   for (const [name, fn] of Object.entries(service.methods)) self[name] = fn.bind(self);
@@ -629,11 +649,14 @@ function harness({
         return blockSet.has(`${params.ownerUri} ${params.actorUri}`);
       case 'identitybindings.getByCanonicalAccountId':
         return dids[params.canonicalAccountId] ? { atprotoDid: dids[params.canonicalAccountId] } : null;
+      case 'identitybindings.getByDid': {
+        const webId = Object.keys(dids).find(key => dids[key] === params.atprotoDid);
+        return webId ? { canonicalAccountId: webId, webId, atprotoDid: params.atprotoDid } : null;
+      }
       case 'atproto.block-enforcement.relationship':
-        return {
-          blocking: atBlocks.some(([o, d, k]) => o === params.ownerUri && d === params.did && k === 'blocking'),
-          blockedBy: atBlocks.some(([o, d, k]) => o === params.ownerUri && d === params.did && k === 'blockedBy')
-        };
+        return relationshipOf(params.ownerUri, params.did, params.complete);
+      case 'atproto.block-enforcement.relationships':
+        return Object.fromEntries(params.dids.map(did => [did, relationshipOf(params.ownerUri, did, params.complete)]));
       case 'triplestore.query': {
         const q = params.query;
         if (q.includes('TrustSource')) {
@@ -726,6 +749,11 @@ function harness({
   });
   return { self, store, anon, calls, writes, events, run, get, ctxFor, records, itemOf, call, redis, consentAsked };
 }
+
+const realFetch = global.fetch;
+afterAll(() => {
+  global.fetch = realFetch;
+});
 
 describe('starter packs service', () => {
   test("the API actions do not replace the container's own actions", () => {
@@ -1087,6 +1115,7 @@ describe('starter packs service', () => {
     const { data: other } = await h.run('createPack', CAROL, { name: 'Q', members: [BOB] });
     const ctx = h.ctxFor(BOB);
     await service.activities.revokeOnBlock.onEmit.call(h.self, ctx, { type: 'Block', actor: BOB, object: ALICE }, BOB);
+    await new Promise(resolve => setTimeout(resolve, 20));
     expect((await h.run('getMine', ALICE, { id: data.id })).data.members.find(m => m.actorUri === BOB).state).toBe(
       'revoked'
     );
@@ -1223,6 +1252,7 @@ describe('starter packs service', () => {
       { type: 'Block', actor: ALICE, object: REMOTE },
       ALICE
     );
+    await new Promise(resolve => setTimeout(resolve, 20));
     expect(h.itemOf(data.uri, REMOTE)).toBeUndefined();
 
     // An ATProto block (here: the Bluesky account blocks the curator) is checked again shortly after.
@@ -1252,6 +1282,81 @@ describe('starter packs service', () => {
     await new Promise(resolve => setTimeout(resolve, 50));
     const owner = await h.run('getMine', ALICE, { id: data.id });
     expect(owner.data.members.find(m => m.actorUri === BOB).state).toBe('revoked');
+  });
+
+  test('a DID of an account here is that account: its own approval and blocks apply, and it is listed once', async () => {
+    const CAROL_DID = 'did:plc:cccccccccccccccccccccccc';
+    const h = harness({ dids: { [CAROL]: CAROL_DID }, approvals: { [CAROL]: 'manual' }, blocks: [[DAN, ALICE]] });
+    const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [CAROL_DID, CAROL] });
+    expect(members).toEqual(expect.arrayContaining([{ actorUri: CAROL, result: 'pending' }]));
+    expect(members.filter(m => m.actorUri === CAROL_DID)).toHaveLength(0);
+    expect(h.consentAsked).toEqual([]);
+    expect(h.records('IncomingFeatureRequest', CAROL)).toHaveLength(1);
+    // Removing by the DID removes the account.
+    await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUri: CAROL_DID });
+    expect(h.itemOf(data.uri, CAROL)).toBeUndefined();
+  });
+
+  test('an ATProto check that cannot ask every source adds nobody (503)', async () => {
+    const h = harness({ atPartial: new Set([ALICE]) });
+    const { data } = await h.run('createPack', ALICE, { name: 'P' });
+    await expect(h.run('addMembersToPack', ALICE, { id: data.id, actorUri: BSKY })).rejects.toMatchObject({
+      code: 503
+    });
+    expect(h.records('FeaturedItem', ALICE)).toHaveLength(1);
+  });
+
+  test('a recheck that cannot run, or finds the pack busy, runs again rather than keeping the account', async () => {
+    const atBlocks = [];
+    const atPartial = new Set();
+    const h = harness({ atBlocks, atPartial });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY] });
+    atBlocks.push([ALICE, BSKY, 'blocking']);
+    atPartial.add(ALICE); // the sidecar is unreachable for now
+    const first = await h.self.broker.call('starter-packs.recheckAtprotoMembers', { curatorUri: ALICE });
+    expect(first).toEqual({ removed: 0, retry: true });
+    expect(h.itemOf(data.uri, BSKY)).toBeDefined();
+    atPartial.delete(ALICE);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(h.itemOf(data.uri, BSKY)).toBeUndefined();
+
+    // Another run holding the lock: this one comes back later instead of being lost.
+    const later = [];
+    const h2 = harness({ atBlocks: later });
+    const { data: second } = await h2.run('createPack', ALICE, { name: 'Q', members: [BSKY2] });
+    later.push([ALICE, BSKY2, 'blockedBy']);
+    const { lockKey: keyOf } = require('../utils/redis-lock.mts');
+    const lockKey = keyOf('apods:starter-pack-lock:', `atproto-recheck:${ALICE}`);
+    h2.redis.keys.set(lockKey, 'someone-else');
+    const busy = await h2.self.broker.call('starter-packs.recheckAtprotoMembers', { curatorUri: ALICE });
+    expect(busy).toEqual({ removed: 0, retry: true });
+    h2.redis.keys.delete(lockKey);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(h2.itemOf(second.uri, BSKY2)).toBeUndefined();
+  });
+
+  test("the curator's Block does not hold up the outbox, and a busy pack is retried", async () => {
+    const h = harness();
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    const { lockKey: keyOf } = require('../utils/redis-lock.mts');
+    const packLock = keyOf('apods:starter-pack-lock:', `pack:${data.uri}`);
+    h.redis.keys.set(packLock, 'someone-else');
+    const lockWait = h.self.settings.lockWaitMs;
+    h.self.settings.lockWaitMs = 0;
+    const started = Date.now();
+    await service.activities.revokeOnBlock.onEmit.call(
+      h.self,
+      h.ctxFor(ALICE),
+      { type: 'Block', actor: ALICE, object: REMOTE },
+      ALICE
+    );
+    expect(Date.now() - started).toBeLessThan(50);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(h.itemOf(data.uri, REMOTE)).toBeDefined();
+    h.redis.keys.delete(packLock);
+    h.self.settings.lockWaitMs = lockWait;
+    await new Promise(resolve => setTimeout(resolve, 80));
+    expect(h.itemOf(data.uri, REMOTE)).toBeUndefined();
   });
 
   test('a pack failing to store its members leaves nothing behind', async () => {

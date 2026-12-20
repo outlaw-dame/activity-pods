@@ -168,6 +168,8 @@ export const RATE_LIMIT_BUCKET = 'starter_pack_write';
 export const LOCK_PREFIX = 'apods:starter-pack-lock:';
 /** At most this many packs and consent records are handled when an account is deleted. */
 export const FORGET_MAX_PACKS = 200;
+/** DIDs asked about in one call when a curator's members are checked again. */
+const RELATIONSHIPS_BATCH = 50;
 export const FORGET_MAX_RECORDS = 2000;
 
 type JsonObject = Record<string, unknown>;
@@ -212,6 +214,8 @@ interface StarterPacksThis {
     consentSidecarToken: string;
     consentTimeoutMs: number;
     atprotoRecheckDelayMs: number;
+    retryDelayMs: number;
+    retryAttempts: number;
     featuredCollectionsOptions: Record<string, unknown> & { path: string };
   };
   broker: Caller & {
@@ -223,6 +227,7 @@ interface StarterPacksThis {
   knownContainers: Set<string>;
   knownCollections: Set<string>;
   atprotoRechecks: Map<string, ReturnType<typeof setTimeout>>;
+  retryTimers: Set<ReturnType<typeof setTimeout>>;
   actions: { getContainerUri: (params: { webId: string }, opts: { parentCtx: unknown }) => Promise<unknown> };
 }
 // The methods, typed for the calls between them (`this` is the service).
@@ -266,9 +271,12 @@ interface Methods {
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
     curatorUri: string,
-    shouldGo: (member: StarterPackMember) => boolean | Promise<boolean>
+    toRemove: (members: StarterPackMember[]) => Promise<Set<string>> | Set<string>
   ): Promise<number>;
-  scheduleAtprotoRecheck(curatorUri: string): void;
+  scheduleAtprotoRecheck(accountUri: string): Promise<void>;
+  scheduleRetry(action: string, params: Record<string, unknown>, attempt: number): void;
+  atprotoBlockedSet(ctx: StarterPacksContext, curatorUri: string, members: StarterPackMember[]): Promise<Set<string>>;
+  resolveLocalDids(ctx: StarterPacksContext, actorUris: string[]): Promise<string[]>;
   atprotoRelationship(
     ctx: StarterPacksContext,
     ownerUri: string,
@@ -276,7 +284,7 @@ interface Methods {
     options?: { fresh?: boolean; complete?: boolean }
   ): Promise<{ blocking: boolean; blockedBy: boolean }>;
   localDidOf(ctx: StarterPacksContext, webId: string): Promise<string | null>;
-  atprotoBlockedBetween(ctx: StarterPacksContext, curatorUri: string, actorUri: string): Promise<boolean>;
+  atprotoBlockedLocal(ctx: StarterPacksContext, aUri: string, bUri: string): Promise<boolean>;
   addMembers(
     ctx: StarterPacksContext,
     pack: StarterPack,
@@ -369,6 +377,8 @@ export const StarterPacksService = {
     consentSidecarToken: process.env.SIDECAR_TOKEN || '',
     consentTimeoutMs: 15_000,
     atprotoRecheckDelayMs: 2_000,
+    retryDelayMs: 15_000,
+    retryAttempts: 6,
     featuredCollectionsOptions: {
       path: FEATURED_COLLECTIONS_PATH,
       // No attachToTypes: made and put on the actor with the curator's first discoverable pack, not at sign-up.
@@ -386,10 +396,13 @@ export const StarterPacksService = {
     this.knownContainers = new Set();
     this.knownCollections = new Set();
     this.atprotoRechecks = new Map();
+    this.retryTimers = new Set();
   },
   stopped(this: Self) {
     for (const timer of this.atprotoRechecks.values()) clearTimeout(timer);
     this.atprotoRechecks.clear();
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
   },
   async started(this: Self) {
     await this.broker.call('activitypub.collections-registry.register', this.settings.featuredCollectionsOptions);
@@ -517,32 +530,29 @@ export const StarterPacksService = {
      * against ATProto blocks again (both ways, block lists included); the blocked ones are taken out. One node at
      * a time per account; a run already going covers this one.
      */
+    /**
+     * After an ATProto block or block-list change of an account here (`curatorUri`): the members of its packs
+     * (Bluesky accounts, and accounts here by their DIDs) and its own memberships in packs here are checked
+     * against ATProto blocks again (both ways, block lists included, every source answering); the blocked ones
+     * are taken out. One node at a time per account. A run already going, a check that cannot run or a busy pack
+     * all mean "check again a little later" (a few times, further apart each time), never "keep".
+     */
     recheckAtprotoMembers: {
       visibility: 'protected',
-      params: { curatorUri: { type: 'string', min: 1 } },
+      params: { curatorUri: { type: 'string', min: 1 }, attempt: { type: 'number', optional: true } },
       async handler(this: Self, ctx: StarterPacksContext) {
-        const curatorUri = ctx.params.curatorUri as string;
-        if (!isSparqlSafeIri(curatorUri) || !this.isLocal(curatorUri)) return { removed: 0 };
-        const blockedBetween = async (curator: string, actorUri: string) => {
-          try {
-            return await this.atprotoBlockedBetween(ctx, curator, actorUri);
-          } catch (error) {
-            // Kept for now: the next change of either side checks again.
-            this.logger.warn('[starter-packs] could not check a member again', { error: (error as Error)?.message });
-            return false;
-          }
-        };
+        const accountUri = ctx.params.curatorUri as string;
+        const attempt = Number(ctx.params.attempt) || 0;
+        if (!isSparqlSafeIri(accountUri) || !this.isLocal(accountUri)) return { removed: 0 };
         const run = async () => {
           // As a curator: the Bluesky accounts and the accounts here in their packs.
-          let removed = await this.removeFromCuratorPacks(ctx, curatorUri, member =>
-            isAtprotoMember(member.actorUri) || this.isLocal(member.actorUri)
-              ? blockedBetween(curatorUri, member.actorUri)
-              : false
+          let removed = await this.removeFromCuratorPacks(ctx, accountUri, members =>
+            this.atprotoBlockedSet(ctx, accountUri, members)
           );
           // As a member: the packs of curators here that they are in (or asked to be in).
           const [authorizations, requests] = await Promise.all([
-            this.findAuthorizations(ctx, curatorUri),
-            this.findRequests(ctx, curatorUri)
+            this.findAuthorizations(ctx, accountUri),
+            this.findRequests(ctx, accountUri)
           ]);
           const packs = [
             ...new Set(
@@ -553,24 +563,60 @@ export const StarterPacksService = {
           ].slice(0, FORGET_MAX_PACKS);
           for (const packUri of packs) {
             const owner = this.podOwnerOf(packUri);
-            if (!owner || sameIri(owner, curatorUri) || !(await blockedBetween(owner, curatorUri))) continue;
-            await this.memberAnswer(ctx, curatorUri, packUri, 'revoke');
+            if (!owner || sameIri(owner, accountUri)) continue;
+            if (!(await this.atprotoBlockedLocal(ctx, owner, accountUri))) continue;
+            await this.memberAnswer(ctx, accountUri, packUri, 'revoke');
             removed += 1;
           }
           return removed;
         };
-        if (!this.settings.distributedLock) return { removed: await run() };
         try {
+          if (!this.settings.distributedLock) return { removed: await run() };
           return {
-            removed: await withRedisLock(() => this.lockRedis(), `atproto-recheck:${curatorUri}`, run, {
+            removed: await withRedisLock(() => this.lockRedis(), `atproto-recheck:${accountUri}`, run, {
               ttlMs: this.settings.lockTtlMs,
               waitMs: 0,
               prefix: LOCK_PREFIX
             })
           };
         } catch (error) {
-          if (error instanceof RedisLockBusyError) return { removed: 0 };
-          throw error;
+          this.logger.warn('[starter-packs] block recheck will run again', {
+            attempt,
+            error: (error as Error)?.message
+          });
+          this.scheduleRetry(`${PACKS_SERVICE}.recheckAtprotoMembers`, { curatorUri: accountUri }, attempt + 1);
+          return { removed: 0, retry: true };
+        }
+      }
+    },
+
+    /** A curator's Block of an account: the account leaves the curator's packs (again later when it cannot run). */
+    removeBlockedAccount: {
+      visibility: 'protected',
+      params: {
+        curatorUri: { type: 'string', min: 1 },
+        actorUri: { type: 'string', min: 1 },
+        attempt: { type: 'number', optional: true }
+      },
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const curatorUri = ctx.params.curatorUri as string;
+        const actorUri = ctx.params.actorUri as string;
+        const attempt = Number(ctx.params.attempt) || 0;
+        if (!isSparqlSafeIri(curatorUri) || !this.isLocal(curatorUri)) return { removed: 0 };
+        try {
+          const removed = await this.removeFromCuratorPacks(
+            ctx,
+            curatorUri,
+            members => new Set(members.filter(m => sameIri(m.actorUri, actorUri)).map(m => m.actorUri))
+          );
+          return { removed };
+        } catch (error) {
+          this.logger.warn('[starter-packs] removing a blocked account will run again', {
+            attempt,
+            error: (error as Error)?.message
+          });
+          this.scheduleRetry(`${PACKS_SERVICE}.removeBlockedAccount`, { curatorUri, actorUri }, attempt + 1);
+          return { removed: 0, retry: true };
         }
       }
     },
@@ -639,6 +685,7 @@ export const StarterPacksService = {
         }
         await this.rateLimit(ctx, webId);
         await this.checkImages(ctx, webId, metadata!);
+        actorUris = await this.resolveLocalDids(ctx, actorUris);
 
         // One creation at a time per curator, so that two cannot both pass the limit.
         return this.withLock(`curator:${webId}`, async () => {
@@ -810,6 +857,7 @@ export const StarterPacksService = {
           this.inputError(error);
         }
         await this.rateLimit(ctx, webId);
+        actorUris = await this.resolveLocalDids(ctx, actorUris!);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
@@ -841,6 +889,7 @@ export const StarterPacksService = {
           this.inputError(error);
         }
         await this.rateLimit(ctx, webId);
+        actorUris = await this.resolveLocalDids(ctx, actorUris!);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
@@ -1026,7 +1075,7 @@ export const StarterPacksService = {
     'atproto.block-enforcement.invalidate'(this: Self, ctx: { params?: { ownerUri?: unknown } }) {
       const ownerUri = ctx?.params?.ownerUri;
       if (typeof ownerUri === 'string' && isSparqlSafeIri(ownerUri) && this.isLocal(ownerUri)) {
-        this.scheduleAtprotoRecheck(ownerUri);
+        void this.scheduleAtprotoRecheck(ownerUri);
       }
     }
   },
@@ -1041,19 +1090,30 @@ export const StarterPacksService = {
         return { match: typesOf(activity).includes(ACTIVITY_TYPES.BLOCK), dereferencedActivity: activity };
       },
       async onEmit(this: Self, ctx: StarterPacksContext, activity: JsonObject, emitterUri: string) {
-        // Never throw: an error here would undo the Block in the outbox.
-        try {
-          const blocked = idOf(activity?.object);
-          if (!blocked || !isSparqlSafeIri(blocked) || sameIri(blocked, emitterUri)) return;
-          if (this.isLocal(blocked)) await this.revokeMembershipsFor(ctx, emitterUri, blocked);
-          if (this.isLocal(emitterUri)) {
-            await this.removeFromCuratorPacks(ctx, emitterUri, member => sameIri(member.actorUri, blocked));
-          }
-        } catch (error) {
-          this.logger.warn('[starter-packs] could not revoke memberships after a block', {
-            memberUri: emitterUri,
-            error: (error as Error)?.message
-          });
+        // Never throw, and never hold the Block up (an error here would undo it in the outbox): both steps run
+        // apart from it, each on its own; taking the account out of the packs is retried when it cannot run.
+        const blocked = idOf(activity?.object);
+        if (!blocked || !isSparqlSafeIri(blocked) || sameIri(blocked, emitterUri)) return;
+        if (this.isLocal(blocked)) {
+          Promise.resolve()
+            .then(() => this.revokeMembershipsFor(ctx, emitterUri, blocked))
+            .catch(error =>
+              this.logger.warn('[starter-packs] could not revoke memberships after a block', {
+                memberUri: emitterUri,
+                error: (error as Error)?.message
+              })
+            );
+        }
+        if (this.isLocal(emitterUri)) {
+          Promise.resolve()
+            .then(() =>
+              this.broker.call(`${PACKS_SERVICE}.removeBlockedAccount`, { curatorUri: emitterUri, actorUri: blocked })
+            )
+            .catch(error =>
+              this.logger.warn('[starter-packs] could not take a blocked account out of the packs', {
+                error: (error as Error)?.message
+              })
+            );
         }
       }
     }
@@ -1493,7 +1553,13 @@ export const StarterPacksService = {
             fresh: true,
             complete: true
           });
-          return { curatorBlocks: relationship.blocking, blocksCurator: relationship.blockedBy };
+          // A did:web names a host: the curator's domain blocklists apply to it as to an actor there.
+          const host = actorUri.startsWith('did:web:')
+            ? decodeURIComponent(actorUri.slice('did:web:'.length)).replace(/:\d+$/u, '')
+            : null;
+          const domainBlocked =
+            Boolean(host) && Boolean(await findActorDomainBlock(ctx, curatorUri, `https://${host}/`, { strict: true }));
+          return { curatorBlocks: relationship.blocking || domainBlocked, blocksCurator: relationship.blockedBy };
         }
         const curatorBlocks =
           Boolean(
@@ -1514,14 +1580,9 @@ export const StarterPacksService = {
             })
           );
         if (curatorBlocks || blocksCurator || !isLocal) return { curatorBlocks, blocksCurator };
-        // Two accounts here have ATProto identities too: a block made there (a Bluesky app, a block list) counts.
-        const curatorDid = await this.localDidOf(ctx, curatorUri);
-        if (!curatorDid) return { curatorBlocks, blocksCurator };
-        const relationship = await this.atprotoRelationship(ctx, actorUri, curatorDid, {
-          fresh: true,
-          complete: true
-        });
-        return { curatorBlocks: relationship.blockedBy, blocksCurator: relationship.blocking };
+        // Two accounts here have ATProto identities too: a block made there (a Bluesky app, a block list, a
+        // Settings entry), asked from both sides, counts.
+        return { curatorBlocks: await this.atprotoBlockedLocal(ctx, curatorUri, actorUri), blocksCurator: false };
       } catch (error) {
         this.logger.warn('[starter-packs] could not check blocks', { actorUri, error: (error as Error)?.message });
         throw httpError('Could not check this account right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
@@ -1555,20 +1616,74 @@ export const StarterPacksService = {
     },
 
     /**
-     * Whether an ATProto block (either way, block lists included) stands between a curator here and a member:
-     * a Bluesky account by its DID, or an account here by its own DID. Used for the recheck after a change.
+     * Whether an ATProto block stands between two accounts here, by their DIDs, asked from both sides (each one's
+     * block records, Settings entries and block lists). Every source must answer (throws otherwise).
      */
-    async atprotoBlockedBetween(this: Self, ctx: StarterPacksContext, curatorUri: string, actorUri: string) {
-      let ownerUri = curatorUri;
-      let did: string | null = actorUri;
-      if (!isAtprotoMember(actorUri)) {
-        if (!this.isLocal(actorUri)) return false;
-        ownerUri = actorUri;
-        did = await this.localDidOf(ctx, curatorUri);
-        if (!did) return false;
+    async atprotoBlockedLocal(this: Self, ctx: StarterPacksContext, aUri: string, bUri: string) {
+      const [aDid, bDid] = await Promise.all([this.localDidOf(ctx, aUri), this.localDidOf(ctx, bUri)]);
+      if (bDid) {
+        const fromA = await this.atprotoRelationship(ctx, aUri, bDid, { fresh: true, complete: true });
+        if (fromA.blocking || fromA.blockedBy) return true;
       }
-      const relationship = await this.atprotoRelationship(ctx, ownerUri, did);
-      return relationship.blocking || relationship.blockedBy;
+      if (aDid) {
+        const fromB = await this.atprotoRelationship(ctx, bUri, aDid, { fresh: true, complete: true });
+        if (fromB.blocking || fromB.blockedBy) return true;
+      }
+      return false;
+    },
+
+    /**
+     * The members of a curator's pack that an ATProto block now stands between (either way, block lists
+     * included): Bluesky accounts in batches, accounts here by their DIDs. Throws when a check cannot run.
+     */
+    async atprotoBlockedSet(this: Self, ctx: StarterPacksContext, curatorUri: string, members: StarterPackMember[]) {
+      const blocked = new Set<string>();
+      const dids = members.map(member => member.actorUri).filter(uri => isAtprotoMember(uri));
+      for (let start = 0; start < dids.length; start += RELATIONSHIPS_BATCH) {
+        const batch = dids.slice(start, start + RELATIONSHIPS_BATCH);
+        const answers = (await ctx.call('atproto.block-enforcement.relationships', {
+          ownerUri: curatorUri,
+          dids: batch,
+          fresh: true,
+          complete: true
+        })) as Record<string, { blocking?: unknown; blockedBy?: unknown }> | null;
+        for (const did of batch) {
+          const answer = answers?.[did];
+          if (!answer) throw new Error('A block check gave no answer');
+          if (answer.blocking === true || answer.blockedBy === true) blocked.add(did);
+        }
+      }
+      for (const member of members) {
+        if (isAtprotoMember(member.actorUri) || !this.isLocal(member.actorUri)) continue;
+        if (await this.atprotoBlockedLocal(ctx, curatorUri, member.actorUri)) blocked.add(member.actorUri);
+      }
+      return blocked;
+    },
+
+    /**
+     * A DID that belongs to an account here is that account (its WebID): the account's own consent, approval
+     * setting and blocks apply, and it cannot be in a pack twice. A lookup that fails adds nothing (503).
+     */
+    async resolveLocalDids(this: Self, ctx: StarterPacksContext, actorUris: string[]) {
+      const out: string[] = [];
+      for (const uri of actorUris) {
+        let resolved = uri;
+        if (isAtprotoMember(uri)) {
+          let binding: { webId?: unknown; canonicalAccountId?: unknown } | null;
+          try {
+            binding = (await ctx.call('identitybindings.getByDid', { atprotoDid: uri })) as typeof binding;
+          } catch (error) {
+            this.logger.warn('[starter-packs] could not look a DID up', { error: (error as Error)?.message });
+            throw httpError('Could not check this account right now, try again later', 503, 'STARTER_PACK_DID_LOOKUP');
+          }
+          const webId = [binding?.webId, binding?.canonicalAccountId].find(
+            (value): value is string => typeof value === 'string' && isSparqlSafeIri(value) && this.isLocal(value)
+          );
+          if (webId) resolved = webId;
+        }
+        if (!out.some(existing => sameIri(existing, resolved))) out.push(resolved);
+      }
+      return out;
     },
 
     /**
@@ -1617,65 +1732,118 @@ export const StarterPacksService = {
     },
 
     /**
-     * Takes accounts out of every pack of a curator (pending or accepted members for whom `shouldGo` says so):
-     * the item, then the member's own record on this provider. Used when a block comes between them.
+     * Takes accounts out of every pack of a curator (pending or accepted members that `toRemove` names): the item,
+     * then the member's own record on this provider. `toRemove` runs before the pack is locked (it may ask other
+     * services), so edits to the pack are not held up; under the lock only members still there are taken out.
+     * A pack that fails is left for the retry: the others go on, and the first error is thrown at the end.
      */
     async removeFromCuratorPacks(
       this: Self,
       ctx: StarterPacksContext,
       curatorUri: string,
-      shouldGo: (member: StarterPackMember) => boolean | Promise<boolean>
+      toRemove: (members: StarterPackMember[]) => Promise<Set<string>> | Set<string>
     ) {
       let removedCount = 0;
+      let failure: unknown = null;
       const packUris = (await this.listPackUris(ctx, curatorUri)).slice(0, FORGET_MAX_PACKS);
       for (const packUri of packUris) {
-        await this.withPackLock(packUri, async () => {
-          const pack = await this.readPack(ctx, packUri);
-          if (!pack || !sameIri(pack.curator, curatorUri)) return;
-          const members = await this.listMembers(ctx, pack);
-          const removed: StarterPackMember[] = [];
-          for (const member of members) {
-            if (!ACTIVE_STATES.has(member.state) || sameIri(member.actorUri, curatorUri)) continue;
-            if (await shouldGo(member)) removed.push(member);
-          }
-          for (const member of removed) {
-            if (member.itemUri) await this.deleteResource(ctx, member.itemUri);
-            if (this.isLocal(member.actorUri)) {
-              await this.deleteMemberSide(ctx, member.actorUri, packUri, member.featureAuthorization).catch(error =>
-                this.logger.warn('[starter-packs] could not delete the record of a blocked member', {
-                  packUri,
-                  error: (error as Error)?.message
-                })
-              );
+        try {
+          const before = await this.readPack(ctx, packUri);
+          if (!before || !sameIri(before.curator, curatorUri)) continue;
+          const candidates = (await this.listMembers(ctx, before)).filter(
+            member => ACTIVE_STATES.has(member.state) && !sameIri(member.actorUri, curatorUri)
+          );
+          if (candidates.length === 0) continue;
+          const going = [...(await toRemove(candidates))];
+          if (going.length === 0) continue;
+          await this.withPackLock(packUri, async () => {
+            const pack = await this.readPack(ctx, packUri);
+            if (!pack) return;
+            const removed = (await this.listMembers(ctx, pack)).filter(
+              member =>
+                ACTIVE_STATES.has(member.state) &&
+                !sameIri(member.actorUri, curatorUri) &&
+                going.some(uri => sameIri(uri, member.actorUri))
+            );
+            for (const member of removed) {
+              if (member.itemUri) await this.deleteResource(ctx, member.itemUri);
+              if (this.isLocal(member.actorUri)) {
+                await this.deleteMemberSide(ctx, member.actorUri, packUri, member.featureAuthorization).catch(error =>
+                  this.logger.warn('[starter-packs] could not delete the record of a blocked member', {
+                    packUri,
+                    error: (error as Error)?.message
+                  })
+                );
+              }
             }
-          }
-          if (removed.length > 0) {
-            removedCount += removed.length;
-            this.emitChanged(ctx, curatorUri, packUri, 'members');
-          }
-        });
+            if (removed.length > 0) {
+              removedCount += removed.length;
+              this.emitChanged(ctx, curatorUri, packUri, 'members');
+            }
+          });
+        } catch (error) {
+          failure = failure || error;
+        }
       }
+      if (failure) throw failure;
       return removedCount;
     },
 
+    /** Runs an action again after a while (further apart each time), up to settings.retryAttempts times. */
+    scheduleRetry(this: Self, action: string, params: Record<string, unknown>, attempt: number) {
+      if (attempt > this.settings.retryAttempts) {
+        this.logger.warn('[starter-packs] giving up after retries', { action });
+        return;
+      }
+      const delay = this.settings.retryDelayMs * 2 ** Math.min(attempt - 1, 5);
+      const timer = setTimeout(() => {
+        this.retryTimers.delete(timer);
+        Promise.resolve(this.broker.call(action, { ...params, attempt })).catch((error: unknown) =>
+          this.logger.warn('[starter-packs] retry failed', { action, error: (error as Error)?.message })
+        );
+      }, delay);
+      (timer as { unref?: () => void }).unref?.();
+      this.retryTimers.add(timer);
+    },
+
     /**
-     * After an ATProto block or block-list change of a curator on this provider, checks the ATProto members of
-     * their packs again (once, a moment later: one change sends several notices).
+     * After an ATProto block or block-list change of an account here, checks its packs and memberships again, a
+     * moment later (one change sends several notices). Every node hears the notice: the first to mark it in
+     * Valkey/Redis schedules the check; when the store cannot be reached, each node schedules its own (the run's
+     * lock still lets one through at a time).
      */
-    scheduleAtprotoRecheck(this: Self, curatorUri: string) {
-      const pending = this.atprotoRechecks.get(curatorUri);
+    async scheduleAtprotoRecheck(this: Self, accountUri: string) {
+      const delay = this.settings.atprotoRecheckDelayMs;
+      if (this.settings.distributedLock) {
+        try {
+          const redis = (await this.lockRedis()) as unknown as {
+            set?: (...args: unknown[]) => Promise<unknown>;
+          };
+          if (typeof redis.set === 'function') {
+            const marked = await redis.set(
+              `${LOCK_PREFIX}recheck-scheduled:${accountUri}`,
+              '1',
+              'PX',
+              Math.max(1000, delay),
+              'NX'
+            );
+            if (marked !== 'OK') return;
+          }
+        } catch {
+          // Schedule here as well.
+        }
+      }
+      const pending = this.atprotoRechecks.get(accountUri);
       if (pending) clearTimeout(pending);
       const timer = setTimeout(() => {
-        this.atprotoRechecks.delete(curatorUri);
-        Promise.resolve(this.broker.call(`${PACKS_SERVICE}.recheckAtprotoMembers`, { curatorUri })).catch(
+        this.atprotoRechecks.delete(accountUri);
+        Promise.resolve(this.broker.call(`${PACKS_SERVICE}.recheckAtprotoMembers`, { curatorUri: accountUri })).catch(
           (error: unknown) =>
-            this.logger.warn('[starter-packs] could not check ATProto members again', {
-              error: (error as Error)?.message
-            })
+            this.logger.warn('[starter-packs] could not check blocks again', { error: (error as Error)?.message })
         );
-      }, this.settings.atprotoRecheckDelayMs);
+      }, delay);
       (timer as { unref?: () => void }).unref?.();
-      this.atprotoRechecks.set(curatorUri, timer);
+      this.atprotoRechecks.set(accountUri, timer);
     },
 
     /**

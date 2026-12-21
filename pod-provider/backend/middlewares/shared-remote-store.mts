@@ -74,89 +74,14 @@ const AUDIENCE_KEYS = ['to', 'cc', 'audience'];
 const PUBLIC = new Set([`${AS}Public`, 'as:Public', 'Public']);
 const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
 const DEDUPE_TTL_MS = 10 * 60 * 1000;
-/**
- * Levels of blank nodes a shared body may have under the post, or under a node the post carries under its own id
- * (Mastodon's replies collection and its first page). Reads, exports and deletes all cover this many levels; a post
- * nested deeper keeps its full copy in each Pod.
- */
-export const MAX_BLANK_DEPTH = 6;
 const DEDUPE_MAX = 5000;
 
-/** The post (?s1, bound by `values`) and each named node it carries under its own id, as ?root. */
-const rootsPattern = (values: string): string => `{ ${values} BIND(?s1 AS ?root) } UNION { ${values} ?s1 ?pc ?root .
-    FILTER(isIRI(?root) && (STRSTARTS(STR(?root), CONCAT(STR(?s1), "/")) || STRSTARTS(STR(?root), CONCAT(STR(?s1), "#")))) }`;
-
-/** From ?root down `level` blank nodes, ending at ?b<level> (?root itself at level 0). */
-const blankPath = (level: number): string => {
-  let path = '';
-  let from = '?root';
-  for (let i = 1; i <= level; i += 1) {
-    path += ` ${from} ?q${i} ?b${i} . FILTER(isBlank(?b${i}))`;
-    from = `?b${i}`;
-  }
-  return path;
-};
-const nodeAt = (level: number): string => (level === 0 ? '?root' : `?b${level}`);
-
 /**
- * Every triple of the bodies of the posts `values` binds to ?s1, as ?s ?p ?o: the posts, the named nodes each links
- * under its own id, and their blank nodes, to MAX_BLANK_DEPTH (what the writer allows). Each branch binds the posts
- * itself, so no branch can match triples about anything else.
+ * Each post's shared body is its own named graph, named by the post's id. So a read, an export, an edit or a delete
+ * reaches exactly the triples that post's delivery wrote, embedded nodes and blank nodes included, and never another
+ * post's, whatever ids the body links to.
  */
-const bodyBranches = (values: string): string => {
-  const branches: string[] = [];
-  for (let level = 0; level <= MAX_BLANK_DEPTH; level += 1) {
-    branches.push(`{ { ${rootsPattern(values)} } ${blankPath(level)} ${nodeAt(level)} ?p ?o . BIND(${nodeAt(level)} AS ?s) }`);
-  }
-  return branches.join(' UNION ');
-};
-
-/**
- * Removes a post's shared body: its triples, the named nodes it carries under its own id, and their blank nodes, to
- * MAX_BLANK_DEPTH. Deepest first, so each level still finds its way down from the post.
- */
-export function deleteTreeUpdate(uri: string): string {
-  const values = `VALUES ?s1 { <${uri}> }`;
-  const operations: string[] = [];
-  for (let level = MAX_BLANK_DEPTH; level >= 0; level -= 1) {
-    const node = nodeAt(level);
-    operations.push(`DELETE { ${node} ?p ?o } WHERE { { ${rootsPattern(values)} } ${blankPath(level)} ${node} ?p ?o }`);
-  }
-  return operations.join(' ;\n');
-}
-
-/**
- * How many levels of blank nodes the N-Quads of a post nest under the post or the named nodes under its id; Infinity
- * when the triples describe anything else (an attachment with its own id elsewhere, say) or a blank node none of
- * those reach, which reads, exports and deletes would miss.
- */
-export function blankDepth(nquads: string, uri: string): number {
-  const edges = new Map<string, string[]>();
-  const roots = new Set([`<${uri}>`]);
-  const subjects = new Set<string>();
-  for (const line of nquads.split('\n')) {
-    const match = /^(<[^>]*>|_:\S+)\s+<[^>]*>\s+(<[^>]*>|_:\S+)?/u.exec(line.trim());
-    if (!match) continue;
-    const subject = match[1] as string;
-    const object = match[2];
-    subjects.add(subject);
-    // A named node under the post's id counts only when the post links to it, as the reads find it.
-    if (subject === `<${uri}>` && object && (object.startsWith(`<${uri}/`) || object.startsWith(`<${uri}#`))) roots.add(object);
-    if (object && object.startsWith('_:')) edges.set(subject, [...(edges.get(subject) ?? []), object]);
-  }
-  let depth = 0;
-  let frontier = [...roots];
-  const seen = new Set(frontier);
-  while (frontier.length > 0) {
-    const next = frontier.flatMap(node => edges.get(node) ?? []).filter(node => !seen.has(node));
-    if (next.length === 0) break;
-    for (const node of next) seen.add(node);
-    depth += 1;
-    frontier = next;
-  }
-  for (const subject of subjects) if (!seen.has(subject)) return Infinity;
-  return depth;
-}
+const bodyGraph = (uri: string): string => `<${uri}>`;
 
 export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
@@ -341,12 +266,10 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // transaction): a failed edit leaves the shared copy that every Pod's stub reads as it was.
     const nquads = await ctx.call('jsonld.parser.toRDF', { input: body, options: { format: 'application/n-quads' } });
     if (typeof nquads !== 'string' || nquads.trim() === '') throw new Error(`no triples for ${uri}`);
-    // Only a body that reads, exports and deletes cover in full is shared; any other keeps its full copy in the Pod.
-    if (blankDepth(nquads, uri) > MAX_BLANK_DEPTH) {
-      throw new Error(`${uri} nests deeper than ${MAX_BLANK_DEPTH} levels or describes other resources`);
-    }
+    // A body is triples only (the embed check drops named graphs), so it fits in its own graph; anything else fails
+    // the update, and this Pod keeps a full copy.
     await ctx.call('triplestore.update', {
-      query: `${deleteTreeUpdate(uri)} ;\nINSERT DATA { ${nquads} }`,
+      query: `DROP SILENT GRAPH ${bodyGraph(uri)} ;\nINSERT DATA { GRAPH ${bodyGraph(uri)} { ${nquads} } }`,
       webId: 'system',
       dataset: SHARED_DATASET
     });
@@ -375,10 +298,9 @@ export async function shareAndStub(
 /** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */
 export async function readShared(ctx: MiddlewareContext, uri: string, jsonContext?: unknown): Promise<JsonRecord | null> {
   if (!IRI_BODY.test(uri)) return null;
-  // What the writer allows and exports and deletes cover: the post, the named nodes it links under its own id, and
-  // their blank nodes. The frame then embeds those nodes in the post as they were received.
+  // The post's own graph: everything its delivery wrote, which the frame embeds in the post as it was received.
   const graph = await ctx.call('triplestore.query', {
-    query: `CONSTRUCT { ?s ?p ?o } WHERE { ${bodyBranches(`VALUES ?s1 { <${uri}> }`)} }`,
+    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ${bodyGraph(uri)} { ?s ?p ?o } }`,
     accept: MIME_TYPES.JSON,
     webId: 'system',
     dataset: SHARED_DATASET
@@ -473,7 +395,7 @@ export async function deleteSharedOnDelete(
     if (state.recent.isCurrent(uri, DELETED)) continue;
     await state.recent.serialize(uri, async () => {
       if (state.recent.isCurrent(uri, DELETED)) return;
-      await ctx.call('triplestore.update', { query: deleteTreeUpdate(uri), webId: 'system', dataset: SHARED_DATASET });
+      await ctx.call('triplestore.update', { query: `DROP SILENT GRAPH ${bodyGraph(uri)}`, webId: 'system', dataset: SHARED_DATASET });
       state.recent.remember(uri, DELETED);
     });
   }
@@ -488,8 +410,8 @@ const termOf = (value: unknown): SparqlTerm | null =>
   isRecord(value) && typeof value.value === 'string' && typeof value.termType === 'string' ? (value as unknown as SparqlTerm) : null;
 
 /**
- * The shared bodies of the given posts, as rows of ?s ?p ?o (the post's own triples and its blank nodes, three
- * levels down), for the Pod export: a moved Pod gets every post in full even if its server has gone.
+ * The shared bodies of the given posts, as rows of ?s ?p ?o (everything in each post's own graph), for the Pod export:
+ * a moved Pod gets every post in full even if its server has gone.
  */
 export async function sharedRowsFor(
   call: (action: string, params: JsonRecord) => Promise<unknown>,
@@ -499,13 +421,14 @@ export async function sharedRowsFor(
   const uris = [...new Set(subjects)].filter(uri => IRI_BODY.test(uri));
   const rows: SparqlRow[] = [];
   for (let i = 0; i < uris.length; i += chunkSize) {
-    const values = `VALUES ?s1 { ${uris
+    const values = `VALUES ?g { ${uris
       .slice(i, i + chunkSize)
       .map(uri => `<${uri}>`)
       .join(' ')} }`;
     // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
     const answer = await call('triplestore.query', {
-      query: `SELECT ?s ?p ?o WHERE { ${bodyBranches(values)} }`,
+      // Each post's own graph, and nothing else: the posts this Pod holds stubs for.
+      query: `SELECT ?s ?p ?o WHERE { ${values} GRAPH ?g { ?s ?p ?o } }`,
       webId: 'system',
       dataset: SHARED_DATASET,
       accept: MIME_TYPES.JSON

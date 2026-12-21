@@ -120,7 +120,8 @@ describe('writing a received post', () => {
     await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
     const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('INSERT DATA'));
     expect(replace).toHaveLength(1);
-    expect(replace[0].params.query).toMatch(/DELETE[\s\S]*;\s*INSERT DATA/);
+    expect(replace[0].params.query).toContain(`DROP SILENT GRAPH <${POST}> ;`);
+    expect(replace[0].params.query).toContain(`INSERT DATA { GRAPH <${POST}> {`);
     const failing = fakeCall();
     failing.call.mockImplementation(async (action, params) => {
       failing.calls.push({ action, params });
@@ -193,13 +194,13 @@ describe('reading a stub', () => {
     expect(doc).not.toHaveProperty(shared.MARKER);
   });
 
-  test('the read covers the named nodes the post links under its own id, as the writer allows', async () => {
+  test("the read takes everything in the post's own graph, and nothing outside it", async () => {
     const { call, calls } = fakeCall({ sharedBody: body });
     await getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
     const { query } = calls.find(c => c.action === 'triplestore.query').params;
-    expect(query).toContain('STRSTARTS(STR(?root), CONCAT(STR(?s1), "#"))');
-    expect(query).toContain(`?b${shared.MAX_BLANK_DEPTH} ?p ?o`);
+    expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${POST}> { ?s ?p ?o } }`);
   });
+
 
   test('a stub with no shared body is not found, so the read goes to the origin', async () => {
     const { call } = fakeCall();
@@ -252,7 +253,7 @@ describe('a Delete from the post\'s server', () => {
     await handler({ params: { collectionUri: `${BASE}/bob/inbox`, ...activity }, meta: {}, call });
     await handler({ params: { collectionUri: `${BASE}/dana/inbox`, ...activity }, meta: {}, call });
     expect(sharedDeletes(calls)).toHaveLength(1);
-    expect(sharedDeletes(calls)[0].params.query).toContain(`<${POST}>`);
+    expect(sharedDeletes(calls)[0].params.query).toBe(`DROP SILENT GRAPH <${POST}>`);
   });
 
   test('ignores a Delete from another server, and an actor deleting itself', async () => {
@@ -279,15 +280,14 @@ describe('the Pod export', () => {
     expect(call.mock.calls[0][1].query).toContain(`<${POST}>`);
   });
 
-  test('every branch of the export query is bound to the requested posts', async () => {
+  test("the export reads only the graphs of the posts the Pod holds stubs for", async () => {
     const call = jest.fn(async () => []);
     await shared.sharedRowsFor(call, [POST]);
     const { query } = call.mock.calls[0][1];
-    const branches = query.split(' UNION { { ').length;
-    expect(query.match(/VALUES \?s1/g)).toHaveLength(2 * (shared.MAX_BLANK_DEPTH + 1));
-    expect(branches).toBe(shared.MAX_BLANK_DEPTH + 1);
-    expect(query).toContain(`?b${shared.MAX_BLANK_DEPTH} ?p ?o`);
+    expect(query).toContain(`VALUES ?g { <${POST}> }`);
+    expect(query).toContain('GRAPH ?g { ?s ?p ?o }');
   });
+
 
   test('a large dump goes through without spreading it into a call', async () => {
     const call = jest.fn();
@@ -323,47 +323,3 @@ describe('the Pod export', () => {
   });
 });
 
-describe('how deep a shared body may go', () => {
-  const nq = lines => lines.join('\n');
-  test('counts the levels of blank nodes under the post and under the nodes it carries under its id', () => {
-    expect(shared.blankDepth(nq([`<${POST}> <p> "x" .`]), POST)).toBe(0);
-    expect(shared.blankDepth(nq([`<${POST}> <tag> _:a .`, `_:a <name> "#x" .`]), POST)).toBe(1);
-    expect(
-      shared.blankDepth(nq([`<${POST}> <replies> <${POST}/replies> .`, `<${POST}/replies> <first> _:p .`, `_:p <next> _:q .`, '_:q <x> "y" .']), POST)
-    ).toBe(2);
-  });
-
-  test('a body describing anything else, or a blank node nothing reaches, is not covered', () => {
-    const media = 'https://remote.example/media/1';
-    expect(shared.blankDepth(nq([`<${POST}> <attachment> <${media}> .`, `<${media}> <url> "u" .`]), POST)).toBe(Infinity);
-    expect(shared.blankDepth(nq([`<${POST}> <p> "x" .`, '_:lost <x> "y" .']), POST)).toBe(Infinity);
-    expect(shared.blankDepth(nq([`<${POST}> <attachment> <${media}> .`]), POST)).toBe(0); // a bare reference is fine
-    expect(shared.blankDepth(nq([`<${POST}> <p> "x" .`, `<${POST}#loose> <x> "y" .`]), POST)).toBe(Infinity);
-  });
-
-  test('a post nested deeper than the limit keeps its full copy in the Pod', async () => {
-    const deep = [`<${POST}> <a> _:b1 .`];
-    for (let i = 1; i <= shared.MAX_BLANK_DEPTH; i += 1) deep.push(`_:b${i} <a> _:b${i + 1} .`);
-    const { call, calls } = fakeCall();
-    call.mockImplementation(async (action, params) => {
-      calls.push({ action, params });
-      if (action === 'dataset-provisioning.ensureSecureDataset') return {};
-      if (action === 'jsonld.parser.toRDF') return deep.join('\n');
-      return undefined;
-    });
-    const next = jest.fn(async ctx => ctx.params.resource);
-    const handler = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() }).localAction(next, { name: 'ldp.remote.store' });
-    await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
-    expect(calls.filter(c => c.action === 'triplestore.update')).toHaveLength(0);
-    expect(next.mock.calls[0][0].params.resource.content).toBe('<p>hello</p>');
-  });
-
-  test('a delete removes the deepest level first, down to the limit, under the post and its own nodes', () => {
-    const update = shared.deleteTreeUpdate(POST);
-    const operations = update.split(' ;\n');
-    expect(operations).toHaveLength(shared.MAX_BLANK_DEPTH + 1);
-    expect(operations[0]).toContain(`DELETE { ?b${shared.MAX_BLANK_DEPTH} ?p ?o }`);
-    expect(operations[operations.length - 1]).toContain('DELETE { ?root ?p ?o }');
-    expect(update).toContain('STRSTARTS(STR(?root), CONCAT(STR(?s1), "/"))');
-  });
-});

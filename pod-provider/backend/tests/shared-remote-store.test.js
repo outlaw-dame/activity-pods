@@ -32,12 +32,15 @@ function fakeCall({ sharedBody = null, provision = true } = {}) {
     if (action === 'triplestore.query') return sharedBody ? [{ '@id': POST }] : [];
     if (action === 'jsonld.context.get') return CONTEXT;
     if (action === 'jsonld.parser.frame') return sharedBody;
+    if (action === 'jsonld.parser.toRDF') return `<${POST}> <https://www.w3.org/ns/activitystreams#content> "x" .`;
     return undefined;
   });
   return { call, calls };
 }
 
-const writes = calls => calls.filter(c => c.action === 'triplestore.insert' && c.params.dataset === shared.SHARED_DATASET);
+// Each shared write turns the body into triples, then replaces the old body with them in one update.
+const writes = calls =>
+  calls.filter(c => c.action === 'jsonld.parser.toRDF').map(c => ({ params: { resource: c.params.input } }));
 
 describe('which posts are shared', () => {
   test('a remote public or followers-only post is shared', () => {
@@ -97,6 +100,26 @@ describe('writing a received post', () => {
     await handler({ params: { resource: note({ content: 'v2' }), dataset: 'dana' }, meta: {}, call });
     expect(writes(calls).map(c => c.params.resource.content)).toEqual(['<p>hello</p>', 'v2']);
     expect(calls.filter(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET)).toHaveLength(2);
+  });
+
+  test('an edit replaces the old body in one update, prepared before anything is removed', async () => {
+    const { handler } = store(middleware());
+    const { call, calls } = fakeCall();
+    await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
+    const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('INSERT DATA'));
+    expect(replace).toHaveLength(1);
+    expect(replace[0].params.query).toMatch(/DELETE[\s\S]*;\s*INSERT DATA/);
+    const failing = fakeCall();
+    failing.call.mockImplementation(async (action, params) => {
+      failing.calls.push({ action, params });
+      if (action === 'dataset-provisioning.ensureSecureDataset') return {};
+      if (action === 'jsonld.parser.toRDF') throw new Error('bad body');
+      return undefined;
+    });
+    const { handler: other, next } = store(middleware());
+    await other({ params: { resource: note({ content: 'v3' }), dataset: 'bob' }, meta: {}, call: failing.call });
+    expect(failing.calls.filter(c => c.action === 'triplestore.update')).toHaveLength(0);
+    expect(next.mock.calls[0][0].params.resource.content).toBe('v3'); // this Pod keeps a full copy instead
   });
 
   test('a direct message keeps its full copy, and loses a marker its sender put on it', async () => {
@@ -249,6 +272,14 @@ describe('the Pod export', () => {
     const row = { s: { termType: 'NamedNode', value: POST }, p: { termType: 'NamedNode', value: 'x' }, o: {} };
     const rows = new Array(300000).fill(row);
     expect(await shared.fillSharedBodies(call, rows)).toHaveLength(300000);
+  });
+
+  test('an export whose shared bodies cannot be read fails rather than lose them', async () => {
+    const rows = [{ s: { termType: 'NamedNode', value: POST }, p: { termType: 'NamedNode', value: shared.MARKER }, o: {} }];
+    const call = jest.fn(async () => {
+      throw new Error('store down');
+    });
+    await expect(shared.fillSharedBodies(call, rows)).rejects.toThrow('store down');
   });
 
   test('a dump without stubs is left as it is', async () => {

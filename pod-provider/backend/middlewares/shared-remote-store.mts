@@ -240,17 +240,15 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
   if (state.recent.isCurrent(uri, hash)) return;
   await state.recent.serialize(uri, async () => {
     if (state.recent.isCurrent(uri, hash)) return;
-    await ctx.call('triplestore.update', {
-      query: buildDeleteResourceQuery(uri),
-      webId: 'system',
-      dataset: SHARED_DATASET
-    });
     // As ldp.remote.store does: a post without a context is read with the default one.
     const body = withoutMarker(resource);
     if (!body['@context']) body['@context'] = await ctx.call('jsonld.context.get');
-    await ctx.call('triplestore.insert', {
-      resource: body,
-      contentType: MIME_TYPES.JSON,
+    // The new body is ready before anything is removed, and the old one is replaced in one update request (one
+    // transaction): a failed edit leaves the shared copy that every Pod's stub reads as it was.
+    const nquads = await ctx.call('jsonld.parser.toRDF', { input: body, options: { format: 'application/n-quads' } });
+    if (typeof nquads !== 'string' || nquads.trim() === '') throw new Error(`no triples for ${uri}`);
+    await ctx.call('triplestore.update', {
+      query: `${buildDeleteResourceQuery(uri)} ;\nINSERT DATA { ${nquads} }`,
       webId: 'system',
       dataset: SHARED_DATASET
     });
@@ -434,14 +432,10 @@ export async function fillSharedBodies<T extends SparqlRow>(
     .map(row => (termOf(row.s) as SparqlTerm).value);
   const kept = rows.filter(row => termOf(row.p)?.value !== MARKER);
   if (stubs.length === 0) return kept;
-  try {
-    const bodies = await sharedRowsFor(call, stubs);
-    for (const row of bodies) kept.push(row as T);
-    return kept;
-  } catch {
-    // No shared dataset (never created, or unreachable): the export still has every stub, and its links.
-    return kept;
-  }
+  // A failed read fails the export: a backup with stubs and no bodies would lose the posts for good.
+  const bodies = await sharedRowsFor(call, stubs);
+  for (const row of bodies) kept.push(row as T);
+  return kept;
 }
 
 const WRITE_ONE = new Set(['ldp.remote.store', 'apdm.local-write.storeAndLink']);

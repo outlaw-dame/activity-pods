@@ -11,6 +11,7 @@ import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { arrayOf } from '@semapps/ldp';
 import { deleteAccountRepo } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
+import { fillSharedBodies } from '../middlewares/shared-remote-store.mts';
 
 /** The parts of the @rdfjs/data-model factory the methods use. */
 interface RdfDataModel {
@@ -517,6 +518,10 @@ export const ManagementService = {
             `,
             accept: MIME_TYPES.JSON
           });
+      // Each stub of a post whose body is in the provider's shared store gets that body back (shared-remote-store).
+      const filledDump = await fillSharedBodies((action, params) => this.broker.call(action, params), datasetDump);
+      datasetDump.length = 0;
+      datasetDump.push(...filledDump);
       // Add settings graph to settings triples
       const settingsGraphNode = namedNode('http://semapps.org/ns/core#settings');
       settingsDump.forEach(record => {

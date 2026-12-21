@@ -1,0 +1,489 @@
+/**
+ * One copy of a received post per provider (step 2 of "One shared copy of remote posts per provider").
+ *
+ * A post from elsewhere sent to N of our users used to be stored in full in each of the N Pods. Now its body is
+ * stored once, in a provider dataset (SHARED_DATASET), and each recipient Pod keeps a small stub of it: the triples
+ * that Pod-local queries and checks read (type, author, dates, thread, audience, interaction collections), plus a
+ * marker. Container listings, sorting and filters, conversation context, actor binding and the "already stored"
+ * probes keep working on the stub; the bulky part (content, summary, attachments, tags, source, url...) is shared.
+ *
+ *  - Writing: ldp.remote.store and apdm.local-write.storeAndLink(Many), for a shareable post (a remote Note, Article,
+ *    Page, Question, Image, Video, Audio or Event addressed to the public or to followers) written to a Pod's own
+ *    default graph. The whole post goes to the shared dataset once (a post written to 1,000 Pods at once is written
+ *    there once; an edit rewrites it once), then the Pod gets the stub. Direct messages, MLS objects and anything
+ *    else keep their full copy in the Pod. This runs innermost, after the inbound embed check has made the post safe.
+ *  - Reading: ldp.remote.getStored of a stub returns the stub's fields over the shared body, so every reader gets the
+ *    same document as before. The Pod's stub is what grants the read: a Pod sees a shared post only when it holds a
+ *    stub for it, the same rule as when it held a private copy. When the shared copy is missing the read is a 404,
+ *    so ldp.remote.get falls back to the origin (signed as the user), as for any post the Pod doesn't hold.
+ *  - Deleting: a Delete from the post's own server removes the shared copy at once; each Pod drops its stub as before.
+ *  - Exporting: the Pod export fills each stub in with the shared body (management.mts).
+ *
+ * Off switch: POD_SHARED_REMOTE_STORE=false (read on every call). Pods written before keep their full copies; stubs
+ * written while it was on stay readable while it is off.
+ */
+import { createHash } from 'node:crypto';
+import moleculer from 'moleculer';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { buildBlankNodesQuery, buildDeleteResourceQuery } from '@semapps/ldp';
+
+const {
+  Errors: { MoleculerError }
+} = moleculer;
+
+type JsonRecord = Record<string, unknown>;
+type ActionHandler = (ctx: MiddlewareContext) => Promise<unknown>;
+export interface MiddlewareContext {
+  params: JsonRecord;
+  meta: JsonRecord;
+  call: (action: string, params?: JsonRecord, opts?: JsonRecord) => Promise<unknown>;
+}
+
+export const ENV = 'POD_SHARED_REMOTE_STORE';
+/** Not a valid username (no leading punctuation), so never a Pod's dataset. */
+export const SHARED_DATASET = '_shared-remote-posts';
+export const MARKER = 'http://activitypods.org/ns/core#bodyInSharedStore';
+/** Set while ldp.remote.delete runs, so its own read of the old data returns the stub even without a body. */
+export const STUB_ONLY = 'sharedRemoteStoreStubOnly';
+
+const AS = 'https://www.w3.org/ns/activitystreams#';
+const MARKER_KEYS = new Set([MARKER, 'apods:bodyInSharedStore', 'bodyInSharedStore']);
+const forms = (terms: string[]): Set<string> => new Set(terms.flatMap(t => [t, `as:${t}`, `${AS}${t}`]));
+const POST_TYPES = forms(['Note', 'Article', 'Page', 'Question', 'Image', 'Video', 'Audio', 'Event']);
+// What stays in each Pod: what Pod-local SPARQL, sorting, checks and access read. Everything else is the shared body.
+const STUB_TERMS = forms([
+  'attributedTo',
+  'published',
+  'updated',
+  'inReplyTo',
+  'context',
+  'conversation',
+  'to',
+  'cc',
+  'bto',
+  'bcc',
+  'audience',
+  'likes',
+  'shares',
+  'replies',
+  'quote',
+  'quoteUrl',
+  'quoteUri'
+]);
+const STUB_KEYWORDS = new Set(['@context', 'id', '@id', 'type', '@type']);
+const AUDIENCE_KEYS = ['to', 'cc', 'audience'];
+const PUBLIC = new Set([`${AS}Public`, 'as:Public', 'Public']);
+const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
+const DEDUPE_TTL_MS = 10 * 60 * 1000;
+const DEDUPE_MAX = 5000;
+
+export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[ENV] !== 'false';
+}
+
+const isRecord = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const arrayOf = (value: unknown): unknown[] => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
+
+const idOf = (value: unknown): string | null => {
+  if (typeof value === 'string') return value;
+  if (isRecord(value)) {
+    const id = value.id ?? value['@id'];
+    return typeof id === 'string' ? id : null;
+  }
+  return null;
+};
+
+const valuesOf = (resource: JsonRecord, term: string): unknown[] =>
+  [term, `as:${term}`, `${AS}${term}`].flatMap(key => arrayOf(resource[key]));
+
+const typesOf = (resource: JsonRecord): string[] =>
+  arrayOf(resource.type ?? resource['@type']).filter((t): t is string => typeof t === 'string');
+
+export const hasMarker = (resource: unknown): boolean =>
+  isRecord(resource) && Object.keys(resource).some(key => MARKER_KEYS.has(key));
+
+/** A copy without the marker, under any of its names. */
+export function withoutMarker(resource: JsonRecord): JsonRecord {
+  const rest: JsonRecord = {};
+  for (const [key, value] of Object.entries(resource)) if (!MARKER_KEYS.has(key)) rest[key] = value;
+  return rest;
+}
+
+const originOf = (uri: string): string | null => {
+  try {
+    return new URL(uri).origin;
+  } catch {
+    return null;
+  }
+};
+
+/** Addressed to the public, or to followers (Mastodon's followers-only). Direct messages are not. */
+export function isPublicOrFollowers(resource: JsonRecord): boolean {
+  const author = valuesOf(resource, 'attributedTo').map(idOf).find(Boolean);
+  for (const key of AUDIENCE_KEYS) {
+    for (const value of valuesOf(resource, key)) {
+      const id = idOf(value);
+      if (!id) continue;
+      if (PUBLIC.has(id)) return true;
+      if ((author && id === `${author}/followers`) || /\/followers$/u.test(id)) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a resource about to be written to a Pod's default graph can keep only a stub there. */
+export function isShareable(resource: unknown, baseUrl?: string): resource is JsonRecord {
+  if (!isRecord(resource)) return false;
+  const id = idOf(resource);
+  if (!id || !IRI_BODY.test(id)) return false;
+  const origin = originOf(id);
+  if (!origin || (baseUrl && origin === originOf(baseUrl))) return false;
+  if (!typesOf(resource).some(t => POST_TYPES.has(t))) return false;
+  return isPublicOrFollowers(resource);
+}
+
+/** What the Pod keeps: the stub terms, the JSON-LD keywords, and the marker. */
+export function stubOf(resource: JsonRecord): JsonRecord {
+  const stub: JsonRecord = {};
+  for (const [key, value] of Object.entries(resource)) {
+    if (STUB_KEYWORDS.has(key) || STUB_TERMS.has(key)) stub[key] = value;
+  }
+  stub[MARKER] = true;
+  return stub;
+}
+
+const stable = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map(key => `${JSON.stringify(key)}:${stable(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+};
+
+export const hashOf = (resource: JsonRecord): string => createHash('sha256').update(stable(resource)).digest('hex');
+
+/** The shared copies this process wrote recently, by post: skips rewriting the same body for every recipient Pod. */
+export class RecentWrites {
+  private entries = new Map<string, { hash: string; at: number }>();
+  private inFlight = new Map<string, Promise<void>>();
+  private readonly ttlMs: number;
+  private readonly max: number;
+
+  constructor(ttlMs = DEDUPE_TTL_MS, max = DEDUPE_MAX) {
+    this.ttlMs = ttlMs;
+    this.max = max;
+  }
+
+  isCurrent(uri: string, hash: string, now = Date.now()): boolean {
+    const entry = this.entries.get(uri);
+    return Boolean(entry && entry.hash === hash && now - entry.at < this.ttlMs);
+  }
+
+  remember(uri: string, hash: string, now = Date.now()): void {
+    this.entries.delete(uri);
+    this.entries.set(uri, { hash, at: now });
+    while (this.entries.size > this.max) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  forget(uri: string): void {
+    this.entries.delete(uri);
+  }
+
+  /** Runs writes of the same post one after another, so two Pods' copies never interleave a delete and an insert. */
+  async serialize(uri: string, work: () => Promise<void>): Promise<void> {
+    const previous = this.inFlight.get(uri) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(work);
+    this.inFlight.set(uri, run);
+    try {
+      await run;
+    } finally {
+      if (this.inFlight.get(uri) === run) this.inFlight.delete(uri);
+    }
+  }
+}
+
+export interface SharedStoreState {
+  recent: RecentWrites;
+  ready?: Promise<boolean>;
+  logger?: { warn: (...args: unknown[]) => void };
+}
+
+export const newState = (logger?: SharedStoreState['logger']): SharedStoreState => ({ recent: new RecentWrites(), logger });
+
+/** Creates the shared dataset once per process. False when it can't be created: posts then keep their full copies. */
+export function ensureSharedDataset(ctx: MiddlewareContext, state: SharedStoreState): Promise<boolean> {
+  if (!state.ready) {
+    state.ready = ctx
+      .call('dataset-provisioning.ensureSecureDataset', { dataset: SHARED_DATASET })
+      .then(() => true)
+      .catch((error: Error) => {
+        state.logger?.warn(`[SharedRemoteStore] Shared dataset unavailable, keeping full copies: ${error.message}`);
+        state.ready = undefined; // try again on a later write
+        return false;
+      });
+  }
+  return state.ready;
+}
+
+/** Writes the whole post to the shared dataset, unless this process just wrote the same body. */
+export async function writeShared(ctx: MiddlewareContext, state: SharedStoreState, resource: JsonRecord): Promise<void> {
+  const uri = idOf(resource) as string;
+  const hash = hashOf(resource);
+  if (state.recent.isCurrent(uri, hash)) return;
+  await state.recent.serialize(uri, async () => {
+    if (state.recent.isCurrent(uri, hash)) return;
+    await ctx.call('triplestore.update', {
+      query: buildDeleteResourceQuery(uri),
+      webId: 'system',
+      dataset: SHARED_DATASET
+    });
+    // As ldp.remote.store does: a post without a context is read with the default one.
+    const body = withoutMarker(resource);
+    if (!body['@context']) body['@context'] = await ctx.call('jsonld.context.get');
+    await ctx.call('triplestore.insert', {
+      resource: body,
+      contentType: MIME_TYPES.JSON,
+      webId: 'system',
+      dataset: SHARED_DATASET
+    });
+    state.recent.remember(uri, hash);
+  });
+}
+
+/** The stub to write instead of the post, once its body is in the shared dataset; null to write the post in full. */
+export async function shareAndStub(
+  ctx: MiddlewareContext,
+  state: SharedStoreState,
+  resource: unknown,
+  baseUrl?: string
+): Promise<JsonRecord | null> {
+  if (!isShareable(resource, baseUrl)) return null;
+  if (!(await ensureSharedDataset(ctx, state))) return null;
+  try {
+    await writeShared(ctx, state, resource);
+  } catch (error) {
+    state.logger?.warn(`[SharedRemoteStore] Shared write failed for ${idOf(resource)}, keeping a full copy: ${(error as Error).message}`);
+    return null;
+  }
+  return stubOf(resource);
+}
+
+/** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */
+export async function readShared(ctx: MiddlewareContext, uri: string, jsonContext?: unknown): Promise<JsonRecord | null> {
+  if (!IRI_BODY.test(uri)) return null;
+  const { construct, where } = buildBlankNodesQuery(4);
+  const graph = await ctx.call('triplestore.query', {
+    query: `CONSTRUCT { ${construct} } WHERE { BIND(<${uri}> AS ?s1) . ${where} }`,
+    accept: MIME_TYPES.JSON,
+    webId: 'system',
+    dataset: SHARED_DATASET
+  });
+  if (!graph || (Array.isArray(graph) && graph.length === 0)) return null;
+  const framed = await ctx.call('jsonld.parser.frame', {
+    input: graph,
+    frame: { '@context': jsonContext || (await ctx.call('jsonld.context.get')), '@id': uri }
+  });
+  if (!isRecord(framed) || idOf(framed) !== uri) return null;
+  const properties = Object.keys(framed).filter(key => !STUB_KEYWORDS.has(key) && key !== '@graph');
+  return properties.length > 0 ? framed : null;
+}
+
+/** A stub's own fields over the shared body: the document every reader got before. */
+export function mergeStub(stub: JsonRecord, body: JsonRecord): JsonRecord {
+  return { ...body, ...withoutMarker(stub) };
+}
+
+const notFound = (uri: string, dataset: unknown) =>
+  new MoleculerError(`Resource Not found ${uri} in dataset ${String(dataset)}`, 404, 'NOT_FOUND');
+
+/** Writes (ldp.remote.store, storeAndLink): swap a shareable post for its stub. A post written in full loses any marker it carried. */
+async function prepareWrite(ctx: MiddlewareContext, state: SharedStoreState, baseUrl?: string): Promise<void> {
+  const params = ctx.params;
+  if (params.mirrorGraph || params.keepInSync) return;
+  const dataset = params.dataset ?? ctx.meta.dataset;
+  if (dataset === SHARED_DATASET) return;
+  let resource = params.resource;
+  if (!resource && typeof params.resourceUri === 'string' && isEnabled()) {
+    // ldp.remote.store fetches the post itself; fetch it here instead, so its body can be shared.
+    resource = await ctx.call('ldp.remote.getNetwork', { resourceUri: params.resourceUri, webId: params.webId });
+    if (isRecord(resource)) params.resource = resource;
+  }
+  if (!isRecord(resource)) return;
+  const stub = isEnabled() && typeof dataset === 'string' ? await shareAndStub(ctx, state, resource, baseUrl) : null;
+  if (stub) params.resource = stub;
+  else if (hasMarker(resource)) params.resource = withoutMarker(resource); // only this middleware sets the marker
+}
+
+async function prepareWriteMany(ctx: MiddlewareContext, state: SharedStoreState, baseUrl?: string): Promise<void> {
+  const items = ctx.params.items;
+  if (!Array.isArray(items)) return;
+  const dataset = ctx.params.dataset ?? ctx.meta.dataset;
+  ctx.params.items = await Promise.all(
+    items.map(async item => {
+      if (!isRecord(item) || !isRecord(item.resource)) return item;
+      const stub =
+        isEnabled() && typeof dataset === 'string' && dataset !== SHARED_DATASET
+          ? await shareAndStub(ctx, state, item.resource, baseUrl)
+          : null;
+      if (stub) return { ...item, resource: stub };
+      return hasMarker(item.resource) ? { ...item, resource: withoutMarker(item.resource) } : item;
+    })
+  );
+}
+
+/** Reads (ldp.remote.getStored): put the shared body back under a stub. */
+export async function completeRead(ctx: MiddlewareContext, result: unknown): Promise<unknown> {
+  if (!hasMarker(result)) return result;
+  const stub = result as JsonRecord;
+  if (ctx.meta[STUB_ONLY] === true) return withoutMarker(stub);
+  const uri = idOf(stub) ?? String(ctx.params.resourceUri);
+  const body = await readShared(ctx, uri, ctx.params.jsonContext);
+  if (!body) throw notFound(uri, ctx.meta.dataset);
+  return mergeStub(stub, body);
+}
+
+const DELETE_TYPES = forms(['Delete']);
+const DELETED = 'deleted';
+
+/** A Delete from the post's own server: the shared copy goes at once (each Pod drops its stub through the synchronizer). */
+export async function deleteSharedOnDelete(ctx: MiddlewareContext, state: SharedStoreState): Promise<void> {
+  const activity = ctx.params;
+  if (!typesOf(activity).some(t => DELETE_TYPES.has(t))) return;
+  const actor = idOf(activity.actor);
+  if (!actor) return;
+  for (const object of arrayOf(activity.object)) {
+    const uri = idOf(object);
+    if (!uri || !IRI_BODY.test(uri) || uri === actor || originOf(uri) !== originOf(actor)) continue;
+    // The same Delete reaches every recipient Pod: delete once.
+    if (state.recent.isCurrent(uri, DELETED)) continue;
+    await state.recent.serialize(uri, async () => {
+      if (state.recent.isCurrent(uri, DELETED)) return;
+      await ctx.call('triplestore.update', { query: buildDeleteResourceQuery(uri), webId: 'system', dataset: SHARED_DATASET });
+      state.recent.remember(uri, DELETED);
+    });
+  }
+}
+
+export interface SparqlTerm {
+  termType: string;
+  value: string;
+}
+export type SparqlRow = Record<string, unknown>;
+const termOf = (value: unknown): SparqlTerm | null =>
+  isRecord(value) && typeof value.value === 'string' && typeof value.termType === 'string' ? (value as unknown as SparqlTerm) : null;
+
+/**
+ * The shared bodies of the given posts, as rows of ?s ?p ?o (the post's own triples and its blank nodes, three
+ * levels down), for the Pod export: a moved Pod gets every post in full even if its server has gone.
+ */
+export async function sharedRowsFor(
+  call: (action: string, params: JsonRecord) => Promise<unknown>,
+  subjects: string[],
+  chunkSize = 100
+): Promise<SparqlRow[]> {
+  const uris = [...new Set(subjects)].filter(uri => IRI_BODY.test(uri));
+  const rows: SparqlRow[] = [];
+  for (let i = 0; i < uris.length; i += chunkSize) {
+    const values = uris
+      .slice(i, i + chunkSize)
+      .map(uri => `<${uri}>`)
+      .join(' ');
+    // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
+    const answer = await call('triplestore.query', {
+      query: `SELECT ?s ?p ?o WHERE { VALUES ?r { ${values} }
+        { BIND(?r AS ?s) ?s ?p ?o }
+        UNION { ?r ?p1 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
+        UNION { ?r ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
+        UNION { ?r ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?b2 . FILTER(isBlank(?b2)) ?b2 ?p3 ?s . FILTER(isBlank(?s)) ?s ?p ?o } }`,
+      webId: 'system',
+      dataset: SHARED_DATASET,
+      accept: MIME_TYPES.JSON
+    });
+    if (Array.isArray(answer)) rows.push(...(answer as SparqlRow[]));
+  }
+  return rows;
+}
+
+/** A Pod dump with each stub filled in: marker triples out, the shared bodies of the marked posts in. */
+export async function fillSharedBodies(
+  call: (action: string, params: JsonRecord) => Promise<unknown>,
+  rows: SparqlRow[]
+): Promise<SparqlRow[]> {
+  const stubs = rows
+    .filter(row => !row.g && termOf(row.p)?.value === MARKER && termOf(row.s)?.termType === 'NamedNode')
+    .map(row => (termOf(row.s) as SparqlTerm).value);
+  const kept = rows.filter(row => termOf(row.p)?.value !== MARKER);
+  if (stubs.length === 0) return kept;
+  try {
+    return [...kept, ...(await sharedRowsFor(call, stubs))];
+  } catch {
+    // No shared dataset (never created, or unreachable): the export still has every stub, and its links.
+    return kept;
+  }
+}
+
+const WRITE_ONE = new Set(['ldp.remote.store', 'apdm.local-write.storeAndLink']);
+
+export function SharedRemoteStoreMiddleware({
+  baseUrl,
+  logger,
+  state = newState(logger)
+}: { baseUrl?: string; logger?: SharedStoreState['logger']; state?: SharedStoreState } = {}) {
+  return {
+    name: 'SharedRemoteStoreMiddleware',
+    localAction(next: ActionHandler, action: { name?: string }) {
+      const name = action?.name;
+      if (name && WRITE_ONE.has(name)) {
+        return async (ctx: MiddlewareContext) => {
+          await prepareWrite(ctx, state, baseUrl);
+          return next(ctx);
+        };
+      }
+      if (name === 'apdm.local-write.storeAndLinkMany') {
+        return async (ctx: MiddlewareContext) => {
+          await prepareWriteMany(ctx, state, baseUrl);
+          return next(ctx);
+        };
+      }
+      if (name === 'ldp.remote.getStored') {
+        // Stubs stay readable with the switch off: they hold no body of their own.
+        return async (ctx: MiddlewareContext) => completeRead(ctx, await next(ctx));
+      }
+      if (name === 'ldp.remote.delete') {
+        return async (ctx: MiddlewareContext) => {
+          // Moleculer merges a child call's meta back into the caller's: put the flag back as it was afterwards.
+          const meta = ctx.meta;
+          const had = Object.prototype.hasOwnProperty.call(meta, STUB_ONLY);
+          const previous = meta[STUB_ONLY];
+          meta[STUB_ONLY] = true;
+          try {
+            return await next(ctx);
+          } finally {
+            if (had) meta[STUB_ONLY] = previous;
+            else delete meta[STUB_ONLY];
+          }
+        };
+      }
+      if (name === 'activitypub.inbox.post') {
+        return async (ctx: MiddlewareContext) => {
+          const result = await next(ctx);
+          try {
+            await deleteSharedOnDelete(ctx, state);
+          } catch (error) {
+            state.logger?.warn(`[SharedRemoteStore] Could not delete a shared copy: ${(error as Error).message}`);
+          }
+          return result;
+        };
+      }
+      return next;
+    }
+  };
+}

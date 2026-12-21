@@ -7,6 +7,7 @@ const { createHash } = require('crypto');
 const {
   requestPasswordReset,
   completePasswordReset,
+  resetMarker,
   REQUEST_LIMIT,
   RESET_TTL_SECONDS
 } = require('../utils/password-reset.mts');
@@ -14,6 +15,7 @@ const {
 const TOKEN = 'a'.repeat(64);
 const OTHER_TOKEN = 'b'.repeat(64);
 const WEBID = 'https://pods.example.org/alice';
+const ACCOUNT = { webId: WEBID, email: 'alice@mail.provider.net', hashedPassword: '$2b$10$old' };
 const sha = v => createHash('sha256').update(v).digest('hex');
 
 /** A small in-memory stand-in for the three Lua scripts. */
@@ -50,7 +52,7 @@ function requestDeps(overrides = {}) {
   const sent = [];
   const deps = {
     redis: async () => redis,
-    findAccount: async email => (email === 'alice@mail.provider.net' ? { webId: WEBID, email } : null),
+    findAccount: async email => (email === 'alice@mail.provider.net' ? ACCOUNT : null),
     issueToken: async () => TOKEN,
     sendEmail: async (account, token) => sent.push({ account, token }),
     logger: { info: () => {}, warn: () => {} },
@@ -59,13 +61,13 @@ function requestDeps(overrides = {}) {
   return { deps, redis, sent };
 }
 
-function completeDeps({ stored = TOKEN, marker = WEBID, overrides = {} } = {}) {
+function completeDeps({ stored = TOKEN, marker = resetMarker(ACCOUNT), account = ACCOUNT, overrides = {} } = {}) {
   const redis = fakeRedis();
   if (marker) redis.store.set(`apods:password-reset:token:${sha(TOKEN)}`, marker);
   const calls = [];
   const deps = {
     redis: async () => redis,
-    findAccount: async email => (email === 'alice@mail.provider.net' ? { webId: WEBID, resetPasswordToken: stored } : null),
+    findAccount: async email => (email === 'alice@mail.provider.net' ? { ...account, resetPasswordToken: stored } : null),
     setNewPassword: async params => calls.push(params),
     minPasswordLength: 8,
     ...overrides
@@ -80,7 +82,7 @@ describe('requestPasswordReset', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].token).toBe(TOKEN);
     const key = `apods:password-reset:token:${sha(TOKEN)}`;
-    expect(redis.store.get(key)).toBe(WEBID);
+    expect(redis.store.get(key)).toBe(resetMarker(ACCOUNT));
     expect(redis.ttl.get(key)).toBe(RESET_TTL_SECONDS);
   });
 
@@ -149,7 +151,16 @@ describe('completePasswordReset', () => {
   });
 
   test("refuses a marker issued for another account", async () => {
-    const { deps, calls } = completeDeps({ marker: 'https://pods.example.org/mallory' });
+    const { deps, calls } = completeDeps({ marker: resetMarker({ ...ACCOUNT, webId: 'https://pods.example.org/mallory' }) });
+    await expect(completePasswordReset(valid, deps)).rejects.toMatchObject({ type: 'PASSWORD_RESET_INVALID' });
+    expect(calls).toHaveLength(0);
+  });
+
+  test.each([
+    ['password', { hashedPassword: '$2b$10$changed' }],
+    ['email address', { email: 'alice-old@mail.provider.net' }]
+  ])('refuses a link issued before the %s changed', async (_what, then) => {
+    const { deps, calls } = completeDeps({ marker: resetMarker({ ...ACCOUNT, ...then }) });
     await expect(completePasswordReset(valid, deps)).rejects.toMatchObject({ type: 'PASSWORD_RESET_INVALID' });
     expect(calls).toHaveLength(0);
   });

@@ -33,6 +33,16 @@ declare module 'oidc-provider' {
   };
 
   export default Provider;
-  export { errors };
+  /** The default interaction policy (a prompt collection) and the class its checks are made of. */
+  const interactionPolicy: {
+    base(): { get(name: string): { checks: { add(check: unknown): void } } | undefined };
+    Check: {
+      new (reason: string, description: string, error: string, check: (ctx: never) => Promise<boolean>): unknown;
+      REQUEST_PROMPT: boolean;
+      NO_NEED_TO_PROMPT: boolean;
+    };
+  };
+
+  export { errors, interactionPolicy };
   export type { Interaction };
 }

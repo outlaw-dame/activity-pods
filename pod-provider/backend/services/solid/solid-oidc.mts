@@ -8,6 +8,8 @@ import moleculerWeb from 'moleculer-web';
 import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
+import { credentialFenceAt, credentialsResetError, predatesFence } from '../../utils/credential-fence.mts';
+import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
 interface WebErrorsUsed {
@@ -29,6 +31,7 @@ interface TokenPayload {
 interface LoginUser {
   webId?: string;
   azp?: unknown;
+  iat?: number;
 }
 /** An HTTP request, as the actions and the methods read it. */
 type OidcRequest = IncomingMessage & {
@@ -125,7 +128,7 @@ export const SolidOidcService = {
   },
   async started(this: SolidOidcServiceThis) {
     // Dynamically import Provider since it's an ESM module
-    const { default: Provider, errors } = await import('oidc-provider');
+    const { default: Provider, errors, interactionPolicy } = await import('oidc-provider');
 
     const { privateJwk } = await this.broker.call<{ privateJwk: unknown }>('jwk.get');
 
@@ -136,6 +139,12 @@ export const SolidOidcService = {
     // the current native SAI registration, never against a cached grant.
     installPaperOidcAdmission(config, {
       broker: this.broker, issuer: this.settings.baseUrl, AccessDenied: errors.AccessDenied
+    });
+
+    // An emailed password reset ends the owner's OIDC sign-ins too.
+    installOidcCredentialFence(config, {
+      interactionPolicy,
+      fenceAt: webId => credentialFenceAt((action, params) => this.broker.call(action, params), webId)
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -357,6 +366,9 @@ export const SolidOidcService = {
             !await paperAppAccess(this.broker, webId, interaction.params.client_id, this.settings.baseUrl)) {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
+        // A session from before an emailed reset starts no OIDC sign-in, even while that reset is still running.
+        const fencedAt = await credentialFenceAt((action, params) => this.broker.call(action, params), user.webId);
+        if (predatesFence(user.iat, fencedAt)) throw credentialsResetError();
         // Serialize concurrent submissions across replicas. If the write has
         // an unknown outcome, the browser can start a new authorization.
         const ttl = interaction.exp - Math.floor(Date.now() / 1000);

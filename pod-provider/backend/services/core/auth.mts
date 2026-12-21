@@ -273,13 +273,16 @@ export const AuthService = {
     // (utils/password-reset.mts says why): the same answer for every address, at most a few emails per
     // account an hour, and links that need their exact token, work once and lapse after an hour.
     async resetPassword(this: AuthThis, ctx: AuthContext) {
-      return requestPasswordReset(ctx.params?.email, {
+      // Not awaited: only a known address goes on to store a token and send an email, so waiting would let the
+      // response time tell which addresses have accounts. It never rejects (it logs what failed).
+      void requestPasswordReset(ctx.params?.email, {
         redis: this.passwordResetRedis || providerInvitationRedis,
         findAccount: email => ctx.call('auth.account.findByEmail', { email }) as Promise<ResetAccount | null | undefined>,
         issueToken: webId => ctx.call('auth.account.generateResetPasswordToken', { webId }),
         sendEmail: (account, token) => ctx.call('auth.mail.sendResetPasswordEmail', { account, token }),
         logger: this.logger
       });
+      return { ok: true };
     },
 
     async setNewPassword(this: AuthThis, ctx: AuthContext) {
@@ -287,10 +290,10 @@ export const AuthService = {
         redis: this.passwordResetRedis || providerInvitationRedis,
         findAccount: email => ctx.call('auth.account.findByEmail', { email }) as Promise<ResetAccount | null | undefined>,
         // A reset by email is how an owner takes the account back, so it also removes every passkey and app
-        // password and signs out every ATProto app: none that a stolen session added may outlive the reset.
-        // They are removed first, so a failure leaves the password unchanged (the person asks for a new link)
-        // rather than a reset that kept them. The new password then ends every session
-        // (middlewares/session-lifetime.mts).
+        // password and signs out every ATProto and Solid-OIDC app (utils/oidc-credential-fence.mts): none that a
+        // stolen session added may outlive the reset. They are removed first, so a failure leaves the password
+        // unchanged (the person asks for a new link) rather than a reset that kept them. The new password then
+        // ends every session (middlewares/session-lifetime.mts).
         setNewPassword: async params => {
           // Always called (no hasService check), so a passkeys service that is down or not yet started stops
           // the reset instead of letting it finish with the passkeys still there.

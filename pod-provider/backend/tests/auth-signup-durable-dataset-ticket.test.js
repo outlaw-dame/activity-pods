@@ -304,3 +304,15 @@ test.each(['webid.createWebId', 'activitypub-provisioning.provisionForAccount'])
     });
   }
 );
+
+// A known address stores a token and sends an email, so waiting for either would tell it from an unknown one.
+test('a password reset request answers without waiting for the account lookup or the email', async () => {
+  const actions = [];
+  const ctx = {
+    params: { email: 'alice@mail.provider.net' },
+    call: action => { actions.push(action); return new Promise(() => {}); }
+  };
+  const service = { logger: { info() {}, warn() {} }, passwordResetRedis: async () => ({}) };
+  await expect(loadSignup().actions.resetPassword.call(service, ctx)).resolves.toEqual({ ok: true });
+  expect(actions).toEqual(['auth.account.findByEmail']);
+});

@@ -42,6 +42,8 @@ env:
   # Same digest pod-provider/docker-compose.yml pins.
   OXIGRAPH_IMAGE: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:a9c9201976e53ae58b7096113666d570a55ad8baf2b74e232f47f55be029032c
   VALKEY_IMAGE: valkey/valkey:9.1.4-alpine
+  # Same digest mastopod deploy/paper-staging/lock.json pinned for its ingress.
+  CADDY_IMAGE: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 
 jobs:
   closed-release:
@@ -99,9 +101,9 @@ jobs:
           NODE_ENV=production
           PORT=3000
           SEMAPPS_PORT=3000
-          SEMAPPS_HOME_URL=http://127.0.0.1:3000/
-          SEMAPPS_FRONTEND_URL=http://127.0.0.1:5001/
-          SEMAPPS_APP_SHELL_URL=http://127.0.0.1:5001/
+          SEMAPPS_HOME_URL=https://provider.closed-release.test/
+          SEMAPPS_FRONTEND_URL=https://login.closed-release.test/
+          SEMAPPS_APP_SHELL_URL=https://login.closed-release.test/
           SEMAPPS_TRIPLESTORE_URL=http://oxigraph:3030/
           SEMAPPS_TRIPLESTORE_USER=admin
           SEMAPPS_TRIPLESTORE_PASSWORD=$store_password
@@ -147,23 +149,35 @@ jobs:
           ATPROTO_REPO_DIR=/data/atproto-repo
           ENV
           sed -i 's/^ *//' "$secrets/backend.env"
-          docker run -d --name backend --network closed-release -p 127.0.0.1:3000:3000 \
+          docker run -d --name backend --network closed-release \
             --env-file "$secrets/backend.env" -v closed-release-backend:/data \
             pod-backend-candidate:closed-release
+          # Production refuses plain-HTTP provider URLs, so terminate TLS in
+          # front with a per-run Caddy internal CA, published on loopback only.
+          printf 'provider.closed-release.test {\n\ttls internal\n\treverse_proxy backend:3000\n}\n' > "$secrets/Caddyfile"
+          docker run -d --name ingress --network closed-release -p 127.0.0.1:443:443 \
+            -v "$secrets/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE"
+          echo '127.0.0.1 provider.closed-release.test' | sudo tee -a /etc/hosts >/dev/null
+          for i in $(seq 1 30); do
+            docker cp ingress:/data/caddy/pki/authorities/local/root.crt "$RUNNER_TEMP/closed-release-ca.crt" 2>/dev/null && break
+            sleep 1
+          done
+          test -s "$RUNNER_TEMP/closed-release-ca.crt"
+          echo "NODE_EXTRA_CA_CERTS=$RUNNER_TEMP/closed-release-ca.crt" >> "$GITHUB_ENV"
 
       - name: Probe the closed release
         id: before
         run: |
           set -euo pipefail
-          POD_BASE_URL=http://127.0.0.1:3000 node scripts/deploy/closed-release-boot-probe.mjs | tee "$RUNNER_TEMP/before.log"
+          POD_BASE_URL=https://provider.closed-release.test node scripts/deploy/closed-release-boot-probe.mjs | tee "$RUNNER_TEMP/before.log"
           grep -E '^JWKS_SHA256=[0-9a-f]{64}$' "$RUNNER_TEMP/before.log" | head -1 | sed 's/^/jwks=/' >> "$GITHUB_OUTPUT"
 
       - name: Restart Valkey, Oxigraph and the backend, then probe again
         run: |
           set -euo pipefail
           docker restart valkey oxigraph
-          docker restart backend
-          POD_BASE_URL=http://127.0.0.1:3000 node scripts/deploy/closed-release-boot-probe.mjs | tee "$RUNNER_TEMP/after.log"
+          docker restart backend ingress
+          POD_BASE_URL=https://provider.closed-release.test node scripts/deploy/closed-release-boot-probe.mjs | tee "$RUNNER_TEMP/after.log"
           after="$(grep -E '^JWKS_SHA256=[0-9a-f]{64}$' "$RUNNER_TEMP/after.log" | head -1)"
           test -n "${{ steps.before.outputs.jwks }}"
           if test "${{ steps.before.outputs.jwks }}" != "$after"; then
@@ -194,7 +208,7 @@ jobs:
       - name: Remove disposable containers and volumes
         if: always()
         run: |
-          docker rm -f backend oxigraph valkey >/dev/null 2>&1 || true
+          docker rm -f ingress backend oxigraph valkey >/dev/null 2>&1 || true
           docker volume rm closed-release-oxigraph closed-release-valkey closed-release-backend >/dev/null 2>&1 || true
           docker network rm closed-release >/dev/null 2>&1 || true
           rm -rf "$RUNNER_TEMP/closed-release"

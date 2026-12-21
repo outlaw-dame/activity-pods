@@ -433,7 +433,8 @@ export async function readShared(
   // The graph of the version addressed to this stub's audience: everything its delivery wrote, which the frame embeds
   // in the post as it was received.
   const triples = await ctx.call('triplestore.query', {
-    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`,
+    // Only a graph written as this post's body: a marker names a graph, and the record of whose body it is decides.
+    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${META_GRAPH}> { <${graph}> <${BODY_OF}> <${uri}> } GRAPH <${graph}> { ?s ?p ?o } }`,
     accept: MIME_TYPES.JSON,
     webId: 'system',
     dataset: SHARED_DATASET
@@ -557,20 +558,29 @@ const termOf = (value: unknown): SparqlTerm | null =>
  */
 export async function sharedRowsFor(
   call: (action: string, params: JsonRecord) => Promise<unknown>,
-  graphs: string[],
+  bodies: { graph: string; post: string }[],
   chunkSize = 100
 ): Promise<SparqlRow[]> {
-  const iris = [...new Set(graphs)].filter(iri => /^urn:apods:shared-body:[0-9a-f]+$/u.test(iri));
+  const seen = new Set<string>();
+  const pairs: { graph: string; post: string }[] = [];
+  for (const pair of bodies) {
+    const key = `${pair.graph} ${pair.post}`;
+    if (seen.has(key) || !BODY_GRAPH.test(pair.graph) || !IRI_BODY.test(pair.post)) continue;
+    seen.add(key);
+    pairs.push(pair);
+  }
   const rows: SparqlRow[] = [];
-  for (let i = 0; i < iris.length; i += chunkSize) {
-    const values = `VALUES ?g { ${iris
+  for (let i = 0; i < pairs.length; i += chunkSize) {
+    const values = `VALUES (?g ?post) { ${pairs
       .slice(i, i + chunkSize)
-      .map(iri => `<${iri}>`)
+      .map(pair => `(<${pair.graph}> <${pair.post}>)`)
       .join(' ')} }`;
     // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
     const answer = await call('triplestore.query', {
-      // Each body's own graph, and nothing else: the versions addressed to the stubs this Pod holds.
-      query: `SELECT ?s ?p ?o WHERE { ${values} GRAPH ?g { ?s ?p ?o } }`,
+      // Each body's own graph, and nothing else: the versions addressed to the stubs this Pod holds, and only a graph
+      // recorded as that very post's body. A marker a sender wrote (under any alias) can name a graph, but it can't
+      // make another post's body part of this Pod's export.
+      query: `SELECT ?s ?p ?o WHERE { ${values} GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> ?post } GRAPH ?g { ?s ?p ?o } }`,
       webId: 'system',
       dataset: SHARED_DATASET,
       accept: MIME_TYPES.JSON
@@ -615,11 +625,12 @@ export async function fillSharedBodies<T extends SparqlRow>(
     const object = termOf(row.o);
     if (!row.g && termOf(row.p)?.value === MARKER && object && BODY_GRAPH.test(object.value)) named.set(termOf(row.s)!.value, object.value);
   }
-  const graphs = [...stubs].map(
-    uri => named.get(uri) ?? bodyGraphOf(uri, audienceKeyOf((audiences.get(uri) ?? {}) as JsonRecord))
-  );
+  const wanted = [...stubs].map(uri => ({
+    post: uri,
+    graph: named.get(uri) ?? bodyGraphOf(uri, audienceKeyOf((audiences.get(uri) ?? {}) as JsonRecord))
+  }));
   // A failed read fails the export: a backup with stubs and no bodies would lose the posts for good.
-  const bodies = await sharedRowsFor(call, graphs);
+  const bodies = await sharedRowsFor(call, wanted);
   const filled = new Set<string>();
   for (const row of bodies) {
     const subject = termOf(row.s);

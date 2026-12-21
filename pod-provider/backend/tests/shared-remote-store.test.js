@@ -212,7 +212,7 @@ describe('reading a stub', () => {
     const { call, calls } = fakeCall({ sharedBody: body });
     await getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
     const { query } = calls.find(c => c.action === 'triplestore.query').params;
-    expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
+    expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${shared.META_GRAPH}> { <${GRAPH()}> <${shared.BODY_OF}> <${POST}> } GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
   });
 
 
@@ -300,9 +300,13 @@ describe('the Pod export', () => {
 
   test("the export reads only the graphs of the posts the Pod holds stubs for", async () => {
     const call = jest.fn(async () => []);
-    await shared.sharedRowsFor(call, [GRAPH(), 'https://not-a-body-graph.example/']);
+    await shared.sharedRowsFor(call, [
+      { graph: GRAPH(), post: POST },
+      { graph: 'https://not-a-body-graph.example/', post: POST }
+    ]);
     const { query } = call.mock.calls[0][1];
-    expect(query).toContain(`VALUES ?g { <${GRAPH()}> }`);
+    expect(query).toContain(`VALUES (?g ?post) { (<${GRAPH()}> <${POST}>) }`);
+    expect(query).toContain(`GRAPH <${shared.META_GRAPH}> { ?g <${shared.BODY_OF}> ?post }`);
     expect(query).toContain('GRAPH ?g { ?s ?p ?o }');
   });
 
@@ -374,12 +378,43 @@ describe('the shared store queries, run on Oxigraph', () => {
       const answer = store.query(params.query);
       return [...answer].map(b => Object.fromEntries([...b.entries()].map(([k, v]) => [k, { termType: v.termType, value: v.value }])));
     };
-    const rows = await shared.sharedRowsFor(call, [GRAPH()]);
+    const rows = await shared.sharedRowsFor(call, [{ graph: GRAPH(), post: POST }]);
     expect(rows.map(r => r.o.value).sort()).toEqual([priv, 'public']);
     const { call: fake, calls } = fakeCall({ sharedBody: { id: POST, type: 'Note', content: 'x' } });
     await shared.readShared({ params: {}, meta: {}, call: fake }, POST, undefined, GRAPH());
     const quads = store.query(calls.find(c => c.action === 'triplestore.query').params.query);
     expect([...quads].map(q => q.object.value).sort()).toEqual([priv, 'public']);
+  });
+});
+
+describe("a marker a sender wrote can't reach another post's body", () => {
+  const oxigraph = require('oxigraph');
+  const AS_ = 'https://www.w3.org/ns/activitystreams#';
+  const toRows = answer =>
+    [...answer].map(b => Object.fromEntries([...b.entries()].map(([k, v]) => [k, { termType: v.termType, value: v.value }])));
+  test("an aliased marker on the sender's own object pointing at another post's graph exports and reads nothing of it", async () => {
+    const store = new oxigraph.Store();
+    // Bob's followers-only post, stored for another Pod.
+    const secret = 'https://remote.example/notes/secret';
+    const secretGraph = shared.bodyGraphOf(secret, `${AUTHOR}/followers`);
+    store.update(shared.replaceUnlessNewerUpdate(secret, `<${secret}> <${AS_}content> "followers only" .`, null, secretGraph));
+    // The attacker's own object, in the attacker's Pod, carries a marker (written under an alias) naming Bob's graph.
+    const own = 'https://evil.example/objects/1';
+    const call = async (action, params) => toRows(store.query(params.query));
+    const dump = [
+      { s: { termType: 'NamedNode', value: own }, p: { termType: 'NamedNode', value: shared.MARKER }, o: { termType: 'NamedNode', value: secretGraph } }
+    ];
+    const out = await shared.fillSharedBodies(call, dump);
+    expect(out.map(r => r.o.value)).not.toContain('followers only');
+    expect(out).toEqual(dump);
+    // The read of the same stub finds nothing either.
+    const { call: fake, calls } = fakeCall();
+    await shared.readShared({ params: {}, meta: {}, call: fake }, own, undefined, secretGraph);
+    const query = calls.find(c => c.action === 'triplestore.query').params.query;
+    expect([...store.query(query)]).toHaveLength(0);
+    // Bob's own stub still gets the body.
+    const rows = await shared.sharedRowsFor(call, [{ graph: secretGraph, post: secret }]);
+    expect(rows.map(r => r.o.value)).toEqual(['followers only']);
   });
 });
 

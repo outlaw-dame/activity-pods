@@ -3,6 +3,8 @@ import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
 import { didOfActorRef, splitAtprotoRecipients } from '../lib/atproto-block-enforcement.mts';
+import { excerptOf, groupKeyFor } from '../utils/notifications-classifier.mts';
+import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -42,6 +44,9 @@ const NOTIFICATION_KINDS = new Set(['ReactionAdd', 'ShareAdd', 'FollowAdd', 'Pos
 
 const VALID_PROTOCOLS = new Set(['activitypub', 'atproto']);
 
+/** The sidecar's durable receipt allows at most this many recipients (its mention bound). */
+const MAX_DURABLE_RECIPIENTS = 64;
+
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 
 // Max actor URI length to accept (prevents excessively large inputs)
@@ -59,6 +64,7 @@ interface ActorRef {
 /** A canonical object reference, as the sidecar sends it. */
 interface ObjectRef {
   activityPubObjectId?: string;
+  atUri?: string;
   canonicalUrl?: string;
 }
 /** A canonical notification, as the sidecar posts it. */
@@ -72,6 +78,10 @@ interface CanonicalPayload {
   object?: unknown;
   mentions?: unknown;
   recipient?: unknown;
+  /** The post a PostCreate replies to; its owner is notified (sidecar adds it). */
+  inReplyTo?: unknown;
+  /** The post a PostCreate quotes; its owner is notified (sidecar adds it). */
+  quoteOf?: unknown;
   content?: { text?: string; html?: string } | null;
   text?: unknown;
 }
@@ -111,6 +121,20 @@ interface NotificationServiceThis {
   resolveActorUri: (ctx: NotificationContext, actorRef: unknown) => Promise<string | null>;
   resolveLocalRecipients: (ctx: NotificationContext, payload: CanonicalPayload) => Promise<string[]>;
   resolveObjectOwner: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
+  resolveWebIdForDid: (ctx: NotificationContext, did: string) => Promise<string | null>;
+  ownerOfRef: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
+  buildDrafts: (
+    payload: CanonicalPayload,
+    recipients: string[],
+    actorUri: string | null,
+    owners: { replyOwner: string | null; quoteOwner: string | null }
+  ) => Array<{ account: string; drafts: NotificationDraft[] }>;
+  ingestDurable: (
+    ctx: NotificationContext,
+    params: CanonicalPayload,
+    canonicalIntentId: string,
+    kind: string
+  ) => Promise<Record<string, unknown>>;
   buildBridgeActivity: (payload: CanonicalPayload, recipientWebId: string, actorUri: string) => LdObject;
   extractObjectId: (objectRef: unknown) => string | null;
   deliverToLocalInboxes: (
@@ -225,6 +249,15 @@ export const InternalBridgeCanonicalNotificationApiService = {
         const createdAt = String(params.createdAt || '').trim();
         if (!createdAt || !this.isValidIso8601(createdAt)) {
           throw new MoleculerError('Missing or invalid createdAt (must be ISO 8601)', 400, 'INVALID_INPUT');
+        }
+
+        // --------------- Durable path: the Pod's notification record ---------------
+        // With Postgres configured, the intent and its notifications are committed in one
+        // transaction before the answer, so the sidecar commits its Redpanda offset only on a
+        // durable receipt (its REQUIRE_CANONICAL_NOTIFICATION_PG_ACK), and a replay gets 409.
+        const durable = await ctx.call<boolean>('notifications.isDurable', {}).catch(() => false);
+        if (durable) {
+          return this.ingestDurable(ctx, params, canonicalIntentId, kind);
         }
 
         // --------------- Idempotency check ---------------
@@ -395,12 +428,17 @@ export const InternalBridgeCanonicalNotificationApiService = {
 
       // 3. Have a handle – look up projection
       const handle =
-        typeof (actorRef as ActorRef).handle === 'string' ? ((actorRef as ActorRef).handle as string).trim().toLowerCase() : null;
+        typeof (actorRef as ActorRef).handle === 'string'
+          ? ((actorRef as ActorRef).handle as string).trim().toLowerCase()
+          : null;
       if (handle) {
         try {
-          const proj = await ctx.call<{ activityPubActorId?: string } | null | undefined>('internal-identity-projection.getByHandle', {
-            atprotoHandle: handle
-          });
+          const proj = await ctx.call<{ activityPubActorId?: string } | null | undefined>(
+            'internal-identity-projection.getByHandle',
+            {
+              atprotoHandle: handle
+            }
+          );
           if (proj?.activityPubActorId && this.isHttpUrl(proj.activityPubActorId)) {
             return proj.activityPubActorId;
           }
@@ -440,16 +478,19 @@ export const InternalBridgeCanonicalNotificationApiService = {
             candidates.add(subjectRef.trim());
           }
         } else if (kind === 'ReactionAdd' || kind === 'ShareAdd') {
-          // Notify the post owner. Try to find via the object's AP ID.
-          const ownerUri = await this.resolveObjectOwner(ctx, payload.object);
+          // Notify the post owner: by the post's ActivityPub id, or by the DID in its AT URI.
+          const ownerUri = await this.ownerOfRef(ctx, payload.object);
           if (ownerUri && this.isHttpUrl(ownerUri)) candidates.add(ownerUri.trim());
         } else if (kind === 'PostCreate') {
-          // Notify each mentioned AP actor
+          // Notify each mentioned actor: an ActivityPub URI, or a DID (a Bluesky mention) mapped to its WebID.
           const mentions = payload.mentions;
           if (Array.isArray(mentions)) {
-            for (const m of mentions) {
+            for (const m of mentions.slice(0, MAX_DURABLE_RECIPIENTS)) {
               if (typeof m === 'string' && this.isHttpUrl(m) && m.length <= MAX_URI_LENGTH) {
                 candidates.add(m.trim());
+              } else if (typeof m === 'string' && /^did:[a-z0-9]+:[A-Za-z0-9._:%-]{1,256}$/.test(m)) {
+                const webId = await this.resolveWebIdForDid(ctx, m);
+                if (webId) candidates.add(webId);
               }
             }
           }
@@ -539,7 +580,12 @@ export const InternalBridgeCanonicalNotificationApiService = {
     // Bridge activity construction
     // ---------------------------------------------------------------------------
 
-    buildBridgeActivity(this: NotificationServiceThis, payload: CanonicalPayload, recipientWebId: string, actorUri: string) {
+    buildBridgeActivity(
+      this: NotificationServiceThis,
+      payload: CanonicalPayload,
+      recipientWebId: string,
+      actorUri: string
+    ) {
       const { canonicalIntentId, kind, createdAt, object } = payload;
       const baseUrl = this.settings.baseUrl || 'http://localhost:3000';
 
@@ -641,6 +687,179 @@ export const InternalBridgeCanonicalNotificationApiService = {
       if (!objectRef || typeof objectRef !== 'object') return null;
       const id = (objectRef as ObjectRef).activityPubObjectId || (objectRef as ObjectRef).canonicalUrl;
       return id && this.isHttpUrl(id) ? id : null;
+    },
+
+    // ---------------------------------------------------------------------------
+    // Durable notification record
+    // ---------------------------------------------------------------------------
+
+    async ingestDurable(
+      this: NotificationServiceThis,
+      ctx: NotificationContext,
+      params: CanonicalPayload,
+      canonicalIntentId: string,
+      kind: string
+    ) {
+      const receipt = (duplicate: boolean, queuedRecipients: number) => {
+        ctx.meta.$statusCode = duplicate ? 409 : 202;
+        return {
+          ok: true,
+          durable: true,
+          canonicalIntentId,
+          duplicate,
+          delivered: false,
+          queuedRecipients: Math.min(MAX_DURABLE_RECIPIENTS, Math.max(0, queuedRecipients))
+        };
+      };
+
+      // ActivityPub-origin intents are our own users' posts, mirrored to ATProto. Their local
+      // recipients already got the real activity in their inbox, and the inbox writer recorded it;
+      // a second notification from here would be a duplicate.
+      if (params.sourceProtocol !== 'atproto' || !NOTIFICATION_KINDS.has(kind)) return receipt(false, 0);
+
+      const actorUri = await this.resolveActorUri(ctx, params.actor);
+      let recipients = await this.resolveLocalRecipients(ctx, params);
+      const replyOwner = kind === 'PostCreate' ? await this.ownerOfRef(ctx, params.inReplyTo) : null;
+      const quoteOwner = kind === 'PostCreate' ? await this.ownerOfRef(ctx, params.quoteOf) : null;
+      for (const owner of [replyOwner, quoteOwner]) {
+        if (owner && !recipients.includes(owner)) recipients.push(owner);
+      }
+      const actorDid = didOfActorRef(params.actor);
+      if (actorDid && recipients.length > 0) {
+        const { allowed } = await splitAtprotoRecipients(this.broker, this.logger, { did: actorDid, recipients });
+        recipients = allowed;
+      }
+      // Never notify someone about their own action.
+      recipients = recipients.filter(r => r !== actorUri).slice(0, MAX_DURABLE_RECIPIENTS);
+
+      const perAccount = this.buildDrafts(params, recipients, actorUri, { replyOwner, quoteOwner });
+      // A failure here throws (503): the sidecar keeps its offset and retries.
+      const { duplicate, recipients: recorded } = await ctx.call<{ duplicate: boolean; recipients: number }>(
+        'notifications.recordIntent',
+        { intentId: canonicalIntentId, perAccount }
+      );
+      if (duplicate) return receipt(true, recorded);
+
+      // Apps subscribed to the inbox through Solid webhooks still get the stand-in activity, as before.
+      if (actorUri && perAccount.length > 0) {
+        await this.deliverToLocalInboxes(
+          ctx,
+          params,
+          perAccount.map(p => p.account),
+          actorUri
+        ).catch(err =>
+          this.logger.warn('[CanonicalNotificationApi] Stand-in inbox delivery failed after the record', {
+            canonicalIntentId,
+            error: (err as ErrorLike | null | undefined)?.message
+          })
+        );
+      }
+      return receipt(false, perAccount.length);
+    },
+
+    buildDrafts(
+      this: NotificationServiceThis,
+      payload: CanonicalPayload,
+      recipients: string[],
+      actorUri: string | null,
+      owners: { replyOwner: string | null; quoteOwner: string | null }
+    ) {
+      const kind = String(payload.kind);
+      const createdAt = new Date(String(payload.createdAt)).toISOString();
+      const actor = (payload.actor && typeof payload.actor === 'object' ? payload.actor : {}) as ActorRef;
+      const object = (payload.object && typeof payload.object === 'object' ? payload.object : {}) as ObjectRef;
+      const objectUri = this.extractObjectId(payload.object);
+      const atUri = typeof object.atUri === 'string' && object.atUri.startsWith('at://') ? object.atUri : null;
+      const dedupeKey = `intent:${String(payload.canonicalIntentId)}`;
+      const text =
+        payload.content && typeof payload.content === 'object'
+          ? payload.content.text || payload.content.html || ''
+          : typeof payload.text === 'string'
+            ? payload.text
+            : '';
+      const base = {
+        protocol: 'atproto' as const,
+        actorUri,
+        actorDid: typeof actor.did === 'string' ? actor.did : null,
+        actorHandle: typeof actor.handle === 'string' ? actor.handle : null,
+        activityUri: null,
+        dedupeKey,
+        createdAt
+      };
+
+      return recipients.map(account => {
+        let draftKind: NotificationKind;
+        let subjectUri: string | null = null;
+        let subjectAtUri: string | null = null;
+        let statusUri: string | null = null;
+        let excerpt: string | null = null;
+        if (kind === 'ReactionAdd' || kind === 'ShareAdd') {
+          draftKind = kind === 'ReactionAdd' ? 'favourite' : 'reblog';
+          subjectUri = objectUri;
+          subjectAtUri = atUri;
+        } else if (kind === 'FollowAdd') {
+          draftKind = 'follow';
+        } else if (kind === 'DirectMessage') {
+          draftKind = 'direct';
+          excerpt = excerptOf(text);
+        } else {
+          statusUri = objectUri ?? atUri;
+          excerpt = excerptOf(text);
+          if (owners.replyOwner === account) {
+            draftKind = 'reply';
+            const ref = payload.inReplyTo as ObjectRef | undefined;
+            subjectUri = this.extractObjectId(ref) ?? null;
+            subjectAtUri = typeof ref?.atUri === 'string' ? ref.atUri : null;
+          } else if (owners.quoteOwner === account) {
+            draftKind = 'quote';
+            const ref = payload.quoteOf as ObjectRef | undefined;
+            subjectUri = this.extractObjectId(ref) ?? null;
+            subjectAtUri = typeof ref?.atUri === 'string' ? ref.atUri : null;
+          } else {
+            draftKind = 'mention';
+          }
+        }
+        const draft: NotificationDraft = {
+          ...base,
+          kind: draftKind,
+          subjectUri,
+          subjectAtUri,
+          statusUri,
+          excerpt,
+          groupKey: groupKeyFor(draftKind, subjectUri ?? subjectAtUri, createdAt, dedupeKey)
+        };
+        return { account, drafts: [draft] };
+      });
+    },
+
+    /** The local owner of a post reference: its ActivityPub id when stored here, else its AT URI's DID. */
+    async ownerOfRef(this: NotificationServiceThis, ctx: NotificationContext, objectRef: unknown) {
+      if (!objectRef || typeof objectRef !== 'object') return null;
+      const ref = objectRef as ObjectRef;
+      let owner: string | null = null;
+      if (ref.activityPubObjectId && this.isHttpUrl(ref.activityPubObjectId)) {
+        owner = await this.resolveObjectOwner(ctx, ref);
+      }
+      if (!owner && typeof ref.atUri === 'string') {
+        const did = /^at:\/\/(did:[a-z0-9]+:[A-Za-z0-9._:%-]+)\//.exec(ref.atUri)?.[1];
+        if (did) owner = await this.resolveWebIdForDid(ctx, did);
+      }
+      if (!owner) return null;
+      const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: owner }).catch(() => false);
+      return isLocal ? owner : null;
+    },
+
+    async resolveWebIdForDid(this: NotificationServiceThis, ctx: NotificationContext, did: string) {
+      try {
+        const proj = await ctx.call<{ webId?: string; activityPubActorId?: string } | null | undefined>(
+          'internal-identity-projection.getByDid',
+          { atprotoDid: did }
+        );
+        const uri = proj?.webId || proj?.activityPubActorId;
+        return uri && this.isHttpUrl(uri) ? uri : null;
+      } catch {
+        return null;
+      }
     },
 
     // ---------------------------------------------------------------------------

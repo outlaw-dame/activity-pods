@@ -124,18 +124,22 @@ describe('user-settings saved feeds', () => {
   });
 
   it('turns sidecar errors into answers an app can act on', async () => {
-    const failing = status => async () => {
+    const failing = (status, code) => async () => {
       const error = new Error('nope');
       error.status = status;
+      error.code = code;
       throw error;
     };
-    const run = status =>
+    const run = (status, code) =>
       serviceDefinition.actions.updateSavedFeed.call(
         createService(),
-        createCtx({ data: { type: 'feed', value: FEED, pinned: true } }, failing(status))
+        createCtx({ data: { type: 'feed', value: FEED, pinned: true } }, failing(status, code))
       );
-    await expect(run(400)).rejects.toMatchObject({ code: 400, type: 'INVALID_SAVED_FEED' });
-    await expect(run(404)).rejects.toMatchObject({ code: 409, type: 'NO_ATPROTO_ACCOUNT' });
+    await expect(run(400, 'InvalidRequest')).rejects.toMatchObject({ code: 400, type: 'INVALID_SAVED_FEED' });
+    await expect(run(404, 'AccountNotFound')).rejects.toMatchObject({ code: 409, type: 'NO_ATPROTO_ACCOUNT' });
+    // A sidecar without the saved-feeds routes yet answers a plain 404: unavailable, not a missing account.
+    await expect(run(404, 'HttpError')).rejects.toMatchObject({ code: 503, type: 'SAVED_FEEDS_UNAVAILABLE' });
+    await expect(run(403, 'AccountInactive')).rejects.toMatchObject({ code: 503, type: 'SAVED_FEEDS_UNAVAILABLE' });
     await expect(run(502)).rejects.toMatchObject({ code: 503, type: 'SAVED_FEEDS_UNAVAILABLE' });
     await expect(
       serviceDefinition.actions.listSavedFeeds.call(createService(), { ...createCtx({}, failing(undefined)), meta: { webId: 'anon' } })

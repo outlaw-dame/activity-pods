@@ -6568,7 +6568,9 @@ export const UserSettingsApiService = {
         if (failure.status === 400 || failure.type === 'VALIDATION_ERROR') {
           throw new MoleculerError(failure.message || 'Not a feed that can be saved', 400, 'INVALID_SAVED_FEED');
         }
-        if (failure.status === 404 || failure.status === 409 || failure.status === 403) {
+        // Only the sidecar's own answer that no ATProto account is hosted here for this owner means that; any
+        // other 404 (a sidecar without these routes yet) is the feature being unavailable for now.
+        if (failure.status === 404 && failure.code === 'AccountNotFound') {
           throw new MoleculerError('This account has no ATProto account hosted here', 409, 'NO_ATPROTO_ACCOUNT');
         }
         this.logger.warn('[user-settings] saved feeds unavailable: %s', failure.message);

@@ -57,6 +57,18 @@ describe('which posts are shared', () => {
     expect(shared.isShareable(note({ id: 'https://remote.example/a b' }), BASE)).toBe(false);
   });
 
+  test("an inline collection stays in the body only, so it isn't stored twice", () => {
+    const replies = { type: 'Collection', first: { type: 'CollectionPage', items: [] } };
+    const stub = shared.stubOf(note({ replies, likes: `${POST}/likes`, cc: [`${AUTHOR}/followers`, { type: 'Mention' }] }));
+    expect(stub).not.toHaveProperty('replies');
+    expect(stub.likes).toBe(`${POST}/likes`);
+    expect(stub.cc).toEqual([`${AUTHOR}/followers`]);
+    expect(shared.stubOf(note({ replies: { id: `${POST}/replies`, type: 'Collection' } })).replies).toEqual({
+      id: `${POST}/replies`,
+      type: 'Collection'
+    });
+  });
+
   test('the stub keeps what Pod-local queries read, not the body', () => {
     const stub = shared.stubOf(note());
     expect(stub).toMatchObject({ id: POST, type: 'Note', attributedTo: AUTHOR, published: '2026-12-21T00:00:00Z' });

@@ -204,11 +204,24 @@ export function isShareable(resource: unknown, baseUrl?: string): resource is Js
   return isPublicOrFollowers(resource);
 }
 
-/** What the Pod keeps: the stub terms, the JSON-LD keywords, and the marker. */
+/** A value with an id, or an IRI: never a blank node, so the same triples in the Pod and the shared body are one triple. */
+const isNamed = (value: unknown): boolean => typeof value === 'string' || idOf(value) !== null;
+
+/**
+ * What the Pod keeps: the stub terms, the JSON-LD keywords, and the marker. A stub term whose value is an embedded
+ * blank node (an inline replies collection, say) stays in the shared body only: the Pod and the body would each hold
+ * their own blank node for it, and an export or a merge would then show it twice.
+ */
 export function stubOf(resource: JsonRecord): JsonRecord {
   const stub: JsonRecord = {};
   for (const [key, value] of Object.entries(resource)) {
-    if (STUB_KEYWORDS.has(key) || STUB_TERMS.has(key)) stub[key] = value;
+    if (STUB_KEYWORDS.has(key)) stub[key] = value;
+    else if (STUB_TERMS.has(key)) {
+      if (Array.isArray(value)) {
+        const named = value.filter(isNamed);
+        if (named.length > 0) stub[key] = named;
+      } else if (isNamed(value) || !isRecord(value)) stub[key] = value;
+    }
   }
   stub[MARKER] = true;
   return stub;

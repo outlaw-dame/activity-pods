@@ -132,6 +132,16 @@ jobs:
           ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX=$(rand 32)
           ATPROTO_SYNC_SECRET_KEY=$(rand 32)
           POD_MEDIA_BINDING_SECRET=$(rand 32)
+          # Federation sidecar and PDS are not part of this probe: unresolvable
+          # .invalid endpoints, so nothing leaves the runner.
+          SIDECAR_TOKEN=$(rand 32)
+          SIDECAR_WEBHOOK_URL=http://sidecar.invalid:8080/webhooks/outbox
+          SIDECAR_DELIVERY_HANDOFF_URL=http://sidecar.invalid:8080/internal/delivery-handoff
+          SIDECAR_REMOTE_FETCH_URL=http://sidecar.invalid:8080/internal/remote-fetch
+          ATPROTO_XRPC_UPSTREAM_URL=http://pds.invalid:2583
+          SIGNING_API_TOKEN=$(rand 32)
+          ACTIVITYPODS_TOKEN=$(rand 32)
+          MEDIA_PIPELINE_TOKEN=$(rand 32)
           SEMAPPS_JWT_DIR=/data/jwt
           PROVIDER_DATA_DIR=/data/provider
           ATPROTO_REPO_DIR=/data/atproto-repo

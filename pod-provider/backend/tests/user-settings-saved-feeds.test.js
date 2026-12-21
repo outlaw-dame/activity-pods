@@ -1,0 +1,107 @@
+const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
+const {
+  AtprotoBlockEnforcementService: enforcementDefinition
+} = require('../services/atproto-block-enforcement.service.mts');
+
+const ALICE = 'http://localhost:3000/alice/profile/card#me';
+const FEED = 'at://did:plc:creator/app.bsky.feed.generator/cats';
+
+function createService() {
+  return {
+    settings: {},
+    logger: { warn: jest.fn(), info: jest.fn(), error: jest.fn() },
+    ...serviceDefinition.methods
+  };
+}
+
+function createCtx(params, answer) {
+  return {
+    meta: { webId: ALICE },
+    params,
+    call: jest.fn(async (action, callParams) => answer(action, callParams))
+  };
+}
+
+describe('user-settings saved feeds', () => {
+  it('lists the saved feeds kept with the ATProto preferences', async () => {
+    const items = [{ id: '1', type: 'timeline', value: 'following', pinned: true }];
+    const ctx = createCtx({}, async action => {
+      expect(action).toBe('atproto.block-enforcement.getSavedFeeds');
+      return { did: 'did:plc:alice', items };
+    });
+    const result = await serviceDefinition.actions.listSavedFeeds.call(createService(), ctx);
+    expect(result).toEqual({ data: { items } });
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.getSavedFeeds', { ownerUri: ALICE });
+  });
+
+  it('pins, unpins and removes one feed for the signed-in owner only', async () => {
+    const ctx = createCtx({ data: { type: 'feed', value: ` ${FEED} `, pinned: true, ownerUri: 'http://evil/x' } }, async () => ({
+      items: [],
+      changed: true
+    }));
+    await serviceDefinition.actions.updateSavedFeed.call(createService(), ctx);
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.updateSavedFeed', {
+      ownerUri: ALICE,
+      type: 'feed',
+      value: FEED,
+      pinned: true
+    });
+    const removeCtx = createCtx({ data: { type: 'feed', value: FEED, remove: true, pinned: true } }, async () => ({
+      items: [],
+      changed: true
+    }));
+    await serviceDefinition.actions.updateSavedFeed.call(createService(), removeCtx);
+    expect(removeCtx.call).toHaveBeenCalledWith('atproto.block-enforcement.updateSavedFeed', {
+      ownerUri: ALICE,
+      type: 'feed',
+      value: FEED,
+      remove: true
+    });
+  });
+
+  it('refuses bad input before asking the sidecar', async () => {
+    for (const data of [{ type: 'post', value: FEED, pinned: true }, { type: 'feed', value: '', pinned: true }, { type: 'feed', value: FEED }]) {
+      const ctx = createCtx({ data }, async () => ({}));
+      await expect(serviceDefinition.actions.updateSavedFeed.call(createService(), ctx)).rejects.toMatchObject({ code: 400 });
+      expect(ctx.call).not.toHaveBeenCalled();
+    }
+  });
+
+  it('turns sidecar errors into answers an app can act on', async () => {
+    const failing = status => async () => {
+      const error = new Error('nope');
+      error.status = status;
+      throw error;
+    };
+    const run = status =>
+      serviceDefinition.actions.updateSavedFeed.call(
+        createService(),
+        createCtx({ data: { type: 'feed', value: FEED, pinned: true } }, failing(status))
+      );
+    await expect(run(400)).rejects.toMatchObject({ code: 400, type: 'INVALID_SAVED_FEED' });
+    await expect(run(404)).rejects.toMatchObject({ code: 409, type: 'NO_ATPROTO_ACCOUNT' });
+    await expect(run(502)).rejects.toMatchObject({ code: 503, type: 'SAVED_FEEDS_UNAVAILABLE' });
+    await expect(
+      serviceDefinition.actions.listSavedFeeds.call(createService(), { ...createCtx({}, failing(undefined)), meta: { webId: 'anon' } })
+    ).rejects.toMatchObject({ code: 401 });
+  });
+
+  it('sends one change at a time to the sidecar', async () => {
+    const service = { settings: {}, logger: { warn: jest.fn() } };
+    service.sidecarRequest = jest.fn(async () => ({ items: [], changed: true }));
+    await enforcementDefinition.actions.updateSavedFeed.handler.call(service, {
+      params: { ownerUri: ALICE, type: 'feed', value: FEED, pinned: false }
+    });
+    expect(service.sidecarRequest).toHaveBeenCalledWith('POST', '/api/internal/atproto/preferences/saved-feeds', {
+      canonicalAccountId: ALICE,
+      type: 'feed',
+      value: FEED,
+      pinned: false
+    });
+    await enforcementDefinition.actions.getSavedFeeds.handler.call(service, { params: { ownerUri: ALICE } });
+    expect(service.sidecarRequest).toHaveBeenLastCalledWith(
+      'GET',
+      `/api/internal/atproto/preferences/saved-feeds?canonicalAccountId=${encodeURIComponent(ALICE)}`
+    );
+  });
+});

@@ -67,6 +67,40 @@ describe('user-settings saved feeds', () => {
     }
   });
 
+  it('an app acting for the owner reads and pins the owner\'s feeds, not its own', async () => {
+    const APP = 'https://memory.example/app';
+    const appCtx = (scope, data) => ({
+      meta: { webId: APP, impersonatedUser: ALICE, tokenPayload: { scope } },
+      params: data ? { data } : {},
+      call: jest.fn(async action => {
+        if (action.startsWith('atproto.block-enforcement.')) return { items: [], changed: true };
+        return null;
+      })
+    });
+    const service = createService();
+    service.findAppConsentForClient = jest.fn(async () => null);
+    service.appSpecialRightPermissions = jest.fn(async () => []);
+
+    const reader = appCtx('openid webid write:feeds');
+    await serviceDefinition.actions.listSavedFeeds.call(service, reader);
+    expect(reader.call).toHaveBeenCalledWith('atproto.block-enforcement.getSavedFeeds', { ownerUri: ALICE });
+
+    const writer = appCtx('openid webid write:feeds', { type: 'feed', value: FEED, pinned: true });
+    await serviceDefinition.actions.updateSavedFeed.call(service, writer);
+    expect(writer.call).toHaveBeenCalledWith('atproto.block-enforcement.updateSavedFeed', {
+      ownerUri: ALICE,
+      type: 'feed',
+      value: FEED,
+      pinned: true
+    });
+
+    const readOnly = appCtx('openid webid read:feeds', { type: 'feed', value: FEED, pinned: true });
+    await expect(serviceDefinition.actions.updateSavedFeed.call(service, readOnly)).rejects.toMatchObject({ code: 403 });
+    const none = appCtx('openid webid');
+    await expect(serviceDefinition.actions.listSavedFeeds.call(service, none)).rejects.toMatchObject({ code: 403 });
+    expect(none.call).not.toHaveBeenCalledWith('atproto.block-enforcement.getSavedFeeds', expect.anything());
+  });
+
   it('turns sidecar errors into answers an app can act on', async () => {
     const failing = status => async () => {
       const error = new Error('nope');

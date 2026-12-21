@@ -667,6 +667,10 @@ interface LabelerCatalogEntry {
   directoryRank?: number;
 }
 
+/** What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. */
+const READ_FEEDS = 'read:feeds';
+const WRITE_FEEDS = 'write:feeds';
+
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
 type UserSettingsApiActions = (typeof UserSettingsApiService)['actions'];
@@ -3294,16 +3298,18 @@ export const UserSettingsApiService = {
      * in the account's private ATProto preferences), so Memory and Bluesky apps agree.
      */
     async listSavedFeeds(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      // The owner's own session, or an app acting for the owner with read:feeds (or write:feeds).
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, READ_FEEDS);
       const result = await this.callSavedFeeds<{ items?: unknown }>(ctx, 'atproto.block-enforcement.getSavedFeeds', {
-        ownerUri: webId
+        ownerUri: ownerWebId
       });
       return { data: { items: Array.isArray(result?.items) ? result.items : [] } };
     },
 
     /** Save, pin, unpin ({ type, value, pinned }) or remove ({ type, value, remove: true }) one feed. */
     async updateSavedFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      // The owner's own session, or an app acting for the owner with write:feeds.
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, WRITE_FEEDS);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const type = input.type;
       const value = typeof input.value === 'string' ? input.value.trim() : '';
@@ -6624,6 +6630,10 @@ export const UserSettingsApiService = {
       }
 
       if (requiredPermission === 'read:trust' && scopes.has('write:trust')) {
+        return true;
+      }
+
+      if (requiredPermission === READ_FEEDS && scopes.has(WRITE_FEEDS)) {
         return true;
       }
 

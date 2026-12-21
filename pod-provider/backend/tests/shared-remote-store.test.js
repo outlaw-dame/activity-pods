@@ -288,6 +288,17 @@ describe('the Pod export', () => {
     expect(await shared.fillSharedBodies(call, rows)).toHaveLength(300000);
   });
 
+  test('a stub whose body is gone keeps its marker, so a read after a restore goes to the origin', async () => {
+    const other = 'https://remote.example/notes/2';
+    const rows = [
+      { s: term('NamedNode', POST), p: term('NamedNode', shared.MARKER), o: term('Literal', 'true') },
+      { s: term('NamedNode', other), p: term('NamedNode', shared.MARKER), o: term('Literal', 'true') }
+    ];
+    const bodyRow = { s: term('NamedNode', POST), p: term('NamedNode', 'https://www.w3.org/ns/activitystreams#content'), o: term('Literal', 'hi') };
+    const out = await shared.fillSharedBodies(jest.fn(async () => [bodyRow]), rows);
+    expect(out).toEqual([rows[1], bodyRow]);
+  });
+
   test('an export whose shared bodies cannot be read fails rather than lose them', async () => {
     const rows = [{ s: { termType: 'NamedNode', value: POST }, p: { termType: 'NamedNode', value: shared.MARKER }, o: {} }];
     const call = jest.fn(async () => {

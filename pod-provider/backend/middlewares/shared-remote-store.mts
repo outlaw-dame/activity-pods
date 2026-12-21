@@ -509,7 +509,11 @@ export async function sharedRowsFor(
   return rows;
 }
 
-/** A Pod dump with each stub filled in: marker triples out, the shared bodies of the marked posts in. */
+/**
+ * A Pod dump with each stub filled in: the shared bodies of the marked posts in, and their markers out. A stub whose
+ * body is gone (pruned, or deleted for another Pod first) keeps its marker, so a read after the dump is restored
+ * fetches the post again from its origin instead of showing the stub as the whole post.
+ */
 export async function fillSharedBodies<T extends SparqlRow>(
   call: (action: string, params: JsonRecord) => Promise<unknown>,
   rows: T[]
@@ -517,10 +521,15 @@ export async function fillSharedBodies<T extends SparqlRow>(
   const stubs = rows
     .filter(row => !row.g && termOf(row.p)?.value === MARKER && termOf(row.s)?.termType === 'NamedNode')
     .map(row => (termOf(row.s) as SparqlTerm).value);
-  const kept = rows.filter(row => termOf(row.p)?.value !== MARKER);
-  if (stubs.length === 0) return kept;
+  if (stubs.length === 0) return rows.slice();
   // A failed read fails the export: a backup with stubs and no bodies would lose the posts for good.
   const bodies = await sharedRowsFor(call, stubs);
+  const filled = new Set<string>();
+  for (const row of bodies) {
+    const subject = termOf(row.s);
+    if (subject?.termType === 'NamedNode') filled.add(subject.value);
+  }
+  const kept = rows.filter(row => termOf(row.p)?.value !== MARKER || !filled.has(termOf(row.s)?.value ?? ''));
   for (const row of bodies) kept.push(row as T);
   return kept;
 }

@@ -18,7 +18,10 @@ export const KNOWN_CONSENT_SCOPES: ReadonlySet<string> = new Set([
   'read:trust',
   'write:trust',
   'write:blocks',
-  'write:mutes'
+  'write:mutes',
+  // The owner's saved and pinned feeds (GET and POST /api/dashboard/feeds/saved).
+  'read:feeds',
+  'write:feeds'
 ]);
 export const TRUST_SOURCE_TYPES: ReadonlySet<string> = new Set([
   'relay',
@@ -277,6 +280,9 @@ export function validateAppConsent(data: SettingsData | null | undefined): strin
   }
   if (scopeList.includes('write:trust') && !scopeList.includes('read:trust')) {
     return 'write:trust requires read:trust';
+  }
+  if (scopeList.includes('write:feeds') && !scopeList.includes('read:feeds')) {
+    return 'write:feeds requires read:feeds';
   }
   return null;
 }

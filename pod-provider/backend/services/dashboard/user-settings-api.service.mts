@@ -667,6 +667,10 @@ interface LabelerCatalogEntry {
   directoryRank?: number;
 }
 
+/** What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. */
+const READ_FEEDS = 'read:feeds';
+const WRITE_FEEDS = 'write:feeds';
+
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
 type UserSettingsApiActions = (typeof UserSettingsApiService)['actions'];
@@ -1119,6 +1123,8 @@ export const UserSettingsApiService = {
           'POST /hashtags/follows': 'user-settings-api.followHashtag',
           'DELETE /hashtags/follows': 'user-settings-api.unfollowHashtag',
           'POST /hashtags/follows/import': 'user-settings-api.importFollowedHashtags',
+          'GET /feeds/saved': 'user-settings-api.listSavedFeeds',
+          'POST /feeds/saved': 'user-settings-api.updateSavedFeed',
           'GET /app-consents': 'user-settings-api.listAppConsents',
           'POST /app-consents': 'user-settings-api.createAppConsent',
           // OIDC app-facing moderation filters API (delegated access via app-consents)
@@ -3285,6 +3291,43 @@ export const UserSettingsApiService = {
           }
         }
       );
+    },
+
+    /**
+     * The owner's saved and pinned feeds, kept as Bluesky keeps them (savedFeedsPrefV2
+     * in the account's private ATProto preferences), so Memory and Bluesky apps agree.
+     */
+    async listSavedFeeds(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      // The owner's own session, or an app acting for the owner with read:feeds (or write:feeds).
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, READ_FEEDS);
+      const result = await this.callSavedFeeds<{ items?: unknown }>(ctx, 'atproto.block-enforcement.getSavedFeeds', {
+        ownerUri: ownerWebId
+      });
+      return { data: { items: Array.isArray(result?.items) ? result.items : [] } };
+    },
+
+    /** Save, pin, unpin ({ type, value, pinned }) or remove ({ type, value, remove: true }) one feed. */
+    async updateSavedFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      // The owner's own session, or an app acting for the owner with write:feeds.
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, WRITE_FEEDS);
+      const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+      const type = input.type;
+      const value = typeof input.value === 'string' ? input.value.trim() : '';
+      if ((type !== 'feed' && type !== 'list' && type !== 'timeline') || !value || value.length > 2048) {
+        throw new MoleculerError('type must be feed, list or timeline, with a value', 400, 'INVALID_SAVED_FEED');
+      }
+      const remove = input.remove === true;
+      if (!remove && typeof input.pinned !== 'boolean') {
+        throw new MoleculerError('pinned must be true or false', 400, 'INVALID_SAVED_FEED');
+      }
+      const result = await this.callSavedFeeds<{ items?: unknown; changed?: unknown }>(
+        ctx,
+        'atproto.block-enforcement.updateSavedFeed',
+        { ownerUri: webId, type, value, ...(remove ? { remove: true } : { pinned: input.pinned }) }
+      );
+      return {
+        data: { items: Array.isArray(result?.items) ? result.items : [], changed: result?.changed === true }
+      };
     },
 
     async listFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -6516,6 +6559,25 @@ export const UserSettingsApiService = {
       };
     },
 
+    /** Calls the saved-feeds preferences through the sidecar, turning its errors into answers an app can act on. */
+    async callSavedFeeds<T>(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, action: string, params: object) {
+      try {
+        return await ctx.call<T>(action, params);
+      } catch (error) {
+        const failure = error as { status?: number; code?: string | number; message?: string; type?: string };
+        if (failure.status === 400 || failure.type === 'VALIDATION_ERROR') {
+          throw new MoleculerError(failure.message || 'Not a feed that can be saved', 400, 'INVALID_SAVED_FEED');
+        }
+        // Only the sidecar's own answer that no ATProto account is hosted here for this owner means that; any
+        // other 404 (a sidecar without these routes yet) is the feature being unavailable for now.
+        if (failure.status === 404 && failure.code === 'AccountNotFound') {
+          throw new MoleculerError('This account has no ATProto account hosted here', 409, 'NO_ATPROTO_ACCOUNT');
+        }
+        this.logger.warn('[user-settings] saved feeds unavailable: %s', failure.message);
+        throw new MoleculerError('Saved feeds are unavailable right now', 503, 'SAVED_FEEDS_UNAVAILABLE');
+      }
+    },
+
     requireWebId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller) {
       const webId = ctx.meta.webId;
       if (!webId || webId === 'anon') throw new MoleculerError('Unauthorized', 401);
@@ -6570,6 +6632,10 @@ export const UserSettingsApiService = {
       }
 
       if (requiredPermission === 'read:trust' && scopes.has('write:trust')) {
+        return true;
+      }
+
+      if (requiredPermission === READ_FEEDS && scopes.has(WRITE_FEEDS)) {
         return true;
       }
 

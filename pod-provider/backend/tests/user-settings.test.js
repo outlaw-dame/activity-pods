@@ -203,9 +203,11 @@ describe('validateAppConsent', () => {
     expect([...KNOWN_CONSENT_SCOPES].sort()).toEqual(
       [
         'app:overrides',
+        'read:feeds',
         'read:moderation',
         'read:trust',
         'write:blocks',
+        'write:feeds',
         'write:moderation',
         'write:mutes',
         'write:trust'

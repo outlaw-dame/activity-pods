@@ -32,6 +32,8 @@ type ConsentScope =
   | 'read:trust'
   | 'write:blocks'
   | 'write:mutes'
+  | 'read:feeds'
+  | 'write:feeds'
   | string;
 
 type AppConsent = LdpResource & {
@@ -77,7 +79,24 @@ const SCOPE_META: Record<string, { label: string; description: string; color: Sc
     label: 'Read trust sources',
     description: 'Can read your trusted moderation packs and external lists',
     color: 'default'
+  },
+  'read:feeds': {
+    label: 'Read pinned feeds',
+    description: 'Can see the feeds you saved and pinned',
+    color: 'default'
+  },
+  'write:feeds': {
+    label: 'Pin feeds',
+    description: 'Can save, pin, unpin and remove feeds for you. Bluesky apps on your account show the same pins',
+    color: 'primary'
   }
+};
+
+// A write permission is granted with the read permission it needs (the server refuses it alone).
+const READ_FOR_WRITE: Record<string, ConsentScope> = {
+  'write:moderation': 'read:moderation',
+  'write:trust': 'read:trust',
+  'write:feeds': 'read:feeds'
 };
 
 const KNOWN_SCOPES: ConsentScope[] = [
@@ -86,7 +105,9 @@ const KNOWN_SCOPES: ConsentScope[] = [
   'write:blocks',
   'write:mutes',
   'app:overrides',
-  'read:trust'
+  'read:trust',
+  'read:feeds',
+  'write:feeds'
 ];
 
 function normalizePermissions(p: string | string[] | undefined): ConsentScope[] {
@@ -134,8 +155,14 @@ const AppPermissionsPage = () => {
       const next = new Set(prev);
       if (next.has(scope)) {
         next.delete(scope);
+        // Taking away a read permission takes away the write permission that needs it.
+        for (const [write, read] of Object.entries(READ_FOR_WRITE)) {
+          if (read === scope) next.delete(write);
+        }
       } else {
         next.add(scope);
+        const read = READ_FOR_WRITE[scope];
+        if (read) next.add(read);
       }
       return next;
     });

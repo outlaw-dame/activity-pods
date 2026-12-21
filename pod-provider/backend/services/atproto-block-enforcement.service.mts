@@ -101,6 +101,10 @@ interface AtprotoBlockEnforcementParams extends Record<string, unknown> {
   list: string;
   labelers: string[];
   canonicalAccountId?: unknown;
+  type?: string;
+  value?: string;
+  pinned?: boolean;
+  remove?: boolean;
 }
 /** The parts of a Moleculer Context the route hooks, the actions, the event handler and the methods use. */
 interface AtprotoBlockEnforcementContext {
@@ -438,6 +442,35 @@ export const AtprotoBlockEnforcementService = {
           'GET',
           `/api/internal/atproto/preferences?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
         );
+      }
+    },
+    getSavedFeeds: {
+      visibility: 'public',
+      params: { ownerUri: { type: 'string', min: 1 } },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest(
+          'GET',
+          `/api/internal/atproto/preferences/saved-feeds?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
+        );
+      }
+    },
+    updateSavedFeed: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        type: { type: 'enum', values: ['feed', 'list', 'timeline'] },
+        value: { type: 'string', min: 1, max: 2048 },
+        pinned: { type: 'boolean', optional: true },
+        remove: { type: 'boolean', optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const { ownerUri, type, value, pinned, remove } = ctx.params;
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/saved-feeds', {
+          canonicalAccountId: ownerUri,
+          type,
+          value,
+          ...(remove === true ? { remove: true } : { pinned })
+        });
       }
     },
     setLabelers: {

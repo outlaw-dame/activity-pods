@@ -114,6 +114,25 @@ export function audienceKeyOfNquads(nquads: string, uri: string): string {
   return [...ids].sort().join('\n');
 }
 
+/**
+ * The post's version (as:updated, else as:published) read from its expanded RDF, the same predicates the stored copy's
+ * version is read with, whatever the post's context calls them.
+ */
+export function versionOfNquads(nquads: string, uri: string): string | null {
+  const found: Record<string, string> = {};
+  for (const line of nquads.split('\n')) {
+    const match = /^<([^>]*)>\s+<([^>]*)>\s+"((?:[^"\\]|\\.)*)"/u.exec(line.trim());
+    if (!match || match[1] !== uri) continue;
+    for (const term of ['updated', 'published']) {
+      if (match[2] === `${AS}${term}` && found[term] === undefined) {
+        const time = Date.parse(match[3] as string);
+        if (Number.isFinite(time)) found[term] = new Date(time).toISOString();
+      }
+    }
+  }
+  return found.updated ?? found.published ?? null;
+}
+
 const BODY_GRAPH = /^urn:apods:shared-body:[0-9a-f]{40}$/u;
 
 /** The graph a stub names for its body (the marker's value); null for a marker without one. */
@@ -369,7 +388,7 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // A body is triples only (the embed check drops named graphs), so it fits in its own graph; anything else fails
     // the update, and this Pod keeps a full copy.
     await ctx.call('triplestore.update', {
-      query: replaceUnlessNewerUpdate(uri, nquads, versionOf(body), graph),
+      query: replaceUnlessNewerUpdate(uri, nquads, versionOfNquads(nquads, uri), graph),
       webId: 'system',
       dataset: SHARED_DATASET
     });

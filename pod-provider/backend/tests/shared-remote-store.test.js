@@ -402,6 +402,35 @@ describe('a version for a narrower audience', () => {
     expect(store.size).toBe(0); // a Delete removes every version, and the records of them
   });
 
+  test('the edit date comes from the RDF, whatever the post calls it', () => {
+    const AS_ = 'https://www.w3.org/ns/activitystreams#';
+    const nquads = [
+      `<${POST}> <${AS_}published> "2026-12-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`,
+      `<${POST}> <${AS_}updated> "2026-12-05T10:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`,
+      `<https://remote.example/other> <${AS_}updated> "2027-01-01T00:00:00Z" .`
+    ].join('\n');
+    // A context that aliases as:updated (here "modified") still yields the edit date, not the publication date.
+    expect(shared.versionOfNquads(nquads, POST)).toBe('2026-12-05T10:00:00.000Z');
+    expect(shared.versionOfNquads(nquads.split('\n')[0], POST)).toBe('2026-12-01T00:00:00.000Z');
+    expect(shared.versionOfNquads(`<${POST}> <${AS_}content> "x" .`, POST)).toBeNull();
+  });
+
+  test('the shared write compares the RDF edit date, not the JSON field', async () => {
+    const AS_ = 'https://www.w3.org/ns/activitystreams#';
+    const { call, calls } = fakeCall();
+    const rdf = call.getMockImplementation();
+    call.mockImplementation(async (action, params) => {
+      if (action === 'jsonld.parser.toRDF') {
+        return [await rdf(action, params), `<${POST}> <${AS_}updated> "2026-12-05T10:00:00Z" .`].join('\n');
+      }
+      return rdf(action, params);
+    });
+    const ctx = { params: {}, meta: {}, call };
+    await shared.writeShared(ctx, shared.newState(), note({ modified: '2026-12-05T10:00:00Z' }));
+    const update = calls.find(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET);
+    expect(update.params.query).toContain('"2026-12-05T10:00:00.000Z"');
+  });
+
   test('the graph comes from the RDF: a compact audience IRI names the same graph as the expanded one', () => {
     const followers = `${AUTHOR}/followers`;
     const nquads = [`<${POST}> <https://www.w3.org/ns/activitystreams#cc> <${followers}> .`, `<${POST}> <https://www.w3.org/ns/activitystreams#to> <${PUBLIC_IRI}> .`].join('\n');

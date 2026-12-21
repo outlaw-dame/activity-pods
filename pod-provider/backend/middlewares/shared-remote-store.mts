@@ -113,16 +113,23 @@ export function deleteTreeUpdate(uri: string): string {
   return operations.join(' ;\n');
 }
 
-/** How many levels of blank nodes the N-Quads of a post nest under the post or the named nodes under its id. */
+/**
+ * How many levels of blank nodes the N-Quads of a post nest under the post or the named nodes under its id; Infinity
+ * when the triples describe anything else (an attachment with its own id elsewhere, say) or a blank node none of
+ * those reach, which reads, exports and deletes would miss.
+ */
 export function blankDepth(nquads: string, uri: string): number {
   const edges = new Map<string, string[]>();
   const roots = new Set([`<${uri}>`]);
+  const subjects = new Set<string>();
   for (const line of nquads.split('\n')) {
     const match = /^(<[^>]*>|_:\S+)\s+<[^>]*>\s+(<[^>]*>|_:\S+)?/u.exec(line.trim());
     if (!match) continue;
     const subject = match[1] as string;
     const object = match[2];
-    if (subject.startsWith('<') && (subject.startsWith(`<${uri}/`) || subject.startsWith(`<${uri}#`))) roots.add(subject);
+    subjects.add(subject);
+    // A named node under the post's id counts only when the post links to it, as the reads find it.
+    if (subject === `<${uri}>` && object && (object.startsWith(`<${uri}/`) || object.startsWith(`<${uri}#`))) roots.add(object);
     if (object && object.startsWith('_:')) edges.set(subject, [...(edges.get(subject) ?? []), object]);
   }
   let depth = 0;
@@ -135,6 +142,7 @@ export function blankDepth(nquads: string, uri: string): number {
     depth += 1;
     frontier = next;
   }
+  for (const subject of subjects) if (!seen.has(subject)) return Infinity;
   return depth;
 }
 
@@ -321,7 +329,10 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // transaction): a failed edit leaves the shared copy that every Pod's stub reads as it was.
     const nquads = await ctx.call('jsonld.parser.toRDF', { input: body, options: { format: 'application/n-quads' } });
     if (typeof nquads !== 'string' || nquads.trim() === '') throw new Error(`no triples for ${uri}`);
-    if (blankDepth(nquads, uri) > MAX_BLANK_DEPTH) throw new Error(`${uri} nests blank nodes deeper than ${MAX_BLANK_DEPTH}`);
+    // Only a body that reads, exports and deletes cover in full is shared; any other keeps its full copy in the Pod.
+    if (blankDepth(nquads, uri) > MAX_BLANK_DEPTH) {
+      throw new Error(`${uri} nests deeper than ${MAX_BLANK_DEPTH} levels or describes other resources`);
+    }
     await ctx.call('triplestore.update', {
       query: `${deleteTreeUpdate(uri)} ;\nINSERT DATA { ${nquads} }`,
       webId: 'system',

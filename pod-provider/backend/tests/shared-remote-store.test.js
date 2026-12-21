@@ -314,6 +314,14 @@ describe('how deep a shared body may go', () => {
     ).toBe(2);
   });
 
+  test('a body describing anything else, or a blank node nothing reaches, is not covered', () => {
+    const media = 'https://remote.example/media/1';
+    expect(shared.blankDepth(nq([`<${POST}> <attachment> <${media}> .`, `<${media}> <url> "u" .`]), POST)).toBe(Infinity);
+    expect(shared.blankDepth(nq([`<${POST}> <p> "x" .`, '_:lost <x> "y" .']), POST)).toBe(Infinity);
+    expect(shared.blankDepth(nq([`<${POST}> <attachment> <${media}> .`]), POST)).toBe(0); // a bare reference is fine
+    expect(shared.blankDepth(nq([`<${POST}> <p> "x" .`, `<${POST}#loose> <x> "y" .`]), POST)).toBe(Infinity);
+  });
+
   test('a post nested deeper than the limit keeps its full copy in the Pod', async () => {
     const deep = [`<${POST}> <a> _:b1 .`];
     for (let i = 1; i <= shared.MAX_BLANK_DEPTH; i += 1) deep.push(`_:b${i} <a> _:b${i + 1} .`);

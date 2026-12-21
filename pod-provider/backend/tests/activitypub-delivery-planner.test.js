@@ -137,6 +137,40 @@ describe('APDM Phase 3 authoritative delivery planner', () => {
     const failed = await buildDeliveryPlanV1({ call: async () => { throw new Error('provider unavailable'); } }, { activity, captureSearchConsent: true });
     expect(failed.meta.isPublicIndexable).toBe(false);
     expect(failed.meta.isPublicActivity).toBe(true);
+    expect(failed.meta.searchConsent).toMatchObject({ explicitlySet: false, unresolved: true });
+  });
+
+  test('reads the author again after a passing failure, but not when there is no such author', async () => {
+    const activity = createActivity({ cc: [] });
+    activity.object.to = activity.to;
+    const recovering = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValue({ id: ACTOR, indexable: true });
+    const plan = await buildDeliveryPlanV1({ call: recovering }, { activity, captureSearchConsent: true });
+    expect(plan.meta.isPublicIndexable).toBe(true);
+    expect(recovering).toHaveBeenCalledTimes(3);
+
+    const gone = jest.fn().mockRejectedValue(Object.assign(new Error('Not found'), { code: 404 }));
+    const missing = await buildDeliveryPlanV1({ call: gone }, { activity, captureSearchConsent: true });
+    expect(gone).toHaveBeenCalledTimes(1);
+    expect(missing.meta.searchConsent.unresolved).toBeUndefined();
+    expect(missing.meta.isPublicIndexable).toBe(false);
+  });
+
+  test('an edit to followers-only is handed over even with no recipients, so search can drop the public copy', async () => {
+    const activity = createActivity({ type: 'Update', to: [`${ACTOR}/followers`], cc: [] });
+    activity.object.to = activity.to;
+    const plan = await buildDeliveryPlanV1({ call: jest.fn() }, {
+      activity, localRecipientUris: [], remoteRecipientUris: [], captureSearchConsent: true
+    });
+    const payload = toSidecarOutboxPayload(plan);
+    expect(payload.remoteTargets).toEqual([]);
+    expect(payload.meta).toMatchObject({ visibility: 'followers', isPublicActivity: false });
+    expect(payload.activity).toMatchObject({
+      type: 'Update', actor: ACTOR, object: { id: activity.object.id, attributedTo: ACTOR, to: activity.to }
+    });
   });
 
   test('does not broaden object visibility or perform provider lookup for nonpublic plans', async () => {

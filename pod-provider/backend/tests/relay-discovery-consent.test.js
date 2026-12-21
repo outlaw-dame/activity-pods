@@ -50,5 +50,6 @@ describe('relay discovery consent', () => {
     const enriched = await enrichDeliveryPlanObservation(service, plan());
     expect(enriched.meta.isPublicIndexable).toBe(false);
     expect(enriched.meta.searchConsent.actorDiscoverable).toBeNull();
+    expect(enriched.meta.searchConsent.unresolved).toBe(true);
   });
 });

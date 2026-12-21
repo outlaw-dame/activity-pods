@@ -149,21 +149,27 @@ jobs:
           ATPROTO_REPO_DIR=/data/atproto-repo
           ENV
           sed -i 's/^ *//' "$secrets/backend.env"
-          docker run -d --name backend --network closed-release \
-            --env-file "$secrets/backend.env" -v closed-release-backend:/data \
-            pod-backend-candidate:closed-release
           # Production refuses plain-HTTP provider URLs, so terminate TLS in
           # front with a per-run Caddy internal CA, published on loopback only.
+          # The backend fetches its own public origin (OIDC discovery), so the
+          # ingress also answers that name on the private network.
           printf 'provider.paper.example.org {\n\ttls internal\n\treverse_proxy backend:3000\n}\n' > "$secrets/Caddyfile"
-          docker run -d --name ingress --network closed-release -p 127.0.0.1:443:443 \
+          docker run -d --name ingress --network closed-release \
+            --network-alias provider.paper.example.org -p 127.0.0.1:443:443 \
             -v "$secrets/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE"
           echo '127.0.0.1 provider.paper.example.org' | sudo tee -a /etc/hosts >/dev/null
+          ca="$RUNNER_TEMP/closed-release-ca.crt"
           for i in $(seq 1 30); do
-            docker cp ingress:/data/caddy/pki/authorities/local/root.crt "$RUNNER_TEMP/closed-release-ca.crt" 2>/dev/null && break
+            docker cp ingress:/data/caddy/pki/authorities/local/root.crt "$ca" 2>/dev/null && break
             sleep 1
           done
-          test -s "$RUNNER_TEMP/closed-release-ca.crt"
-          echo "NODE_EXTRA_CA_CERTS=$RUNNER_TEMP/closed-release-ca.crt" >> "$GITHUB_ENV"
+          test -s "$ca"
+          chmod 644 "$ca"
+          echo "NODE_EXTRA_CA_CERTS=$ca" >> "$GITHUB_ENV"
+          docker run -d --name backend --network closed-release \
+            --env-file "$secrets/backend.env" -v closed-release-backend:/data \
+            -v "$ca:/run/closed-release-ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/run/closed-release-ca.crt \
+            pod-backend-candidate:closed-release
 
       - name: Probe the closed release
         id: before

@@ -263,8 +263,10 @@ describe('the Pod export', () => {
     const call = jest.fn(async () => []);
     await shared.sharedRowsFor(call, [POST]);
     const { query } = call.mock.calls[0][1];
-    expect(query.match(/VALUES \?s1/g)).toHaveLength(4);
-    expect(query).not.toMatch(/BIND\(\?r/);
+    const branches = query.split(' UNION { { ').length;
+    expect(query.match(/VALUES \?s1/g)).toHaveLength(2 * (shared.MAX_BLANK_DEPTH + 1));
+    expect(branches).toBe(shared.MAX_BLANK_DEPTH + 1);
+    expect(query).toContain(`?b${shared.MAX_BLANK_DEPTH} ?p ?o`);
   });
 
   test('a large dump goes through without spreading it into a call', async () => {
@@ -287,5 +289,42 @@ describe('the Pod export', () => {
     const rows = [{ s: { termType: 'NamedNode', value: POST }, p: { termType: 'NamedNode', value: 'x' }, o: {} }];
     expect(await shared.fillSharedBodies(call, rows)).toEqual(rows);
     expect(call).not.toHaveBeenCalled();
+  });
+});
+
+describe('how deep a shared body may go', () => {
+  const nq = lines => lines.join('\n');
+  test('counts the levels of blank nodes under the post and under the nodes it carries under its id', () => {
+    expect(shared.blankDepth(nq([`<${POST}> <p> "x" .`]), POST)).toBe(0);
+    expect(shared.blankDepth(nq([`<${POST}> <tag> _:a .`, `_:a <name> "#x" .`]), POST)).toBe(1);
+    expect(
+      shared.blankDepth(nq([`<${POST}> <replies> <${POST}/replies> .`, `<${POST}/replies> <first> _:p .`, `_:p <next> _:q .`, '_:q <x> "y" .']), POST)
+    ).toBe(2);
+  });
+
+  test('a post nested deeper than the limit keeps its full copy in the Pod', async () => {
+    const deep = [`<${POST}> <a> _:b1 .`];
+    for (let i = 1; i <= shared.MAX_BLANK_DEPTH; i += 1) deep.push(`_:b${i} <a> _:b${i + 1} .`);
+    const { call, calls } = fakeCall();
+    call.mockImplementation(async (action, params) => {
+      calls.push({ action, params });
+      if (action === 'dataset-provisioning.ensureSecureDataset') return {};
+      if (action === 'jsonld.parser.toRDF') return deep.join('\n');
+      return undefined;
+    });
+    const next = jest.fn(async ctx => ctx.params.resource);
+    const handler = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() }).localAction(next, { name: 'ldp.remote.store' });
+    await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
+    expect(calls.filter(c => c.action === 'triplestore.update')).toHaveLength(0);
+    expect(next.mock.calls[0][0].params.resource.content).toBe('<p>hello</p>');
+  });
+
+  test('a delete removes the deepest level first, down to the limit, under the post and its own nodes', () => {
+    const update = shared.deleteTreeUpdate(POST);
+    const operations = update.split(' ;\n');
+    expect(operations).toHaveLength(shared.MAX_BLANK_DEPTH + 1);
+    expect(operations[0]).toContain(`DELETE { ?b${shared.MAX_BLANK_DEPTH} ?p ?o }`);
+    expect(operations[operations.length - 1]).toContain('DELETE { ?root ?p ?o }');
+    expect(update).toContain('STRSTARTS(STR(?root), CONCAT(STR(?s1), "/"))');
   });
 });

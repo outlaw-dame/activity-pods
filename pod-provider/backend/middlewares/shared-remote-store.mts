@@ -25,7 +25,7 @@
 import { createHash } from 'node:crypto';
 import moleculer from 'moleculer';
 import { MIME_TYPES } from '@semapps/mime-types';
-import { buildBlankNodesQuery, buildDeleteResourceQuery } from '@semapps/ldp';
+import { buildBlankNodesQuery } from '@semapps/ldp';
 
 const {
   Errors: { MoleculerError }
@@ -75,7 +75,68 @@ const AUDIENCE_KEYS = ['to', 'cc', 'audience'];
 const PUBLIC = new Set([`${AS}Public`, 'as:Public', 'Public']);
 const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
 const DEDUPE_TTL_MS = 10 * 60 * 1000;
+/**
+ * Levels of blank nodes a shared body may have under the post, or under a node the post carries under its own id
+ * (Mastodon's replies collection and its first page). Reads, exports and deletes all cover this many levels; a post
+ * nested deeper keeps its full copy in each Pod.
+ */
+export const MAX_BLANK_DEPTH = 6;
 const DEDUPE_MAX = 5000;
+
+/** The post (?s1, bound by `values`) and each named node it carries under its own id, as ?root. */
+const rootsPattern = (values: string): string => `{ ${values} BIND(?s1 AS ?root) } UNION { ${values} ?s1 ?pc ?root .
+    FILTER(isIRI(?root) && (STRSTARTS(STR(?root), CONCAT(STR(?s1), "/")) || STRSTARTS(STR(?root), CONCAT(STR(?s1), "#")))) }`;
+
+/** From ?root down `level` blank nodes, ending at ?b<level> (?root itself at level 0). */
+const blankPath = (level: number): string => {
+  let path = '';
+  let from = '?root';
+  for (let i = 1; i <= level; i += 1) {
+    path += ` ${from} ?q${i} ?b${i} . FILTER(isBlank(?b${i}))`;
+    from = `?b${i}`;
+  }
+  return path;
+};
+const nodeAt = (level: number): string => (level === 0 ? '?root' : `?b${level}`);
+
+/**
+ * Removes a post's shared body: its triples, the named nodes it carries under its own id, and their blank nodes, to
+ * MAX_BLANK_DEPTH. Deepest first, so each level still finds its way down from the post.
+ */
+export function deleteTreeUpdate(uri: string): string {
+  const values = `VALUES ?s1 { <${uri}> }`;
+  const operations: string[] = [];
+  for (let level = MAX_BLANK_DEPTH; level >= 0; level -= 1) {
+    const node = nodeAt(level);
+    operations.push(`DELETE { ${node} ?p ?o } WHERE { { ${rootsPattern(values)} } ${blankPath(level)} ${node} ?p ?o }`);
+  }
+  return operations.join(' ;\n');
+}
+
+/** How many levels of blank nodes the N-Quads of a post nest under the post or the named nodes under its id. */
+export function blankDepth(nquads: string, uri: string): number {
+  const edges = new Map<string, string[]>();
+  const roots = new Set([`<${uri}>`]);
+  for (const line of nquads.split('\n')) {
+    const match = /^(<[^>]*>|_:\S+)\s+<[^>]*>\s+(<[^>]*>|_:\S+)?/u.exec(line.trim());
+    if (!match) continue;
+    const subject = match[1] as string;
+    const object = match[2];
+    if (subject.startsWith('<') && (subject.startsWith(`<${uri}/`) || subject.startsWith(`<${uri}#`))) roots.add(subject);
+    if (object && object.startsWith('_:')) edges.set(subject, [...(edges.get(subject) ?? []), object]);
+  }
+  let depth = 0;
+  let frontier = [...roots];
+  const seen = new Set(frontier);
+  while (frontier.length > 0) {
+    const next = frontier.flatMap(node => edges.get(node) ?? []).filter(node => !seen.has(node));
+    if (next.length === 0) break;
+    for (const node of next) seen.add(node);
+    depth += 1;
+    frontier = next;
+  }
+  return depth;
+}
 
 export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
@@ -247,8 +308,9 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // transaction): a failed edit leaves the shared copy that every Pod's stub reads as it was.
     const nquads = await ctx.call('jsonld.parser.toRDF', { input: body, options: { format: 'application/n-quads' } });
     if (typeof nquads !== 'string' || nquads.trim() === '') throw new Error(`no triples for ${uri}`);
+    if (blankDepth(nquads, uri) > MAX_BLANK_DEPTH) throw new Error(`${uri} nests blank nodes deeper than ${MAX_BLANK_DEPTH}`);
     await ctx.call('triplestore.update', {
-      query: `${buildDeleteResourceQuery(uri)} ;\nINSERT DATA { ${nquads} }`,
+      query: `${deleteTreeUpdate(uri)} ;\nINSERT DATA { ${nquads} }`,
       webId: 'system',
       dataset: SHARED_DATASET
     });
@@ -277,7 +339,7 @@ export async function shareAndStub(
 /** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */
 export async function readShared(ctx: MiddlewareContext, uri: string, jsonContext?: unknown): Promise<JsonRecord | null> {
   if (!IRI_BODY.test(uri)) return null;
-  const { construct, where } = buildBlankNodesQuery(4);
+  const { construct, where } = buildBlankNodesQuery(MAX_BLANK_DEPTH);
   const graph = await ctx.call('triplestore.query', {
     query: `CONSTRUCT { ${construct} } WHERE { BIND(<${uri}> AS ?s1) . ${where} }`,
     accept: MIME_TYPES.JSON,
@@ -374,7 +436,7 @@ export async function deleteSharedOnDelete(
     if (state.recent.isCurrent(uri, DELETED)) continue;
     await state.recent.serialize(uri, async () => {
       if (state.recent.isCurrent(uri, DELETED)) return;
-      await ctx.call('triplestore.update', { query: buildDeleteResourceQuery(uri), webId: 'system', dataset: SHARED_DATASET });
+      await ctx.call('triplestore.update', { query: deleteTreeUpdate(uri), webId: 'system', dataset: SHARED_DATASET });
       state.recent.remember(uri, DELETED);
     });
   }
@@ -404,14 +466,15 @@ export async function sharedRowsFor(
       .slice(i, i + chunkSize)
       .map(uri => `<${uri}>`)
       .join(' ')} }`;
-    // Each branch binds the requested posts itself, so no branch can match triples about anything else.
+    // Each branch binds the requested posts itself, so no branch can match triples about anything else: the posts,
+    // the named nodes under their ids, and their blank nodes, to MAX_BLANK_DEPTH (what the writer allows).
+    const branches: string[] = [];
+    for (let level = 0; level <= MAX_BLANK_DEPTH; level += 1) {
+      branches.push(`{ { ${rootsPattern(values)} } ${blankPath(level)} ${nodeAt(level)} ?p ?o . BIND(${nodeAt(level)} AS ?s) }`);
+    }
     // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
     const answer = await call('triplestore.query', {
-      query: `SELECT ?s ?p ?o WHERE {
-        { ${values} ?s1 ?p ?o . BIND(?s1 AS ?s) }
-        UNION { ${values} ?s1 ?p1 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
-        UNION { ${values} ?s1 ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
-        UNION { ${values} ?s1 ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?b2 . FILTER(isBlank(?b2)) ?b2 ?p3 ?s . FILTER(isBlank(?s)) ?s ?p ?o } }`,
+      query: `SELECT ?s ?p ?o WHERE { ${branches.join(' UNION ')} }`,
       webId: 'system',
       dataset: SHARED_DATASET,
       accept: MIME_TYPES.JSON

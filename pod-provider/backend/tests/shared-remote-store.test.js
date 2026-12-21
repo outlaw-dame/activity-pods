@@ -118,10 +118,10 @@ describe('writing a received post', () => {
     const { handler } = store(middleware());
     const { call, calls } = fakeCall();
     await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
-    const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('INSERT DATA'));
+    const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('INSERT {'));
     expect(replace).toHaveLength(1);
-    expect(replace[0].params.query).toContain(`DROP SILENT GRAPH <${POST}> ;`);
-    expect(replace[0].params.query).toContain(`INSERT DATA { GRAPH <${POST}> {`);
+    expect(replace[0].params.query).toContain(`DELETE { GRAPH <${POST}> { ?s ?p ?o } }`);
+    expect(replace[0].params.query).toContain(`INSERT { GRAPH <${POST}> {`);
     const failing = fakeCall();
     failing.call.mockImplementation(async (action, params) => {
       failing.calls.push({ action, params });
@@ -323,3 +323,44 @@ describe('the Pod export', () => {
   });
 });
 
+
+describe('the shared store queries, run on Oxigraph', () => {
+  const oxigraph = require('oxigraph');
+  const AS_ = 'https://www.w3.org/ns/activitystreams#';
+  const XSD = 'http://www.w3.org/2001/XMLSchema#dateTime';
+  const body = (content, updated) =>
+    [`<${POST}> <${AS_}content> "${content}" .`, `<${POST}> <${AS_}updated> "${updated}"^^<${XSD}> .`, `<${POST}> <${AS_}tag> _:t .`, '_:t <http://e/x> "y" .'].join('\n');
+  const contentOf = store =>
+    [...store.query(`SELECT ?c WHERE { GRAPH <${POST}> { <${POST}> <${AS_}content> ?c } }`)].map(b => b.get('c').value);
+
+  test('an older version never replaces a newer one, and a newer one replaces it once', () => {
+    const store = new oxigraph.Store();
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v2', '2026-12-02T00:00:00.000Z'), '2026-12-02T00:00:00.000Z'));
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v1', '2026-12-01T00:00:00.000Z'), '2026-12-01T00:00:00.000Z'));
+    expect(contentOf(store)).toEqual(['v2']);
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v3', '2026-12-03T00:00:00.000Z'), '2026-12-03T00:00:00.000Z'));
+    expect(contentOf(store)).toEqual(['v3']);
+    expect(store.size).toBe(4); // one tag blank node, never two
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v3b', '2026-12-03T00:00:00.000Z'), '2026-12-03T00:00:00.000Z'));
+    expect(contentOf(store)).toEqual(['v3b']); // the same version again replaces it (a redelivery)
+    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "undated" .`, null));
+    expect(contentOf(store)).toEqual(['v3b']); // an undated copy never replaces a dated one
+  });
+
+  test("the export and the read reach only the post's own graph, not one it links to", async () => {
+    const store = new oxigraph.Store();
+    const priv = `${POST}/private`;
+    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "public" .\n<${POST}> <${AS_}attachment> <${priv}> .`, null));
+    store.update(shared.replaceUnlessNewerUpdate(priv, `<${priv}> <${AS_}content> "followers only" .`, null));
+    const call = async (action, params) => {
+      const answer = store.query(params.query);
+      return [...answer].map(b => Object.fromEntries([...b.entries()].map(([k, v]) => [k, { termType: v.termType, value: v.value }])));
+    };
+    const rows = await shared.sharedRowsFor(call, [POST]);
+    expect(rows.map(r => r.o.value).sort()).toEqual([priv, 'public']);
+    const { call: fake, calls } = fakeCall({ sharedBody: { id: POST, type: 'Note', content: 'x' } });
+    await shared.readShared({ params: {}, meta: {}, call: fake }, POST);
+    const quads = store.query(calls.find(c => c.action === 'triplestore.query').params.query);
+    expect([...quads].map(q => q.object.value).sort()).toEqual([priv, 'public']);
+  });
+});

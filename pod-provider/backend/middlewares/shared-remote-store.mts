@@ -185,6 +185,39 @@ const stable = (value: unknown): string => {
 
 export const hashOf = (resource: JsonRecord): string => createHash('sha256').update(stable(resource)).digest('hex');
 
+const XSD_DATE_TIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
+
+/** A post's version: when it was last updated, else published; null when it has neither as a valid date. */
+export function versionOf(resource: JsonRecord): string | null {
+  for (const term of ['updated', 'published']) {
+    for (const value of valuesOf(resource, term)) {
+      const raw = isRecord(value) ? (value['@value'] ?? value.value) : value;
+      if (typeof raw !== 'string') continue;
+      const time = Date.parse(raw);
+      if (Number.isFinite(time)) return new Date(time).toISOString();
+    }
+  }
+  return null;
+}
+
+/**
+ * One update request (one transaction) that replaces a post's graph, unless the graph already holds a newer version
+ * (a later `updated`, else `published`): an older Create or Update delivered late, or to another Pod, never replaces
+ * an edit. The new graph is inserted only once the old one is gone, so its blank nodes are written once.
+ */
+export function replaceUnlessNewerUpdate(uri: string, nquads: string, version: string | null): string {
+  const graph = bodyGraph(uri);
+  const stored = `GRAPH ${graph} { OPTIONAL { ${graph} <${AS}updated> ?updated } OPTIONAL { ${graph} <${AS}published> ?published } FILTER(BOUND(?updated) || BOUND(?published)) }`;
+  // Newer stored: its date is after this one's; with no date of its own, any dated copy counts as newer.
+  const newer = version
+    ? `FILTER EXISTS { ${stored} FILTER(COALESCE(?updated, ?published) > "${version}"^^<${XSD_DATE_TIME}>) }`
+    : `FILTER EXISTS { ${stored} }`;
+  return [
+    `DELETE { GRAPH ${graph} { ?s ?p ?o } } WHERE { GRAPH ${graph} { ?s ?p ?o } FILTER NOT ${newer.slice('FILTER '.length)} }`,
+    `INSERT { GRAPH ${graph} { ${nquads} } } WHERE { FILTER NOT EXISTS { GRAPH ${graph} { ?s ?p ?o } } }`
+  ].join(' ;\n');
+}
+
 /** The shared copies this process wrote recently, by post: skips rewriting the same body for every recipient Pod. */
 export class RecentWrites {
   private entries = new Map<string, { hash: string; at: number }>();
@@ -269,7 +302,7 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // A body is triples only (the embed check drops named graphs), so it fits in its own graph; anything else fails
     // the update, and this Pod keeps a full copy.
     await ctx.call('triplestore.update', {
-      query: `DROP SILENT GRAPH ${bodyGraph(uri)} ;\nINSERT DATA { GRAPH ${bodyGraph(uri)} { ${nquads} } }`,
+      query: replaceUnlessNewerUpdate(uri, nquads, versionOf(body)),
       webId: 'system',
       dataset: SHARED_DATASET
     });

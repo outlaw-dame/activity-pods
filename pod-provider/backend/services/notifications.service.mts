@@ -239,7 +239,7 @@ const NotificationsService = {
       visibility: 'protected',
       async handler(
         this: NotificationsServiceThis,
-        ctx: { params: { intentId: string; perAccount: Array<{ account: string; drafts: NotificationDraft[] }> } }
+        ctx: { params: { intentId: string; perAccount: { account: string; drafts: NotificationDraft[] }[] } }
       ) {
         if (!this.store)
           throw new MoleculerError('Notifications are not recorded on this provider', 503, 'UNAVAILABLE');

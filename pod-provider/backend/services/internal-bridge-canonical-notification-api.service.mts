@@ -128,7 +128,7 @@ interface NotificationServiceThis {
     recipients: string[],
     actorUri: string | null,
     owners: { replyOwner: string | null; quoteOwner: string | null }
-  ) => Array<{ account: string; drafts: NotificationDraft[] }>;
+  ) => { account: string; drafts: NotificationDraft[] }[];
   ingestDurable: (
     ctx: NotificationContext,
     params: CanonicalPayload,

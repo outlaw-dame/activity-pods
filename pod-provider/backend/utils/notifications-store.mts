@@ -68,7 +68,7 @@ export interface NotificationGroupView {
   page_min_id: string;
   page_max_id: string;
   latest_page_notification_at: string;
-  sample_accounts: Array<{ uri: string | null; did: string | null; handle: string | null }>;
+  sample_accounts: { uri: string | null; did: string | null; handle: string | null }[];
   subject: { uri: string | null; at_uri: string | null } | null;
   status: { uri: string; excerpt: string | null } | null;
   emoji: { name: string; url: string | null } | null;
@@ -426,7 +426,7 @@ export class NotificationsStore {
    */
   async recordIntent(
     intentId: string,
-    perAccount: Array<{ account: string; drafts: NotificationDraft[] }>
+    perAccount: { account: string; drafts: NotificationDraft[] }[]
   ): Promise<{ duplicate: boolean; recipients: number }> {
     const client = await this.pool.connect();
     try {

@@ -36,7 +36,17 @@ function fakeCall({ sharedBody = null, provision = true } = {}) {
     if (action === 'triplestore.query') return sharedBody ? [{ '@id': POST }] : [];
     if (action === 'jsonld.context.get') return CONTEXT;
     if (action === 'jsonld.parser.frame') return sharedBody;
-    if (action === 'jsonld.parser.toRDF') return `<${POST}> <https://www.w3.org/ns/activitystreams#content> "x" .`;
+    if (action === 'jsonld.parser.toRDF') {
+      // The post's content and its audience, as N-Quads, with the audience expanded as the RDF has it.
+      const input = params.input;
+      const lines = [`<${POST}> <https://www.w3.org/ns/activitystreams#content> "x" .`];
+      for (const term of ['to', 'cc']) {
+        for (const id of [].concat(input[term] ?? [])) {
+          if (typeof id === 'string') lines.push(`<${POST}> <https://www.w3.org/ns/activitystreams#${term}> <${id}> .`);
+        }
+      }
+      return lines.join('\n');
+    }
     return undefined;
   });
   return { call, calls };
@@ -80,7 +90,7 @@ describe('which posts are shared', () => {
     expect(stub['@context']).toBe(CONTEXT);
     expect(stub).not.toHaveProperty('content');
     expect(stub).not.toHaveProperty('tag');
-    expect(stub[shared.MARKER]).toBe(true);
+    expect(shared.graphOfStub(stub)).toBe(GRAPH());
   });
 });
 
@@ -102,7 +112,7 @@ describe('writing a received post', () => {
     expect(writes(calls)[0].params.resource.content).toBe('<p>hello</p>');
     for (const [ctx] of next.mock.calls) {
       expect(ctx.params.resource).not.toHaveProperty('content');
-      expect(ctx.params.resource[shared.MARKER]).toBe(true);
+      expect(shared.graphOfStub(ctx.params.resource)).toBe(GRAPH());
     }
     expect(calls.filter(c => c.action === 'dataset-provisioning.ensureSecureDataset')).toHaveLength(1);
   });
@@ -367,7 +377,7 @@ describe('the shared store queries, run on Oxigraph', () => {
     const rows = await shared.sharedRowsFor(call, [GRAPH()]);
     expect(rows.map(r => r.o.value).sort()).toEqual([priv, 'public']);
     const { call: fake, calls } = fakeCall({ sharedBody: { id: POST, type: 'Note', content: 'x' } });
-    await shared.readShared({ params: {}, meta: {}, call: fake }, POST, undefined, shared.audienceKeyOf(note()));
+    await shared.readShared({ params: {}, meta: {}, call: fake }, POST, undefined, GRAPH());
     const quads = store.query(calls.find(c => c.action === 'triplestore.query').params.query);
     expect([...quads].map(q => q.object.value).sort()).toEqual([priv, 'public']);
   });
@@ -390,6 +400,14 @@ describe('a version for a narrower audience', () => {
     expect(read(shared.bodyGraphOf(POST, shared.audienceKeyOf(shared.stubOf(followersOnly))))).toEqual(['only followers']);
     store.update(shared.deleteBodiesUpdate(POST));
     expect(store.size).toBe(0); // a Delete removes every version, and the records of them
+  });
+
+  test('the graph comes from the RDF: a compact audience IRI names the same graph as the expanded one', () => {
+    const followers = `${AUTHOR}/followers`;
+    const nquads = [`<${POST}> <https://www.w3.org/ns/activitystreams#cc> <${followers}> .`, `<${POST}> <https://www.w3.org/ns/activitystreams#to> <${PUBLIC_IRI}> .`].join('\n');
+    expect(shared.bodyGraphOf(POST, shared.audienceKeyOfNquads(nquads, POST))).toBe(GRAPH());
+    expect(shared.graphOfStub({ id: POST, [shared.MARKER]: { id: GRAPH() } })).toBe(GRAPH());
+    expect(shared.graphOfStub({ id: POST, [shared.MARKER]: true })).toBeNull();
   });
 
   test('the audience key reads the same from a received post, its stub, and its exported rows', () => {

@@ -100,6 +100,34 @@ export function audienceKeyOf(resource: JsonRecord): string {
   return [...ids].sort().join('\n');
 }
 
+/**
+ * The audience of a post as its RDF says it, so no context, prefix or alias can make two keys for one audience: the
+ * IRIs the post's own to/cc/audience/bto/bcc triples point to, in the N-Quads written to the shared store.
+ */
+export function audienceKeyOfNquads(nquads: string, uri: string): string {
+  const ids = new Set<string>();
+  const predicates = new Set(AUDIENCE_TERMS.map(term => `<${AS}${term}>`));
+  for (const line of nquads.split('\n')) {
+    const match = /^<([^>]*)>\s+(<[^>]*>)\s+<([^>]*)>/u.exec(line.trim());
+    if (match && match[1] === uri && predicates.has(match[2] as string)) ids.add(normaliseAudience(match[3] as string));
+  }
+  return [...ids].sort().join('\n');
+}
+
+const BODY_GRAPH = /^urn:apods:shared-body:[0-9a-f]{40}$/u;
+
+/** The graph a stub names for its body (the marker's value); null for a marker without one. */
+export function graphOfStub(stub: JsonRecord): string | null {
+  for (const [key, value] of Object.entries(stub)) {
+    if (!MARKER_KEYS.has(key)) continue;
+    for (const item of arrayOf(value)) {
+      const id = idOf(item);
+      if (id && BODY_GRAPH.test(id)) return id;
+    }
+  }
+  return null;
+}
+
 /** The graph of one post's body for one audience. */
 export function bodyGraphOf(uri: string, audienceKey: string): string {
   return `urn:apods:shared-body:${createHash('sha256').update(`${uri}\n${audienceKey}`).digest('hex').slice(0, 40)}`;
@@ -179,7 +207,7 @@ const isNamed = (value: unknown): boolean => typeof value === 'string' || idOf(v
  * blank node (an inline replies collection, say) stays in the shared body only: the Pod and the body would each hold
  * their own blank node for it, and an export or a merge would then show it twice.
  */
-export function stubOf(resource: JsonRecord): JsonRecord {
+export function stubOf(resource: JsonRecord, graph?: string): JsonRecord {
   const stub: JsonRecord = {};
   for (const [key, value] of Object.entries(resource)) {
     if (STUB_KEYWORDS.has(key)) stub[key] = value;
@@ -190,7 +218,8 @@ export function stubOf(resource: JsonRecord): JsonRecord {
       } else if (isNamed(value) || !isRecord(value)) stub[key] = value;
     }
   }
-  stub[MARKER] = true;
+  // The marker names the graph of the body this Pod was sent, so reads and exports never have to work it out again.
+  stub[MARKER] = { '@id': graph ?? bodyGraphOf(idOf(resource) ?? '', audienceKeyOf(resource)) };
   return stub;
 }
 
@@ -291,11 +320,17 @@ export class RecentWrites {
 
 export interface SharedStoreState {
   recent: RecentWrites;
+  /** The graph a body (post and hash) was written to, so a repeat for another Pod skips converting it again. */
+  graphs: Map<string, string>;
   ready?: Promise<boolean>;
   logger?: { warn: (...args: unknown[]) => void };
 }
 
-export const newState = (logger?: SharedStoreState['logger']): SharedStoreState => ({ recent: new RecentWrites(), logger });
+export const newState = (logger?: SharedStoreState['logger']): SharedStoreState => ({
+  recent: new RecentWrites(),
+  graphs: new Map(),
+  logger
+});
 
 /** Creates the shared dataset once per process. False when it can't be created: posts then keep their full copies. */
 export function ensureSharedDataset(ctx: MiddlewareContext, state: SharedStoreState): Promise<boolean> {
@@ -313,14 +348,14 @@ export function ensureSharedDataset(ctx: MiddlewareContext, state: SharedStoreSt
 }
 
 /** Writes the whole post to the shared dataset, unless this process just wrote the same body. */
-export async function writeShared(ctx: MiddlewareContext, state: SharedStoreState, resource: JsonRecord): Promise<void> {
+/** Writes the whole post to the shared dataset, unless this process just wrote the same body; returns its graph. */
+export async function writeShared(ctx: MiddlewareContext, state: SharedStoreState, resource: JsonRecord): Promise<string> {
   const uri = idOf(resource) as string;
-  const graph = bodyGraphOf(uri, audienceKeyOf(resource));
-  const key = `${uri}\n${graph}`;
   const hash = hashOf(resource);
-  if (state.recent.isCurrent(key, hash)) return;
+  const remembered = state.graphs.get(`${uri}\n${hash}`);
+  if (remembered && state.recent.isCurrent(`${uri}\n${remembered}`, hash)) return remembered;
+  let graph = '';
   await state.recent.serialize(uri, async () => {
-    if (state.recent.isCurrent(key, hash)) return;
     // As ldp.remote.store does: a post without a context is read with the default one.
     const body = withoutMarker(resource);
     if (!body['@context']) body['@context'] = await ctx.call('jsonld.context.get');
@@ -328,6 +363,9 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // transaction): a failed edit leaves the shared copy that every Pod's stub reads as it was.
     const nquads = await ctx.call('jsonld.parser.toRDF', { input: body, options: { format: 'application/n-quads' } });
     if (typeof nquads !== 'string' || nquads.trim() === '') throw new Error(`no triples for ${uri}`);
+    graph = bodyGraphOf(uri, audienceKeyOfNquads(nquads, uri));
+    const key = `${uri}\n${graph}`;
+    if (state.recent.isCurrent(key, hash)) return;
     // A body is triples only (the embed check drops named graphs), so it fits in its own graph; anything else fails
     // the update, and this Pod keeps a full copy.
     await ctx.call('triplestore.update', {
@@ -336,7 +374,14 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
       dataset: SHARED_DATASET
     });
     state.recent.remember(key, hash);
+    state.graphs.set(`${uri}\n${hash}`, graph);
+    while (state.graphs.size > 5000) {
+      const oldest = state.graphs.keys().next().value;
+      if (oldest === undefined) break;
+      state.graphs.delete(oldest);
+    }
   });
+  return graph;
 }
 
 /** The stub to write instead of the post, once its body is in the shared dataset; null to write the post in full. */
@@ -348,34 +393,35 @@ export async function shareAndStub(
 ): Promise<JsonRecord | null> {
   if (!isShareable(resource, baseUrl)) return null;
   if (!(await ensureSharedDataset(ctx, state))) return null;
+  let graph: string;
   try {
-    await writeShared(ctx, state, resource);
+    graph = await writeShared(ctx, state, resource);
   } catch (error) {
     state.logger?.warn(`[SharedRemoteStore] Shared write failed for ${idOf(resource)}, keeping a full copy: ${(error as Error).message}`);
     return null;
   }
-  return stubOf(resource);
+  return stubOf(resource, graph);
 }
 
 /** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */
 export async function readShared(
   ctx: MiddlewareContext,
   uri: string,
-  jsonContext?: unknown,
-  audienceKey = ''
+  jsonContext: unknown,
+  graph: string
 ): Promise<JsonRecord | null> {
-  if (!IRI_BODY.test(uri)) return null;
+  if (!IRI_BODY.test(uri) || !BODY_GRAPH.test(graph)) return null;
   // The graph of the version addressed to this stub's audience: everything its delivery wrote, which the frame embeds
   // in the post as it was received.
-  const graph = await ctx.call('triplestore.query', {
-    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${bodyGraphOf(uri, audienceKey)}> { ?s ?p ?o } }`,
+  const triples = await ctx.call('triplestore.query', {
+    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`,
     accept: MIME_TYPES.JSON,
     webId: 'system',
     dataset: SHARED_DATASET
   });
-  if (!graph || (Array.isArray(graph) && graph.length === 0)) return null;
+  if (!triples || (Array.isArray(triples) && triples.length === 0)) return null;
   const framed = await ctx.call('jsonld.parser.frame', {
-    input: graph,
+    input: triples,
     frame: { '@context': jsonContext || (await ctx.call('jsonld.context.get')), '@id': uri }
   });
   if (!isRecord(framed) || idOf(framed) !== uri) return null;
@@ -432,7 +478,7 @@ export async function completeRead(ctx: MiddlewareContext, result: unknown): Pro
   const stub = result as JsonRecord;
   if (ctx.meta[STUB_ONLY] === true) return withoutMarker(stub);
   const uri = idOf(stub) ?? String(ctx.params.resourceUri);
-  const body = await readShared(ctx, uri, ctx.params.jsonContext, audienceKeyOf(stub));
+  const body = await readShared(ctx, uri, ctx.params.jsonContext, graphOfStub(stub) ?? bodyGraphOf(uri, audienceKeyOf(stub)));
   if (!body) throw notFound(uri, ctx.meta.dataset);
   return mergeStub(stub, body);
 }
@@ -544,7 +590,15 @@ export async function fillSharedBodies<T extends SparqlRow>(
     (audience[term] ??= []).push(object.value);
     audiences.set(subject, audience);
   }
-  const graphs = [...stubs].map(uri => bodyGraphOf(uri, audienceKeyOf((audiences.get(uri) ?? {}) as JsonRecord)));
+  // The marker names each stub's graph; a marker without one falls back to the stub's audience.
+  const named = new Map<string, string>();
+  for (const row of rows) {
+    const object = termOf(row.o);
+    if (!row.g && termOf(row.p)?.value === MARKER && object && BODY_GRAPH.test(object.value)) named.set(termOf(row.s)!.value, object.value);
+  }
+  const graphs = [...stubs].map(
+    uri => named.get(uri) ?? bodyGraphOf(uri, audienceKeyOf((audiences.get(uri) ?? {}) as JsonRecord))
+  );
   // A failed read fails the export: a backup with stubs and no bodies would lose the posts for good.
   const bodies = await sharedRowsFor(call, graphs);
   const filled = new Set<string>();

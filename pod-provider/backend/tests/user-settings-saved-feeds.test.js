@@ -2,6 +2,7 @@ const { UserSettingsApiService: serviceDefinition } = require('../services/dashb
 const {
   AtprotoBlockEnforcementService: enforcementDefinition
 } = require('../services/atproto-block-enforcement.service.mts');
+const { KNOWN_CONSENT_SCOPES, validateAppConsent } = require('../lib/user-settings-validators.mts');
 
 const ALICE = 'http://localhost:3000/alice/profile/card#me';
 const FEED = 'at://did:plc:creator/app.bsky.feed.generator/cats';
@@ -99,6 +100,27 @@ describe('user-settings saved feeds', () => {
     const none = appCtx('openid webid');
     await expect(serviceDefinition.actions.listSavedFeeds.call(service, none)).rejects.toMatchObject({ code: 403 });
     expect(none.call).not.toHaveBeenCalledWith('atproto.block-enforcement.getSavedFeeds', expect.anything());
+  });
+
+  it('the owner can grant an app the feed permissions in its app consent', async () => {
+    expect(KNOWN_CONSENT_SCOPES.has('read:feeds')).toBe(true);
+    expect(KNOWN_CONSENT_SCOPES.has('write:feeds')).toBe(true);
+    const app = 'https://memory.example/app';
+    expect(validateAppConsent({ clientId: app, permissions: ['read:feeds', 'write:feeds'] })).toBeNull();
+    expect(validateAppConsent({ clientId: app, permissions: ['read:feeds'] })).toBeNull();
+    expect(validateAppConsent({ clientId: app, permissions: ['write:feeds'] })).toMatch(/requires read:feeds/);
+    const APP = 'https://memory.example/app';
+    const service = createService();
+    service.findAppConsentForClient = jest.fn(async () => ({ permissions: ['read:feeds', 'write:feeds'] }));
+    service.appSpecialRightPermissions = jest.fn(async () => []);
+    const ctx = {
+      meta: { webId: APP, impersonatedUser: ALICE, tokenPayload: { scope: 'openid profile offline_access webid' } },
+      params: { data: { type: 'feed', value: FEED, pinned: true } },
+      call: jest.fn(async () => ({ items: [], changed: true }))
+    };
+    await serviceDefinition.actions.updateSavedFeed.call(service, ctx);
+    expect(service.findAppConsentForClient).toHaveBeenCalledWith(ctx, ALICE, APP);
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.updateSavedFeed', expect.objectContaining({ ownerUri: ALICE }));
   });
 
   it('turns sidecar errors into answers an app can act on', async () => {

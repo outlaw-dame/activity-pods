@@ -172,19 +172,31 @@ export async function embedLinkedObject(ctx: MiddlewareContext, doc: unknown, ba
   // One level only: a post read to be embedded is never itself expanded, so a marker pointing at its own activity,
   // or activities pointing at each other, cost one extra read at most.
   if (!objectId || objectId === idOf(rest) || ctx.meta[NESTED] === true || !mayEmbed(rest, objectId, baseUrl)) return rest;
+  // Moleculer merges a child call's meta back into the caller's: the flag is put back as it was afterwards, so the
+  // next activity read in the same context (a collection page) is still expanded.
+  const meta = ctx.meta;
+  const hadFlag = Object.prototype.hasOwnProperty.call(meta, NESTED);
+  const previousFlag = meta[NESTED];
   try {
     // As the caller reads the activity: the same webId, in the same Pod's dataset.
-    const webId = ctx.params.webId ?? ctx.meta.webId;
+    const webId = ctx.params.webId ?? meta.webId;
+    const childMeta: JsonRecord = { [NESTED]: true };
+    for (const key of ['webId', 'impersonatedUser', 'dataset'] as const) {
+      if (meta[key] !== undefined) childMeta[key] = meta[key];
+    }
     const object = await ctx.call(
       'ldp.resource.get',
       { resourceUri: objectId, accept: MIME_TYPES.JSON, ...(webId !== undefined ? { webId } : {}) },
-      { meta: { webId: ctx.meta.webId, impersonatedUser: ctx.meta.impersonatedUser, dataset: ctx.meta.dataset, [NESTED]: true } }
+      { meta: childMeta }
     );
     if (object && typeof object === 'object' && !Array.isArray(object)) {
       return { ...rest, object: foldObject(object as JsonRecord) };
     }
   } catch {
     // Gone, or not readable by the caller: the link stays.
+  } finally {
+    if (hadFlag) meta[NESTED] = previousFlag;
+    else delete meta[NESTED];
   }
   return rest;
 }

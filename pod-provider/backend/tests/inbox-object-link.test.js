@@ -204,6 +204,34 @@ describe('reading a linked Create', () => {
     expect(doc.object).toMatchObject({ current: other, object: CREATE });
   });
 
+  test('a collection page expands every linked activity, even though child meta is merged back (as Moleculer does)', async () => {
+    const posts = ['https://remote.example/notes/1', 'https://remote.example/notes/2', 'https://remote.example/notes/3'];
+    const activities = posts.map((post, i) => ({ ...stored, id: `${post}/activity`, object: post, n: i }));
+    const handler = link.InboxObjectLinkMiddleware({ baseUrl: BASE }).localAction(
+      async c => activities.find(a => a.id === c.params.resourceUri) ?? { id: c.params.resourceUri, type: 'Note' },
+      { name: 'ldp.resource.get' }
+    );
+    const meta = { webId: 'https://pod.example/bob', dataset: 'bob' };
+    const ctx = {
+      params: {},
+      meta,
+      call: jest.fn(async (action, params, opts) => {
+        const child = { params, meta: { ...meta, ...opts.meta }, call: ctx.call };
+        const result = await handler(child);
+        Object.assign(meta, child.meta); // Moleculer's merge of the child's meta into the caller's
+        return result;
+      })
+    };
+    // The collection's dereference loop reads each activity in turn with the same context.
+    const page = [];
+    for (const activity of activities) {
+      // eslint-disable-next-line no-await-in-loop -- one after another, as SemApps' collection get does
+      page.push(await handler({ ...ctx, params: { resourceUri: activity.id, accept: 'application/ld+json' } }));
+    }
+    expect(page.map(doc => doc.object.current)).toEqual(posts);
+    expect(meta).not.toHaveProperty(link.NESTED);
+  });
+
   test('leaves unmarked documents untouched', async () => {
     const plain = { id: CREATE, type: 'Create', object: { type: 'Note', current: POST } };
     const ctx = ctxWith(null);

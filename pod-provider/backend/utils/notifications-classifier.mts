@@ -53,6 +53,8 @@ export interface NotificationDraft {
 }
 
 export interface NotificationRemoval {
+  /** The authenticated sender: only notifications this actor caused are removed. */
+  actorUri: string;
   /** Remove the notification an Undo withdrew (matched on its activity id). */
   activityUri?: string;
   /** Remove notifications about a post that was deleted (matched on the post's id). */
@@ -269,12 +271,12 @@ export function classifyReceived(
 
   if (types.includes('Undo')) {
     const undone = objectId;
-    if (undone) result.remove.push({ activityUri: undone });
+    if (undone) result.remove.push({ actorUri, activityUri: undone });
     return result;
   }
 
   if (types.includes('Delete')) {
-    if (objectId) result.remove.push({ statusUri: objectId });
+    if (objectId) result.remove.push({ actorUri, statusUri: objectId });
     return result;
   }
 

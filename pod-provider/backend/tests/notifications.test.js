@@ -147,9 +147,9 @@ describe('classifier: what each received activity records', () => {
   test('Undo and Delete come back as removals', () => {
     expect(
       one({ id: `${BOB}/u/1`, type: 'Undo', actor: BOB, object: { id: `${BOB}/likes/1`, type: 'Like' } }).remove
-    ).toEqual([{ activityUri: `${BOB}/likes/1` }]);
+    ).toEqual([{ actorUri: BOB, activityUri: `${BOB}/likes/1` }]);
     expect(one({ id: `${BOB}/d/1`, type: 'Delete', actor: BOB, object: `${BOB}/s/1` }).remove).toEqual([
-      { statusUri: `${BOB}/s/1` }
+      { actorUri: BOB, statusUri: `${BOB}/s/1` }
     ]);
   });
 
@@ -240,7 +240,20 @@ describePg('store (Postgres)', () => {
   test('Undo and Delete remove what they withdraw; dismiss and clear are per account', async () => {
     await store.insert(ALICE, [draft({ activityUri: `${BOB}/likes/x` })]);
     await store.insert(ALICE, [draft({ kind: 'reply', groupKey: 'reply:y', statusUri: `${BOB}/s/9` })]);
-    expect(await store.remove(ALICE, [{ activityUri: `${BOB}/likes/x` }, { statusUri: `${BOB}/s/9` }])).toBe(2);
+    // Another actor's Undo or Delete naming them removes nothing.
+    const MALLORY = 'https://evil.example/users/mallory';
+    expect(
+      await store.remove(ALICE, [
+        { actorUri: MALLORY, activityUri: `${BOB}/likes/x` },
+        { actorUri: MALLORY, statusUri: `${BOB}/s/9` }
+      ])
+    ).toBe(0);
+    expect(
+      await store.remove(ALICE, [
+        { actorUri: BOB, activityUri: `${BOB}/likes/x` },
+        { actorUri: BOB, statusUri: `${BOB}/s/9` }
+      ])
+    ).toBe(2);
     await store.insert(ALICE, [draft()]);
     const { items } = await store.list(ALICE);
     expect(await store.dismiss('https://pod.example/carol', items[0].id)).toBe(false);
@@ -254,6 +267,24 @@ describePg('store (Postgres)', () => {
     expect(await store.recordIntent('i1', perAccount)).toEqual({ duplicate: false, recipients: 1 });
     expect(await store.recordIntent('i1', perAccount)).toEqual({ duplicate: true, recipients: 1 });
     expect((await store.list(ALICE)).items).toHaveLength(1);
+  });
+
+  test('a replay gets its receipt even when the pool has a single connection', async () => {
+    const { Pool } = require('pg');
+    const single = new Pool({ connectionString: PG_URL, max: 1, connectionTimeoutMillis: 2000 });
+    try {
+      const one = new NotificationsStore(single);
+      const perAccount = [{ account: ALICE, drafts: [draft({ dedupeKey: 'intent:i2' })] }];
+      await one.recordIntent('i2', perAccount);
+      await expect(one.recordIntent('i2', perAccount)).resolves.toEqual({ duplicate: true, recipients: 1 });
+    } finally {
+      await single.end();
+    }
+  });
+
+  test('a notification with an excerpt but no post address still shows its excerpt', async () => {
+    await store.insert(ALICE, [draft({ kind: 'direct', groupKey: 'direct:z', statusUri: null, excerpt: 'hi' })]);
+    expect((await store.list(ALICE)).items[0].status).toEqual({ uri: null, excerpt: 'hi' });
   });
 
   test('retention deletes only old rows', async () => {
@@ -358,6 +389,25 @@ describe('canonical endpoint with the durable record', () => {
     });
     // Apps on Solid webhooks still get the stand-in activity.
     expect(inboxPosts).toHaveLength(1);
+  });
+
+  test('a Bluesky direct message keeps its message address and excerpt', async () => {
+    await start();
+    await broker.call(
+      'internal-bridge-canonical-notification-api.ingest',
+      intent({
+        canonicalIntentId: 'i-dm-1',
+        kind: 'DirectMessage',
+        object: { canonicalObjectId: 'm', atUri: 'at://did:plc:bob/chat.bsky.convo.message/1' },
+        recipient: { webId: ALICE },
+        text: 'hello'
+      })
+    );
+    expect(recorded[0].perAccount[0].drafts[0]).toMatchObject({
+      kind: 'direct',
+      statusUri: 'at://did:plc:bob/chat.bsky.convo.message/1',
+      excerpt: 'hello'
+    });
   });
 
   test('a replay answers 409 duplicate and writes nothing', async () => {

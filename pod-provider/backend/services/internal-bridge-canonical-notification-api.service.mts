@@ -801,6 +801,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
           draftKind = 'follow';
         } else if (kind === 'DirectMessage') {
           draftKind = 'direct';
+          statusUri = objectUri ?? atUri;
           excerpt = excerptOf(text);
         } else {
           statusUri = objectUri ?? atUri;

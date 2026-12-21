@@ -54,7 +54,7 @@ export interface NotificationView {
   unread: boolean;
   account: { uri: string | null; did: string | null; handle: string | null };
   subject: { uri: string | null; at_uri: string | null } | null;
-  status: { uri: string; excerpt: string | null } | null;
+  status: { uri: string | null; excerpt: string | null } | null;
   emoji: { name: string; url: string | null } | null;
   group_key: string;
 }
@@ -70,7 +70,7 @@ export interface NotificationGroupView {
   latest_page_notification_at: string;
   sample_accounts: { uri: string | null; did: string | null; handle: string | null }[];
   subject: { uri: string | null; at_uri: string | null } | null;
-  status: { uri: string; excerpt: string | null } | null;
+  status: { uri: string | null; excerpt: string | null } | null;
   emoji: { name: string; url: string | null } | null;
 }
 
@@ -162,7 +162,7 @@ export function toView(row: NotificationRow, lastReadId: string): NotificationVi
     unread: BigInt(row.id) > BigInt(lastReadId || '0'),
     account: { uri: row.actor_uri, did: row.actor_did, handle: row.actor_handle },
     subject: row.subject_uri || row.subject_at_uri ? { uri: row.subject_uri, at_uri: row.subject_at_uri } : null,
-    status: row.status_uri ? { uri: row.status_uri, excerpt: row.excerpt } : null,
+    status: row.status_uri || row.excerpt ? { uri: row.status_uri, excerpt: row.excerpt } : null,
     emoji: row.emoji ? { name: row.emoji, url: row.emoji_url } : null,
     group_key: row.group_key
   };
@@ -233,22 +233,26 @@ export class NotificationsStore {
     return added;
   }
 
-  /** Removes what an Undo withdrew or what a deleted post was about. */
+  /**
+   * Removes what an Undo withdrew or what a deleted post was about, only where the sender of the
+   * Undo or Delete is the actor of the notification: nobody can remove another actor's notifications.
+   */
   async remove(account: string, removals: NotificationRemoval[]): Promise<number> {
     let removed = 0;
     for (const r of removals) {
+      if (!r.actorUri) continue;
       if (r.activityUri) {
-        const res = await this.pool.query('DELETE FROM pod_notifications WHERE account = $1 AND activity_uri = $2', [
-          account,
-          r.activityUri
-        ]);
+        const res = await this.pool.query(
+          'DELETE FROM pod_notifications WHERE account = $1 AND activity_uri = $2 AND actor_uri = $3',
+          [account, r.activityUri, r.actorUri]
+        );
         removed += res.rowCount ?? 0;
       }
       if (r.statusUri) {
-        const res = await this.pool.query('DELETE FROM pod_notifications WHERE account = $1 AND status_uri = $2', [
-          account,
-          r.statusUri
-        ]);
+        const res = await this.pool.query(
+          'DELETE FROM pod_notifications WHERE account = $1 AND status_uri = $2 AND actor_uri = $3',
+          [account, r.statusUri, r.actorUri]
+        );
         removed += res.rowCount ?? 0;
       }
     }
@@ -391,7 +395,7 @@ export class NotificationsStore {
         sample_accounts: sample,
         subject:
           head.subject_uri || head.subject_at_uri ? { uri: head.subject_uri, at_uri: head.subject_at_uri } : null,
-        status: head.status_uri ? { uri: head.status_uri, excerpt: head.excerpt } : null,
+        status: head.status_uri || head.excerpt ? { uri: head.status_uri, excerpt: head.excerpt } : null,
         emoji: head.emoji ? { name: head.emoji, url: head.emoji_url } : null
       };
     });
@@ -438,7 +442,8 @@ export class NotificationsStore {
       );
       if ((claim.rowCount ?? 0) === 0) {
         await client.query('ROLLBACK');
-        const prior = await this.pool.query<{ recipients: number }>(
+        // On the checked-out client: the pool may have no other connection free.
+        const prior = await client.query<{ recipients: number }>(
           'SELECT recipients FROM pod_notification_intents WHERE intent_id = $1',
           [intentId]
         );

@@ -553,6 +553,25 @@ describe('deliverVerified (from the sidecar)', () => {
     await expect(handler.call(self, foreign)).rejects.toMatchObject({ code: 400 });
     expect(fanOut).toHaveBeenCalledTimes(1);
   });
+
+  test('accepts the sidecar origin-confirmed Update and Delete of a post on the author server, and nothing else so named', async () => {
+    const handler = ActivityPubSharedInboxService.actions.deliverVerified.handler;
+    const fanOut = jest.fn().mockResolvedValue({ accepted: true, recipients: 1, failed: 0 });
+    const self = { fanOut };
+    const sender = 'https://remote.example/users/alice';
+    const id = `urn:fedify-sidecar:origin-reconcile:${'a'.repeat(64)}`;
+    const call = activity => handler.call(self, { params: { activity: { actor: sender, ...activity }, verifiedActorUri: sender } });
+
+    await expect(call({ id, type: 'Update', object: { id: 'https://remote.example/notes/1', type: 'Note' } })).resolves.toMatchObject({ accepted: true });
+    await expect(call({ id, type: 'Delete', object: 'https://remote.example/notes/1' })).resolves.toMatchObject({ accepted: true });
+
+    // A post on another server, another type, or a malformed id: refused as before.
+    await expect(call({ id, type: 'Update', object: { id: 'https://other.example/notes/1' } })).rejects.toMatchObject({ code: 400 });
+    await expect(call({ id, type: 'Create', object: { id: 'https://remote.example/notes/1' } })).rejects.toMatchObject({ code: 400 });
+    await expect(call({ id: 'urn:fedify-sidecar:origin-reconcile:xyz', type: 'Update', object: 'https://remote.example/notes/1' })).rejects.toMatchObject({ code: 400 });
+    await expect(call({ id: `urn:other:${'a'.repeat(64)}`, type: 'Update', object: 'https://remote.example/notes/1' })).rejects.toMatchObject({ code: 400 });
+    expect(fanOut).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('describeSignature', () => {

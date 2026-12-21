@@ -353,15 +353,25 @@ export async function completeRead(ctx: MiddlewareContext, result: unknown): Pro
 const DELETE_TYPES = forms(['Delete']);
 const DELETED = 'deleted';
 
-/** A Delete from the post's own server: the shared copy goes at once (each Pod drops its stub through the synchronizer). */
-export async function deleteSharedOnDelete(ctx: MiddlewareContext, state: SharedStoreState): Promise<void> {
-  const activity = ctx.params;
+/**
+ * A Delete from the post's own server: the shared copy goes at once (each Pod drops its stub through the synchronizer).
+ * Seen in activitypub.side-effects.processInbox, which every received activity goes through once for all its
+ * recipients, whether it came through activitypub.inbox.post or the batched delivery (apdm.inbound-batch.deliver).
+ */
+export async function deleteSharedOnDelete(
+  ctx: MiddlewareContext,
+  state: SharedStoreState,
+  activity: unknown,
+  baseUrl?: string
+): Promise<void> {
+  if (!isRecord(activity)) return;
   if (!typesOf(activity).some(t => DELETE_TYPES.has(t))) return;
   const actor = idOf(activity.actor);
   if (!actor) return;
   for (const object of arrayOf(activity.object)) {
     const uri = idOf(object);
     if (!uri || !IRI_BODY.test(uri) || uri === actor || originOf(uri) !== originOf(actor)) continue;
+    if (baseUrl && originOf(uri) === originOf(baseUrl)) continue; // our own posts are never in the shared store
     // The same Delete reaches every recipient Pod: delete once.
     if (state.recent.isCurrent(uri, DELETED)) continue;
     await state.recent.serialize(uri, async () => {
@@ -392,38 +402,42 @@ export async function sharedRowsFor(
   const uris = [...new Set(subjects)].filter(uri => IRI_BODY.test(uri));
   const rows: SparqlRow[] = [];
   for (let i = 0; i < uris.length; i += chunkSize) {
-    const values = uris
+    const values = `VALUES ?s1 { ${uris
       .slice(i, i + chunkSize)
       .map(uri => `<${uri}>`)
-      .join(' ');
+      .join(' ')} }`;
+    // Each branch binds the requested posts itself, so no branch can match triples about anything else.
     // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
     const answer = await call('triplestore.query', {
-      query: `SELECT ?s ?p ?o WHERE { VALUES ?r { ${values} }
-        { BIND(?r AS ?s) ?s ?p ?o }
-        UNION { ?r ?p1 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
-        UNION { ?r ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
-        UNION { ?r ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?b2 . FILTER(isBlank(?b2)) ?b2 ?p3 ?s . FILTER(isBlank(?s)) ?s ?p ?o } }`,
+      query: `SELECT ?s ?p ?o WHERE {
+        { ${values} ?s1 ?p ?o . BIND(?s1 AS ?s) }
+        UNION { ${values} ?s1 ?p1 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
+        UNION { ${values} ?s1 ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?s . FILTER(isBlank(?s)) ?s ?p ?o }
+        UNION { ${values} ?s1 ?p1 ?b1 . FILTER(isBlank(?b1)) ?b1 ?p2 ?b2 . FILTER(isBlank(?b2)) ?b2 ?p3 ?s . FILTER(isBlank(?s)) ?s ?p ?o } }`,
       webId: 'system',
       dataset: SHARED_DATASET,
       accept: MIME_TYPES.JSON
     });
-    if (Array.isArray(answer)) rows.push(...(answer as SparqlRow[]));
+    // No spread into push: an answer may be large.
+    if (Array.isArray(answer)) for (const row of answer as SparqlRow[]) rows.push(row);
   }
   return rows;
 }
 
 /** A Pod dump with each stub filled in: marker triples out, the shared bodies of the marked posts in. */
-export async function fillSharedBodies(
+export async function fillSharedBodies<T extends SparqlRow>(
   call: (action: string, params: JsonRecord) => Promise<unknown>,
-  rows: SparqlRow[]
-): Promise<SparqlRow[]> {
+  rows: T[]
+): Promise<T[]> {
   const stubs = rows
     .filter(row => !row.g && termOf(row.p)?.value === MARKER && termOf(row.s)?.termType === 'NamedNode')
     .map(row => (termOf(row.s) as SparqlTerm).value);
   const kept = rows.filter(row => termOf(row.p)?.value !== MARKER);
   if (stubs.length === 0) return kept;
   try {
-    return [...kept, ...(await sharedRowsFor(call, stubs))];
+    const bodies = await sharedRowsFor(call, stubs);
+    for (const row of bodies) kept.push(row as T);
+    return kept;
   } catch {
     // No shared dataset (never created, or unreachable): the export still has every stub, and its links.
     return kept;
@@ -472,11 +486,11 @@ export function SharedRemoteStoreMiddleware({
           }
         };
       }
-      if (name === 'activitypub.inbox.post') {
+      if (name === 'activitypub.side-effects.processInbox') {
         return async (ctx: MiddlewareContext) => {
           const result = await next(ctx);
           try {
-            await deleteSharedOnDelete(ctx, state);
+            await deleteSharedOnDelete(ctx, state, ctx.params.activity, baseUrl);
           } catch (error) {
             state.logger?.warn(`[SharedRemoteStore] Could not delete a shared copy: ${(error as Error).message}`);
           }

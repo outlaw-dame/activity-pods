@@ -520,17 +520,15 @@ export const ManagementService = {
           });
       // Each stub of a post whose body is in the provider's shared store gets that body back (shared-remote-store).
       const filledDump = await fillSharedBodies((action, params) => this.broker.call(action, params), datasetDump);
-      datasetDump.length = 0;
-      datasetDump.push(...filledDump);
       // Add settings graph to settings triples
       const settingsGraphNode = namedNode('http://semapps.org/ns/core#settings');
       settingsDump.forEach(record => {
         record.g = settingsGraphNode;
       });
       // Add settings triples to export dataset.
-      datasetDump.push(...settingsDump);
+      for (const record of settingsDump) filledDump.push(record);
       // Convert to rdf-js quads.
-      const allQuads = datasetDump.map(q => quad(q.s, q.p, q.o, q.g));
+      const allQuads = filledDump.map(q => quad(q.s, q.p, q.o, q.g));
       const serializedRdf = await this.serializeQuads(allQuads);
       return serializedRdf;
     }

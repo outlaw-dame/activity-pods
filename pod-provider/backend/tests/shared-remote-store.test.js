@@ -194,7 +194,11 @@ describe('reading a stub', () => {
 });
 
 describe('a Delete from the post\'s server', () => {
-  const inboxPost = mw => mw.localAction(async () => undefined, { name: 'activitypub.inbox.post' });
+  // processInbox: once per received activity, for every recipient, from the inbox and from the batched delivery.
+  const inboxPost = mw => {
+    const handler = mw.localAction(async () => undefined, { name: 'activitypub.side-effects.processInbox' });
+    return ({ params: { collectionUri, ...activity }, ...rest }) => handler({ params: { activity, recipients: [collectionUri] }, ...rest });
+  };
   const sharedDeletes = calls =>
     calls.filter(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET);
 
@@ -213,6 +217,7 @@ describe('a Delete from the post\'s server', () => {
     const { call, calls } = fakeCall();
     await handler({ params: { type: 'Delete', actor: 'https://elsewhere.example/u/x', object: POST }, meta: {}, call });
     await handler({ params: { type: 'Delete', actor: AUTHOR, object: AUTHOR }, meta: {}, call });
+    await handler({ params: { type: 'Delete', actor: `${BASE}/bob`, object: `${BASE}/bob/data/1` }, meta: {}, call });
     expect(sharedDeletes(calls)).toHaveLength(0);
   });
 });
@@ -229,6 +234,21 @@ describe('the Pod export', () => {
     const out = await shared.fillSharedBodies(call, rows);
     expect(out).toEqual([rows[1], bodyRow]);
     expect(call.mock.calls[0][1].query).toContain(`<${POST}>`);
+  });
+
+  test('every branch of the export query is bound to the requested posts', async () => {
+    const call = jest.fn(async () => []);
+    await shared.sharedRowsFor(call, [POST]);
+    const { query } = call.mock.calls[0][1];
+    expect(query.match(/VALUES \?s1/g)).toHaveLength(4);
+    expect(query).not.toMatch(/BIND\(\?r/);
+  });
+
+  test('a large dump goes through without spreading it into a call', async () => {
+    const call = jest.fn();
+    const row = { s: { termType: 'NamedNode', value: POST }, p: { termType: 'NamedNode', value: 'x' }, o: {} };
+    const rows = new Array(300000).fill(row);
+    expect(await shared.fillSharedBodies(call, rows)).toHaveLength(300000);
   });
 
   test('a dump without stubs is left as it is', async () => {

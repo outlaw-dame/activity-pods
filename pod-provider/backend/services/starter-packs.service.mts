@@ -150,6 +150,7 @@ import {
   itemToResource,
   nextMemberState,
   normalizeActorUris,
+  normalizePackAddress,
   packDocument,
   packForMember,
   packForOwner,
@@ -159,7 +160,10 @@ import {
   prepareMetadata,
   refuseDirectWrites,
   sortMembers,
-  starterPackContext
+  starterPackContext,
+  StarterPackViewError,
+  viewFromLocalPack,
+  viewFromRemoteResult
 } from '../lib/starter-packs.mts';
 import type {
   AdditionDecision,
@@ -168,7 +172,8 @@ import type {
   MemberState,
   StarterPack,
   StarterPackMember,
-  StarterPackMetadata
+  StarterPackMetadata,
+  StarterPackView
 } from '../lib/starter-packs.mts';
 import { enforceUserRateLimit, hashIdentifier } from '../utils/user-rate-limit.mts';
 import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
@@ -199,6 +204,7 @@ const SEMAPPS_MIME_TYPE = ['semapps:mimeType', 'http://semapps.org/ns/core#mimeT
 export const CHANGED_EVENT = 'starter-packs.changed';
 export const RATE_LIMIT_BUCKET = 'starter_pack_write';
 export const INBOUND_RATE_LIMIT_BUCKET = 'starter_pack_inbound';
+export const VIEW_RATE_LIMIT_BUCKET = 'starter_pack_view';
 const parseHost = (uri: string): string | null => {
   try {
     return new URL(uri).host || null;
@@ -211,6 +217,8 @@ export const LOCK_PREFIX = 'apods:starter-pack-lock:';
 export const FORGET_MAX_PACKS = 200;
 /** DIDs asked about in one call when a curator's members are checked again. */
 const RELATIONSHIPS_BATCH = 50;
+/** Block checks run at once for one pack view (up to 150 members). */
+const VIEW_CHECK_CONCURRENCY = 8;
 /** user-settings-api's DOMAIN_BLOCKS_CHANGED_EVENT (named here so as not to load that service). */
 export const DOMAIN_BLOCKS_CHANGED_EVENT = 'user-settings.domain-blocks-changed';
 export const FORGET_MAX_RECORDS = 2000;
@@ -394,8 +402,11 @@ interface Methods {
     ctx: StarterPacksContext,
     curatorUri: string,
     actorUri: string,
-    isLocal: boolean
+    isLocal: boolean,
+    options?: { fresh?: boolean }
   ): Promise<{ curatorBlocks: boolean; blocksCurator: boolean }>;
+  readRemotePack(uri: string): Promise<StarterPackView>;
+  viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
   checkConsent(actorUris: string[]): Promise<Map<string, true | string>>;
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
@@ -414,7 +425,7 @@ interface Methods {
     options?: { fresh?: boolean; complete?: boolean }
   ): Promise<{ blocking: boolean; blockedBy: boolean }>;
   localDidOf(ctx: StarterPacksContext, webId: string): Promise<string | null>;
-  atprotoBlockedLocal(ctx: StarterPacksContext, aUri: string, bUri: string): Promise<boolean>;
+  atprotoBlockedLocal(ctx: StarterPacksContext, aUri: string, bUri: string, fresh?: boolean): Promise<boolean>;
   addMembers(
     ctx: StarterPacksContext,
     pack: StarterPack,
@@ -603,6 +614,7 @@ export const StarterPacksService = {
           'POST /requests/decline': action('declineRequest'),
           'POST /remove-me': action('removeMe'),
           'GET /settings': action('getApproval'),
+          'GET /view': action('viewPack'),
           'PUT /settings': action('setApproval'),
           'GET /:id': action('getMine'),
           'PATCH /:id': action('updatePack'),
@@ -1275,6 +1287,43 @@ export const StarterPacksService = {
         const webId = this.requireWebId(ctx);
         const pack = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return { data: packForOwner(pack, await this.listMembers(ctx, pack)) };
+      }
+    },
+
+    /**
+     * Any pack the signed-in account may see, here or elsewhere, for an app to show: a pack here is read from the
+     * curator's Pod (a pack that is not discoverable only by its curator), a pack elsewhere from its own origin
+     * through the sidecar (never copied). The viewer's blocks apply, either way and block lists included: a pack
+     * whose curator stands blocked is not found, and blocked members are left out. A check that cannot run
+     * answers 503 rather than showing what it could not check.
+     */
+    viewPack: {
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const viewer = this.requireWebId(ctx);
+        const uri = normalizePackAddress(ctx.params.uri, this.localOrigin());
+        if (!uri) {
+          throw httpError('uri must be the address of a starter pack', 400, 'VALIDATION_ERROR', { field: 'uri' });
+        }
+        let view: StarterPackView;
+        if (this.isLocal(uri)) {
+          const pack = await this.readPack(ctx, uri);
+          if (!pack || (!pack.discoverable && !sameIri(pack.curator, viewer))) {
+            throw httpError('Not found', 404, 'NOT_FOUND');
+          }
+          view = viewFromLocalPack(pack, await this.listMembers(ctx, pack));
+        } else {
+          // Each pack elsewhere is a read of its origin (the sidecar keeps it a few minutes).
+          await enforceUserRateLimit(ctx, VIEW_RATE_LIMIT_BUCKET, viewer, this.logger);
+          view = await this.readRemotePack(uri);
+        }
+        const isCurator = sameIri(view.curator, viewer);
+        const hidden = await this.viewerHidden(ctx, viewer, [
+          ...(isCurator ? [] : [view.curator]),
+          ...view.members.map(member => member.id)
+        ]);
+        if (hidden.has(view.curator)) throw httpError('Not found', 404, 'NOT_FOUND');
+        view.members = view.members.filter(member => !hidden.has(member.id));
+        return { data: { ...view, viewer: { isCurator } } };
       }
     },
 
@@ -2416,11 +2465,18 @@ export const StarterPacksService = {
      *    domain blocklists; for an account here, its own blocked collection too.
      * Not knowing is not consent: when a check cannot run, nothing is added (503).
      */
-    async blockState(this: Self, ctx: StarterPacksContext, curatorUri: string, actorUri: string, isLocal: boolean) {
+    async blockState(
+      this: Self,
+      ctx: StarterPacksContext,
+      curatorUri: string,
+      actorUri: string,
+      isLocal: boolean,
+      { fresh = true }: { fresh?: boolean } = {}
+    ) {
       try {
         if (isAtprotoMember(actorUri)) {
           const relationship = await this.atprotoRelationship(ctx, curatorUri, actorUri, {
-            fresh: true,
+            fresh,
             complete: true
           });
           // A did:web names a host: the curator's domain blocklists apply to it as to an actor there.
@@ -2436,7 +2492,7 @@ export const StarterPacksService = {
             await ctx.call('activitypub.block-enforcement.isBlocked', {
               ownerUri: curatorUri,
               actorUri,
-              fresh: true
+              fresh
             })
           ) ||
           (!isLocal &&
@@ -2448,13 +2504,16 @@ export const StarterPacksService = {
             await ctx.call('activitypub.block-enforcement.isBlocked', {
               ownerUri: actorUri,
               actorUri: curatorUri,
-              fresh: true
+              fresh
             })
           );
         if (curatorBlocks || blocksCurator || !isLocal) return { curatorBlocks, blocksCurator };
         // Two accounts here have ATProto identities too: a block made there (a Bluesky app, a block list, a
         // Settings entry), asked from both sides, counts.
-        return { curatorBlocks: await this.atprotoBlockedLocal(ctx, curatorUri, actorUri), blocksCurator: false };
+        return {
+          curatorBlocks: await this.atprotoBlockedLocal(ctx, curatorUri, actorUri, fresh),
+          blocksCurator: false
+        };
       } catch (error) {
         this.logger.warn('[starter-packs] could not check blocks', { actorUri, error: (error as Error)?.message });
         throw httpError('Could not check this account right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
@@ -2491,14 +2550,14 @@ export const StarterPacksService = {
      * Whether an ATProto block stands between two accounts here, by their DIDs, asked from both sides (each one's
      * block records, Settings entries and block lists). Every source must answer (throws otherwise).
      */
-    async atprotoBlockedLocal(this: Self, ctx: StarterPacksContext, aUri: string, bUri: string) {
+    async atprotoBlockedLocal(this: Self, ctx: StarterPacksContext, aUri: string, bUri: string, fresh = true) {
       const [aDid, bDid] = await Promise.all([this.localDidOf(ctx, aUri), this.localDidOf(ctx, bUri)]);
       if (bDid) {
-        const fromA = await this.atprotoRelationship(ctx, aUri, bDid, { fresh: true, complete: true });
+        const fromA = await this.atprotoRelationship(ctx, aUri, bDid, { fresh, complete: true });
         if (fromA.blocking || fromA.blockedBy) return true;
       }
       if (aDid) {
-        const fromB = await this.atprotoRelationship(ctx, bUri, aDid, { fresh: true, complete: true });
+        const fromB = await this.atprotoRelationship(ctx, bUri, aDid, { fresh, complete: true });
         if (fromB.blocking || fromB.blockedBy) return true;
       }
       return false;
@@ -2530,6 +2589,133 @@ export const StarterPacksService = {
         if (await this.atprotoBlockedLocal(ctx, curatorUri, member.actorUri)) blocked.add(member.actorUri);
       }
       return blocked;
+    },
+
+    /**
+     * Accounts the viewer should not be shown, from their side: an ATProto block either way (block lists
+     * included, Bluesky accounts in batches), an ActivityPub block either way for accounts here, the viewer's own
+     * block of an account elsewhere, and the viewer's and the server's domain blocks. Cached answers are fine for
+     * a view (a block made just now applies once the cache turns over). Throws when a check cannot run.
+     */
+    async viewerHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
+      const hidden = new Set<string>();
+      const others = [...new Set(ids)].filter(id => !sameIri(id, viewerUri));
+      const dids = others.filter(id => isAtprotoMember(id));
+      // Accounts to check as ActivityPub accounts: actors, and accounts here that a pack names by their DID (their
+      // ActivityPub blocks count as much as their ATProto ones). The id hidden is the one the pack used.
+      const checks: { id: string; actorUri: string }[] = others
+        .filter(id => !isAtprotoMember(id))
+        .map(id => ({ id, actorUri: id }));
+      try {
+        for (let start = 0; start < dids.length; start += RELATIONSHIPS_BATCH) {
+          const batch = dids.slice(start, start + RELATIONSHIPS_BATCH);
+          const answers = (await ctx.call('atproto.block-enforcement.relationships', {
+            ownerUri: viewerUri,
+            dids: batch,
+            fresh: false,
+            complete: true
+          })) as Record<string, { blocking?: unknown; blockedBy?: unknown }> | null;
+          for (const did of batch) {
+            const answer = answers?.[did];
+            if (!answer) throw new Error('A block check gave no answer');
+            if (answer.blocking === true || answer.blockedBy === true) hidden.add(did);
+          }
+        }
+        const unblocked = dids.filter(did => !hidden.has(did));
+        for (let start = 0; start < unblocked.length; start += VIEW_CHECK_CONCURRENCY) {
+          const batch = unblocked.slice(start, start + VIEW_CHECK_CONCURRENCY);
+          const webIds = await Promise.all(
+            batch.map(async did => {
+              const binding = (await ctx.call('identitybindings.getByDid', { atprotoDid: did })) as {
+                webId?: unknown;
+                canonicalAccountId?: unknown;
+              } | null;
+              return [binding?.webId, binding?.canonicalAccountId].find(
+                (value): value is string => typeof value === 'string' && isSparqlSafeIri(value) && this.isLocal(value)
+              );
+            })
+          );
+          batch.forEach((did, index) => {
+            const webId = webIds[index];
+            if (!webId) return;
+            // The viewer's own account, by its DID: nothing to hide.
+            if (sameIri(webId, viewerUri)) return;
+            checks.push({ id: did, actorUri: webId });
+          });
+        }
+        const webDids = unblocked.filter(did => did.startsWith('did:web:'));
+        if (webDids.length) {
+          const serverDomains = await this.serverBlockedDomains();
+          for (const did of webDids) {
+            const hostUrl = this.domainUrlOf(did);
+            if (!hostUrl) continue;
+            if (
+              this.serverBlocksHost(did, serverDomains) ||
+              (await findActorDomainBlock(ctx, viewerUri, hostUrl, { strict: true }))
+            ) {
+              hidden.add(did);
+            }
+          }
+        }
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not check blocks for a viewer', { error: (error as Error)?.message });
+        throw httpError('Could not check this pack right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
+      }
+      // blockState answers 503 itself when a check cannot run.
+      const pending = checks.filter(check => !hidden.has(check.id));
+      for (let start = 0; start < pending.length; start += VIEW_CHECK_CONCURRENCY) {
+        const batch = pending.slice(start, start + VIEW_CHECK_CONCURRENCY);
+        const states = await Promise.all(
+          batch.map(check =>
+            this.blockState(ctx, viewerUri, check.actorUri, this.isLocal(check.actorUri), { fresh: false })
+          )
+        );
+        batch.forEach((check, index) => {
+          const state = states[index];
+          if (state?.curatorBlocks || state?.blocksCurator) hidden.add(check.id);
+        });
+      }
+      return hidden;
+    },
+
+    /**
+     * A pack elsewhere, read from its own origin by the sidecar (an ActivityPub FeaturedCollection or a Bluesky
+     * starter pack, checked there). Not found when the origin has no such pack or is blocked here; 503 when the
+     * sidecar or the origin cannot answer just now.
+     */
+    async readRemotePack(this: Self, uri: string) {
+      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
+      const unavailable = () =>
+        httpError('This starter pack cannot be read right now, try again later', 503, 'STARTER_PACK_UNAVAILABLE');
+      if (!consentSidecarUrl || !consentSidecarToken) throw unavailable();
+      let body: unknown;
+      try {
+        const response = await fetch(
+          `${consentSidecarUrl}/internal/starter-packs/remote?uri=${encodeURIComponent(uri)}`,
+          {
+            headers: { authorization: `Bearer ${consentSidecarToken}`, accept: 'application/json' },
+            redirect: 'error',
+            signal: AbortSignal.timeout(consentTimeoutMs)
+          }
+        );
+        if (!response.ok) {
+          this.logger.warn('[starter-packs] the sidecar could not read a pack', { status: response.status });
+          throw unavailable();
+        }
+        body = await response.json();
+      } catch (error) {
+        if (error instanceof MoleculerError) throw error;
+        this.logger.warn('[starter-packs] the sidecar could not be reached', { error: (error as Error)?.message });
+        throw unavailable();
+      }
+      try {
+        return viewFromRemoteResult(body, uri);
+      } catch (error) {
+        if (error instanceof StarterPackViewError && error.state !== 'unavailable') {
+          throw httpError('Not found', 404, 'NOT_FOUND');
+        }
+        throw unavailable();
+      }
     },
 
     /**

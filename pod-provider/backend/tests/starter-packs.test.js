@@ -533,8 +533,11 @@ function harness({
   serverBlocks = [],
   // Writing packs to ATProto through the sidecar (off unless a test is about it); the status it answers with.
   atproto = false,
-  atprotoStatus = 200
+  atprotoStatus = 200,
+  // Packs elsewhere, as the sidecar reads them from their origin: { uri: answer body | HTTP status }.
+  remotePacks = {}
 } = {}) {
+  const remoteAsked = [];
   const atprotoSent = [];
   const inboundCounts = new Map();
   const store = new Map();
@@ -563,6 +566,14 @@ function harness({
         status,
         json: async () => (status === 200 ? { state: 'published' } : { error: 'unavailable' })
       };
+    }
+    if (String(url).includes('/internal/starter-packs/remote?')) {
+      expect(init.headers.authorization).toBe('Bearer token');
+      const uri = new URL(String(url)).searchParams.get('uri');
+      remoteAsked.push(uri);
+      const answer = uri in remotePacks ? remotePacks[uri] : { state: 'absent' };
+      if (typeof answer === 'number') return { ok: false, status: answer, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(answer)) };
     }
     if (String(url).endsWith('/internal/moderation/domain-blocks')) {
       if (serverBlocks === 'down') return { ok: false, status: 503, json: async () => ({}) };
@@ -858,7 +869,8 @@ function harness({
     sent,
     receive,
     blockSet,
-    atprotoSent
+    atprotoSent,
+    remoteAsked
   };
 }
 
@@ -2320,5 +2332,160 @@ describe('containers made on first use', () => {
     } = require('../services/starter-pack-feature-requests.service.mts');
     expect(auths.settings).toMatchObject({ createOnFirstUse: true, newResourcesPermissions: {} });
     expect(requests.settings.createOnFirstUse).toBe(true);
+  });
+});
+
+describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
+  const AT_PACK = `at://${BSKY}/app.bsky.graph.starterpack/3kabcdefghijk`;
+  const AP_PACK = 'https://mastodon.example/collections/7';
+  const WEB_DID = 'did:web:blocked.example';
+  const atPack = (members, extra = {}) => ({
+    state: 'found',
+    pack: {
+      source: 'atproto',
+      uri: AT_PACK,
+      curator: BSKY,
+      name: 'Birders',
+      description: 'People <b>who</b> watch birds',
+      avatar: 'https://pds.example/xrpc/com.atproto.sync.getBlob?did=x&cid=y',
+      members: members.map(id => ({ id, featuredAt: '2026-12-01T00:00:00.000Z' })),
+      memberCount: members.length,
+      feeds: ['at://did:plc:bcdefghijklmnopqrstuvwxy/app.bsky.feed.generator/birds', 'javascript:alert(1)'],
+      complete: true,
+      ...extra
+    }
+  });
+
+  test('a pack here: its accepted members, and only its curator sees it when it is not discoverable', async () => {
+    const h = harness({ approvals: { [CAROL]: 'manual' } });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', description: 'D', feeds: [] });
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [BOB, CAROL] });
+    const view = (await h.run('viewPack', DAN, { uri: data.uri })).data;
+    expect(view).toMatchObject({ source: 'local', uri: data.uri, curator: ALICE, name: 'P', complete: true });
+    expect(view.members.map(m => m.id)).toEqual([ALICE, BOB]);
+    expect(view.viewer).toEqual({ isCurator: false });
+    expect(h.remoteAsked).toEqual([]);
+
+    const hidden = await h.run('createPack', ALICE, { name: 'Q', discoverable: false });
+    await expect(h.run('viewPack', DAN, { uri: hidden.data.uri })).rejects.toMatchObject({ code: 404 });
+    expect((await h.run('viewPack', ALICE, { uri: hidden.data.uri })).data.viewer).toEqual({ isCurator: true });
+    await expect(h.run('viewPack', DAN, { uri: `${ALICE}/data/notes/x` })).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('blocks either way hide members, and hide the whole pack when they stand with its curator', async () => {
+    const h = harness({
+      blocks: [
+        [DAN, BOB],
+        [CAROL, DAN]
+      ]
+    });
+    const { data } = await h.run('createPack', ALICE, { name: 'P' });
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [BOB, CAROL] });
+    expect((await h.run('viewPack', DAN, { uri: data.uri })).data.members.map(m => m.id)).toEqual([ALICE]);
+    // Bob's own view is untouched by Dan's blocks.
+    expect((await h.run('viewPack', BOB, { uri: data.uri })).data.members.map(m => m.id)).toEqual([ALICE, BOB, CAROL]);
+    h.blockSet.add(`${DAN} ${ALICE}`);
+    await expect(h.run('viewPack', DAN, { uri: data.uri })).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('a Bluesky pack from its origin: ATProto blocks (lists included) and domain blocks apply to the viewer', async () => {
+    const h = harness({
+      atBlocks: [[DAN, BSKY2, 'blockedBy']],
+      serverBlocks: ['blocked.example'],
+      remotePacks: { [AT_PACK]: atPack([BSKY, BSKY2, WEB_DID, REMOTE, BOB]) },
+      blocks: [[DAN, REMOTE]]
+    });
+    const view = (await h.run('viewPack', DAN, { uri: AT_PACK })).data;
+    expect(view.members.map(m => m.id)).toEqual([BSKY, BOB]);
+    expect(view).toMatchObject({ source: 'atproto', curator: BSKY, memberCount: 5, name: 'Birders' });
+    // What the sidecar answered is checked again: a feed that is not a feed generator is dropped.
+    expect(view.feeds).toEqual(['at://did:plc:bcdefghijklmnopqrstuvwxy/app.bsky.feed.generator/birds']);
+    expect(h.remoteAsked).toEqual([AT_PACK]);
+  });
+
+  test('an account here named by its DID: its ActivityPub blocks count too, either way', async () => {
+    const BOB_DID = 'did:plc:cdefghijklmnopqrstuvwxyz';
+    const CAROL_DID = 'did:plc:defghijklmnopqrstuvwxyza';
+    const h = harness({
+      dids: { [BOB]: BOB_DID, [CAROL]: CAROL_DID, [DAN]: 'did:plc:efghijklmnopqrstuvwxyzab' },
+      blocks: [
+        [DAN, BOB],
+        [CAROL, DAN]
+      ],
+      remotePacks: { [AT_PACK]: atPack([BOB_DID, CAROL_DID, BSKY2, 'did:plc:efghijklmnopqrstuvwxyzab']) }
+    });
+    const view = (await h.run('viewPack', DAN, { uri: AT_PACK })).data;
+    // Dan's own DID stays: it is the viewer.
+    expect(view.members.map(m => m.id)).toEqual([BSKY2, 'did:plc:efghijklmnopqrstuvwxyzab']);
+    // A curator here, named by their DID, whom the viewer blocks on ActivityPub: the pack is not found.
+    const theirs = `at://${BOB_DID}/app.bsky.graph.starterpack/3kabcdefghijk`;
+    const h2 = harness({
+      dids: { [BOB]: BOB_DID },
+      blocks: [[DAN, BOB]],
+      remotePacks: {
+        [theirs]: { ...atPack([BSKY2]), pack: { ...atPack([BSKY2]).pack, uri: theirs, curator: BOB_DID } }
+      }
+    });
+    await expect(h2.run('viewPack', DAN, { uri: theirs })).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('a curator the viewer blocks on Bluesky hides their pack', async () => {
+    const h = harness({ atBlocks: [[DAN, BSKY, 'blocking']], remotePacks: { [AT_PACK]: atPack([BSKY2]) } });
+    await expect(h.run('viewPack', DAN, { uri: AT_PACK })).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('checks that cannot run answer 503, never a pack with members left unchecked', async () => {
+    const h = harness({ atPartial: new Set([DAN]), remotePacks: { [AT_PACK]: atPack([BSKY2]) } });
+    await expect(h.run('viewPack', DAN, { uri: AT_PACK })).rejects.toMatchObject({ code: 503 });
+    const down = harness({
+      serverBlocks: 'down',
+      remotePacks: {
+        [AP_PACK]: {
+          state: 'found',
+          pack: {
+            source: 'activitypub',
+            uri: AP_PACK,
+            curator: REMOTE,
+            name: 'AP',
+            members: [],
+            memberCount: 0,
+            feeds: [],
+            complete: true
+          }
+        }
+      }
+    });
+    await expect(down.run('viewPack', DAN, { uri: AP_PACK })).rejects.toMatchObject({ code: 503 });
+  });
+
+  test('origins with no such pack or blocked here are not found; a sidecar that cannot answer is 503', async () => {
+    const h = harness({
+      remotePacks: {
+        [AP_PACK]: { state: 'refused', reason: 'policy' },
+        'https://down.example/c/1': 503,
+        'https://odd.example/c/1': atPack([BSKY2])
+      }
+    });
+    await expect(h.run('viewPack', DAN, { uri: 'https://gone.example/c/1' })).rejects.toMatchObject({ code: 404 });
+    await expect(h.run('viewPack', DAN, { uri: AP_PACK })).rejects.toMatchObject({ code: 404 });
+    await expect(h.run('viewPack', DAN, { uri: 'https://down.example/c/1' })).rejects.toMatchObject({ code: 503 });
+    // An answer for another pack than the one asked for is not shown.
+    await expect(h.run('viewPack', DAN, { uri: 'https://odd.example/c/1' })).rejects.toMatchObject({ code: 503 });
+  });
+
+  test('only a pack address is taken', async () => {
+    const h = harness();
+    for (const uri of [
+      undefined,
+      '',
+      'http://mastodon.example/c/1',
+      'javascript:alert(1)',
+      'at://x/y/z',
+      'https://a.example/c#x'
+    ]) {
+      await expect(h.run('viewPack', DAN, { uri })).rejects.toMatchObject({ code: 400 });
+    }
+    await expect(h.run('viewPack', 'anon', { uri: AP_PACK })).rejects.toMatchObject({ code: 401 });
+    expect(h.remoteAsked).toEqual([]);
   });
 });

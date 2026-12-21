@@ -77,11 +77,33 @@ const DEDUPE_TTL_MS = 10 * 60 * 1000;
 const DEDUPE_MAX = 5000;
 
 /**
- * Each post's shared body is its own named graph, named by the post's id. So a read, an export, an edit or a delete
+ * Each shared body is its own named graph, for one post and one audience. So a read, an export, an edit or a delete
  * reaches exactly the triples that post's delivery wrote, embedded nodes and blank nodes included, and never another
- * post's, whatever ids the body links to.
+ * post's, whatever ids the body links to. And a Pod only ever reads a version addressed to the audience its own stub
+ * holds: an edit that narrows a public post to followers is a new graph, and a Pod that only got the public version
+ * keeps reading that one, as its own copy did before.
  */
-const bodyGraph = (uri: string): string => `<${uri}>`;
+export const BODY_OF = 'http://activitypods.org/ns/core#sharedBodyOf';
+export const META_GRAPH = 'http://activitypods.org/ns/core#sharedRemoteMeta';
+const AUDIENCE_TERMS = ['to', 'cc', 'audience', 'bto', 'bcc'];
+const normaliseAudience = (id: string): string => (PUBLIC.has(id) ? `${AS}Public` : id);
+
+/** The audience a copy is addressed to, as a stable key: its addressees' ids, sorted. */
+export function audienceKeyOf(resource: JsonRecord): string {
+  const ids = new Set<string>();
+  for (const term of AUDIENCE_TERMS) {
+    for (const value of valuesOf(resource, term)) {
+      const id = idOf(value);
+      if (id) ids.add(normaliseAudience(id));
+    }
+  }
+  return [...ids].sort().join('\n');
+}
+
+/** The graph of one post's body for one audience. */
+export function bodyGraphOf(uri: string, audienceKey: string): string {
+  return `urn:apods:shared-body:${createHash('sha256').update(`${uri}\n${audienceKey}`).digest('hex').slice(0, 40)}`;
+}
 
 export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
@@ -205,16 +227,19 @@ export function versionOf(resource: JsonRecord): string | null {
  * (a later `updated`, else `published`): an older Create or Update delivered late, or to another Pod, never replaces
  * an edit. The new graph is inserted only once the old one is gone, so its blank nodes are written once.
  */
-export function replaceUnlessNewerUpdate(uri: string, nquads: string, version: string | null): string {
-  const graph = bodyGraph(uri);
-  const stored = `GRAPH ${graph} { OPTIONAL { ${graph} <${AS}updated> ?updated } OPTIONAL { ${graph} <${AS}published> ?published } FILTER(BOUND(?updated) || BOUND(?published)) }`;
+export function replaceUnlessNewerUpdate(uri: string, nquads: string, version: string | null, graphIri: string): string {
+  const graph = `<${graphIri}>`;
+  const post = `<${uri}>`;
+  const stored = `GRAPH ${graph} { OPTIONAL { ${post} <${AS}updated> ?updated } OPTIONAL { ${post} <${AS}published> ?published } FILTER(BOUND(?updated) || BOUND(?published)) }`;
   // Newer stored: its date is after this one's; with no date of its own, any dated copy counts as newer.
   const newer = version
     ? `FILTER EXISTS { ${stored} FILTER(COALESCE(?updated, ?published) > "${version}"^^<${XSD_DATE_TIME}>) }`
     : `FILTER EXISTS { ${stored} }`;
   return [
     `DELETE { GRAPH ${graph} { ?s ?p ?o } } WHERE { GRAPH ${graph} { ?s ?p ?o } FILTER NOT ${newer.slice('FILTER '.length)} }`,
-    `INSERT { GRAPH ${graph} { ${nquads} } } WHERE { FILTER NOT EXISTS { GRAPH ${graph} { ?s ?p ?o } } }`
+    `INSERT { GRAPH ${graph} { ${nquads} } } WHERE { FILTER NOT EXISTS { GRAPH ${graph} { ?s ?p ?o } } }`,
+    // Which post the graph belongs to, for Deletes, pruning and interaction marks.
+    `INSERT DATA { GRAPH <${META_GRAPH}> { ${graph} <${BODY_OF}> ${post} } }`
   ].join(' ;\n');
 }
 
@@ -247,6 +272,8 @@ export class RecentWrites {
 
   forget(uri: string): void {
     this.entries.delete(uri);
+    // Writes are remembered per post and audience graph, as `<post>\n<graph>`.
+    for (const key of [...this.entries.keys()]) if (key.startsWith(`${uri}\n`)) this.entries.delete(key);
   }
 
   /** Runs writes of the same post one after another, so two Pods' copies never interleave a delete and an insert. */
@@ -288,10 +315,12 @@ export function ensureSharedDataset(ctx: MiddlewareContext, state: SharedStoreSt
 /** Writes the whole post to the shared dataset, unless this process just wrote the same body. */
 export async function writeShared(ctx: MiddlewareContext, state: SharedStoreState, resource: JsonRecord): Promise<void> {
   const uri = idOf(resource) as string;
+  const graph = bodyGraphOf(uri, audienceKeyOf(resource));
+  const key = `${uri}\n${graph}`;
   const hash = hashOf(resource);
-  if (state.recent.isCurrent(uri, hash)) return;
+  if (state.recent.isCurrent(key, hash)) return;
   await state.recent.serialize(uri, async () => {
-    if (state.recent.isCurrent(uri, hash)) return;
+    if (state.recent.isCurrent(key, hash)) return;
     // As ldp.remote.store does: a post without a context is read with the default one.
     const body = withoutMarker(resource);
     if (!body['@context']) body['@context'] = await ctx.call('jsonld.context.get');
@@ -302,11 +331,11 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // A body is triples only (the embed check drops named graphs), so it fits in its own graph; anything else fails
     // the update, and this Pod keeps a full copy.
     await ctx.call('triplestore.update', {
-      query: replaceUnlessNewerUpdate(uri, nquads, versionOf(body)),
+      query: replaceUnlessNewerUpdate(uri, nquads, versionOf(body), graph),
       webId: 'system',
       dataset: SHARED_DATASET
     });
-    state.recent.remember(uri, hash);
+    state.recent.remember(key, hash);
   });
 }
 
@@ -329,11 +358,17 @@ export async function shareAndStub(
 }
 
 /** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */
-export async function readShared(ctx: MiddlewareContext, uri: string, jsonContext?: unknown): Promise<JsonRecord | null> {
+export async function readShared(
+  ctx: MiddlewareContext,
+  uri: string,
+  jsonContext?: unknown,
+  audienceKey = ''
+): Promise<JsonRecord | null> {
   if (!IRI_BODY.test(uri)) return null;
-  // The post's own graph: everything its delivery wrote, which the frame embeds in the post as it was received.
+  // The graph of the version addressed to this stub's audience: everything its delivery wrote, which the frame embeds
+  // in the post as it was received.
   const graph = await ctx.call('triplestore.query', {
-    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ${bodyGraph(uri)} { ?s ?p ?o } }`,
+    query: `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${bodyGraphOf(uri, audienceKey)}> { ?s ?p ?o } }`,
     accept: MIME_TYPES.JSON,
     webId: 'system',
     dataset: SHARED_DATASET
@@ -397,9 +432,17 @@ export async function completeRead(ctx: MiddlewareContext, result: unknown): Pro
   const stub = result as JsonRecord;
   if (ctx.meta[STUB_ONLY] === true) return withoutMarker(stub);
   const uri = idOf(stub) ?? String(ctx.params.resourceUri);
-  const body = await readShared(ctx, uri, ctx.params.jsonContext);
+  const body = await readShared(ctx, uri, ctx.params.jsonContext, audienceKeyOf(stub));
   if (!body) throw notFound(uri, ctx.meta.dataset);
   return mergeStub(stub, body);
+}
+
+/** Removes every shared body of a post, each version and audience, and the record of which graphs they were. */
+export function deleteBodiesUpdate(uri: string): string {
+  return [
+    `DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } GRAPH ?g { ?s ?p ?o } }`,
+    `DELETE WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } }`
+  ].join(' ;\n');
 }
 
 const DELETE_TYPES = forms(['Delete']);
@@ -428,7 +471,8 @@ export async function deleteSharedOnDelete(
     if (state.recent.isCurrent(uri, DELETED)) continue;
     await state.recent.serialize(uri, async () => {
       if (state.recent.isCurrent(uri, DELETED)) return;
-      await ctx.call('triplestore.update', { query: `DROP SILENT GRAPH ${bodyGraph(uri)}`, webId: 'system', dataset: SHARED_DATASET });
+      await ctx.call('triplestore.update', { query: deleteBodiesUpdate(uri), webId: 'system', dataset: SHARED_DATASET });
+      state.recent.forget(uri);
       state.recent.remember(uri, DELETED);
     });
   }
@@ -448,19 +492,19 @@ const termOf = (value: unknown): SparqlTerm | null =>
  */
 export async function sharedRowsFor(
   call: (action: string, params: JsonRecord) => Promise<unknown>,
-  subjects: string[],
+  graphs: string[],
   chunkSize = 100
 ): Promise<SparqlRow[]> {
-  const uris = [...new Set(subjects)].filter(uri => IRI_BODY.test(uri));
+  const iris = [...new Set(graphs)].filter(iri => /^urn:apods:shared-body:[0-9a-f]+$/u.test(iri));
   const rows: SparqlRow[] = [];
-  for (let i = 0; i < uris.length; i += chunkSize) {
-    const values = `VALUES ?g { ${uris
+  for (let i = 0; i < iris.length; i += chunkSize) {
+    const values = `VALUES ?g { ${iris
       .slice(i, i + chunkSize)
-      .map(uri => `<${uri}>`)
+      .map(iri => `<${iri}>`)
       .join(' ')} }`;
     // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
     const answer = await call('triplestore.query', {
-      // Each post's own graph, and nothing else: the posts this Pod holds stubs for.
+      // Each body's own graph, and nothing else: the versions addressed to the stubs this Pod holds.
       query: `SELECT ?s ?p ?o WHERE { ${values} GRAPH ?g { ?s ?p ?o } }`,
       webId: 'system',
       dataset: SHARED_DATASET,
@@ -481,12 +525,28 @@ export async function fillSharedBodies<T extends SparqlRow>(
   call: (action: string, params: JsonRecord) => Promise<unknown>,
   rows: T[]
 ): Promise<T[]> {
-  const stubs = rows
-    .filter(row => !row.g && termOf(row.p)?.value === MARKER && termOf(row.s)?.termType === 'NamedNode')
-    .map(row => (termOf(row.s) as SparqlTerm).value);
-  if (stubs.length === 0) return rows.slice();
+  const stubs = new Set(
+    rows
+      .filter(row => !row.g && termOf(row.p)?.value === MARKER && termOf(row.s)?.termType === 'NamedNode')
+      .map(row => (termOf(row.s) as SparqlTerm).value)
+  );
+  if (stubs.size === 0) return rows.slice();
+  // Each stub's audience, from its own rows, names the version it was sent.
+  const audiences = new Map<string, Record<string, string[]>>();
+  for (const row of rows) {
+    const subject = termOf(row.s)?.value;
+    const predicate = termOf(row.p)?.value;
+    const object = termOf(row.o);
+    if (row.g || !subject || !stubs.has(subject) || !predicate?.startsWith(AS) || object?.termType !== 'NamedNode') continue;
+    const term = predicate.slice(AS.length);
+    if (!AUDIENCE_TERMS.includes(term)) continue;
+    const audience = audiences.get(subject) ?? {};
+    (audience[term] ??= []).push(object.value);
+    audiences.set(subject, audience);
+  }
+  const graphs = [...stubs].map(uri => bodyGraphOf(uri, audienceKeyOf((audiences.get(uri) ?? {}) as JsonRecord)));
   // A failed read fails the export: a backup with stubs and no bodies would lose the posts for good.
-  const bodies = await sharedRowsFor(call, stubs);
+  const bodies = await sharedRowsFor(call, graphs);
   const filled = new Set<string>();
   for (const row of bodies) {
     const subject = termOf(row.s);

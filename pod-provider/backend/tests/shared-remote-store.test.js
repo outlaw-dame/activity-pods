@@ -20,6 +20,10 @@ const note = (extra = {}) => ({
   ...extra
 });
 
+const PUBLIC_IRI = 'https://www.w3.org/ns/activitystreams#Public';
+/** The graph of the public version of POST that note() makes. */
+const GRAPH = () => shared.bodyGraphOf(POST, shared.audienceKeyOf(note()));
+
 /** A fake broker: records calls, answers provisioning, the shared CONSTRUCT and the frame. */
 function fakeCall({ sharedBody = null, provision = true } = {}) {
   const calls = [];
@@ -120,8 +124,8 @@ describe('writing a received post', () => {
     await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
     const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('INSERT {'));
     expect(replace).toHaveLength(1);
-    expect(replace[0].params.query).toContain(`DELETE { GRAPH <${POST}> { ?s ?p ?o } }`);
-    expect(replace[0].params.query).toContain(`INSERT { GRAPH <${POST}> {`);
+    expect(replace[0].params.query).toContain(`DELETE { GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
+    expect(replace[0].params.query).toContain(`INSERT { GRAPH <${GRAPH()}> {`);
     const failing = fakeCall();
     failing.call.mockImplementation(async (action, params) => {
       failing.calls.push({ action, params });
@@ -198,7 +202,7 @@ describe('reading a stub', () => {
     const { call, calls } = fakeCall({ sharedBody: body });
     await getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
     const { query } = calls.find(c => c.action === 'triplestore.query').params;
-    expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${POST}> { ?s ?p ?o } }`);
+    expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
   });
 
 
@@ -253,7 +257,8 @@ describe('a Delete from the post\'s server', () => {
     await handler({ params: { collectionUri: `${BASE}/bob/inbox`, ...activity }, meta: {}, call });
     await handler({ params: { collectionUri: `${BASE}/dana/inbox`, ...activity }, meta: {}, call });
     expect(sharedDeletes(calls)).toHaveLength(1);
-    expect(sharedDeletes(calls)[0].params.query).toBe(`DROP SILENT GRAPH <${POST}>`);
+    expect(sharedDeletes(calls)[0].params.query).toBe(shared.deleteBodiesUpdate(POST));
+    expect(sharedDeletes(calls)[0].params.query).toContain(`?g <${shared.BODY_OF}> <${POST}>`);
   });
 
   test('ignores a Delete from another server, and an actor deleting itself', async () => {
@@ -271,20 +276,23 @@ describe('the Pod export', () => {
   test('fills each stub in with its shared body and drops the markers', async () => {
     const rows = [
       { s: term('NamedNode', POST), p: term('NamedNode', shared.MARKER), o: term('Literal', 'true') },
-      { s: term('NamedNode', POST), p: term('NamedNode', 'https://www.w3.org/ns/activitystreams#published'), o: term('Literal', 'x') }
+      { s: term('NamedNode', POST), p: term('NamedNode', 'https://www.w3.org/ns/activitystreams#published'), o: term('Literal', 'x') },
+      { s: term('NamedNode', POST), p: term('NamedNode', 'https://www.w3.org/ns/activitystreams#to'), o: term('NamedNode', PUBLIC_IRI) },
+      { s: term('NamedNode', POST), p: term('NamedNode', 'https://www.w3.org/ns/activitystreams#cc'), o: term('NamedNode', `${AUTHOR}/followers`) }
     ];
     const bodyRow = { s: term('NamedNode', POST), p: term('NamedNode', 'https://www.w3.org/ns/activitystreams#content'), o: term('Literal', 'hi') };
     const call = jest.fn(async () => [bodyRow]);
     const out = await shared.fillSharedBodies(call, rows);
-    expect(out).toEqual([rows[1], bodyRow]);
-    expect(call.mock.calls[0][1].query).toContain(`<${POST}>`);
+    expect(out).toEqual([rows[1], rows[2], rows[3], bodyRow]);
+    // The stub's own audience names the version: the same graph its write used.
+    expect(call.mock.calls[0][1].query).toContain(`<${GRAPH()}>`);
   });
 
   test("the export reads only the graphs of the posts the Pod holds stubs for", async () => {
     const call = jest.fn(async () => []);
-    await shared.sharedRowsFor(call, [POST]);
+    await shared.sharedRowsFor(call, [GRAPH(), 'https://not-a-body-graph.example/']);
     const { query } = call.mock.calls[0][1];
-    expect(query).toContain(`VALUES ?g { <${POST}> }`);
+    expect(query).toContain(`VALUES ?g { <${GRAPH()}> }`);
     expect(query).toContain('GRAPH ?g { ?s ?p ?o }');
   });
 
@@ -331,36 +339,61 @@ describe('the shared store queries, run on Oxigraph', () => {
   const body = (content, updated) =>
     [`<${POST}> <${AS_}content> "${content}" .`, `<${POST}> <${AS_}updated> "${updated}"^^<${XSD}> .`, `<${POST}> <${AS_}tag> _:t .`, '_:t <http://e/x> "y" .'].join('\n');
   const contentOf = store =>
-    [...store.query(`SELECT ?c WHERE { GRAPH <${POST}> { <${POST}> <${AS_}content> ?c } }`)].map(b => b.get('c').value);
+    [...store.query(`SELECT ?c WHERE { GRAPH <${GRAPH()}> { <${POST}> <${AS_}content> ?c } }`)].map(b => b.get('c').value);
 
   test('an older version never replaces a newer one, and a newer one replaces it once', () => {
     const store = new oxigraph.Store();
-    store.update(shared.replaceUnlessNewerUpdate(POST, body('v2', '2026-12-02T00:00:00.000Z'), '2026-12-02T00:00:00.000Z'));
-    store.update(shared.replaceUnlessNewerUpdate(POST, body('v1', '2026-12-01T00:00:00.000Z'), '2026-12-01T00:00:00.000Z'));
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v2', '2026-12-02T00:00:00.000Z'), '2026-12-02T00:00:00.000Z', GRAPH()));
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v1', '2026-12-01T00:00:00.000Z'), '2026-12-01T00:00:00.000Z', GRAPH()));
     expect(contentOf(store)).toEqual(['v2']);
-    store.update(shared.replaceUnlessNewerUpdate(POST, body('v3', '2026-12-03T00:00:00.000Z'), '2026-12-03T00:00:00.000Z'));
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v3', '2026-12-03T00:00:00.000Z'), '2026-12-03T00:00:00.000Z', GRAPH()));
     expect(contentOf(store)).toEqual(['v3']);
-    expect(store.size).toBe(4); // one tag blank node, never two
-    store.update(shared.replaceUnlessNewerUpdate(POST, body('v3b', '2026-12-03T00:00:00.000Z'), '2026-12-03T00:00:00.000Z'));
+    expect(store.size).toBe(5); // the body with one tag blank node, never two, and the graph's owner record
+    store.update(shared.replaceUnlessNewerUpdate(POST, body('v3b', '2026-12-03T00:00:00.000Z'), '2026-12-03T00:00:00.000Z', GRAPH()));
     expect(contentOf(store)).toEqual(['v3b']); // the same version again replaces it (a redelivery)
-    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "undated" .`, null));
+    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "undated" .`, null, GRAPH()));
     expect(contentOf(store)).toEqual(['v3b']); // an undated copy never replaces a dated one
   });
 
   test("the export and the read reach only the post's own graph, not one it links to", async () => {
     const store = new oxigraph.Store();
     const priv = `${POST}/private`;
-    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "public" .\n<${POST}> <${AS_}attachment> <${priv}> .`, null));
-    store.update(shared.replaceUnlessNewerUpdate(priv, `<${priv}> <${AS_}content> "followers only" .`, null));
+    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "public" .\n<${POST}> <${AS_}attachment> <${priv}> .`, null, GRAPH()));
+    store.update(shared.replaceUnlessNewerUpdate(priv, `<${priv}> <${AS_}content> "followers only" .`, null, shared.bodyGraphOf(priv, '')));
     const call = async (action, params) => {
       const answer = store.query(params.query);
       return [...answer].map(b => Object.fromEntries([...b.entries()].map(([k, v]) => [k, { termType: v.termType, value: v.value }])));
     };
-    const rows = await shared.sharedRowsFor(call, [POST]);
+    const rows = await shared.sharedRowsFor(call, [GRAPH()]);
     expect(rows.map(r => r.o.value).sort()).toEqual([priv, 'public']);
     const { call: fake, calls } = fakeCall({ sharedBody: { id: POST, type: 'Note', content: 'x' } });
-    await shared.readShared({ params: {}, meta: {}, call: fake }, POST);
+    await shared.readShared({ params: {}, meta: {}, call: fake }, POST, undefined, shared.audienceKeyOf(note()));
     const quads = store.query(calls.find(c => c.action === 'triplestore.query').params.query);
     expect([...quads].map(q => q.object.value).sort()).toEqual([priv, 'public']);
+  });
+});
+
+describe('a version for a narrower audience', () => {
+  const oxigraph = require('oxigraph');
+  const AS_ = 'https://www.w3.org/ns/activitystreams#';
+  test('an edit that narrows a public post to followers never reaches a Pod that only got the public version', () => {
+    const store = new oxigraph.Store();
+    const followersOnly = note({ to: [`${AUTHOR}/followers`], cc: [], updated: '2026-12-22T00:00:00Z', content: 'only followers' });
+    const publicGraph = GRAPH();
+    const narrowGraph = shared.bodyGraphOf(POST, shared.audienceKeyOf(followersOnly));
+    expect(narrowGraph).not.toBe(publicGraph);
+    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "public" .`, '2026-12-21T00:00:00.000Z', publicGraph));
+    store.update(shared.replaceUnlessNewerUpdate(POST, `<${POST}> <${AS_}content> "only followers" .`, '2026-12-22T00:00:00.000Z', narrowGraph));
+    const read = graph => [...store.query(`SELECT ?c WHERE { GRAPH <${graph}> { ?s <${AS_}content> ?c } }`)].map(b => b.get('c').value);
+    // A non-follower's stub still says public, so it reads the public graph.
+    expect(read(shared.bodyGraphOf(POST, shared.audienceKeyOf(shared.stubOf(note()))))).toEqual(['public']);
+    expect(read(shared.bodyGraphOf(POST, shared.audienceKeyOf(shared.stubOf(followersOnly))))).toEqual(['only followers']);
+    store.update(shared.deleteBodiesUpdate(POST));
+    expect(store.size).toBe(0); // a Delete removes every version, and the records of them
+  });
+
+  test('the audience key reads the same from a received post, its stub, and its exported rows', () => {
+    expect(shared.audienceKeyOf(note())).toBe(shared.audienceKeyOf(shared.stubOf(note())));
+    expect(shared.audienceKeyOf(note({ to: ['as:Public'] }))).toBe(shared.audienceKeyOf(note({ to: [PUBLIC_IRI] })));
   });
 });

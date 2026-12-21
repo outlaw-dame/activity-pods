@@ -437,6 +437,39 @@ describe('a version for a narrower audience', () => {
     expect(store.size).toBe(0); // a Delete removes every version, and the records of them
   });
 
+  test('the stub keeps the post\'s dates and links from its RDF, whatever its context calls them', () => {
+    const AS_ = 'https://www.w3.org/ns/activitystreams#';
+    const nquads = [
+      `<${POST}> <${AS_}published> "2026-12-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`,
+      `<${POST}> <${AS_}inReplyTo> <https://remote.example/notes/0> .`,
+      `<${POST}> <${AS_}content> "not in the stub" .`,
+      `<${POST}> <${AS_}replies> _:b0 .`,
+      `<${POST}> <${AS_}context> "say \\"hi\\"\\u00e9"@en .`,
+      `<https://remote.example/other> <${AS_}published> "2027-01-01T00:00:00Z" .`
+    ].join('\n');
+    expect(shared.stubFieldsOfNquads(nquads, POST)).toEqual({
+      [`${AS_}published`]: [{ '@value': '2026-12-01T00:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }],
+      [`${AS_}inReplyTo`]: [{ '@id': 'https://remote.example/notes/0' }],
+      [`${AS_}context`]: [{ '@value': 'say "hi"\u00e9', '@language': 'en' }]
+    });
+  });
+
+  test('a post that aliases its publication date still gets it in the stub', async () => {
+    const AS_ = 'https://www.w3.org/ns/activitystreams#';
+    const { call } = fakeCall();
+    const rdf = call.getMockImplementation();
+    call.mockImplementation(async (action, params) => {
+      if (action === 'jsonld.parser.toRDF') {
+        return [await rdf(action, params), `<${POST}> <${AS_}published> "2026-12-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`].join('\n');
+      }
+      return rdf(action, params);
+    });
+    const { published, ...rest } = note();
+    const stub = await shared.shareAndStub({ params: {}, meta: {}, call }, shared.newState(), { ...rest, createdAt: published }, BASE);
+    expect(stub).not.toHaveProperty('createdAt');
+    expect(stub[`${AS_}published`]).toEqual([{ '@value': '2026-12-01T00:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }]);
+  });
+
   test('the edit date comes from the RDF, whatever the post calls it', () => {
     const AS_ = 'https://www.w3.org/ns/activitystreams#';
     const nquads = [

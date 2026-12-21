@@ -133,6 +133,36 @@ export function versionOfNquads(nquads: string, uri: string): string | null {
   return found.updated ?? found.published ?? null;
 }
 
+const STUB_PREDICATES = new Set([...STUB_TERMS].filter(term => term.startsWith(AS)));
+const N_TRIPLE = /^<([^>]*)>\s+<([^>]*)>\s+(?:<([^>]*)>|_:\S+|"((?:[^"\\]|\\.)*)"(?:\^\^<([^>]*)>|@([A-Za-z0-9-]+))?)\s*(?:<[^>]*>\s*)?\.\s*$/u;
+const unescapeLiteral = (text: string): string =>
+  text.replace(/\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))/gu, (_m, u4?: string, u8?: string, ch?: string) => {
+    if (u4 || u8) return String.fromCodePoint(parseInt((u4 ?? u8) as string, 16));
+    return ({ t: '\t', n: '\n', r: '\r', b: '\b', f: '\f' } as Record<string, string>)[ch as string] ?? (ch as string);
+  });
+
+/**
+ * The fields a stub keeps, read from the post's expanded RDF: whatever the post's context calls them, and literals with
+ * their datatype. Keyed by full IRI, so they mean the same in the stub whatever context it is written with; blank nodes
+ * stay in the shared body.
+ */
+export function stubFieldsOfNquads(nquads: string, uri: string): JsonRecord {
+  const fields: Record<string, JsonRecord[]> = {};
+  for (const line of nquads.split('\n')) {
+    const match = N_TRIPLE.exec(line.trim());
+    if (!match || match[1] !== uri || !STUB_PREDICATES.has(match[2] as string)) continue;
+    let value: JsonRecord | null = null;
+    if (match[3] !== undefined) value = { '@id': match[3] };
+    else if (match[4] !== undefined) {
+      value = { '@value': unescapeLiteral(match[4]) };
+      if (match[5]) value['@type'] = match[5];
+      else if (match[6]) value['@language'] = match[6];
+    }
+    if (value) (fields[match[2] as string] ??= []).push(value);
+  }
+  return fields;
+}
+
 const BODY_GRAPH = /^urn:apods:shared-body:[0-9a-f]{40}$/u;
 
 /** The graph a stub names for its body (the marker's value); null for a marker without one. */
@@ -339,10 +369,15 @@ export class RecentWrites {
 
 export interface SharedStoreState {
   recent: RecentWrites;
-  /** The graph a body (post and hash) was written to, so a repeat for another Pod skips converting it again. */
-  graphs: Map<string, string>;
+  /** The graph a body (post and hash) was written to and its stub fields, so a repeat for another Pod skips converting it again. */
+  graphs: Map<string, SharedWrite>;
   ready?: Promise<boolean>;
   logger?: { warn: (...args: unknown[]) => void };
+}
+
+export interface SharedWrite {
+  graph: string;
+  fields: JsonRecord;
 }
 
 export const newState = (logger?: SharedStoreState['logger']): SharedStoreState => ({
@@ -366,14 +401,16 @@ export function ensureSharedDataset(ctx: MiddlewareContext, state: SharedStoreSt
   return state.ready;
 }
 
-/** Writes the whole post to the shared dataset, unless this process just wrote the same body. */
-/** Writes the whole post to the shared dataset, unless this process just wrote the same body; returns its graph. */
-export async function writeShared(ctx: MiddlewareContext, state: SharedStoreState, resource: JsonRecord): Promise<string> {
+/**
+ * Writes the whole post to the shared dataset, unless this process just wrote the same body; returns its graph and the
+ * stub fields read from its RDF.
+ */
+export async function writeShared(ctx: MiddlewareContext, state: SharedStoreState, resource: JsonRecord): Promise<SharedWrite> {
   const uri = idOf(resource) as string;
   const hash = hashOf(resource);
   const remembered = state.graphs.get(`${uri}\n${hash}`);
-  if (remembered && state.recent.isCurrent(`${uri}\n${remembered}`, hash)) return remembered;
-  let graph = '';
+  if (remembered && state.recent.isCurrent(`${uri}\n${remembered.graph}`, hash)) return remembered;
+  let written: SharedWrite = { graph: '', fields: {} };
   await state.recent.serialize(uri, async () => {
     // As ldp.remote.store does: a post without a context is read with the default one.
     const body = withoutMarker(resource);
@@ -382,7 +419,8 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
     // transaction): a failed edit leaves the shared copy that every Pod's stub reads as it was.
     const nquads = await ctx.call('jsonld.parser.toRDF', { input: body, options: { format: 'application/n-quads' } });
     if (typeof nquads !== 'string' || nquads.trim() === '') throw new Error(`no triples for ${uri}`);
-    graph = bodyGraphOf(uri, audienceKeyOfNquads(nquads, uri));
+    const graph = bodyGraphOf(uri, audienceKeyOfNquads(nquads, uri));
+    written = { graph, fields: stubFieldsOfNquads(nquads, uri) };
     const key = `${uri}\n${graph}`;
     if (state.recent.isCurrent(key, hash)) return;
     // A body is triples only (the embed check drops named graphs), so it fits in its own graph; anything else fails
@@ -393,14 +431,14 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
       dataset: SHARED_DATASET
     });
     state.recent.remember(key, hash);
-    state.graphs.set(`${uri}\n${hash}`, graph);
+    state.graphs.set(`${uri}\n${hash}`, written);
     while (state.graphs.size > 5000) {
       const oldest = state.graphs.keys().next().value;
       if (oldest === undefined) break;
       state.graphs.delete(oldest);
     }
   });
-  return graph;
+  return written;
 }
 
 /** The stub to write instead of the post, once its body is in the shared dataset; null to write the post in full. */
@@ -412,14 +450,16 @@ export async function shareAndStub(
 ): Promise<JsonRecord | null> {
   if (!isShareable(resource, baseUrl)) return null;
   if (!(await ensureSharedDataset(ctx, state))) return null;
-  let graph: string;
+  let written: SharedWrite;
   try {
-    graph = await writeShared(ctx, state, resource);
+    written = await writeShared(ctx, state, resource);
   } catch (error) {
     state.logger?.warn(`[SharedRemoteStore] Shared write failed for ${idOf(resource)}, keeping a full copy: ${(error as Error).message}`);
     return null;
   }
-  return stubOf(resource, graph);
+  // The JSON fields, and the same fields from the RDF under their full IRIs: an aliased date or a typed literal the JSON
+  // form misses still reaches the Pod, where sorting and checks read it. A field both give is one triple.
+  return { ...stubOf(resource, written.graph), ...written.fields };
 }
 
 /** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */

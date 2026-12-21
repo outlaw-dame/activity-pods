@@ -25,7 +25,6 @@
 import { createHash } from 'node:crypto';
 import moleculer from 'moleculer';
 import { MIME_TYPES } from '@semapps/mime-types';
-import { buildBlankNodesQuery } from '@semapps/ldp';
 
 const {
   Errors: { MoleculerError }
@@ -98,6 +97,19 @@ const blankPath = (level: number): string => {
   return path;
 };
 const nodeAt = (level: number): string => (level === 0 ? '?root' : `?b${level}`);
+
+/**
+ * Every triple of the bodies of the posts `values` binds to ?s1, as ?s ?p ?o: the posts, the named nodes each links
+ * under its own id, and their blank nodes, to MAX_BLANK_DEPTH (what the writer allows). Each branch binds the posts
+ * itself, so no branch can match triples about anything else.
+ */
+const bodyBranches = (values: string): string => {
+  const branches: string[] = [];
+  for (let level = 0; level <= MAX_BLANK_DEPTH; level += 1) {
+    branches.push(`{ { ${rootsPattern(values)} } ${blankPath(level)} ${nodeAt(level)} ?p ?o . BIND(${nodeAt(level)} AS ?s) }`);
+  }
+  return branches.join(' UNION ');
+};
 
 /**
  * Removes a post's shared body: its triples, the named nodes it carries under its own id, and their blank nodes, to
@@ -363,9 +375,10 @@ export async function shareAndStub(
 /** The shared body of a post, framed like ldp.remote.getStored frames a stored copy; null when there is none. */
 export async function readShared(ctx: MiddlewareContext, uri: string, jsonContext?: unknown): Promise<JsonRecord | null> {
   if (!IRI_BODY.test(uri)) return null;
-  const { construct, where } = buildBlankNodesQuery(MAX_BLANK_DEPTH);
+  // What the writer allows and exports and deletes cover: the post, the named nodes it links under its own id, and
+  // their blank nodes. The frame then embeds those nodes in the post as they were received.
   const graph = await ctx.call('triplestore.query', {
-    query: `CONSTRUCT { ${construct} } WHERE { BIND(<${uri}> AS ?s1) . ${where} }`,
+    query: `CONSTRUCT { ?s ?p ?o } WHERE { ${bodyBranches(`VALUES ?s1 { <${uri}> }`)} }`,
     accept: MIME_TYPES.JSON,
     webId: 'system',
     dataset: SHARED_DATASET
@@ -490,15 +503,9 @@ export async function sharedRowsFor(
       .slice(i, i + chunkSize)
       .map(uri => `<${uri}>`)
       .join(' ')} }`;
-    // Each branch binds the requested posts itself, so no branch can match triples about anything else: the posts,
-    // the named nodes under their ids, and their blank nodes, to MAX_BLANK_DEPTH (what the writer allows).
-    const branches: string[] = [];
-    for (let level = 0; level <= MAX_BLANK_DEPTH; level += 1) {
-      branches.push(`{ { ${rootsPattern(values)} } ${blankPath(level)} ${nodeAt(level)} ?p ?o . BIND(${nodeAt(level)} AS ?s) }`);
-    }
     // eslint-disable-next-line no-await-in-loop -- one chunk at a time keeps each query small
     const answer = await call('triplestore.query', {
-      query: `SELECT ?s ?p ?o WHERE { ${branches.join(' UNION ')} }`,
+      query: `SELECT ?s ?p ?o WHERE { ${bodyBranches(values)} }`,
       webId: 'system',
       dataset: SHARED_DATASET,
       accept: MIME_TYPES.JSON

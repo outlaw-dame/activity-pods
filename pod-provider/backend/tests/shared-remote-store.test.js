@@ -193,6 +193,14 @@ describe('reading a stub', () => {
     expect(doc).not.toHaveProperty(shared.MARKER);
   });
 
+  test('the read covers the named nodes the post links under its own id, as the writer allows', async () => {
+    const { call, calls } = fakeCall({ sharedBody: body });
+    await getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
+    const { query } = calls.find(c => c.action === 'triplestore.query').params;
+    expect(query).toContain('STRSTARTS(STR(?root), CONCAT(STR(?s1), "#"))');
+    expect(query).toContain(`?b${shared.MAX_BLANK_DEPTH} ?p ?o`);
+  });
+
   test('a stub with no shared body is not found, so the read goes to the origin', async () => {
     const { call } = fakeCall();
     await expect(getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call })).rejects.toMatchObject({

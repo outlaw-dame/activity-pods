@@ -22,6 +22,7 @@ const MediaAudienceMiddleware = require('./middlewares/media-audience');
 const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
 const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
 const { RemoteProfileMediaMiddleware } = require('./middlewares/remote-profile-media.mts');
+const { InboxObjectLinkMiddleware } = require('./middlewares/inbox-object-link.mts');
 const { PollsMiddleware } = require('./middlewares/polls.mts');
 const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
 const { MlsOutboxMiddleware } = require('./middlewares/mls-outbox.mts');
@@ -217,6 +218,8 @@ function createPodCellMiddlewares() {
     MediaFileAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     RemoteProfileMediaMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // A received post is stored once per Pod: its Create links to it, and reads put it back.
+    InboxObjectLinkMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),

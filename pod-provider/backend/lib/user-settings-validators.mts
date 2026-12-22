@@ -8,6 +8,11 @@ export interface PrepareResult {
 export const CURRENT_SCHEMA_VERSION = 1;
 // Same value as FEATURES_PREFERENCE_CATEGORY in lib/starter-packs.mts (kept literal: this module imports nothing).
 export const STARTER_PACK_FEATURES_CATEGORY = 'starter-pack-features';
+// Same values as LABEL_PREFERENCES_CATEGORY in lib/label-preferences.mts and the categories the labels endpoint
+// changes (services/dashboard/user-settings-api.service.mts).
+export const LABEL_PREFERENCES_CATEGORY = 'content-label-preferences';
+export const SENSITIVE_MEDIA_CATEGORY = 'sensitive-media-display';
+export const EXPAND_CW_CATEGORY = 'sensitive-expand-cw';
 
 // write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
@@ -41,9 +46,36 @@ export const TRUST_SOURCE_SCOPES: ReadonlySet<string> = new Set([
   'rank:up'
 ]);
 
-export const FILTER_ACTIONS: ReadonlySet<string> = new Set(['hide', 'warn', 'filter']);
+// hide, warn and blur are Mastodon's filter actions (blur hides attached media and keeps the text). filter is kept
+// for entries made before; apps treat it as hide.
+export const FILTER_ACTIONS: ReadonlySet<string> = new Set(['hide', 'warn', 'filter', 'blur']);
 export const FILTER_MATCH_TYPES: ReadonlySet<string> = new Set(['word', 'phrase']);
 export const FILTER_DURATIONS: ReadonlySet<string> = new Set(['indefinite', '12h', '1d', '1w', '1m']);
+const FILTER_DURATION_MS: Readonly<Record<string, number>> = {
+  '12h': 12 * 60 * 60 * 1000,
+  '1d': 24 * 60 * 60 * 1000,
+  '1w': 7 * 24 * 60 * 60 * 1000,
+  '1m': 30 * 24 * 60 * 60 * 1000
+};
+// Where a filter applies; none listed means everywhere. home, notifications, public, thread and account are
+// Mastodon's contexts; feeds (subscribed custom feeds), search and messages cover the rest of what apps show.
+export const FILTER_CONTEXTS: ReadonlySet<string> = new Set([
+  'home',
+  'notifications',
+  'public',
+  'feeds',
+  'thread',
+  'account',
+  'search',
+  'messages'
+]);
+// How an app that can should show a warned post. Apps that can't show it as warn.
+export const FILTER_PRESENTATIONS: ReadonlySet<string> = new Set(['dim', 'tag']);
+// What a filter reads: the post's text and its hashtags, or only its hashtags.
+export const FILTER_SCOPES: ReadonlySet<string> = new Set(['text', 'tags']);
+// How far the owner asked an app to widen the terms: as typed, related wording, or broader meaning.
+export const FILTER_REACH: ReadonlySet<string> = new Set(['exact', 'related', 'broader']);
+const FILTER_TITLE_MAX = 100;
 
 /**
  * Returns an error message string if validation fails, or null if valid.
@@ -110,7 +142,12 @@ function prepareFilter(data: SettingsData | null | undefined): PrepareResult {
     includeHashtagVariants: data?.includeHashtagVariants,
     duration: normalizeString(data?.duration),
     expiresAt: normalizeString(data?.expiresAt),
-    terms: normalizeStringArray(data?.terms)
+    terms: normalizeStringArray(data?.terms),
+    ...(data?.contexts !== undefined ? { contexts: normalizeStringArray(data.contexts) } : {}),
+    ...(data?.presentation !== undefined ? { presentation: normalizeString(data.presentation) } : {}),
+    ...(data?.scope !== undefined ? { scope: normalizeString(data.scope) } : {}),
+    ...(data?.reach !== undefined ? { reach: normalizeString(data.reach) } : {}),
+    ...(data?.title !== undefined ? { title: normalizeString(data.title) } : {})
   });
 
   if (!prepared.pattern && prepared.terms.length > 0) {
@@ -131,6 +168,29 @@ function prepareFilter(data: SettingsData | null | undefined): PrepareResult {
 
   if (!prepared.duration) {
     prepared.duration = 'indefinite';
+  }
+
+  // An explicit null or empty end date clears it: the filter no longer ends, so its duration is indefinite too (an
+  // update merges the change over the stored filter, whose timed duration would otherwise give it a new end date).
+  if (prepared.expiresAt === null || prepared.expiresAt === '') {
+    delete prepared.expiresAt;
+    prepared.duration = 'indefinite';
+  }
+
+  // A duration with no end date gets one, counted from now, so a filter an app sends with only a duration ends.
+  // Only a known duration counts: a name such as `constructor` must fall through to validation, not to an
+  // inherited property.
+  const durationMs =
+    typeof prepared.duration === 'string' && Object.hasOwn(FILTER_DURATION_MS, prepared.duration)
+      ? FILTER_DURATION_MS[prepared.duration]
+      : undefined;
+  if (!prepared.expiresAt && durationMs !== undefined) {
+    prepared.expiresAt = new Date(Date.now() + durationMs).toISOString();
+  }
+
+  // An empty title or presentation clears it.
+  for (const key of ['title', 'presentation', 'scope', 'reach'] as const) {
+    if (prepared[key] === '' || prepared[key] === null) delete prepared[key];
   }
 
   return { data: prepared, error: validateFilter(prepared) };
@@ -217,6 +277,29 @@ export function validateFilter(data: SettingsData | null | undefined): string | 
       return 'filter expiresAt must be an ISO date string';
     }
   }
+  if (data.enabled !== undefined && typeof data.enabled !== 'boolean') {
+    return 'filter enabled must be boolean';
+  }
+  if (data.contexts !== undefined) {
+    if (!Array.isArray(data.contexts) || data.contexts.some(context => !FILTER_CONTEXTS.has(context as string))) {
+      return `filter contexts must be some of: ${[...FILTER_CONTEXTS].join(', ')}`;
+    }
+  }
+  if (data.presentation !== undefined && !FILTER_PRESENTATIONS.has(data.presentation as string)) {
+    return `filter presentation must be one of: ${[...FILTER_PRESENTATIONS].join(', ')}`;
+  }
+  if (data.presentation !== undefined && data.action !== 'warn') {
+    return 'filter presentation applies to warn filters only';
+  }
+  if (data.scope !== undefined && !FILTER_SCOPES.has(data.scope as string)) {
+    return `filter scope must be one of: ${[...FILTER_SCOPES].join(', ')}`;
+  }
+  if (data.reach !== undefined && !FILTER_REACH.has(data.reach as string)) {
+    return `filter reach must be one of: ${[...FILTER_REACH].join(', ')}`;
+  }
+  if (data.title !== undefined && (typeof data.title !== 'string' || data.title.length > FILTER_TITLE_MAX)) {
+    return `filter title must be text of at most ${FILTER_TITLE_MAX} characters`;
+  }
   return null;
 }
 
@@ -251,6 +334,54 @@ export function validatePreference(data: SettingsData | null | undefined): strin
   // Whether being featured in someone's starter pack needs the owner's approval (services/starter-packs.service.mts).
   if (data.category === STARTER_PACK_FEATURES_CATEGORY && !['automatic', 'manual'].includes(data.value as string)) {
     return `${STARTER_PACK_FEATURES_CATEGORY} value must be automatic or manual`;
+  }
+  if (data.category === SENSITIVE_MEDIA_CATEGORY && !['hide', 'warn', 'off'].includes(data.value as string)) {
+    return `${SENSITIVE_MEDIA_CATEGORY} value must be hide, warn or off`;
+  }
+  if (data.category === EXPAND_CW_CATEGORY && typeof data.value !== 'boolean') {
+    return `${EXPAND_CW_CATEGORY} value must be true or false`;
+  }
+  if (data.category === LABEL_PREFERENCES_CATEGORY) return validateLabelPreferencesValue(data.value);
+  return null;
+}
+
+// The stored label preferences: { labels: [{ labeler, label, visibility }], adultContentEnabled }, as JSON.
+function validateLabelPreferencesValue(raw: unknown): string | null {
+  let value = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return `${LABEL_PREFERENCES_CATEGORY} value must be JSON`;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return `${LABEL_PREFERENCES_CATEGORY} value must be an object`;
+  }
+  const object = value as Record<string, unknown>;
+  if (object.adultContentEnabled !== undefined && typeof object.adultContentEnabled !== 'boolean') {
+    return 'adultContentEnabled must be true or false';
+  }
+  if (object.labels === undefined) return null;
+  if (!Array.isArray(object.labels) || object.labels.length > 150) {
+    return 'labels must be a list of at most 150 label preferences';
+  }
+  for (const item of object.labels) {
+    const pref = item as Record<string, unknown> | null;
+    if (
+      !pref ||
+      typeof pref !== 'object' ||
+      typeof pref.label !== 'string' ||
+      !/^[a-z!][a-z0-9-]{0,127}$/u.test(pref.label) ||
+      !['ignore', 'warn', 'hide'].includes(pref.visibility as string) ||
+      !(
+        pref.labeler === null ||
+        pref.labeler === undefined ||
+        (typeof pref.labeler === 'string' && /^did:[a-z]+:/u.test(pref.labeler))
+      )
+    ) {
+      return 'each label preference needs a label, a visibility (ignore, warn or hide) and a labeler DID or null';
+    }
   }
   return null;
 }

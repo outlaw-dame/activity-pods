@@ -6,6 +6,29 @@ const {
   resolvePublicSearchConsent
 } = require('../utils/search-consent.mts');
 
+describe('posts found by hashtag when account search is off', () => {
+  const alice = extra => ({ id: 'https://pod.example/alice', type: 'Person', ...extra });
+  const post = extra => ({ type: 'Note', to: [AS_PUBLIC], content: 'My #cats', ...extra });
+  const allowed = (object, actor, extra) =>
+    resolvePublicSearchConsent(object, { attributedToActor: actor, localActor: true, ...extra }).hashtagDiscoverable;
+
+  test('account search off still allows hashtags', () => {
+    for (const settings of [{ discoverable: false, indexable: false }, { indexable: false }]) {
+      const consent = resolvePublicSearchConsent(post(), { attributedToActor: alice(settings), localActor: true });
+      expect(consent).toMatchObject({ isPublic: false, policyOptOut: true, hashtagDiscoverable: true });
+    }
+  });
+
+  test('opt-out tags, noindex, a narrower choice on the post and an unread profile do not', () => {
+    const off = { indexable: false };
+    expect(allowed(post({ content: '#cats #NoIndex' }), alice(off))).toBeUndefined();
+    expect(allowed(post(), alice({ ...off, summary: 'Hi #NoAI' }))).toBeUndefined();
+    expect(allowed(post(), alice({ ...off, noindex: true }))).toBeUndefined();
+    expect(allowed(post({ searchableBy: 'https://pod.example/alice/followers' }), alice(off))).toBeUndefined();
+    expect(allowed(post(), null, { actorUnavailable: true })).toBeUndefined();
+  });
+});
+
 describe('search consent utilities', () => {
   test('treats empty searchableBy arrays as semantically undefined', () => {
     expect(getSearchableBy({ searchableBy: [] })).toEqual([]);

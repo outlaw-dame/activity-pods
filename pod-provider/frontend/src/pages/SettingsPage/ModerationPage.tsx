@@ -26,10 +26,11 @@ import {
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { dashboardApi } from './dashboardApi';
+import LabelPreferencesPanel from './LabelPreferencesPanel';
 
 type LdpResource = { '@id': string };
 
-type FilterAction = 'hide' | 'warn' | 'filter';
+type FilterAction = 'hide' | 'warn' | 'filter' | 'blur';
 type FilterMatchType = 'word' | 'phrase';
 type FilterDuration = 'indefinite' | '12h' | '1d' | '1w' | '1m';
 type SubjectProtocol = 'ap' | 'atproto';
@@ -1167,6 +1168,7 @@ const ModerationPage = () => {
           >
             <MenuItem value="hide">Hide</MenuItem>
             <MenuItem value="warn">Warn</MenuItem>
+            <MenuItem value="blur">Blur media</MenuItem>
             <MenuItem value="filter">Filter</MenuItem>
           </Select>
           <Select
@@ -1681,6 +1683,17 @@ const ModerationPage = () => {
             )}
           </Box>
         </Stack>
+      </SectionShell>
+
+      <SectionShell
+        title="Pod User: Content Labels and Adult Content"
+        count={installedAtprotoLabelers.filter(item => item.enabled).length}
+        loading={false}
+        error={null}
+      >
+        <LabelPreferencesPanel
+          refreshKey={installedAtprotoLabelers.map(item => `${item.did}:${item.enabled}`).join(',')}
+        />
       </SectionShell>
 
       <SectionShell

@@ -1,4 +1,8 @@
 const crypto = require('crypto');
+
+jest.mock('../candidates/local-paper-app-access.js', () => ({
+  paperAppAccess: jest.fn(async () => true)
+}));
 const {
   InternalStreamingPrincipalApiService: serviceDefinition
 } = require('../services/internal-streaming-principal-api.service.mts');
@@ -35,23 +39,83 @@ function buildOauthSessionCookie(service, webId) {
 }
 
 describe('internal-streaming-principal-api', () => {
-  test('resolves principal from a forwarded bearer token', async () => {
+  const ALICE = 'https://example.com/users/alice';
+  const APP = 'https://app.example/app';
+  const answering = answers =>
+    jest.fn(async (action, params) => {
+      const answer = answers[action];
+      if (answer instanceof Error) throw answer;
+      return typeof answer === 'function' ? answer(params) : answer;
+    });
+
+  test('resolves principal from a forwarded session token, verified', async () => {
     const service = createService();
     const ctx = {
-      params: {
-        authorization: 'Bearer user-token'
-      },
+      params: { authorization: 'Bearer user-token' },
       meta: {},
-      call: jest.fn().mockResolvedValue({ webId: 'https://example.com/users/alice' })
+      call: answering({
+        'auth.jwt.decodeToken': { webId: ALICE },
+        'auth.jwt.verifyServerSignedToken': { webId: ALICE }
+      })
     };
 
     const result = await serviceDefinition.actions.resolvePrincipal.call(service, ctx);
 
-    expect(result).toEqual({
-      principal: 'https://example.com/users/alice',
+    expect(result).toEqual({ principal: ALICE, auth_type: 'bearer' });
+    expect(ctx.call).toHaveBeenCalledWith('auth.jwt.verifyServerSignedToken', { token: 'user-token' });
+  });
+
+  test('a token that does not verify names nobody, whatever it claims', async () => {
+    const service = createService();
+    const ctx = {
+      params: { authorization: 'Bearer forged' },
+      meta: {},
+      call: answering({
+        'auth.jwt.decodeToken': { webId: ALICE },
+        'auth.jwt.verifyServerSignedToken': new Error('invalid signature')
+      })
+    };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(service, ctx)).rejects.toMatchObject({ code: 401 });
+  });
+
+  test('a forged token in a cookie names nobody either', async () => {
+    const service = createService();
+    const ctx = {
+      params: { cookie: 'access_token=forged' },
+      meta: {},
+      call: answering({
+        'auth.jwt.decodeToken': { webId: ALICE },
+        'auth.jwt.verifyServerSignedToken': new Error('invalid signature')
+      })
+    };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(service, ctx)).rejects.toMatchObject({ code: 401 });
+  });
+
+  test('an app token gives the user only while the app is registered and holds apods:ReadInbox', async () => {
+    const app = rights =>
+      answering({
+        'auth.jwt.decodeToken': { azp: APP, webid: ALICE },
+        'jwk.verifyToken': { azp: APP, webid: ALICE },
+        'app-registrations.isRegistered': true,
+        'access-authorizations.getSpecialRights': rights
+      });
+    const allowed = { params: { authorization: 'Bearer app-token' }, meta: {}, call: app(['apods:ReadInbox']) };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), allowed)).resolves.toEqual({
+      principal: ALICE,
       auth_type: 'bearer'
     });
-    expect(ctx.call).toHaveBeenCalledWith('auth.jwt.decodeToken', { token: 'user-token' });
+    const without = { params: { authorization: 'Bearer app-token' }, meta: {}, call: app([]) };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), without)).rejects.toMatchObject({
+      code: 401
+    });
+    const unverified = {
+      params: { authorization: 'Bearer app-token' },
+      meta: {},
+      call: answering({ 'auth.jwt.decodeToken': { azp: APP, webid: ALICE }, 'jwk.verifyToken': null })
+    };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), unverified)).rejects.toMatchObject({
+      code: 401
+    });
   });
 
   test('resolves principal from the oauth session cookie', async () => {

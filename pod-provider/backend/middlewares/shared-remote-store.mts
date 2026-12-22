@@ -420,13 +420,14 @@ export async function touch(ctx: MiddlewareContext, state: SharedStoreState, uri
   });
 }
 
-/** Marks posts a local user interacted with, so pruning keeps their threads. Only posts in the shared store get a mark. */
+/** Marks posts a local user interacted with, so pruning keeps their threads. */
 export async function keep(ctx: MiddlewareContext, uris: string[]): Promise<void> {
   const valid = [...new Set(uris)].filter(uri => IRI_BODY.test(uri));
   if (valid.length === 0) return;
   await ctx.call('triplestore.update', {
-    query: `INSERT { GRAPH <${META_GRAPH}> { ?u <${KEPT}> true } }
-      WHERE { VALUES ?u { ${valid.map(uri => `<${uri}>`).join(' ')} } FILTER EXISTS { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> ?u } } }`,
+    // Written whether or not the post is in the shared store yet: a post bookmarked before its body arrives (a bookmark
+    // stores only the link) keeps its mark when the body comes later. A Delete of the post clears it.
+    query: `INSERT DATA { GRAPH <${META_GRAPH}> { ${valid.map(uri => `<${uri}> <${KEPT}> true .`).join(' ')} } }`,
     webId: 'system',
     dataset: SHARED_DATASET
   });
@@ -778,7 +779,12 @@ export async function fillSharedBodies<T extends SparqlRow>(
   return kept;
 }
 
-const INTERACTION_TYPES = forms(['Like', 'Announce', 'EmojiReact', 'Dislike', 'Add']);
+const INTERACTION_TYPES = new Set([
+  ...forms(['Like', 'Announce', 'EmojiReact', 'Dislike', 'Add']),
+  // Emoji reactions as LitePub names them (utils/emoji-reactions.mts accepts both)
+  'litepub:EmojiReact',
+  'http://litepub.social/ns#EmojiReact'
+]);
 const AUTHORING_TYPES = forms(['Create', 'Update']);
 
 /**
@@ -826,7 +832,8 @@ export function SharedRemoteStoreMiddleware({
     const result = await next(ctx);
     if (isEnabled()) {
       try {
-        await keep(ctx, uris(ctx));
+        const targets = uris(ctx);
+        if (targets.length > 0 && (await ensureSharedDataset(ctx, state))) await keep(ctx, targets);
       } catch (error) {
         state.logger?.warn(`[SharedRemoteStore] Could not keep a post a user interacted with: ${(error as Error).message}`);
       }

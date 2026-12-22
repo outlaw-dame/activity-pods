@@ -402,7 +402,14 @@ describe('what keeps a thread from being pruned', () => {
     const marks = updates(calls).filter(c => c.params.query.includes(shared.KEPT));
     expect(marks).toHaveLength(2);
     expect(marks[0].params.query).toContain(`<${POST}>`);
-    expect(marks[0].params.query).toContain('FILTER EXISTS');
+    expect(marks[0].params.query).toContain('INSERT DATA'); // kept even before the post's body is in the shared store
+  });
+
+  test('an emoji reaction keeps the post, under any of its names', () => {
+    const actor = `${BASE}/bob`;
+    for (const type of ['EmojiReact', 'litepub:EmojiReact', 'http://litepub.social/ns#EmojiReact']) {
+      expect(shared.interactedWith({ type, actor, object: POST, content: '🔥' })).toEqual([POST]);
+    }
   });
 });
 

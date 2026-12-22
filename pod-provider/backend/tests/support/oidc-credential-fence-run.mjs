@@ -3,15 +3,17 @@
 //
 //   node oidc-credential-fence-run.mjs
 //
-// Uses master's config/oidc.js with the built-in memory adapter. The login form is replaced by a handler that
-// completes the login prompt at once. Prints one JSON line with the outcome of each step.
+// Uses config/oidc.js with the built-in memory adapter, and solid-oidc.mts' own browserInteraction for the login
+// prompt; the browser below stands in for the login form. Prints one JSON line with the outcome of each step.
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import Provider, { interactionPolicy } from 'oidc-provider';
-import { exportJWK, generateKeyPair } from 'jose';
+import { decodeJwt, exportJWK, generateKeyPair } from 'jose';
+import { SolidOidcService } from '../../services/solid/solid-oidc.mts';
+import { signInFenceAt } from '../../utils/credential-fence.mts';
 import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
 const require = createRequire(import.meta.url);
@@ -37,16 +39,24 @@ config.clients = [{
   grant_types: ['authorization_code', 'refresh_token'], response_types: ['code']
 }];
 let fence = 0;
+const broker = { call: async () => (fence ? [{ fencedAt: { value: new Date(fence).toISOString() } }] : []) };
 installOidcCredentialFence(config, {
   interactionPolicy,
-  fenceAt: async webId => (webId === WEB_ID ? fence : 0)
+  fenceAt: webId => signInFenceAt(broker.call, webId)
 });
 const provider = new Provider(issuer, config);
 const callback = provider.callback();
 server.on('request', (req, res) => {
   if (!req.url.startsWith('/.oidc/login-completed')) return callback(req, res);
-  provider.interactionFinished(req, res, { login: { accountId: WEB_ID, remember: true } }).catch(error => {
-    res.statusCode = 500;
+  const { searchParams } = new URL(req.url, issuer);
+  req.$params = Object.fromEntries(searchParams);
+  req.$ctx = { meta: { webId: WEB_ID, user: { webId: WEB_ID, iat: Number(searchParams.get('iat')) } } };
+  const service = {
+    oidc: provider, broker, dpopRedis: { set: async () => 'OK' },
+    settings: { baseUrl: issuer, frontendUrl: 'https://pod.example' }
+  };
+  SolidOidcService.methods.browserInteraction.call(service, req, res, req.method === 'POST').catch(error => {
+    res.statusCode = error.code || 500;
     res.end(String(error));
   });
 });
@@ -54,8 +64,9 @@ server.on('request', (req, res) => {
 /** One browser's cookies. */
 class Browser {
   cookies = new Map();
-  async get(url) {
+  async get(url, method = 'GET') {
     const response = await fetch(url, {
+      method,
       redirect: 'manual',
       headers: { cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; ') }
     });
@@ -66,8 +77,12 @@ class Browser {
     }
     return response;
   }
-  /** Follows an authorization request to the app; `prompted` when it went through the login form. */
-  async authorize(extra = {}) {
+  /**
+   * Follows an authorization request to the app; `prompted` when it went through the login form, `refused` when
+   * the login was not accepted. `iat` is when the provider session used there signed in; `beforeResume` runs
+   * between the login and opening its return URL.
+   */
+  async authorize(extra = {}, { iat = Math.floor(Date.now() / 1000), beforeResume = async () => {} } = {}) {
     const verifier = crypto.randomBytes(32).toString('base64url');
     let url = `${issuer}/auth?${new URLSearchParams({
       client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, response_type: 'code', scope: 'openid offline_access webid',
@@ -75,7 +90,7 @@ class Browser {
       code_challenge_method: 'S256', ...extra
     })}`;
     let prompted = false;
-    for (let hop = 0; hop < 6; hop += 1) {
+    for (let hop = 0; hop < 8; hop += 1) {
       const response = await this.get(url);
       const location = response.headers.get('location');
       if (!location) throw new Error(`stopped at ${url} with ${response.status}: ${await response.text()}`);
@@ -83,8 +98,15 @@ class Browser {
         const params = new URL(location).searchParams;
         return { prompted, code: params.get('code'), error: params.get('error'), verifier };
       }
-      if (location.includes('/.oidc/login-completed')) prompted = true;
       url = new URL(location, url).href;
+      if (url.startsWith('https://pod.example/login')) {
+        prompted = true;
+        const interactionId = new URL(url).searchParams.get('interaction_id');
+        const login = await this.get(`${issuer}/.oidc/login-completed?${new URLSearchParams({ interactionId, iat })}`, 'POST');
+        if (login.status !== 200) return { prompted, refused: login.status };
+        url = (await login.json()).returnTo;
+        await beforeResume();
+      }
     }
     throw new Error('too many redirects');
   }
@@ -97,7 +119,7 @@ async function token(params) {
     body: new URLSearchParams({ client_id: CLIENT_ID, ...params })
   });
   const body = await response.json();
-  return { status: response.status, error: body.error, refreshToken: body.refresh_token };
+  return { status: response.status, error: body.error, refreshToken: body.refresh_token, idToken: body.id_token };
 }
 const redeem = ({ code, verifier }) =>
   token({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT_URI, code_verifier: verifier });
@@ -121,7 +143,9 @@ try {
   const out = {};
   const first = await browser.authorize();
   out.firstPrompted = first.prompted;
-  out.redeemBefore = (await redeem(first)).status;
+  const firstTokens = await redeem(first);
+  out.redeemBefore = firstTokens.status;
+  out.idTokenAuthTime = typeof decodeJwt(firstTokens.idToken).auth_time;
   const tokens = await offlineTokens(Math.floor(Date.now() / 1000));
   const refreshed = await refresh(tokens.refreshToken);
   out.refreshBefore = refreshed.status;
@@ -132,14 +156,24 @@ try {
   out.refreshAfter = await refresh(refreshed.refreshToken ?? tokens.refreshToken);
   out.codeAfter = await redeem(remembered);
   out.silentAfter = (await browser.authorize({ prompt: 'none' })).error;
-  // Session times are whole seconds: sign in again in a later one.
+  // Session times are whole seconds: go on in a later one.
   await new Promise(resolve => setTimeout(resolve, 1100));
+  out.oldSessionRefused = (await new Browser().authorize({}, { iat: Math.floor(fence / 1000) - 60 })).refused;
   const again = await browser.authorize();
   out.againPrompted = again.prompted;
   out.redeemAgain = (await redeem(again)).status;
   const newTokens = await offlineTokens(Math.floor(Date.now() / 1000));
   out.refreshAgain = (await refresh(newTokens.refreshToken)).status;
   out.rememberedAgainPrompted = (await browser.authorize()).prompted;
+
+  // Another browser completes the login, and opens the return URL only after the next reset.
+  const heldBack = await new Browser().authorize({ prompt: 'login' }, {
+    beforeResume: async () => {
+      fence = Date.now();
+      await new Promise(resolve => setTimeout(resolve, 1100));
+    }
+  }).then(result => (result.code ? redeem(result) : result), error => ({ stopped: error.message }));
+  out.heldBackTokens = Boolean(heldBack.idToken);
   process.stdout.write(`${JSON.stringify(out)}\n`);
 } finally {
   server.closeAllConnections();

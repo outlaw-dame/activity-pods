@@ -9,7 +9,7 @@
  * All of them are now compared with the fence each of the two raises (utils/credential-fence.mts):
  * - a browser session signed in at or before the fence has to log in again (the login prompt);
  * - an authorization code or refresh token from such a session no longer finds its account (invalid_grant);
- * - an ID token issued at or before the fence is refused (middlewares/oidc-token-fence.mts).
+ * - an ID token from such a sign-in is refused (middlewares/oidc-token-fence.mts).
  */
 import { predatesFence } from './credential-fence.mts';
 

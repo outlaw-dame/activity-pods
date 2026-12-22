@@ -21,17 +21,21 @@ test('a reset ends browser sessions, codes and refresh tokens, and a new login w
   expect(out).toMatchObject({
     firstPrompted: true,
     redeemBefore: 200,
+    idTokenAuthTime: 'number',
     refreshBefore: 200,
     rememberedPrompted: false,
     // After the reset.
     refreshAfter: { status: 400, error: 'invalid_grant' },
     codeAfter: { status: 400, error: 'invalid_grant' },
     silentAfter: 'login_required',
+    oldSessionRefused: 401,
     // Signed in again with the new password.
     againPrompted: true,
     redeemAgain: 200,
     refreshAgain: 200,
-    rememberedAgainPrompted: false
+    rememberedAgainPrompted: false,
+    // A login completed before a reset and resumed after it.
+    heldBackTokens: false
   });
 });
 
@@ -60,6 +64,24 @@ describe('OidcTokenFenceMiddleware', () => {
     await expect(setup({ payload: { webid: WEBID } }).verify()).resolves.toBeUndefined();
   });
 
+  test('judges a token by its sign-in, not by when it was issued', async () => {
+    const payload = { webid: WEBID, auth_time: FENCE / 1000 - 60, iat: FENCE / 1000 + 1 };
+    await expect(setup({ payload }).verify()).resolves.toBeUndefined();
+  });
+
+  test('checks the subject of a token without the webid scope', async () => {
+    await expect(setup({ payload: { sub: WEBID, iat: FENCE / 1000 - 60 } }).verify()).resolves.toBeUndefined();
+  });
+
+  test('does not keep an answer that a password change overtook', async () => {
+    const s = setup({ fence: 0, payload: { webid: WEBID, iat: FENCE / 1000 - 60 } });
+    const inFlight = s.verify();
+    await s.change('auth.account.updateAccountSettings');
+    await inFlight;
+    s.state.fence = FENCE;
+    await expect(s.verify()).resolves.toBeUndefined();
+  });
+
   test('accepts a token issued after the reset, or for an account that never had one', async () => {
     const later = { webid: WEBID, iat: FENCE / 1000 + 1 };
     await expect(setup({ payload: later }).verify()).resolves.toBe(later);
@@ -73,9 +95,10 @@ describe('OidcTokenFenceMiddleware', () => {
   });
 
   test.each([
-    ['reset', 'auth.account.setNewPassword'],
-    ['change', 'auth.account.updateAccountSettings']
-  ])('reads the fence once per few seconds, and again after a password %s here', async (_what, action) => {
+    ['password reset', 'auth.setNewPassword'],
+    ['password change', 'auth.account.updateAccountSettings'],
+    ['deletion', 'auth.account.setTombstone']
+  ])('reads the fence once per few seconds, and again after a %s here', async (_what, action) => {
     const payload = { webid: WEBID, iat: FENCE / 1000 - 60 };
     const s = setup({ fence: 0, payload });
     await s.verify();

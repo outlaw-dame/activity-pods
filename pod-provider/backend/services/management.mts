@@ -9,6 +9,7 @@ import { MIME_TYPES } from '@semapps/mime-types';
 import { ACTIVITY_TYPES, PUBLIC_URI } from '@semapps/activitypub';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { arrayOf } from '@semapps/ldp';
+import { raiseSignInFence } from '../utils/credential-fence.mts';
 import { deleteAccountRepo } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 
@@ -190,6 +191,9 @@ export const ManagementService = {
         if (this.broker.registry.hasService('app-passwords-api')) {
           await ctx.call('app-passwords-api.removeAllForWebId', { webId: account.webId });
         }
+
+        // End its Solid-OIDC app sign-ins too: the Pod's data stays for a day, and ID tokens last a year.
+        await raiseSignInFence((action, params) => ctx.call(action, params), account.webId, Date.now());
 
         // Delete account information settings data.
         await ctx.call('auth.account.setTombstone', { webId: account.webId });

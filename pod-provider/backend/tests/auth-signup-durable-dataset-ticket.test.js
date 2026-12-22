@@ -322,7 +322,7 @@ describe('completing a password reset', () => {
   const webId = 'https://paper.example.org/alice';
   const account = { webId, email: 'alice@mail.provider.net', hashedPassword: 'old', resetPasswordToken: token };
 
-  async function complete(failing) {
+  async function complete(failing, failsAfterReset = false) {
     const { resetMarker } = require('../utils/password-reset.mts');
     const actions = [];
     const ctx = {
@@ -330,11 +330,11 @@ describe('completing a password reset', () => {
       call: async action => {
         actions.push(action);
         if (action === 'auth.account.findByEmail') return account;
-        if (action === failing) throw new Error('sidecar down');
+        if (action === failing && (!failsAfterReset || actions.includes('auth.account.setNewPassword'))) throw new Error('sidecar down');
         return {};
       }
     };
-    const service = { settings: {}, passwordResetRedis: async () => ({ eval: async () => resetMarker(account) }) };
+    const service = { settings: {}, logger: { warn() {} }, passwordResetRedis: async () => ({ eval: async () => resetMarker(account) }) };
     const outcome = await loadSignup().actions.setNewPassword.call(service, ctx).catch(error => error);
     return { actions, outcome };
   }
@@ -352,12 +352,19 @@ describe('completing a password reset', () => {
     expect(actions).not.toContain('auth.account.setNewPassword');
   });
 
-  test('sets the password last', async () => {
+  const removals = ['app-passwords-api.removeAllForWebId', 'passkeys-api.removeAllForWebId'];
+
+  test('removes credentials again once the old password is dead', async () => {
     const { actions, outcome } = await complete();
     expect(outcome).toEqual({ ok: true });
     expect(actions.slice(1)).toEqual([
-      'app-passwords-api.revokeAtprotoSessions', 'app-passwords-api.removeAllForWebId',
-      'passkeys-api.removeAllForWebId', 'auth.account.setNewPassword'
+      'app-passwords-api.revokeAtprotoSessions', ...removals, 'auth.account.setNewPassword', ...removals
     ]);
+  });
+
+  test('a failure after the password is set stops neither the reset nor the other removals', async () => {
+    const { actions, outcome } = await complete('app-passwords-api.removeAllForWebId', true);
+    expect(outcome).toEqual({ ok: true });
+    expect(actions.slice(-2)).toEqual(removals);
   });
 });

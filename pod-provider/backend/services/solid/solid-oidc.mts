@@ -367,8 +367,11 @@ export const SolidOidcService = {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
         // A session from before a password reset or change starts no OIDC sign-in, even while a reset is running.
+        const signedInAt = user.iat;
         const fencedAt = await signInFenceAt((action, params) => this.broker.call(action, params), user.webId);
-        if (predatesFence(user.iat, fencedAt)) throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+        if (signedInAt === undefined || !Number.isSafeInteger(signedInAt) || predatesFence(signedInAt, fencedAt)) {
+          throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+        }
         // Serialize concurrent submissions across replicas. If the write has
         // an unknown outcome, the browser can start a new authorization.
         const ttl = interaction.exp - Math.floor(Date.now() / 1000);
@@ -377,7 +380,9 @@ export const SolidOidcService = {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
         const returnTo = await (this.oidc as OidcProvider).interactionResult(req, res, {
-          login: { accountId: webId, remember: true }
+          // ts: when the person really signed in. Without it the provider uses the time returnTo is opened, so one
+          // kept back until after a reset would count as a new sign-in.
+          login: { accountId: webId, remember: true, ts: signedInAt }
         }, { mergeWithLastSubmission: false });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ returnTo }));

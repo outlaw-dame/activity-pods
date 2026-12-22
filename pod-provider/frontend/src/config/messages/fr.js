@@ -178,9 +178,9 @@ module.exports = {
       read_moderation: 'Voir mes filtres, masquages, blocages et paramètres de modération',
       read_moderation_help:
         "L'application les utilise pour cacher ce que j'ai demandé de cacher, comme mes autres applications. Elle ne peut pas les modifier.",
-      write_moderation: 'Modifier mes filtres et paramètres de modération',
+      write_moderation: 'Modifier mes filtres et paramètres de modération, et masquer des comptes pour moi',
       write_moderation_help:
-        "L'application peut ajouter, modifier et retirer des filtres et des paramètres de modération pour moi, et les lire. Un blocage ou un masquage qu'elle ajoute reste dans les paramètres seulement, sauf si je l'autorise aussi à bloquer ou masquer pour moi.",
+        "L'application peut lire mes filtres, masquages, blocages et paramètres de modération, ajouter, modifier et retirer des filtres et des paramètres, et masquer des comptes pour moi (un masquage s'applique dans toutes les applications). Un blocage qu'elle ajoute reste dans les paramètres seulement, et elle ne peut retirer un blocage ou un masquage que si je l'autorise aussi à bloquer ou masquer pour moi.",
       unknown: 'Permission inconnue "%{key}"'
     },
     card: {

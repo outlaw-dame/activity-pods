@@ -801,6 +801,12 @@ const CONTEXT = {
   includeHashtagVariants: 'apods:includeHashtagVariants',
   duration: 'apods:duration',
   expiresAt: 'apods:expiresAt',
+  // Filters: where one applies, how a warned post is shown, what it reads, how widely its terms were widened, a title.
+  contexts: 'apods:contexts',
+  presentation: 'apods:presentation',
+  scope: 'apods:scope',
+  reach: 'apods:reach',
+  title: 'apods:title',
   subjectCanonicalId: 'apods:subjectCanonicalId',
   subjectProtocol: 'apods:subjectProtocol',
   subjectDid: 'apods:subjectDid',

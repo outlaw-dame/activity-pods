@@ -220,6 +220,12 @@ interface AtprotoPreferences {
   preferences?: unknown[];
 }
 
+/** The ATProto preferences of an account hosted here, read before a label push (see readHostedAtprotoPreferences). */
+type HostedAtprotoPreferencesRead =
+  | { status: 'read'; preferences: unknown[] }
+  | { status: 'skipped' }
+  | { status: 'failed' };
+
 /** The Mastodon-style settings (the "Sensitive content" section) the labels endpoint reads and changes. */
 const SENSITIVE_MEDIA_VALUES: ReadonlySet<string> = new Set(['hide', 'warn', 'off']);
 /** The fields PUT/PATCH /apps/moderation/labels takes. */
@@ -4910,6 +4916,24 @@ export const UserSettingsApiService = {
       await this.withLabelPreferenceLock(webId, async () => {
         const settings = await this.readLabelPreferenceSettings(ctx, webId);
         let state = settings.state;
+        let sync = settings.sync;
+        // The push replaces the account's whole contentLabelPref collection, so it is built on what the ATProto side
+        // holds now: read inside the owner's lock and folded in as the mirror folds it (a change pending on the Pod
+        // keeps its value), before the requested change is applied. When it cannot be read the change is kept
+        // pending and not pushed, and the mirror pushes it once it can read the ATProto side.
+        let upstream: HostedAtprotoPreferencesRead = { status: 'skipped' };
+        let reconciled = false;
+        let refusedAdultEnable = false;
+        if (body.labels !== undefined || typeof body.adultContentEnabled === 'boolean') {
+          upstream = await this.readHostedAtprotoPreferences(ctx, webId);
+          if (upstream.status === 'read') {
+            const merged = reconcileAtprotoLabelPreferences(state, upstream.preferences, sync);
+            state = merged.state;
+            reconciled = merged.changed;
+            refusedAdultEnable = merged.refusedAdultEnable;
+            sync = { ...sync, baseline: merged.upstream };
+          }
+        }
         let changedLabels: LabelKey[] = [];
         let adultChanged = false;
         if (body.labels !== undefined) {
@@ -4922,25 +4946,40 @@ export const UserSettingsApiService = {
           state = { ...state, adultContentEnabled: body.adultContentEnabled };
           adultChanged = true;
         }
-        if (changedLabels.length > 0 || adultChanged) {
-          // Kept as pending, with what it touched, until the ATProto preferences have it: a failed push is retried by
-          // the next mirror instead of the unchanged ATProto side being read back over it, and preferences it did
-          // not touch are still taken from there.
-          const localUpdatedAt = new Date().toISOString();
-          const pending = markPendingLabelChanges(
-            settings.sync,
-            { labels: changedLabels, adult: adultChanged },
-            localUpdatedAt,
-            labelPreferencesAtprotoSync()
-          );
-          const resourceUri = await this.saveLabelPreferences(ctx, webId, state, settings, pending);
-          if (pending.pending && (await this.pushLabelPreferencesToAtproto(ctx, webId, state)) === 'pushed') {
+        const localChange = changedLabels.length > 0 || adultChanged;
+        // Kept as pending, with what it touched, until the ATProto preferences have it: a failed push is retried by
+        // the next mirror instead of the unchanged ATProto side being read back over it, and preferences it did not
+        // touch are still taken from there.
+        let next = localChange
+          ? markPendingLabelChanges(
+              sync,
+              { labels: changedLabels, adult: adultChanged },
+              new Date().toISOString(),
+              labelPreferencesAtprotoSync()
+            )
+          : sync;
+        let push = false;
+        if (upstream.status === 'read') {
+          push = refusedAdultEnable || atprotoDiffersFrom(state, upstream.preferences);
+          next = push
+            ? { ...next, pending: true }
+            : { ...next, pending: false, pendingLabels: [], pendingAdult: false };
+        }
+        const baselineMoved =
+          settings.sync.baseline !== null && !sameLabelSnapshot(settings.sync.baseline, next.baseline);
+        if (localChange || reconciled || push || next.pending !== settings.sync.pending || baselineMoved) {
+          const resourceUri = await this.saveLabelPreferences(ctx, webId, state, settings, next);
+          if (push && (await this.pushLabelPreferencesToAtproto(ctx, webId, state)) === 'pushed') {
             await this.saveLabelPreferences(
               ctx,
               webId,
               state,
-              { entry: { createdAt: settings.entry?.createdAt || localUpdatedAt }, resourceUri, duplicateUris: [] },
-              pushedLabelSync(pending, state, new Date().toISOString())
+              {
+                entry: { createdAt: settings.entry?.createdAt || new Date().toISOString() },
+                resourceUri,
+                duplicateUris: []
+              },
+              pushedLabelSync(next, state, new Date().toISOString())
             );
           }
         }
@@ -5092,6 +5131,37 @@ export const UserSettingsApiService = {
             asOwner
           );
         }
+      }
+    },
+
+    /**
+     * The ATProto preferences of the account hosted here, read for a label push to be built on: 'skipped' when there
+     * is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto account hosted here), 'failed'
+     * when they could not be read (a push then could delete preferences set there, so none is made).
+     */
+    async readHostedAtprotoPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string
+    ): Promise<HostedAtprotoPreferencesRead> {
+      if (!labelPreferencesAtprotoSync()) return { status: 'skipped' };
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return { status: 'skipped' };
+        const read = await ctx.call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', {
+          ownerUri: webId
+        });
+        if (Array.isArray(read?.preferences)) return { status: 'read', preferences: read.preferences };
+        this.logger.warn(
+          '[user-settings] the ATProto preferences answer held no preferences; the change stays pending'
+        );
+        return { status: 'failed' };
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not read the ATProto preferences before a label change; it stays pending: %s',
+          (error as Error).message
+        );
+        return { status: 'failed' };
       }
     },
 

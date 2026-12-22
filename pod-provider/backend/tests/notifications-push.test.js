@@ -333,6 +333,10 @@ describe('who gets pushed', () => {
     const hidden = service([sub('phone', { reply: true })], { filters: [{ action: 'hide', terms: ['tide'] }] });
     await hidden.run([long]);
     expect(hidden.sent).toHaveLength(0);
+    // `filter` is the older name for hide.
+    const older = service([sub('phone', { reply: true })], { filters: [{ action: 'filter', terms: ['tide'] }] });
+    await older.run([long]);
+    expect(older.sent).toHaveLength(0);
     const warned = service([sub('phone', { reply: true })], { filters: [{ action: 'warn', terms: ['tide'] }] });
     await warned.run([long]);
     expect(JSON.parse(warned.sent[0].payload).body).toBe('');

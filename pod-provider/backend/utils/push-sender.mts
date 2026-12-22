@@ -176,6 +176,11 @@ export interface PushFilter {
  * (a push without the text) or null. Looser than Memory's matcher on purpose (any term, any case, inside a
  * word too, a hashtag's # ignored), so a push never shows what Activity would hide or cover.
  */
+/** A filter that hides what it matches: `hide`, or `filter`, the older name for it. */
+export function filterHides(filter: PushFilter): boolean {
+  return filter.action === 'hide' || filter.action === 'filter';
+}
+
 export function pushFilterMatch(text: string | null, filters: PushFilter[]): 'hide' | 'warn' | null {
   if (!text || filters.length === 0) return null;
   const haystack = text.toLowerCase();
@@ -186,7 +191,7 @@ export function pushFilterMatch(text: string | null, filters: PushFilter[]): 'hi
       return needle.length > 0 && haystack.includes(needle);
     });
     if (!hit) continue;
-    if (filter.action === 'hide' || filter.action === 'filter') return 'hide';
+    if (filterHides(filter)) return 'hide';
     match = 'warn';
   }
   return match;

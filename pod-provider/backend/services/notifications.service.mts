@@ -31,6 +31,7 @@ import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.m
 import type { PushPolicy, PushSubscriptionRow } from '../utils/push-store.mts';
 import {
   assertPushEndpoint,
+  filterHides,
   pushFilterMatch,
   pushPayload,
   sendPush,
@@ -539,7 +540,7 @@ const NotificationsService = {
             // A long post is kept only in part, so a filter could match the rest: with a hide filter it isn't
             // pushed, and with any other filter it's pushed without its text.
             const cut = excerptIsCut(row.excerpt);
-            if (cut && filters?.some(filter => filter.action === 'hide')) continue;
+            if (cut && filters?.some(filterHides)) continue;
             const hideText = filters === null || match === 'warn' || (cut && filters.length > 0);
             const payload = pushPayload(row, { hideText, unread });
             for (const sub of subs) {

@@ -415,6 +415,19 @@ export const dashboardApi = {
 
   listAtprotoLabelerCatalog: () => req('moderation/atproto/labelers/catalog'),
 
+  // Label preferences (Bluesky contentLabelPref / adultContentPref) on the owner's own route: the only place adult
+  // content can be turned on.
+  getLabelPreferences: () => req('moderation/labels'),
+
+  updateLabelPreferences: (data: {
+    labels?: Array<{ labeler: string | null; label: string; visibility: 'ignore' | 'warn' | 'hide' | null }>;
+    adultContentEnabled?: boolean;
+  }) =>
+    req('moderation/labels', {
+      method: 'PUT',
+      body: JSON.stringify({ data })
+    }),
+
   getAtprotoModerationSyncConfig: () => req('moderation/atproto/sync/config'),
 
   setAtprotoModerationSyncConfig: (data: {

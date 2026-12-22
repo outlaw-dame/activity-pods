@@ -26,6 +26,7 @@ import {
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { dashboardApi } from './dashboardApi';
+import LabelPreferencesPanel from './LabelPreferencesPanel';
 
 type LdpResource = { '@id': string };
 
@@ -1681,6 +1682,17 @@ const ModerationPage = () => {
             )}
           </Box>
         </Stack>
+      </SectionShell>
+
+      <SectionShell
+        title="Pod User: Content Labels and Adult Content"
+        count={installedAtprotoLabelers.filter(item => item.enabled).length}
+        loading={false}
+        error={null}
+      >
+        <LabelPreferencesPanel
+          refreshKey={installedAtprotoLabelers.map(item => `${item.did}:${item.enabled}`).join(',')}
+        />
       </SectionShell>
 
       <SectionShell

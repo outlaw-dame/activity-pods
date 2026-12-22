@@ -10,6 +10,13 @@
  *  - Apps: /api/notifications for the signed-in account (Mastodon-shaped: list, grouped,
  *    unread_count, a read marker, dismiss), so Memory and Paper stop rebuilding the list each.
  *
+ *  - Push: each new notification is sent by Web Push (RFC 8030, 8291, 8292) to the devices an app
+ *    subscribed at /api/notifications/push, for the kinds each device asked for, leaving out muted and
+ *    blocked accounts, and hiding text a notifications keyword filter covers. One sender reaches every
+ *    browser's push service, Apple's included (Safari, and Home Screen web apps on iPhone and iPad).
+ *    The Pod's VAPID keys are made once and kept in Postgres (POD_PUSH_VAPID_PUBLIC_KEY and
+ *    POD_PUSH_VAPID_PRIVATE_KEY take their place). POD_PUSH=false turns push off.
+ *
  * Needs Postgres: NOTIFICATIONS_PG_URL, or DATABASE_URL. Without one the service says so in the
  * log, the routes answer 503 and nothing else changes. POD_NOTIFICATIONS=false turns it off.
  * Rows older than NOTIFICATIONS_RETENTION_DAYS (90) are deleted hourly.
@@ -19,7 +26,20 @@ import moleculer from 'moleculer';
 import { classifyReceived, NOTIFICATION_KINDS } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 import { NotificationsStore, parseId } from '../utils/notifications-store.mts';
-import type { Exclusions, PoolLike } from '../utils/notifications-store.mts';
+import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
+import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.mts';
+import type { PushPolicy, PushSubscriptionRow } from '../utils/push-store.mts';
+import {
+  assertPushEndpoint,
+  pushFilterMatch,
+  pushPayload,
+  sendPush,
+  topicOf,
+  urgencyOf
+} from '../utils/push-sender.mts';
+import type { PushFilter } from '../utils/push-sender.mts';
+import { generateVapidKeys, parseAuthSecret, parseUaPublic, vapidKeysMatch } from '../utils/web-push.mts';
+import type { VapidKeys } from '../utils/web-push.mts';
 
 const require = createRequire(import.meta.url);
 const { MoleculerError } = moleculer.Errors;
@@ -36,6 +56,11 @@ const LIST_MEMBERS_TTL_MS = 5 * 60_000;
 const MAX_LISTS = 50;
 const LISTS_WAIT_MS = 2500;
 const CACHE_MAX = 5000;
+/** Pushes in flight at once, and the most waiting; past that a push is dropped (the list still has it). */
+const PUSH_CONCURRENCY = 8;
+const PUSH_QUEUE_MAX = 2000;
+/** How long an account's notification keyword filters are reused for push. */
+const PUSH_FILTERS_TTL_MS = 60_000;
 
 interface ExclusionsAnswer {
   actorUris?: unknown;
@@ -78,8 +103,24 @@ interface NotificationsServiceThis {
     routePath: string;
     bridgePrefix: string;
     baseUrl: string;
+    pushEnabled: boolean;
+    vapidPublicKey: string;
+    vapidPrivateKey: string;
+    vapidSubject: string;
   };
   store: NotificationsStore | null;
+  pushStore: PushStore | null;
+  vapidKeys: VapidKeys | null;
+  pushActive: number;
+  pushQueue: (() => Promise<void>)[];
+  pushFiltersCache: Map<string, { at: number; value: PushFilter[] }>;
+  pushSender: typeof sendPush;
+  pushCreated: (rows: CreatedNotification[]) => Promise<void>;
+  pushFiltersFor: (account: string) => Promise<PushFilter[] | null>;
+  enqueuePush: (job: () => Promise<void>) => void;
+  requirePush: (ctx: ApiContext) => { store: PushStore; keys: VapidKeys };
+  subscriptionView: (row: PushSubscriptionRow) => Record<string, unknown>;
+  backgroundCtx: () => ApiContext;
   pruneTimer: NodeJS.Timeout | null;
   exclusionsCache: Map<string, { at: number; value: Exclusions }>;
   listMembersCache: Map<string, { at: number; value: string[] }>;
@@ -110,11 +151,24 @@ const NotificationsService = {
     retentionDays: Math.max(1, Number(process.env.NOTIFICATIONS_RETENTION_DAYS) || 90),
     routePath: '/api/notifications',
     baseUrl: (CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, ''),
-    bridgePrefix: `${(CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, '')}/_bridge/canonical/`
+    bridgePrefix: `${(CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, '')}/_bridge/canonical/`,
+    pushEnabled: process.env.POD_PUSH !== 'false',
+    vapidPublicKey: (process.env.POD_PUSH_VAPID_PUBLIC_KEY || '').trim(),
+    vapidPrivateKey: (process.env.POD_PUSH_VAPID_PRIVATE_KEY || '').trim(),
+    // RFC 8292: a contact for the push services, a mailto: or an https URL; the Pod's own address by default.
+    vapidSubject: (process.env.POD_PUSH_VAPID_SUBJECT || CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '')
+      .trim()
+      .replace(/\/$/, '')
   },
 
   created(this: NotificationsServiceThis) {
     this.store = null;
+    this.pushStore = null;
+    this.vapidKeys = null;
+    this.pushActive = 0;
+    this.pushQueue = [];
+    this.pushFiltersCache = new Map();
+    this.pushSender = sendPush;
     this.pruneTimer = null;
     this.exclusionsCache = new Map();
     this.listMembersCache = new Map();
@@ -151,6 +205,28 @@ const NotificationsService = {
         );
         await pool.end?.().catch(() => undefined);
       }
+      if (this.store && !this.settings.pushEnabled) this.logger.info('[notifications] Push off (POD_PUSH=false)');
+      if (this.store && this.settings.pushEnabled) {
+        const pushStore = new PushStore(pool);
+        try {
+          await pushStore.ensureSchema();
+          const fromEnv = { publicKey: this.settings.vapidPublicKey, privateKey: this.settings.vapidPrivateKey };
+          if (fromEnv.publicKey || fromEnv.privateKey) {
+            if (!vapidKeysMatch(fromEnv)) throw new Error('POD_PUSH_VAPID_PUBLIC_KEY does not match the private key');
+            this.vapidKeys = fromEnv;
+          } else {
+            this.vapidKeys = await pushStore.vapidKeys(generateVapidKeys);
+          }
+          if (!/^(mailto:|https:\/\/)/.test(this.settings.vapidSubject)) {
+            throw new Error('POD_PUSH_VAPID_SUBJECT must be a mailto: or https: address');
+          }
+          this.pushStore = pushStore;
+          this.logger.info('[notifications] Web Push on');
+        } catch (error) {
+          this.vapidKeys = null;
+          this.logger.error('[notifications] Web Push unavailable', (error as Error).message);
+        }
+      }
       if (this.store) {
         const prune = () =>
           this.store!.prune(this.settings.retentionDays).catch(error =>
@@ -176,6 +252,11 @@ const NotificationsService = {
           'GET /marker': 'notifications.getMarker',
           'POST /marker': 'notifications.setMarker',
           'POST /clear': 'notifications.clear',
+          'GET /push/key': 'notifications.pushKey',
+          'GET /push': 'notifications.pushGet',
+          'POST /push': 'notifications.pushSubscribe',
+          'PUT /push': 'notifications.pushUpdate',
+          'DELETE /push': 'notifications.pushUnsubscribe',
           'POST /groups/dismiss': 'notifications.dismissGroup',
           'POST /:id/dismiss': 'notifications.dismiss'
         }
@@ -267,6 +348,98 @@ const NotificationsService = {
       }
     },
     /** For the canonical endpoint: true when rows can be recorded durably. */
+    /** The key a browser subscribes with (PushManager.subscribe's applicationServerKey). */
+    pushKey: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const { keys } = this.requirePush(ctx);
+        await this.requireWebId(ctx);
+        return { public_key: keys.publicKey };
+      }
+    },
+    /** This device's subscription (?endpoint=), or 404. */
+    pushGet: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const { store } = this.requirePush(ctx);
+        const account = await this.requireWebId(ctx);
+        const endpoint = typeof ctx.params.endpoint === 'string' ? ctx.params.endpoint : '';
+        const row = endpoint ? await store.get(account, endpoint) : null;
+        if (!row) throw new MoleculerError('No push subscription for this device', 404, 'NOT_FOUND');
+        return this.subscriptionView(row);
+      }
+    },
+    /**
+     * Subscribes this device: { subscription: { endpoint, keys: { p256dh, auth } }, alerts: { reply: true, … },
+     * policy: 'all' | 'none' } (PushSubscription.toJSON() as browsers give it; Mastodon's shape). Subscribing
+     * the same endpoint again replaces it, also for another account (the browser now belongs to that one).
+     */
+    pushSubscribe: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const { store } = this.requirePush(ctx);
+        const account = await this.requireWebId(ctx);
+        const sub = (ctx.params.subscription ?? ctx.params) as Record<string, unknown>;
+        const keys = (sub?.keys ?? {}) as Record<string, unknown>;
+        let endpoint: string;
+        try {
+          endpoint = await assertPushEndpoint(sub?.endpoint);
+        } catch {
+          throw new MoleculerError(
+            'endpoint must be the https address of a public push service',
+            400,
+            'INVALID_ENDPOINT'
+          );
+        }
+        const p256dh = parseUaPublic(keys.p256dh);
+        const auth = parseAuthSecret(keys.auth);
+        if (!p256dh || !auth) {
+          throw new MoleculerError('keys.p256dh and keys.auth must be the subscription keys', 400, 'INVALID_KEYS');
+        }
+        const policy = ctx.params.policy ?? 'all';
+        if (!(PUSH_POLICIES as readonly unknown[]).includes(policy)) {
+          throw new MoleculerError(`policy must be one of: ${PUSH_POLICIES.join(', ')}`, 400, 'INVALID_POLICY');
+        }
+        const caller = String(ctx.meta?.webId || '');
+        const row = await store.upsert({
+          account,
+          endpoint,
+          p256dh: p256dh.toString('base64url'),
+          auth: auth.toString('base64url'),
+          client: caller && caller !== account ? caller.slice(0, 2048) : '',
+          alerts: normalizeAlerts(ctx.params.alerts),
+          policy: policy as PushPolicy
+        });
+        return this.subscriptionView(row);
+      }
+    },
+    /** Changes which kinds reach this device ({ endpoint, alerts?, policy? }). */
+    pushUpdate: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const { store } = this.requirePush(ctx);
+        const account = await this.requireWebId(ctx);
+        const endpoint = typeof ctx.params.endpoint === 'string' ? ctx.params.endpoint : '';
+        const policy = ctx.params.policy;
+        if (policy !== undefined && !(PUSH_POLICIES as readonly unknown[]).includes(policy)) {
+          throw new MoleculerError(`policy must be one of: ${PUSH_POLICIES.join(', ')}`, 400, 'INVALID_POLICY');
+        }
+        const row = endpoint
+          ? await store.update(account, endpoint, {
+              alerts: ctx.params.alerts === undefined ? undefined : normalizeAlerts(ctx.params.alerts),
+              policy: policy as PushPolicy | undefined
+            })
+          : null;
+        if (!row) throw new MoleculerError('No push subscription for this device', 404, 'NOT_FOUND');
+        return this.subscriptionView(row);
+      }
+    },
+    /** Unsubscribes this device ({ endpoint }). Answers {} whether or not it was subscribed. */
+    pushUnsubscribe: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const { store } = this.requirePush(ctx);
+        const account = await this.requireWebId(ctx);
+        const endpoint = typeof ctx.params.endpoint === 'string' ? ctx.params.endpoint : '';
+        if (endpoint) await store.remove(account, endpoint);
+        return {};
+      }
+    },
     isDurable: {
       visibility: 'protected',
       handler(this: NotificationsServiceThis) {
@@ -282,7 +455,11 @@ const NotificationsService = {
       ) {
         if (!this.store)
           throw new MoleculerError('Notifications are not recorded on this provider', 503, 'UNAVAILABLE');
-        return this.store.recordIntent(ctx.params.intentId, ctx.params.perAccount);
+        const created: CreatedNotification[] = [];
+        const result = await this.store.recordIntent(ctx.params.intentId, ctx.params.perAccount, created);
+        // After the receipt is safe, and without holding it up.
+        if (created.length > 0) void this.pushCreated(created);
+        return result;
       }
     }
   },
@@ -295,11 +472,12 @@ const NotificationsService = {
         const activity = ctx.params?.activity;
         const recipients = ctx.params?.recipients;
         if (!activity || !Array.isArray(recipients)) return;
+        const created: CreatedNotification[] = [];
         for (const recipient of recipients) {
           if (typeof recipient !== 'string') continue;
           try {
             const { add, remove } = classifyReceived(activity, recipient, { bridgePrefix: this.settings.bridgePrefix });
-            if (add.length > 0) await store.insert(recipient, add);
+            if (add.length > 0) await store.insert(recipient, add, store.pool, created);
             if (remove.length > 0) await store.remove(recipient, remove);
           } catch (error) {
             this.logger.warn('[notifications] Could not record a notification', {
@@ -308,11 +486,126 @@ const NotificationsService = {
             });
           }
         }
+        if (created.length > 0) void this.pushCreated(created);
       }
     }
   },
 
   methods: {
+    /**
+     * Sends what was just written to each recipient's devices: only kinds a device asked for, nothing from a
+     * muted or blocked account, nothing a notifications keyword filter hides, and no text one covers. Runs
+     * after the write, never holding up an inbox or a receipt; a failure only loses the push.
+     */
+    async pushCreated(this: NotificationsServiceThis, rows: CreatedNotification[]) {
+      const pushStore = this.pushStore;
+      const keys = this.vapidKeys;
+      const store = this.store;
+      if (!pushStore || !keys || !store) return;
+      const byAccount = new Map<string, CreatedNotification[]>();
+      for (const row of rows) byAccount.set(row.account, [...(byAccount.get(row.account) ?? []), row]);
+      for (const [account, own] of byAccount) {
+        try {
+          const subs = await pushStore.forAccount(account);
+          if (subs.length === 0) continue;
+          const ctx = this.backgroundCtx();
+          const exclusions = await this.exclusionsFor(ctx, account);
+          const actorUris = new Set(exclusions.actorUris);
+          const dids = new Set(exclusions.dids);
+          const filters = await this.pushFiltersFor(account);
+          const unread = await store.unreadCount(account, exclusions).catch(() => null);
+          for (const row of own) {
+            if ((row.actorUri && actorUris.has(row.actorUri)) || (row.actorDid && dids.has(row.actorDid))) continue;
+            const match = filters ? pushFilterMatch(row.excerpt, filters) : null;
+            if (match === 'hide') continue;
+            const payload = pushPayload(row, { hideText: filters === null || match === 'warn', unread });
+            for (const sub of subs) {
+              if (!sub.alerts[row.kind]) continue;
+              this.enqueuePush(async () => {
+                const outcome = await this.pushSender(
+                  {
+                    endpoint: sub.endpoint,
+                    p256dh: sub.p256dh,
+                    auth: sub.auth,
+                    payload,
+                    urgency: urgencyOf(row.kind),
+                    topic: topicOf(row)
+                  },
+                  keys,
+                  this.settings.vapidSubject
+                );
+                if (outcome === 'sent') await pushStore.delivered(sub.id);
+                else await pushStore.failed(sub.id, outcome === 'gone');
+              });
+            }
+          }
+        } catch (error) {
+          this.logger.warn('[notifications] Push not sent', { account, error: (error as Error)?.message });
+        }
+      }
+    },
+
+    /** The account's notifications keyword filters, kept a minute; null when they couldn't be read. */
+    async pushFiltersFor(this: NotificationsServiceThis, account: string): Promise<PushFilter[] | null> {
+      const cached = this.pushFiltersCache.get(account);
+      if (cached && Date.now() - cached.at < PUSH_FILTERS_TTL_MS) return cached.value;
+      try {
+        const answer = (await this.broker.call('user-settings-api.notificationFilters', { webId: account })) as {
+          filters?: PushFilter[];
+        };
+        const filters = Array.isArray(answer?.filters) ? answer.filters : [];
+        return remember(this.pushFiltersCache, account, filters);
+      } catch (error) {
+        // Unread filters show no text: a push must not show what Activity would hide.
+        this.logger.warn('[notifications] Keyword filters unavailable for push', (error as Error).message);
+        return null;
+      }
+    },
+
+    enqueuePush(this: NotificationsServiceThis, job: () => Promise<void>) {
+      const run = (task: () => Promise<void>) => {
+        this.pushActive += 1;
+        task()
+          .catch(error => this.logger.warn('[notifications] Push failed', (error as Error)?.message))
+          .finally(() => {
+            this.pushActive -= 1;
+            const next = this.pushQueue.shift();
+            if (next) run(next);
+          });
+      };
+      if (this.pushActive < PUSH_CONCURRENCY) run(job);
+      else if (this.pushQueue.length < PUSH_QUEUE_MAX) this.pushQueue.push(job);
+      else this.logger.warn('[notifications] Push queue full, a push was dropped');
+    },
+
+    requirePush(this: NotificationsServiceThis, ctx: ApiContext) {
+      if (!this.pushStore || !this.vapidKeys) {
+        ctx.meta.$statusCode = 503;
+        throw new MoleculerError('Push is not available on this provider', 503, 'UNAVAILABLE');
+      }
+      return { store: this.pushStore, keys: this.vapidKeys };
+    },
+
+    subscriptionView(this: NotificationsServiceThis, row: PushSubscriptionRow) {
+      return {
+        id: row.id,
+        endpoint: row.endpoint,
+        alerts: row.alerts,
+        policy: row.policy,
+        server_key: this.vapidKeys?.publicKey ?? null
+      };
+    },
+
+    /** A context for work after a request or event: the broker's calls, no caller's identity. */
+    backgroundCtx(this: NotificationsServiceThis): ApiContext {
+      return {
+        params: {},
+        meta: {},
+        call: <T = unknown,>(action: string, params: Record<string, unknown>) =>
+          this.broker.call(action, params) as Promise<T>
+      };
+    },
+
     /**
      * The accounts whose notifications `account` doesn't see: its mutes and blocks on both protocols, and the
      * members of the moderation lists it mutes or blocks. Kept 30 s per account; lists 5 min each. A read that

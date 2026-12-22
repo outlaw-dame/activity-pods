@@ -1,0 +1,394 @@
+/**
+ * Web Push from the Pod: the RFC 8291 encryption against the RFC's own test vector, VAPID (RFC 8292), what a
+ * push says, how the sender treats push services' answers, the subscription store, and who gets pushed.
+ *
+ * The store tests need Postgres: set NOTIFICATIONS_TEST_PG_URL (a throwaway database). Without it they are
+ * skipped; the rest always run.
+ */
+jest.mock('../config/config', () => ({ BASE_URL: 'https://pod.example/', PORT: 3000 }));
+
+const crypto = require('node:crypto');
+const {
+  encryptPushPayload,
+  fromB64url,
+  b64url,
+  generateVapidKeys,
+  parseAuthSecret,
+  parseUaPublic,
+  vapidAuthorization,
+  vapidKeysMatch,
+  MAX_PLAINTEXT
+} = require('../utils/web-push.mts');
+const { pushFilterMatch, pushPayload, sendPush, topicOf, urgencyOf } = require('../utils/push-sender.mts');
+const { PushStore, normalizeAlerts, MAX_SUBSCRIPTIONS, MAX_FAILURES } = require('../utils/push-store.mts');
+const { NotificationsService } = require('../services/notifications.service.mts');
+
+// RFC 8291 Appendix A.
+const RFC = {
+  plaintext: 'V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24',
+  asPrivate: 'yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw',
+  uaPublic: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+  uaPrivate: 'q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94',
+  salt: 'DGv6ra1nlYgDCS1FRnbzlw',
+  auth: 'BTBZMqHH6r4Tts7J_aSIgg',
+  header:
+    'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8',
+  ciphertext: '8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ'
+};
+
+/** Decrypts as a browser would (RFC 8291 from the user agent's side), to check fresh messages. */
+function decrypt(body, uaPrivate, uaPublic, auth) {
+  const salt = body.subarray(0, 16);
+  const idlen = body[20];
+  const asPublic = body.subarray(21, 21 + idlen);
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.setPrivateKey(uaPrivate);
+  const secret = ecdh.computeSecret(asPublic);
+  const h = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+  const ikm = h(h(auth, secret), Buffer.concat([Buffer.from('WebPush: info\0'), uaPublic, asPublic, Buffer.from([1])]));
+  const prk = h(salt, ikm);
+  const cek = h(prk, Buffer.from('Content-Encoding: aes128gcm\0\x01')).subarray(0, 16);
+  const nonce = h(prk, Buffer.from('Content-Encoding: nonce\0\x01')).subarray(0, 12);
+  const data = body.subarray(21 + idlen);
+  const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce);
+  decipher.setAuthTag(data.subarray(data.length - 16));
+  const padded = Buffer.concat([decipher.update(data.subarray(0, data.length - 16)), decipher.final()]);
+  return padded.subarray(0, padded.lastIndexOf(2));
+}
+
+function device() {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  return { ecdh, p256dh: b64url(ecdh.getPublicKey()), auth: b64url(crypto.randomBytes(16)) };
+}
+
+describe('Web Push encryption and VAPID', () => {
+  test('matches the RFC 8291 test vector byte for byte', () => {
+    const out = encryptPushPayload(fromB64url(RFC.plaintext), fromB64url(RFC.uaPublic), fromB64url(RFC.auth), {
+      salt: fromB64url(RFC.salt),
+      asPrivate: fromB64url(RFC.asPrivate)
+    });
+    expect(b64url(out)).toBe(b64url(Buffer.concat([fromB64url(RFC.header), fromB64url(RFC.ciphertext)])));
+  });
+
+  test('a fresh message decrypts on the device, and two messages never share a key', () => {
+    const d = device();
+    const text = Buffer.from('{"title":"hello"}');
+    const a = encryptPushPayload(text, fromB64url(d.p256dh), fromB64url(d.auth));
+    const b = encryptPushPayload(text, fromB64url(d.p256dh), fromB64url(d.auth));
+    expect(decrypt(a, d.ecdh.getPrivateKey(), fromB64url(d.p256dh), fromB64url(d.auth)).toString()).toBe(
+      '{"title":"hello"}'
+    );
+    expect(a.subarray(0, 16).equals(b.subarray(0, 16))).toBe(false);
+    expect(() => encryptPushPayload(Buffer.alloc(MAX_PLAINTEXT + 1), fromB64url(d.p256dh), fromB64url(d.auth))).toThrow(
+      RangeError
+    );
+  });
+
+  test('VAPID: an ES256 JWT for the endpoint origin, under 24 hours, that verifies with the public key', () => {
+    const keys = generateVapidKeys();
+    expect(vapidKeysMatch(keys)).toBe(true);
+    expect(vapidKeysMatch({ ...keys, publicKey: generateVapidKeys().publicKey })).toBe(false);
+    const now = Date.UTC(2026, 11, 22, 12);
+    const header = vapidAuthorization('https://web.push.apple.com/QGz/abc?x=1', keys, 'https://pod.example', now);
+    const [, jwt, k] = header.match(/^vapid t=([^,]+), k=(.+)$/);
+    expect(k).toBe(keys.publicKey);
+    const [h, c, sig] = jwt.split('.');
+    expect(JSON.parse(fromB64url(h))).toEqual({ typ: 'JWT', alg: 'ES256' });
+    const claims = JSON.parse(fromB64url(c));
+    expect(claims.aud).toBe('https://web.push.apple.com');
+    expect(claims.sub).toBe('https://pod.example');
+    expect(claims.exp - now / 1000).toBeLessThanOrEqual(24 * 3600);
+    const pub = fromB64url(keys.publicKey);
+    const key = crypto.createPublicKey({
+      key: { kty: 'EC', crv: 'P-256', x: b64url(pub.subarray(1, 33)), y: b64url(pub.subarray(33)) },
+      format: 'jwk'
+    });
+    expect(crypto.verify('sha256', Buffer.from(`${h}.${c}`), { key, dsaEncoding: 'ieee-p1363' }, fromB64url(sig))).toBe(
+      true
+    );
+  });
+
+  test('subscription keys: only a point on P-256 and a 16-octet secret are taken', () => {
+    expect(parseUaPublic(RFC.uaPublic)).not.toBeNull();
+    expect(parseUaPublic(b64url(Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)])))).toBeNull();
+    expect(parseUaPublic(b64url(Buffer.alloc(33, 2)))).toBeNull();
+    expect(parseUaPublic('not base64!')).toBeNull();
+    expect(parseAuthSecret(RFC.auth)).not.toBeNull();
+    expect(parseAuthSecret(b64url(Buffer.alloc(15)))).toBeNull();
+  });
+});
+
+const ALICE = 'https://pod.example/alice';
+const BOB = 'https://remote.example/users/bob';
+const row = over => ({
+  id: '42',
+  account: ALICE,
+  kind: 'reply',
+  protocol: 'activitypub',
+  actorUri: BOB,
+  actorDid: null,
+  actorHandle: 'bob@remote.example',
+  statusUri: `${BOB}/statuses/1`,
+  subjectUri: `${ALICE}/data/notes/1`,
+  emoji: null,
+  excerpt: 'Low tide is at four',
+  groupKey: 'reply:1',
+  ...over
+});
+
+describe('what a push says', () => {
+  const read = buf => JSON.parse(buf.toString());
+
+  test('a reply: who, what, and the text, with Mastodon names', () => {
+    const p = read(pushPayload(row(), { hideText: false, unread: 3 }));
+    expect(p).toMatchObject({
+      notification_id: '42',
+      notification_type: 'mention',
+      kind: 'reply',
+      title: '@bob@remote.example replied to you',
+      body: 'Low tide is at four',
+      unread_count: 3
+    });
+  });
+
+  test('no text when a filter covers it, and never for a direct message', () => {
+    expect(read(pushPayload(row(), { hideText: true, unread: null })).body).toBe('');
+    expect(read(pushPayload(row({ kind: 'direct' }), { hideText: false, unread: null })).body).toBe('');
+  });
+
+  test('a reaction shows its emoji; a Bluesky handle reads as one; no handle falls back to the address', () => {
+    expect(read(pushPayload(row({ kind: 'reaction', emoji: '🌊' }), { hideText: false, unread: null })).body).toBe(
+      '🌊'
+    );
+    expect(
+      read(pushPayload(row({ kind: 'favourite', actorHandle: 'mara.bsky.social' }), { hideText: false, unread: null }))
+        .title
+    ).toBe('@mara.bsky.social liked your post');
+    expect(read(pushPayload(row({ actorHandle: null }), { hideText: false, unread: null })).title).toBe(
+      '@bob@remote.example replied to you'
+    );
+  });
+
+  test('stays under the size every push service takes', () => {
+    const big = pushPayload(row({ excerpt: 'x'.repeat(5000), statusUri: `https://a.example/${'y'.repeat(2000)}` }), {
+      hideText: false,
+      unread: 1
+    });
+    expect(big.length).toBeLessThanOrEqual(MAX_PLAINTEXT);
+  });
+
+  test('replies wake the phone, likes wait; likes of one post replace each other while undelivered', () => {
+    expect(urgencyOf('reply')).toBe('normal');
+    expect(urgencyOf('favourite')).toBe('low');
+    expect(topicOf(row())).toBeUndefined();
+    const t = topicOf(row({ kind: 'favourite', groupKey: 'favourite:p:1' }));
+    expect(t).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(topicOf(row({ kind: 'favourite', groupKey: 'favourite:p:1' }))).toBe(t);
+  });
+
+  test('keyword filters: hide drops the push, warn drops the text, matching errs toward less', () => {
+    const filters = [
+      { action: 'warn', terms: ['tide'] },
+      { action: 'hide', terms: ['#Spoilers'] }
+    ];
+    expect(pushFilterMatch('Low TIDE at four', filters)).toBe('warn');
+    expect(pushFilterMatch('no spoilers please', filters)).toBe('hide');
+    expect(pushFilterMatch('nothing here', filters)).toBeNull();
+    expect(pushFilterMatch(null, filters)).toBeNull();
+  });
+});
+
+describe('sending to a push service', () => {
+  const keys = generateVapidKeys();
+  const d = device();
+  const message = endpoint => ({
+    endpoint,
+    p256dh: d.p256dh,
+    auth: d.auth,
+    payload: Buffer.from('{}'),
+    urgency: 'normal',
+    topic: 'abc'
+  });
+
+  test('posts an aes128gcm body with VAPID, TTL, Urgency and Topic, no redirects', async () => {
+    let seen;
+    const fetchImpl = jest.fn(async (url, init) => {
+      seen = { url, init };
+      return { status: 201 };
+    });
+    expect(await sendPush(message('https://93.184.216.34/push/1'), keys, 'https://pod.example', fetchImpl)).toBe(
+      'sent'
+    );
+    expect(seen.init).toMatchObject({ method: 'POST', redirect: 'manual' });
+    expect(seen.init.headers).toMatchObject({
+      'Content-Encoding': 'aes128gcm',
+      TTL: String(48 * 3600),
+      Urgency: 'normal',
+      Topic: 'abc'
+    });
+    expect(seen.init.headers.Authorization).toMatch(/^vapid t=.+, k=/);
+    expect(decrypt(seen.init.body, d.ecdh.getPrivateKey(), fromB64url(d.p256dh), fromB64url(d.auth)).toString()).toBe(
+      '{}'
+    );
+  });
+
+  test('404 and 410 mean the device is gone; other answers and errors are failures', async () => {
+    const answer = status => jest.fn(async () => ({ status }));
+    expect(await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', answer(410))).toBe('gone');
+    expect(await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', answer(404))).toBe('gone');
+    expect(await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', answer(301))).toBe('failed');
+    expect(await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', answer(503))).toBe('failed');
+    const throws = jest.fn(async () => {
+      throw new Error('reset');
+    });
+    expect(await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', throws)).toBe('failed');
+  });
+
+  test('never reaches a private address or plain http', async () => {
+    const fetchImpl = jest.fn(async () => ({ status: 201 }));
+    for (const url of ['https://127.0.0.1/p', 'https://10.0.0.5/p', 'https://[::1]/p', 'http://93.184.216.34/p']) {
+      expect(await sendPush(message(url), keys, 'https://pod.example', fetchImpl)).toBe('failed');
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe('who gets pushed', () => {
+  function service(subs, { exclusions = { actorUris: [], dids: [] }, filters = [] } = {}) {
+    const sent = [];
+    const pushStore = {
+      forAccount: jest.fn(async () => subs),
+      delivered: jest.fn(async () => undefined),
+      failed: jest.fn(async () => undefined)
+    };
+    const self = {
+      settings: { vapidSubject: 'https://pod.example' },
+      store: { unreadCount: jest.fn(async () => 2) },
+      pushStore,
+      vapidKeys: generateVapidKeys(),
+      pushActive: 0,
+      pushQueue: [],
+      logger: { warn: jest.fn() },
+      pushSender: jest.fn(async m => {
+        sent.push(m);
+        return m.endpoint.endsWith('gone') ? 'gone' : 'sent';
+      }),
+      exclusionsFor: jest.fn(async () => exclusions),
+      pushFiltersFor: jest.fn(async () => filters),
+      backgroundCtx: () => ({})
+    };
+    self.enqueuePush = NotificationsService.methods.enqueuePush.bind(self);
+    const run = async rows => {
+      await NotificationsService.methods.pushCreated.call(self, rows);
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+    };
+    return { self, sent, run, pushStore };
+  }
+  const sub = (endpoint, alerts) => ({
+    id: endpoint,
+    endpoint: `https://93.184.216.34/${endpoint}`,
+    p256dh: device().p256dh,
+    auth: 'x',
+    alerts: normalizeAlerts(alerts)
+  });
+
+  test('each device gets only the kinds it asked for', async () => {
+    const { run, sent } = service([sub('phone', { reply: true }), sub('laptop', { favourite: true })]);
+    await run([row(), row({ id: '43', kind: 'favourite' })]);
+    expect(sent.map(m => m.endpoint.split('/').pop()).sort()).toEqual(['laptop', 'phone']);
+    expect(JSON.parse(sent.find(m => m.endpoint.endsWith('phone')).payload).kind).toBe('reply');
+  });
+
+  test('nothing from muted or blocked accounts, nothing a hide filter covers, no text a warn filter covers', async () => {
+    const muted = service([sub('phone', { reply: true })], { exclusions: { actorUris: [BOB], dids: [] } });
+    await muted.run([row()]);
+    expect(muted.sent).toHaveLength(0);
+    const hidden = service([sub('phone', { reply: true })], { filters: [{ action: 'hide', terms: ['tide'] }] });
+    await hidden.run([row()]);
+    expect(hidden.sent).toHaveLength(0);
+    const warned = service([sub('phone', { reply: true })], { filters: [{ action: 'warn', terms: ['tide'] }] });
+    await warned.run([row()]);
+    expect(JSON.parse(warned.sent[0].payload).body).toBe('');
+    const unknown = service([sub('phone', { reply: true })], { filters: null });
+    await unknown.run([row()]);
+    expect(JSON.parse(unknown.sent[0].payload).body).toBe('');
+  });
+
+  test('a gone device is dropped, a delivered one is marked; no devices means no settings read', async () => {
+    const { run, pushStore } = service([sub('gone', { reply: true }), sub('ok', { reply: true })]);
+    await run([row()]);
+    expect(pushStore.failed).toHaveBeenCalledWith('gone', true);
+    expect(pushStore.delivered).toHaveBeenCalledWith('ok');
+    const none = service([]);
+    await none.run([row()]);
+    expect(none.self.exclusionsFor).not.toHaveBeenCalled();
+  });
+});
+
+const PG_URL = process.env.NOTIFICATIONS_TEST_PG_URL;
+const describePg = PG_URL ? describe : describe.skip;
+
+describePg('push subscription store (Postgres)', () => {
+  let pool;
+  let store;
+  beforeAll(async () => {
+    const { Pool } = require('pg');
+    pool = new Pool({ connectionString: PG_URL, max: 3 });
+    await pool.query('DROP TABLE IF EXISTS pod_push_subscriptions, pod_push_keys');
+    store = new PushStore(pool);
+    await store.ensureSchema();
+  });
+  afterAll(async () => {
+    await pool?.end();
+  });
+  const add = (account, endpoint, alerts = { reply: true }) =>
+    store.upsert({
+      account,
+      endpoint,
+      p256dh: 'k',
+      auth: 'a',
+      client: '',
+      alerts: normalizeAlerts(alerts),
+      policy: 'all'
+    });
+
+  test('keys are made once and kept', async () => {
+    const first = await store.vapidKeys(generateVapidKeys);
+    const second = await store.vapidKeys(generateVapidKeys);
+    expect(second).toEqual(first);
+    expect(vapidKeysMatch(first)).toBe(true);
+  });
+
+  test('one row per endpoint: subscribing again replaces it, also for another account', async () => {
+    await add(ALICE, 'https://push.example/1');
+    await add(ALICE, 'https://push.example/1', { favourite: true });
+    expect((await store.forAccount(ALICE)).filter(s => s.endpoint === 'https://push.example/1')).toHaveLength(1);
+    expect((await store.get(ALICE, 'https://push.example/1')).alerts.favourite).toBe(true);
+    await add('https://pod.example/carol', 'https://push.example/1');
+    expect(await store.get(ALICE, 'https://push.example/1')).toBeNull();
+  });
+
+  test(`at most ${MAX_SUBSCRIPTIONS} devices per account; policy none sends nothing`, async () => {
+    for (let i = 0; i < MAX_SUBSCRIPTIONS + 3; i += 1)
+      await add('https://pod.example/dan', `https://push.example/d${i}`);
+    expect(await store.forAccount('https://pod.example/dan')).toHaveLength(MAX_SUBSCRIPTIONS);
+    await store.update('https://pod.example/dan', `https://push.example/d${MAX_SUBSCRIPTIONS + 2}`, { policy: 'none' });
+    expect(await store.forAccount('https://pod.example/dan')).toHaveLength(MAX_SUBSCRIPTIONS - 1);
+  });
+
+  test(`dropped when gone, or after ${MAX_FAILURES} failures in a row; a delivery resets the count`, async () => {
+    const a = await add(ALICE, 'https://push.example/f');
+    for (let i = 0; i < MAX_FAILURES - 1; i += 1) await store.failed(a.id, false);
+    await store.delivered(a.id);
+    for (let i = 0; i < MAX_FAILURES - 1; i += 1) await store.failed(a.id, false);
+    expect(await store.get(ALICE, 'https://push.example/f')).not.toBeNull();
+    await store.failed(a.id, false);
+    expect(await store.get(ALICE, 'https://push.example/f')).toBeNull();
+    const b = await add(ALICE, 'https://push.example/g');
+    await store.failed(b.id, true);
+    expect(await store.get(ALICE, 'https://push.example/g')).toBeNull();
+    expect(await store.remove(ALICE, 'https://push.example/none')).toBe(false);
+  });
+});

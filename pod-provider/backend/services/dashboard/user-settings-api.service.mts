@@ -2813,6 +2813,36 @@ export const UserSettingsApiService = {
      * (user@host, as the mute form and the Mastodon import take it) is looked up by WebFinger, a few per call and
      * kept 6 h (a miss 10 min); a Bluesky handle is resolved to its DID as listAtprotoMuteDids does, and keeps it.
      */
+    /**
+     * Internal (push): the owner's keyword filters that apply to notifications (no contexts listed, or
+     * notifications among them), on and not ended, as action and terms. Push only needs to know whether a
+     * notification's text may be shown, so it matches these loosely and errs toward showing less.
+     */
+    notificationFilters: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
+        const now = Date.now();
+        const entries = await this.listByContainer(ctx, ctx.params.webId, 'filters', { skipAtprotoMirror: true });
+        const filters: { action: string; terms: string[] }[] = [];
+        for (const entry of entries) {
+          if (!entry || entry.enabled === false) continue;
+          const ends = Date.parse(typeof entry.expiresAt === 'string' ? entry.expiresAt : '');
+          if (Number.isFinite(ends) && ends <= now) continue;
+          const contexts = Array.isArray(entry.contexts) ? entry.contexts : [];
+          if (contexts.length > 0 && !contexts.includes('notifications')) continue;
+          const terms = (Array.isArray(entry.terms) ? entry.terms : [entry.pattern])
+            .filter((term: unknown): term is string => typeof term === 'string' && term.trim().length > 0)
+            .map((term: string) => term.trim().slice(0, 200))
+            .slice(0, 50);
+          if (terms.length === 0) continue;
+          filters.push({ action: typeof entry.action === 'string' && entry.action ? entry.action : 'warn', terms });
+          if (filters.length >= 200) break;
+        }
+        return { filters };
+      }
+    },
+
     notificationExclusions: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 } },

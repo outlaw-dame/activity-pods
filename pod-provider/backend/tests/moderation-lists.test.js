@@ -271,6 +271,27 @@ describe('app routes and subscriptions (user-settings-api)', () => {
     expect(data).toMatchObject({ subjectProtocol: 'activitypub-list', name: 'Spam' });
   });
 
+  test('an app sees only the kinds of list subscription it holds rights for', async () => {
+    const entries = {
+      mutes: [{ id: 'm1', subjectCanonicalId: AP_LIST, subjectProtocol: 'activitypub-list' }],
+      blocks: [{ id: 'b1', subjectCanonicalId: AP_LIST, subjectProtocol: 'activitypub-list' }]
+    };
+    const seen = async permissions => {
+      const self = setup(entries);
+      self.requireDelegatedModerationAccess = jest.fn(async () => ({
+        ownerWebId: ALICE,
+        clientId: 'https://app.example/app',
+        consent: null,
+        permissions
+      }));
+      const answer = await settings.actions.listModerationListSubscriptions.call(self, ctx({}));
+      return answer.data.map(item => item.as).sort();
+    };
+    expect(await seen(['write:blocks'])).toEqual(['block']);
+    expect(await seen(['write:mutes'])).toEqual(['mute']);
+    expect(await seen(['read:moderation'])).toEqual(['block', 'mute']);
+  });
+
   test("deleting a list removes the owner's own subscriptions to it, and nothing else", async () => {
     const LOCAL = `${ALICE}/data/moderation-lists/l1`;
     const self = setup({

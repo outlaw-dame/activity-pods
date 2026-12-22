@@ -3427,12 +3427,16 @@ export const UserSettingsApiService = {
 
     /** The owner's subscriptions to lists (Settings mutes and blocks that name a list), either protocol. */
     async listModerationListSubscriptions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const delegated = await this.requireDelegatedModerationAccess(ctx, [
-        'read:moderation',
-        WRITE_BLOCKS,
-        WRITE_MUTES
-      ]);
-      return { data: await this.listSubscriptionEntries(ctx, delegated.ownerWebId) };
+      const kinds = ['read:moderation', WRITE_BLOCKS, WRITE_MUTES];
+      const delegated = await this.requireDelegatedModerationAccess(ctx, kinds, { want: kinds });
+      // read:moderation sees both kinds; an app with only write:blocks sees the blocked lists, and one with only
+      // write:mutes the muted ones, as the blocks and mutes routes keep them apart.
+      const readsAll = this.delegatedHoldsPermission(delegated, 'read:moderation');
+      const containers = (['mutes', 'blocks'] as const).filter(
+        container =>
+          readsAll || this.delegatedHoldsPermission(delegated, container === 'blocks' ? WRITE_BLOCKS : WRITE_MUTES)
+      );
+      return { data: await this.listSubscriptionEntries(ctx, delegated.ownerWebId, containers) };
     },
 
     /**
@@ -4411,9 +4415,14 @@ export const UserSettingsApiService = {
       };
     },
 
-    async listSubscriptionEntries(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+    async listSubscriptionEntries(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      containers: readonly ('mutes' | 'blocks')[] = ['mutes', 'blocks']
+    ) {
       const out = [];
-      for (const container of ['mutes', 'blocks']) {
+      for (const container of containers) {
         const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
         for (const entry of entries) {
           if (isListSubscriptionProtocol(entry?.subjectProtocol)) out.push(this.subscriptionView(entry, container));

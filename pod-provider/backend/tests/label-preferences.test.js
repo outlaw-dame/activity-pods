@@ -4,6 +4,7 @@ const {
   ADULT_CONTENT_WEB_ONLY,
   DEFAULT_LABEL_SETTINGS,
   LABEL_PREFERENCES_CATEGORY,
+  MAX_ATPROTO_CONTENT_LABEL_PREFS,
   MAX_LABEL_PREFERENCES,
   applyLabelChanges,
   atprotoDiffersFrom,
@@ -15,6 +16,7 @@ const {
   labelerDefaultSetting,
   markPendingLabelChanges,
   mergeAtprotoLabelPreferences,
+  planAtprotoLabelPush,
   readLabelPreferences,
   readLabelPreferencesSync,
   reconcileAtprotoLabelPreferences,
@@ -575,6 +577,74 @@ describe('label preferences: ATProto preferences, both ways', () => {
     expect(atprotoDiffersFrom(state, [...same.contentLabelPrefs, same.adultContentPref])).toBe(false);
     expect(atprotoDiffersFrom(EMPTY, [])).toBe(false);
     expect(atprotoDiffersFrom(state, [])).toBe(true);
+  });
+
+  // n distinct preferences of one labeler, as an ATProto app writes them.
+  const labelerPrefs = n =>
+    Array.from({ length: n }, (_, i) => ({
+      $type: 'app.bsky.actor.defs#contentLabelPref',
+      labelerDid: LABELER,
+      label: `label-${i}`,
+      visibility: 'hide'
+    }));
+
+  test('a push carries the ATProto preferences past the Pod limit instead of deleting them', () => {
+    const upstream = labelerPrefs(MAX_LABEL_PREFERENCES + 1);
+    const merged = reconcileAtprotoLabelPreferences(EMPTY, upstream, {
+      pending: false,
+      pendingLabels: [],
+      pendingAdult: false,
+      localUpdatedAt: null,
+      pushedAt: null,
+      baseline: null
+    });
+    expect(merged.state.labels).toHaveLength(MAX_LABEL_PREFERENCES);
+    // Only the adult setting changes on the Pod: the push still holds all 151 preferences.
+    const state = { ...merged.state, adultContentEnabled: true };
+    const plan = planAtprotoLabelPush(state, upstream);
+    expect(plan.error).toBeNull();
+    expect(plan.carried).toBe(1);
+    expect(plan.adultContentEnabled).toBe(true);
+    expect(plan.contentLabelPrefs).toHaveLength(MAX_LABEL_PREFERENCES + 1);
+    expect(plan.contentLabelPrefs).toEqual(expect.arrayContaining(upstream));
+    // The one the Pod could not keep is no difference to push for.
+    expect(atprotoDiffersFrom(merged.state, upstream)).toBe(false);
+  });
+
+  test('a push leaves out only what the Pod removed, and keeps old global names as written', () => {
+    const state = { labels: [{ labeler: null, label: 'porn', visibility: 'hide' }], adultContentEnabled: false };
+    const kept = { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'gore', visibility: 'warn' };
+    const removedPref = { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'nudity', visibility: 'warn' };
+    const upstream = [
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'porn', visibility: 'warn' },
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'nsfw', visibility: 'warn' },
+      kept,
+      removedPref
+    ];
+    const removed = [{ labeler: null, label: 'nudity' }];
+    const plan = planAtprotoLabelPush(state, upstream, removed);
+    expect(plan.error).toBeNull();
+    expect(plan.contentLabelPrefs).toEqual([
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'porn', visibility: 'hide' },
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'nsfw', visibility: 'hide' },
+      kept
+    ]);
+    expect(atprotoDiffersFrom({ ...state, labels: [...state.labels] }, upstream, removed)).toBe(true);
+  });
+
+  test('a push is refused when the ATProto side holds a preference the Pod cannot read', () => {
+    const unreadable = { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'Not-A-Label', visibility: 'hide' };
+    const plan = planAtprotoLabelPush({ ...EMPTY, adultContentEnabled: true }, [unreadable]);
+    expect(plan.error).toMatch(/cannot read/u);
+  });
+
+  test('a push is refused when what it must carry passes the sidecar limit', () => {
+    const upstream = labelerPrefs(MAX_ATPROTO_CONTENT_LABEL_PREFS + 1);
+    const state = { labels: fromAtprotoPreferences(upstream).labels, adultContentEnabled: true };
+    const plan = planAtprotoLabelPush(state, upstream);
+    expect(plan.contentLabelPrefs).toHaveLength(MAX_ATPROTO_CONTENT_LABEL_PREFS + 1);
+    expect(plan.error).toMatch(/more than the 160/u);
+    expect(planAtprotoLabelPush(state, upstream.slice(0, MAX_ATPROTO_CONTENT_LABEL_PREFS)).error).toBeNull();
   });
 });
 
@@ -1147,6 +1217,69 @@ describe('label preferences: the routes', () => {
       baseline: { labels: [{ labeler: null, label: 'sexual', visibility: 'hide' }] }
     });
     expect(pushes(ctx)).toHaveLength(1);
+  });
+
+  const manyLabelerPrefs = n =>
+    Array.from({ length: n }, (_, i) => ({ ...contentLabel(`label-${i}`, 'hide'), labelerDid: LABELER }));
+
+  test('turning adult content on keeps every ATProto preference, past the Pod limit too', async () => {
+    const service = createService();
+    const ctx = createSyncCtx(service);
+    const upstream = manyLabelerPrefs(MAX_LABEL_PREFERENCES + 1);
+    ctx.upstream = [...upstream, adultPref(false)];
+    await mirror(service, ctx, ctx.upstream);
+    ctx.params = { data: { adultContentEnabled: true } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    const pushed = pushes(ctx).pop()[1];
+    expect(pushed.adultContentEnabled).toBe(true);
+    expect(pushed.contentLabelPrefs).toHaveLength(MAX_LABEL_PREFERENCES + 1);
+    expect(pushed.contentLabelPrefs).toEqual(expect.arrayContaining(upstream));
+    expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(false);
+  });
+
+  test('a removal made in Settings is pushed; what it did not touch stays on the ATProto side', async () => {
+    const service = createService();
+    const ctx = createSyncCtx(service);
+    const upstream = manyLabelerPrefs(MAX_LABEL_PREFERENCES + 1);
+    ctx.upstream = [...upstream, adultPref(false)];
+    await mirror(service, ctx, ctx.upstream);
+    ctx.params = { data: { labels: [{ labeler: LABELER, label: 'label-0', visibility: null }] } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    const pushed = pushes(ctx).pop()[1].contentLabelPrefs;
+    expect(pushed).toHaveLength(MAX_LABEL_PREFERENCES);
+    expect(pushed).toEqual(expect.arrayContaining(upstream.slice(1)));
+    expect(pushed).not.toContainEqual(upstream[0]);
+  });
+
+  test('an ATProto preference the Pod cannot read is never deleted by a push: the change stays pending', async () => {
+    const service = createService();
+    const ctx = createSyncCtx(service);
+    const unreadable = contentLabel('Not-A-Label', 'hide');
+    ctx.upstream = [unreadable, adultPref(false)];
+    ctx.params = { data: { adultContentEnabled: true } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    expect(pushes(ctx)).toHaveLength(0);
+    expect(service.logger.error).toHaveBeenCalledWith(expect.stringContaining('not pushed'), expect.any(String));
+    expect(readLabelPreferencesSync(storedValue(service).value)).toMatchObject({ pending: true, pendingAdult: true });
+    expect(readLabelPreferences(storedValue(service).value).adultContentEnabled).toBe(true);
+    // The mirror keeps the change pending and the ATProto side as it is, until the item is gone there.
+    await mirror(service, ctx, [unreadable, adultPref(false)]);
+    expect(pushes(ctx)).toHaveLength(0);
+    expect(ctx.upstream).toEqual([unreadable, adultPref(false)]);
+    await mirror(service, ctx, [adultPref(false)]);
+    expect(pushes(ctx)).toHaveLength(1);
+    expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(false);
+  });
+
+  test('a push that would pass the sidecar limit is refused and the change stays pending', async () => {
+    const service = createService();
+    const ctx = createSyncCtx(service);
+    ctx.upstream = [...manyLabelerPrefs(MAX_ATPROTO_CONTENT_LABEL_PREFS + 1), adultPref(false)];
+    ctx.params = { data: { adultContentEnabled: true } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    expect(pushes(ctx)).toHaveLength(0);
+    expect(service.logger.error).toHaveBeenCalledWith(expect.stringContaining('not pushed'), expect.any(String));
+    expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(true);
   });
 
   test('POD_LABEL_PREFERENCES_ATPROTO_SYNC=false keeps the settings on the Pod only', async () => {

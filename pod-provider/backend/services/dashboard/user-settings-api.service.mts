@@ -50,13 +50,14 @@ import {
   describeGlobalLabels,
   isLabelerDid,
   markPendingLabelChanges,
+  pendingLabelRemovals,
+  planAtprotoLabelPush,
   pushedLabelSync,
   readLabelPreferences,
   readLabelPreferencesSync,
   reconcileAtprotoLabelPreferences,
   sameLabelSnapshot,
-  serializeLabelPreferences,
-  toAtprotoModerationPreferences
+  serializeLabelPreferences
 } from '../../lib/label-preferences.mts';
 import type { LabelKey, LabelPreferencesState, LabelPreferencesSync } from '../../lib/label-preferences.mts';
 import {
@@ -4960,7 +4961,8 @@ export const UserSettingsApiService = {
           : sync;
         let push = false;
         if (upstream.status === 'read') {
-          push = refusedAdultEnable || atprotoDiffersFrom(state, upstream.preferences);
+          push =
+            refusedAdultEnable || atprotoDiffersFrom(state, upstream.preferences, pendingLabelRemovals(state, next));
           next = push
             ? { ...next, pending: true }
             : { ...next, pending: false, pendingLabels: [], pendingAdult: false };
@@ -4969,7 +4971,17 @@ export const UserSettingsApiService = {
           settings.sync.baseline !== null && !sameLabelSnapshot(settings.sync.baseline, next.baseline);
         if (localChange || reconciled || push || next.pending !== settings.sync.pending || baselineMoved) {
           const resourceUri = await this.saveLabelPreferences(ctx, webId, state, settings, next);
-          if (push && (await this.pushLabelPreferencesToAtproto(ctx, webId, state)) === 'pushed') {
+          if (
+            push &&
+            upstream.status === 'read' &&
+            (await this.pushLabelPreferencesToAtproto(
+              ctx,
+              webId,
+              state,
+              upstream.preferences,
+              pendingLabelRemovals(state, next)
+            )) === 'pushed'
+          ) {
             await this.saveLabelPreferences(
               ctx,
               webId,
@@ -5167,26 +5179,38 @@ export const UserSettingsApiService = {
 
     /**
      * Settings -> ATProto preferences: the label preferences become the contentLabelPref items and the
-     * adultContentPref the sidecar keeps for an account hosted there (other preferences are kept). Logged, never
-     * fatal: 'pushed' when the sidecar took them, 'failed' when it did not (the caller keeps the change pending),
-     * 'skipped' when there is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto account
-     * hosted here).
+     * adultContentPref the sidecar keeps for an account hosted there (other preferences are kept). The sidecar
+     * replaces the whole contentLabelPref collection, so the push is built on `upstreamPreferences` (what the ATProto
+     * side holds, read inside the owner's lock): every item there the state lacks is carried over unless `removed`
+     * names it, and nothing is pushed when that cannot be done (planAtprotoLabelPush). Logged, never fatal: 'pushed'
+     * when the sidecar took them, 'failed' when it did not or the push was refused (the caller keeps the change
+     * pending), 'skipped' when there is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto
+     * account hosted here).
      */
     async pushLabelPreferencesToAtproto(
       this: UserSettingsApiServiceThis,
       ctx: UserSettingsCaller,
       webId: string,
-      state: LabelPreferencesState
+      state: LabelPreferencesState,
+      upstreamPreferences: unknown,
+      removed: readonly LabelKey[] = []
     ): Promise<'pushed' | 'failed' | 'skipped'> {
       if (!labelPreferencesAtprotoSync()) return 'skipped';
       try {
         const binding = await this.getAtprotoBindingForWebId(ctx, webId);
         if (!binding || this.isExternalAtprotoBinding(binding)) return 'skipped';
-        const { contentLabelPrefs, adultContentPref } = toAtprotoModerationPreferences(state);
+        const plan = planAtprotoLabelPush(state, upstreamPreferences, removed);
+        if (plan.error) {
+          this.logger.error(
+            '[user-settings] the ATProto label preferences were not pushed, the change stays pending: %s',
+            plan.error
+          );
+          return 'failed';
+        }
         await ctx.call('atproto.block-enforcement.setModerationPreferences', {
           ownerUri: webId,
-          contentLabelPrefs,
-          adultContentEnabled: adultContentPref.enabled
+          contentLabelPrefs: plan.contentLabelPrefs,
+          adultContentEnabled: plan.adultContentEnabled
         });
         return 'pushed';
       } catch (error) {
@@ -5222,8 +5246,11 @@ export const UserSettingsApiService = {
         const settings = await this.readLabelPreferenceSettings(ctx, webId);
         const { sync } = settings;
         const merged = reconcileAtprotoLabelPreferences(settings.state, preferences, sync);
-        const needsPush = merged.refusedAdultEnable || atprotoDiffersFrom(merged.state, preferences);
-        const pushed = needsPush && (await this.pushLabelPreferencesToAtproto(ctx, webId, merged.state)) === 'pushed';
+        const removed = pendingLabelRemovals(merged.state, sync);
+        const needsPush = merged.refusedAdultEnable || atprotoDiffersFrom(merged.state, preferences, removed);
+        const pushed =
+          needsPush &&
+          (await this.pushLabelPreferencesToAtproto(ctx, webId, merged.state, preferences, removed)) === 'pushed';
         const next: LabelPreferencesSync = pushed
           ? pushedLabelSync(sync, merged.state, new Date().toISOString())
           : {

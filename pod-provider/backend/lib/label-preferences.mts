@@ -84,6 +84,8 @@ export const MAX_PENDING_LABEL_KEYS = 300;
 // The sidecar keeps at most 200 ATProto preference items per account; this leaves room for the others (labelers,
 // feeds, muted words, the legacy copies of the global labels).
 export const MAX_LABEL_PREFERENCES = 150;
+// The sidecar's /preferences/moderation route takes at most this many contentLabelPref items in one push.
+export const MAX_ATPROTO_CONTENT_LABEL_PREFS = 160;
 export const MAX_LABEL_CHANGES_PER_REQUEST = 150;
 export const MAX_LABELER_CHANGES_PER_REQUEST = 20;
 /** The refusal an app gets when it tries to change adultContentEnabled. */
@@ -478,20 +480,24 @@ export function toAtprotoModerationPreferences(state: LabelPreferencesState) {
   };
 }
 
-/**
- * ATProto -> Settings: the label preferences and the adult setting an ATProto preferences array holds, read as
- * Bluesky's agent reads them (the last item of a kind wins, "show" means ignore, an old label name counts as the
- * new one unless the new one is set too). adultContentEnabled is null when the array has no adultContentPref.
- */
-export function fromAtprotoPreferences(preferences: unknown): {
-  labels: LabelPreference[];
+/** One contentLabelPref item of an ATProto preferences array: the item as it is, and the preference it holds. */
+interface AtprotoLabelItem {
+  record: Record<string, unknown>;
+  pref: LabelPreference | null;
+}
+
+// Every contentLabelPref item (in order, unreadable ones with pref null), every preference they hold (untruncated)
+// and the adult setting, read as Bluesky's agent reads them.
+function readAtprotoLabelItems(preferences: unknown): {
+  items: AtprotoLabelItem[];
+  labels: Map<string, LabelPreference>;
   adultContentEnabled: boolean | null;
 } {
-  const items = Array.isArray(preferences) ? preferences : [];
+  const items: AtprotoLabelItem[] = [];
   const current = new Map<string, LabelPreference>();
   const legacy = new Map<string, LabelPreference>();
   let adultContentEnabled: boolean | null = null;
-  for (const item of items) {
+  for (const item of Array.isArray(preferences) ? preferences : []) {
     if (!item || typeof item !== 'object') continue;
     const record = item as Record<string, unknown>;
     if (record.$type === ADULT_CONTENT_PREF) {
@@ -503,11 +509,29 @@ export function fromAtprotoPreferences(preferences: unknown): {
     const isLegacy =
       typeof record.label === 'string' && !record.labelerDid && ownValue(LEGACY_TO_GLOBAL, record.label) !== undefined;
     const { pref } = parseLabelPreference({ labeler: record.labelerDid ?? null, label: record.label, visibility });
+    items.push({ record, pref });
     if (!pref) continue;
     (isLegacy ? legacy : current).set(keyOf(pref), pref);
   }
   for (const [key, pref] of legacy) if (!current.has(key)) current.set(key, pref);
-  return { labels: [...current.values()].slice(0, MAX_LABEL_PREFERENCES), adultContentEnabled };
+  return { items, labels: current, adultContentEnabled };
+}
+
+/**
+ * ATProto -> Settings: the label preferences and the adult setting an ATProto preferences array holds, read as
+ * Bluesky's agent reads them (the last item of a kind wins, "show" means ignore, an old label name counts as the
+ * new one unless the new one is set too). adultContentEnabled is null when the array has no adultContentPref.
+ * At most MAX_LABEL_PREFERENCES are kept; planAtprotoLabelPush carries the rest through a push.
+ */
+export function fromAtprotoPreferences(preferences: unknown): {
+  labels: LabelPreference[];
+  adultContentEnabled: boolean | null;
+} {
+  const read = readAtprotoLabelItems(preferences);
+  return {
+    labels: [...read.labels.values()].slice(0, MAX_LABEL_PREFERENCES),
+    adultContentEnabled: read.adultContentEnabled
+  };
 }
 
 /**
@@ -574,11 +598,83 @@ export function reconcileAtprotoLabelPreferences(
   return { ...mergeAtprotoLabelPreferences(state, preferences, sync.baseline), upstream };
 }
 
-/** Does the ATProto side differ from the state (so the Pod should write its state there)? */
-export function atprotoDiffersFrom(state: LabelPreferencesState, preferences: unknown): boolean {
-  const there = fromAtprotoPreferences(preferences);
+/**
+ * The label preferences the Pod means to remove from the ATProto side: those a pending change touched that the state
+ * no longer holds. None when nothing is pending, or when the pending change outgrew its list (pendingLabels null):
+ * an ATProto preference the Pod lacks is then kept there, never removed on a guess.
+ */
+export function pendingLabelRemovals(state: LabelPreferencesState, sync: LabelPreferencesSync): LabelKey[] {
+  if (!sync.pending || !sync.pendingLabels) return [];
+  const held = new Set(state.labels.map(keyOf));
+  return sync.pendingLabels.filter(key => !held.has(keyOf(key)));
+}
+
+/**
+ * What a push to the ATProto side sends: the sidecar replaces the account's whole contentLabelPref collection with
+ * it. It holds the state's items (toAtprotoModerationPreferences) and, carried over as they are, every item the
+ * ATProto side holds that the state does not (past MAX_LABEL_PREFERENCES, or not mirrored yet) unless `removed`
+ * names it, so a push never deletes a preference the Pod did not mean to remove. error says why there must be no
+ * push (the change stays pending): the ATProto side holds an item the Pod cannot read (the sidecar's route takes
+ * only well-formed items, so it could not be carried over), or the items would pass the route's
+ * MAX_ATPROTO_CONTENT_LABEL_PREFS.
+ */
+export function planAtprotoLabelPush(
+  state: LabelPreferencesState,
+  upstreamPreferences: unknown,
+  removed: readonly LabelKey[] = []
+): {
+  contentLabelPrefs: Record<string, unknown>[];
+  adultContentEnabled: boolean;
+  carried: number;
+  error: string | null;
+} {
+  const own = toAtprotoModerationPreferences(state);
+  const held = new Set(state.labels.map(keyOf));
+  const dropped = new Set(removed.map(keyOf));
+  // Keyed as the sidecar keys them (labeler and the label as written): a later item replaces an earlier one.
+  const carried = new Map<string, Record<string, unknown>>();
+  let unreadable = 0;
+  for (const { record, pref } of readAtprotoLabelItems(upstreamPreferences).items) {
+    if (!pref) {
+      unreadable += 1;
+      continue;
+    }
+    const key = keyOf(pref);
+    if (held.has(key) || dropped.has(key)) continue;
+    // The label as the ATProto side wrote it: an old global name stays the legacy copy it is.
+    const label = record.label as string;
+    const item: Record<string, unknown> = { $type: CONTENT_LABEL_PREF, label, visibility: pref.visibility };
+    if (pref.labeler) item.labelerDid = pref.labeler;
+    const sidecarKey = `${pref.labeler || ''}\n${label}`;
+    carried.delete(sidecarKey);
+    carried.set(sidecarKey, item);
+  }
+  const contentLabelPrefs = [...own.contentLabelPrefs, ...carried.values()];
+  let error: string | null = null;
+  if (unreadable > 0) {
+    error = `the ATProto preferences hold ${unreadable} label preference(s) the Pod cannot read; a push would delete them`;
+  } else if (contentLabelPrefs.length > MAX_ATPROTO_CONTENT_LABEL_PREFS) {
+    error = `the push would hold ${contentLabelPrefs.length} label preferences (the Pod's and those kept from the ATProto side), more than the ${MAX_ATPROTO_CONTENT_LABEL_PREFS} the sidecar takes`;
+  }
+  return {
+    contentLabelPrefs,
+    adultContentEnabled: own.adultContentPref.enabled,
+    carried: carried.size,
+    error
+  };
+}
+
+/**
+ * Does the ATProto side differ from the state (so the Pod should write its state there)? A preference there that the
+ * state lacks counts only when `removed` names it: any other is carried through a push (planAtprotoLabelPush).
+ */
+export function atprotoDiffersFrom(
+  state: LabelPreferencesState,
+  preferences: unknown,
+  removed: readonly LabelKey[] = []
+): boolean {
+  const there = readAtprotoLabelItems(preferences);
   if ((there.adultContentEnabled === true) !== (state.adultContentEnabled === true)) return true;
-  if (there.labels.length !== state.labels.length) return true;
-  const byKey = new Map(there.labels.map(pref => [keyOf(pref), pref.visibility]));
-  return state.labels.some(pref => byKey.get(keyOf(pref)) !== pref.visibility);
+  if (state.labels.some(pref => there.labels.get(keyOf(pref))?.visibility !== pref.visibility)) return true;
+  return removed.some(key => there.labels.has(keyOf(key)));
 }

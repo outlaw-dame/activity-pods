@@ -640,10 +640,10 @@ const NotificationsService = {
         .filter(list => typeof list?.protocol === 'string' && typeof list?.uri === 'string')
         .slice(0, MAX_LISTS) as { protocol: string; uri: string }[];
       let complete = true;
+      let failed = false;
       if (lists.length > 0) {
         // Each list counts as soon as it answers; one slow list doesn't drop the others.
         const answered: string[][] = [];
-        let failed = false;
         const reads = lists.map(list =>
           this.listMembers(ctx, account, list.protocol, list.uri).then(ids => {
             if (ids) answered.push(ids);

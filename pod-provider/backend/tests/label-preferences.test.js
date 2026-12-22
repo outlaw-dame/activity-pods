@@ -1259,7 +1259,7 @@ describe('label preferences: the routes', () => {
     ctx.params = { data: { adultContentEnabled: true } };
     await actions.updateOwnerLabelPreferences.call(service, ctx);
     expect(pushes(ctx)).toHaveLength(0);
-    expect(service.logger.error).toHaveBeenCalledWith(expect.stringContaining('not pushed'), expect.any(String));
+    expect(service.logger.warn).toHaveBeenCalledWith(expect.stringContaining('not pushed'), expect.any(String));
     expect(readLabelPreferencesSync(storedValue(service).value)).toMatchObject({ pending: true, pendingAdult: true });
     expect(readLabelPreferences(storedValue(service).value).adultContentEnabled).toBe(true);
     // The mirror keeps the change pending and the ATProto side as it is, until the item is gone there.
@@ -1278,7 +1278,7 @@ describe('label preferences: the routes', () => {
     ctx.params = { data: { adultContentEnabled: true } };
     await actions.updateOwnerLabelPreferences.call(service, ctx);
     expect(pushes(ctx)).toHaveLength(0);
-    expect(service.logger.error).toHaveBeenCalledWith(expect.stringContaining('not pushed'), expect.any(String));
+    expect(service.logger.warn).toHaveBeenCalledWith(expect.stringContaining('not pushed'), expect.any(String));
     expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(true);
   });
 

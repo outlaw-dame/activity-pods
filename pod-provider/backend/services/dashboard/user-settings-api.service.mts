@@ -5201,7 +5201,7 @@ export const UserSettingsApiService = {
         if (!binding || this.isExternalAtprotoBinding(binding)) return 'skipped';
         const plan = planAtprotoLabelPush(state, upstreamPreferences, removed);
         if (plan.error) {
-          this.logger.error(
+          this.logger.warn(
             '[user-settings] the ATProto label preferences were not pushed, the change stays pending: %s',
             plan.error
           );

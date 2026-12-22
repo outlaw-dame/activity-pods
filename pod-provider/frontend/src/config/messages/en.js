@@ -175,6 +175,12 @@ module.exports = {
       write_mutes: 'Mute and unmute accounts for me, on every network',
       write_mutes_help:
         'A mute works as if I made it in Settings: it stays on my Pod and applies in every app. The muted account is not told. The app can also remove any of my mutes.',
+      read_moderation: 'See my filters, mutes, blocks and moderation settings',
+      read_moderation_help:
+        'The app uses them to hide what I asked to hide, the same way my other apps do. It cannot change them.',
+      write_moderation: 'Change my filters and moderation settings',
+      write_moderation_help:
+        'The app can add, change and remove filters and moderation settings for me, and read them. A block or mute it adds stays in Settings only, unless I also let it block or mute for me.',
       unknown: 'Unknown special right "%{key}"'
     },
     card: {

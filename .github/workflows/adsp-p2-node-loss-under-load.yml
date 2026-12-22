@@ -9,6 +9,8 @@ on:
       - 'pod-provider/backend/config/moleculer-fabric.js'
       - 'pod-provider/backend/middlewares/adsp-local-ontology-registration.mts'
       - 'pod-provider/backend/middlewares/adsp-root-entry-evidence.mts'
+      - 'pod-provider/backend/services/outbox-emitter.service.mts'
+      - 'pod-provider/backend/utils/search-consent-actor.mts'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-load.js'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-removal-clock.js'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-persistence-audit.js'
@@ -349,7 +351,7 @@ jobs:
           docker compose $files up -d --no-deps backend_p2_4
           wait_port 3104
 
-          wait "$driver_pid"
+          wait "$driver_pid" || { cat "$log_host"; exit 1; }
           cat "$log_host"
           test -s "$result_host"
           wait "$removal_clock_pid"

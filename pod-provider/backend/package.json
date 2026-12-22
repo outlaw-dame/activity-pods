@@ -139,7 +139,11 @@
     "**/@semapps/ldp/sharp": "0.35.6",
     "**/moleculer-web/@fastify/busboy": "3.2.7",
     "**/email-templates/juice": "11.1.1",
-    "**/zod": "4.6.7"
+    "**/zod": "4.6.7",
+    "**/http-cache-semantics": "4.3.0",
+    "**/parse5": "8.1.1",
+    "**/parse5-htmlparser2-tree-adapter": "8.0.2",
+    "**/parse5-parser-stream": "8.1.1"
   },
   "overrides": {
     "handlebars": "$handlebars",
@@ -211,7 +215,11 @@
     "email-templates": {
       "juice": "11.1.1"
     },
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "http-cache-semantics": "4.3.0",
+    "parse5": "8.1.1",
+    "parse5-htmlparser2-tree-adapter": "8.0.2",
+    "parse5-parser-stream": "8.1.1"
   },
   "devDependencies": {
     "@did-plc/lib": "^1.0.0"

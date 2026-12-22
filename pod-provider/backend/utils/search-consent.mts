@@ -34,6 +34,12 @@ export interface PublicSearchConsent {
   policyOptOut?: boolean;
   /** The author's profile could not be read just now: their choice is unknown, not refused. */
   unresolved?: boolean;
+  /**
+   * The post may be found by its hashtags even though its author's account is out of search, as on Mastodon. Only
+   * true when the author's profile was read and neither it nor the post opts out by tag, noindex or a narrower
+   * searchableBy of the post's own. The sidecar cannot tell this from policyOptOut, which also covers account search.
+   */
+  hashtagDiscoverable?: boolean;
 }
 
 export interface PublicSearchConsentOptions {
@@ -185,9 +191,25 @@ export const hasPublicSearchOptOut = (value: unknown, opts: { ignoreIndexable?: 
   return tags.some(tag => SEARCH_OPTOUT_TAGS.has(tag));
 };
 
+const allowsHashtagDiscovery = (object: unknown, actor: JsonRecord | null): boolean => {
+  const own = getSearchableBy(object);
+  return actor !== null && (own.length === 0 || includesPublic(own)) &&
+    !hasPublicSearchOptOut(object) && !hasPublicSearchOptOut(actor, { ignoreIndexable: true });
+};
+
 export const resolvePublicSearchConsent = (
   object: unknown,
   opts: PublicSearchConsentOptions = {}
+): PublicSearchConsent => {
+  const consent = resolveSearchConsent(object, opts);
+  return allowsHashtagDiscovery(object, asRecord(opts.attributedToActor))
+    ? { ...consent, hashtagDiscoverable: true }
+    : consent;
+};
+
+const resolveSearchConsent = (
+  object: unknown,
+  opts: PublicSearchConsentOptions
 ): PublicSearchConsent => {
   const objectSearchableBy = getSearchableBy(object);
   const actor = asRecord(opts.attributedToActor);

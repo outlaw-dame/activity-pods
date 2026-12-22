@@ -554,6 +554,19 @@ const NotificationsService = {
                 if (allowed === null) continue;
               }
               this.enqueuePush(async () => {
+                // The wait for a slot can be long: the device must still be this account's, with the same keys,
+                // still wanting this kind (turned off, unsubscribed or taken by another account since: not sent).
+                const now = await pushStore.get(account, sub.endpoint);
+                if (
+                  !now ||
+                  now.id !== sub.id ||
+                  now.p256dh !== sub.p256dh ||
+                  now.auth !== sub.auth ||
+                  now.client !== sub.client ||
+                  now.policy === 'none' ||
+                  !now.alerts[row.kind]
+                )
+                  return;
                 const outcome = await this.pushSender(
                   {
                     endpoint: sub.endpoint,

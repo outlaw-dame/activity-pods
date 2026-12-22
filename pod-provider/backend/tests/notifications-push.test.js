@@ -259,6 +259,8 @@ describe('who gets pushed', () => {
     const sent = [];
     const pushStore = {
       forAccount: jest.fn(async () => subs),
+      // What the store holds when a queued push's turn comes (subs may change meanwhile).
+      get: jest.fn(async (account, endpoint) => subs.find(s => s.endpoint === endpoint) ?? null),
       delivered: jest.fn(async () => undefined),
       failed: jest.fn(async () => undefined)
     };
@@ -337,6 +339,19 @@ describe('who gets pushed', () => {
     const none = service([sub('phone', { reply: true })], { filters: [] });
     await none.run([long]);
     expect(JSON.parse(none.sent[0].payload).body).not.toBe('');
+  });
+
+  test('a push waiting for a slot is dropped if the device was turned off, unsubscribed or changed meanwhile', async () => {
+    const subs = [sub('kept', { reply: true }), sub('gone-off', { reply: true }), sub('removed', { reply: true })];
+    const { self, sent } = service(subs);
+    self.pushActive = 8; // every slot busy: the pushes queue
+    await NotificationsService.methods.pushCreated.call(self, [row()]);
+    expect(self.pushQueue).toHaveLength(3);
+    subs[1] = { ...subs[1], alerts: normalizeAlerts({}) };
+    subs.splice(2, 1);
+    self.pushActive = 0;
+    for (const job of self.pushQueue.splice(0)) await job();
+    expect(sent.map(m => m.endpoint.split('/').pop())).toEqual(['kept']);
   });
 
   test('no push while mutes and blocks could not be read in full: a push cannot be taken back', async () => {

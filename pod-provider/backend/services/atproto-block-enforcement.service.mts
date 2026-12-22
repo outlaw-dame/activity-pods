@@ -22,7 +22,10 @@
 //  - POST /api/internal/atproto-blocks/notify: the sidecar's notice of a block record change, a block-list
 //    subscription change, a change of a subscribed list's members, or a preferences change.
 //  - POST /api/internal/atproto-moderation/mutes[/add|/remove]: the sidecar serves app.bsky.graph.muteActor,
-//    unmuteActor and getMutes from the owner's private Settings mutes (one-directional, never a repo record).
+//    unmuteActor and getMutes from the owner's private Settings mutes (one-directional, never a repo record); the
+//    /mutes answer also names the muted Bluesky lists (`lists`), and /mutes/lists/add|remove serve muteActorList
+//    and unmuteActorList (Settings mutes entries with subjectProtocol atproto-list).
+//  - listMembers: the members of any Bluesky moderation list, for the lists an owner subscribes to.
 //
 // On by default; POD_BLOCK_ENFORCEMENT=false turns enforcement, record writes and linking off. Fails open: when
 // a check cannot run, the interaction goes through and a warning is logged.
@@ -258,7 +261,9 @@ export const AtprotoBlockEnforcementService = {
         aliases: {
           'POST /mutes': 'atproto.block-enforcement.sidecarListMutes',
           'POST /mutes/add': 'atproto.block-enforcement.sidecarAddMute',
-          'POST /mutes/remove': 'atproto.block-enforcement.sidecarRemoveMute'
+          'POST /mutes/remove': 'atproto.block-enforcement.sidecarRemoveMute',
+          'POST /mutes/lists/add': 'atproto.block-enforcement.sidecarAddMuteList',
+          'POST /mutes/lists/remove': 'atproto.block-enforcement.sidecarRemoveMuteList'
         }
       },
       toBottom: false
@@ -522,6 +527,52 @@ export const AtprotoBlockEnforcementService = {
           }
           throw error;
         }
+      }
+    },
+    /**
+     * Mute lists (app.bsky.graph.muteActorList / unmuteActorList): a Settings mutes entry naming a Bluesky list
+     * (subjectProtocol atproto-list). The sidecar has resolved the list to its at:// URI and, to mute, checked that
+     * it is a moderation list.
+     */
+    sidecarAddMuteList: {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const webId = this.requireOwnerParam(ctx);
+        const listUri = listUriOf(ctx.params && ctx.params.list);
+        if (!webId || !listUri) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'canonicalAccountId and list (an at:// list URI) are required' };
+        }
+        return ctx.call('user-settings-api.addAtprotoMuteList', { webId, list: listUri });
+      }
+    },
+    sidecarRemoveMuteList: {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const webId = this.requireOwnerParam(ctx);
+        const listUri = listUriOf(ctx.params && ctx.params.list);
+        if (!webId || !listUri) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'canonicalAccountId and list (an at:// list URI) are required' };
+        }
+        return ctx.call('user-settings-api.removeAtprotoMuteList', { webId, list: listUri });
+      }
+    },
+    /**
+     * The members of any Bluesky list (an at:// URI or a bsky.app list link), read by the sidecar from the list
+     * owner's repo: { listUri, name, purpose, members: DID[], memberCount, complete }. Only a moderation list has
+     * members (any other answers none). For the moderation lists an owner subscribes to (services/moderation-lists).
+     */
+    listMembers: {
+      visibility: 'public',
+      params: {
+        list: { type: 'string', min: 1, max: 2048 },
+        limit: { type: 'number', integer: true, positive: true, max: 5000, optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const limit = ctx.params.limit as number | undefined;
+        return this.sidecarRequest('POST', '/api/internal/atproto/lists/members', {
+          list: ctx.params.list.trim(),
+          ...(limit ? { limit } : {})
+        });
       }
     },
     invalidate: {

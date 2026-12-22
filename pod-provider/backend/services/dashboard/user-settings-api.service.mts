@@ -28,6 +28,15 @@ import {
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
 import {
+  ModerationListInputError,
+  containerOfUse,
+  isActivityPubListProtocol,
+  isListSubscriptionProtocol,
+  prepareSubscription
+} from '../../lib/moderation-lists.mts';
+import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
+import { sameIri } from '../../lib/actor-binding.mts';
+import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
   entryDid as atprotoEntryDid,
@@ -1150,6 +1159,21 @@ export const UserSettingsApiService = {
           'GET /apps/moderation/mutes': 'user-settings-api.listAppModerationMutes',
           'POST /apps/moderation/mutes': 'user-settings-api.createAppModerationMute',
           'DELETE /apps/moderation/mutes': 'user-settings-api.removeAppModerationMute',
+          // Moderation lists (services/moderation-lists.service.mts) and subscriptions to lists, for apps. The
+          // static paths come before /:id.
+          'GET /apps/moderation/lists': 'user-settings-api.listAppModerationLists',
+          'POST /apps/moderation/lists': 'user-settings-api.createAppModerationList',
+          'GET /apps/moderation/lists/members': 'user-settings-api.appModerationListMembers',
+          'GET /apps/moderation/lists/subscriptions': 'user-settings-api.listModerationListSubscriptions',
+          'POST /apps/moderation/lists/subscriptions': 'user-settings-api.subscribeModerationList',
+          'DELETE /apps/moderation/lists/subscriptions': 'user-settings-api.unsubscribeModerationList',
+          'POST /apps/moderation/lists/subscriptions/remove': 'user-settings-api.unsubscribeModerationList',
+          'GET /apps/moderation/lists/:id': 'user-settings-api.getAppModerationList',
+          'PATCH /apps/moderation/lists/:id': 'user-settings-api.updateAppModerationList',
+          'DELETE /apps/moderation/lists/:id': 'user-settings-api.removeAppModerationList',
+          'POST /apps/moderation/lists/:id/members': 'user-settings-api.addAppModerationListMembers',
+          'DELETE /apps/moderation/lists/:id/members': 'user-settings-api.removeAppModerationListMembers',
+          'POST /apps/moderation/lists/:id/members/remove': 'user-settings-api.removeAppModerationListMembers',
           'GET /apps/moderation/filters': 'user-settings-api.listAppModerationFilters',
           'POST /apps/moderation/filters': 'user-settings-api.createAppModerationFilter',
           'PUT /apps/moderation/filters': 'user-settings-api.updateAppModerationFilter',
@@ -2691,7 +2715,88 @@ export const UserSettingsApiService = {
           }
           if (did && !dids.includes(did)) dids.push(did);
         }
-        return { dids };
+        // The Bluesky lists the owner mutes (app.bsky.graph.getListMutes), by their at:// URIs; absent when none.
+        const lists: string[] = [];
+        for (const entry of entries) {
+          if (!isAtprotoListProtocol(entry?.subjectProtocol)) continue;
+          const listUri = listUriOf(entry.subjectCanonicalId);
+          if (listUri && !lists.includes(listUri)) lists.push(listUri);
+        }
+        return lists.length > 0 ? { dids, lists } : { dids };
+      }
+    },
+
+    /**
+     * Internal (moderation-lists, when an owner deletes one of their lists): the owner's own subscriptions to it,
+     * mute or block, go with it. Others' subscriptions stay (the list then reads as gone for them).
+     */
+    forgetListSubscriptions: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, listUri: { type: 'string', min: 1, max: 2048 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; listUri: string }>) {
+        const { webId, listUri } = ctx.params;
+        let deleted = 0;
+        for (const container of ['mutes', 'blocks']) {
+          const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+          for (const entry of entries) {
+            if (!isActivityPubListProtocol(entry?.subjectProtocol) || !this.subscriptionNames(entry, listUri)) continue;
+            const resourceUri = entry['@id'] || entry.id;
+            if (!resourceUri) continue;
+            await this.removeSettingsEntry(ctx, webId, resourceUri);
+            deleted += 1;
+          }
+        }
+        return { deleted };
+      }
+    },
+
+    /**
+     * Internal (the sidecar's app.bsky.graph.muteActorList, which has checked that it is a moderation list): mute a
+     * Bluesky list, one Settings mutes entry naming it. Private, no record.
+     */
+    addAtprotoMuteList: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, list: { type: 'string', min: 1, max: 2048 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; list: string }>) {
+        const { webId } = ctx.params;
+        const listUri = listUriOf(ctx.params.list);
+        if (!listUri) throw new MoleculerError('list must be an at:// list URI', 400, 'VALIDATION_ERROR');
+        const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        if (
+          entries.some(
+            entry => isAtprotoListProtocol(entry?.subjectProtocol) && listUriOf(entry.subjectCanonicalId) === listUri
+          )
+        ) {
+          return { created: false };
+        }
+        await this.createSettingsResource(ctx, webId, 'mutes', {
+          subjectCanonicalId: listUri,
+          subjectProtocol: ATPROTO_LIST_PROTOCOL
+        });
+        return { created: true };
+      }
+    },
+
+    /** Internal (the sidecar's app.bsky.graph.unmuteActorList): every Settings mute of this Bluesky list goes. */
+    removeAtprotoMuteList: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, list: { type: 'string', min: 1, max: 2048 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; list: string }>) {
+        const { webId } = ctx.params;
+        const listUri = listUriOf(ctx.params.list);
+        if (!listUri) throw new MoleculerError('list must be an at:// list URI', 400, 'VALIDATION_ERROR');
+        const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        const dataset = getDatasetFromUri(webId);
+        let deleted = 0;
+        for (const entry of entries) {
+          if (!isAtprotoListProtocol(entry?.subjectProtocol) || listUriOf(entry.subjectCanonicalId) !== listUri)
+            continue;
+          const resourceUri = entry?.['@id'] || entry?.id;
+          if (!resourceUri) continue;
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+          deleted += 1;
+        }
+        return { deleted };
       }
     },
 
@@ -2844,6 +2949,16 @@ export const UserSettingsApiService = {
       // The answer is the refusal of a list that cannot be subscribed, so this one runs before the entry is stored.
       if (c === 'blocks' && isAtprotoListProtocol(data.subjectProtocol)) {
         const existing = await this.subscribeBlockListEntry(ctx, webId, data);
+        if (existing) return { data: existing };
+      }
+      // Any other list subscription (an ActivityPub list muted or blocked, a Bluesky list muted): checked, named
+      // and kept once per list (prepareListSubscriptionEntry).
+      if (
+        (c === 'blocks' || c === 'mutes') &&
+        (isActivityPubListProtocol(data.subjectProtocol) ||
+          (c === 'mutes' && isAtprotoListProtocol(data.subjectProtocol)))
+      ) {
+        const existing = await this.prepareListSubscriptionEntry(ctx, webId, c, data);
         if (existing) return { data: existing };
       }
 
@@ -3241,6 +3356,169 @@ export const UserSettingsApiService = {
         ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
         { delegatedContainer: 'mutes' }
       );
+    },
+
+    // ----- Moderation lists, for apps (and the owner's subscriptions) ------------------------------------------
+    //
+    // The lists themselves are kept by services/moderation-lists.service.mts, which these call as the owner the app
+    // acts for. Reading them (and any list's members, to apply a subscription) needs read:moderation; making,
+    // changing and deleting them, write:moderation (an app keeps the owner's moderation lists with it, as it keeps
+    // filters). A subscription is a Settings entry: subscribing as a block is POST /apps/moderation/blocks with the
+    // list (write:blocks makes it the owner's own block list, on Bluesky a listblock record; write:moderation alone
+    // keeps it in Settings only), as a mute POST /apps/moderation/mutes (write:mutes or write:moderation); leaving
+    // needs write:blocks or write:mutes, as removing a block or a mute does.
+
+    async listAppModerationLists(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      return this.callModerationLists(ctx, delegated, 'listMine', {});
+    },
+
+    async getAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      return this.callModerationLists(ctx, delegated, 'getMine', { id: ctx.params.id });
+    },
+
+    async createAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(
+        ctx,
+        delegated,
+        'createList',
+        this.listRequestFields(ctx.params, ['name', 'description', 'members'])
+      );
+    },
+
+    async updateAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'updateList', {
+        ...this.listRequestFields(ctx.params, ['name', 'description']),
+        id: ctx.params.id
+      });
+    },
+
+    async removeAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'removeList', { id: ctx.params.id });
+    },
+
+    async addAppModerationListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'addMembersToList', {
+        ...this.listRequestFields(ctx.params, ['members', 'member', 'subjectCanonicalId', 'subjectProtocol']),
+        id: ctx.params.id
+      });
+    },
+
+    async removeAppModerationListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'removeMembersFromList', {
+        ...this.listRequestFields(ctx.params, ['members', 'member', 'subjectCanonicalId', 'subjectProtocol']),
+        id: ctx.params.id
+      });
+    },
+
+    /**
+     * The members of any list, the owner's own (?id=) or one to subscribe to or already subscribed to (?list=, an
+     * at:// URI, a bsky.app list link or an ActivityPub Collection URI): what an app applies as a mute or a block.
+     */
+    async appModerationListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      const query = ctx.meta?.$query || {};
+      const pick = (name: string) => (ctx.params[name] !== undefined ? ctx.params[name] : query[name]);
+      return this.callModerationLists(ctx, delegated, 'membersOfList', {
+        ...(pick('id') !== undefined ? { id: pick('id') } : {}),
+        ...(pick('list') !== undefined ? { list: pick('list') } : {}),
+        ...(pick('protocol') !== undefined ? { protocol: pick('protocol') } : {}),
+        ...(pick('fresh') !== undefined ? { fresh: pick('fresh') } : {})
+      });
+    },
+
+    /** The owner's subscriptions to lists (Settings mutes and blocks that name a list), either protocol. */
+    async listModerationListSubscriptions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const kinds = ['read:moderation', WRITE_BLOCKS, WRITE_MUTES];
+      const delegated = await this.requireDelegatedModerationAccess(ctx, kinds, { want: kinds });
+      // read:moderation sees both kinds; an app with only write:blocks sees the blocked lists, and one with only
+      // write:mutes the muted ones, as the blocks and mutes routes keep them apart.
+      const readsAll = this.delegatedHoldsPermission(delegated, 'read:moderation');
+      const containers = (['mutes', 'blocks'] as const).filter(
+        container =>
+          readsAll || this.delegatedHoldsPermission(delegated, container === 'blocks' ? WRITE_BLOCKS : WRITE_MUTES)
+      );
+      return { data: await this.listSubscriptionEntries(ctx, delegated.ownerWebId, containers) };
+    },
+
+    /**
+     * Subscribe to a list { list, as: mute | block }: the Settings entry, made as POST /apps/moderation/blocks or
+     * /mutes make it (same rights, same effect). The list is checked (and named) before it is stored.
+     */
+    async subscribeModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      let subscription: { list: string; protocol: ListSubscriptionProtocol; use: SubscriptionUse };
+      try {
+        subscription = prepareSubscription(this.listRequestBody(ctx.params));
+      } catch (error) {
+        throw this.listInputError(error);
+      }
+      const action =
+        subscription.use === 'block'
+          ? 'user-settings-api.createAppModerationBlock'
+          : 'user-settings-api.createAppModerationMute';
+      const answer = await ctx.call<{ data?: SettingsEntry }>(action, {
+        data: { subjectCanonicalId: subscription.list, subjectProtocol: subscription.protocol }
+      });
+      return { data: answer?.data ? this.subscriptionView(answer.data, containerOfUse(subscription.use)) : null };
+    },
+
+    /**
+     * Leave a list { list, as } (or { resourceUri, as }): every Settings entry of that use naming it, as DELETE
+     * /apps/moderation/blocks or /mutes removes one (write:blocks or write:mutes).
+     */
+    async unsubscribeModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const body = { ...(ctx.meta?.$query || {}), ...this.listRequestBody(ctx.params) };
+      const rawUse = String(body.as ?? body.use ?? '')
+        .trim()
+        .toLowerCase();
+      if (rawUse !== 'mute' && rawUse !== 'block') {
+        throw new MoleculerError('as must be mute or block', 400, 'VALIDATION_ERROR', { field: 'as' });
+      }
+      const use = rawUse as SubscriptionUse;
+      const container = containerOfUse(use);
+      const delegated = await this.requireDelegatedModerationAccess(ctx, use === 'block' ? WRITE_BLOCKS : WRITE_MUTES);
+      const webId = delegated.ownerWebId;
+      const entries = (await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true })).filter(entry =>
+        isListSubscriptionProtocol(entry?.subjectProtocol)
+      );
+      let matching: SettingsEntry[];
+      if (typeof body.resourceUri === 'string' && body.resourceUri) {
+        matching = entries.filter(entry => (entry['@id'] || entry.id) === body.resourceUri);
+      } else {
+        let subscription: { list: string; protocol: ListSubscriptionProtocol };
+        try {
+          subscription = prepareSubscription({ ...body, as: use });
+        } catch (error) {
+          throw this.listInputError(error);
+        }
+        matching = entries.filter(entry => this.subscriptionNames(entry, subscription.list));
+        if (matching.length === 0 && subscription.protocol === ATPROTO_LIST_PROTOCOL && !listUriOf(subscription.list)) {
+          // A bsky.app link: the entry names the list by its at:// URI.
+          const resolved = await ctx.call<{ listUri?: string }>('moderation-lists.resolveSubscription', {
+            ownerWebId: webId,
+            protocol: subscription.protocol,
+            uri: subscription.list
+          });
+          if (resolved?.listUri) matching = entries.filter(entry => this.subscriptionNames(entry, resolved.listUri!));
+        }
+      }
+      let deleted = 0;
+      for (const entry of matching) {
+        const resourceUri = entry['@id'] || entry.id;
+        if (!resourceUri) continue;
+        await this.removeSettingsEntry(ctx, webId, resourceUri, {
+          delegatedContainer: container,
+          anyBlock: container === 'blocks'
+        });
+        deleted += 1;
+      }
+      return { deleted };
     },
 
     async listAppModerationFilters(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -4079,6 +4357,127 @@ export const UserSettingsApiService = {
      * URI and refuses anything but a moderation list), then name the list by its at:// URI on the entry. Returns the
      * existing entry when the list is already in Settings (one entry per list). A refusal is the API's answer.
      */
+    /** A request's body as the list routes take it: `data` when the client wraps it (as Settings does), else as is. */
+    listRequestBody(this: UserSettingsApiServiceThis, params: UserSettingsParams | null | undefined): JsonObject {
+      const data = params?.data;
+      if (data && typeof data === 'object' && !Array.isArray(data)) return data as JsonObject;
+      return (params || {}) as JsonObject;
+    },
+
+    /** Only these fields of a request go on to moderation-lists (which refuses any other: a typo is not dropped). */
+    listRequestFields(this: UserSettingsApiServiceThis, params: UserSettingsParams, fields: string[]) {
+      const body = this.listRequestBody(params);
+      const out: JsonObject = {};
+      for (const field of fields) {
+        if (Object.prototype.hasOwnProperty.call(body, field)) out[field] = body[field];
+      }
+      return out;
+    },
+
+    listInputError(this: UserSettingsApiServiceThis, error: unknown) {
+      if (error instanceof ModerationListInputError) {
+        return new MoleculerError(error.message, 400, 'VALIDATION_ERROR', { field: error.field });
+      }
+      return error;
+    },
+
+    /** A moderation-lists action, run as the owner an app acts for (or the signed-in owner). */
+    callModerationLists(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      delegated: DelegatedAccess,
+      action: string,
+      params: JsonObject
+    ) {
+      return ctx.call(`moderation-lists.${action}`, params, { meta: { webId: delegated.ownerWebId } });
+    },
+
+    /** Whether a subscription entry names this list (as typed, or in its canonical form). */
+    subscriptionNames(this: UserSettingsApiServiceThis, entry: SettingsEntry, list: string) {
+      const named = String(entry?.subjectCanonicalId || '').trim();
+      if (!named) return false;
+      const typed = list.trim();
+      if (named === typed) return true;
+      if (isAtprotoListProtocol(entry.subjectProtocol)) {
+        const listUri = listUriOf(typed);
+        return Boolean(listUri) && listUriOf(named) === listUri;
+      }
+      return sameIri(named, typed);
+    },
+
+    /** A subscription entry as the subscription routes answer it. */
+    subscriptionView(this: UserSettingsApiServiceThis, entry: SettingsEntry, container: string) {
+      return {
+        resourceUri: entry['@id'] || entry.id || null,
+        as: container === 'mutes' ? 'mute' : 'block',
+        list: entry.subjectCanonicalId || null,
+        protocol: String(entry.subjectProtocol || '')
+          .trim()
+          .toLowerCase(),
+        name: typeof entry.name === 'string' ? entry.name : null,
+        // Blocks only: an app's settings-only entry (no listblock record) says so.
+        ...(container === 'blocks' && this.isSettingsOnlyBlock(entry)
+          ? { enforcement: BLOCK_ENFORCEMENT_SETTINGS_ONLY }
+          : {}),
+        createdAt: entry.createdAt || null
+      };
+    },
+
+    async listSubscriptionEntries(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      containers: readonly ('mutes' | 'blocks')[] = ['mutes', 'blocks']
+    ) {
+      const out = [];
+      for (const container of containers) {
+        const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+        for (const entry of entries) {
+          if (isListSubscriptionProtocol(entry?.subjectProtocol)) out.push(this.subscriptionView(entry, container));
+        }
+      }
+      return out;
+    },
+
+    /**
+     * A Settings mute or block that subscribes to a list, before it is stored: an ActivityPub list (either use) or
+     * a Bluesky list as a mute (a Bluesky block list goes through subscribeBlockListEntry, which writes its
+     * listblock record). The list is checked (moderation-lists.resolveSubscription: a Bluesky list must be a
+     * moderation list, an ActivityPub one a Collection, a list here one of its moderation lists), named by its
+     * canonical address and given its name; one entry per list and use: an existing one is answered instead.
+     */
+    async prepareListSubscriptionEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      container: string,
+      data: SettingsEntry
+    ) {
+      const protocol: ListSubscriptionProtocol = isActivityPubListProtocol(data.subjectProtocol)
+        ? 'activitypub-list'
+        : ATPROTO_LIST_PROTOCOL;
+      const resolved = await ctx.call<{ listUri?: string; name?: string | null }>(
+        'moderation-lists.resolveSubscription',
+        { ownerWebId: webId, protocol, uri: String(data.subjectCanonicalId || '').trim() }
+      );
+      if (!resolved?.listUri) throw new MoleculerError('The list could not be read', 502, 'LIST_UNAVAILABLE');
+      data.subjectCanonicalId = resolved.listUri;
+      data.subjectProtocol = protocol;
+      if (!data.name && typeof resolved.name === 'string' && resolved.name) data.name = resolved.name.slice(0, 200);
+      const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+      const settingsOnly = container === 'blocks' && this.isSettingsOnlyBlock(data);
+      return (
+        entries.find(
+          entry =>
+            String(entry?.subjectProtocol || '')
+              .trim()
+              .toLowerCase() === protocol &&
+            this.subscriptionNames(entry, resolved.listUri!) &&
+            (container !== 'blocks' || settingsOnly || !this.isSettingsOnlyBlock(entry))
+        ) || null
+      );
+    },
+
     async subscribeBlockListEntry(
       this: UserSettingsApiServiceThis,
       ctx: UserSettingsCaller,

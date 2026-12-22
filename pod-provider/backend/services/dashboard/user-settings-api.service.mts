@@ -2789,7 +2789,7 @@ export const UserSettingsApiService = {
         for (const entry of atEntries) {
           let did = atprotoEntryDid(entry);
           if (!did && toResolve.has(entry)) {
-            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container);
             this.noteMuteResolution(webId, entry, resolution.status);
             did = resolution.did;
           }
@@ -2861,6 +2861,9 @@ export const UserSettingsApiService = {
         const lists = new Map<string, { protocol: string; uri: string }>();
         const handles = new Set<string>();
         const unread = { count: 0 };
+        // Handle-only entries whose account isn't known yet (not looked up this time, or the lookup didn't answer).
+        // One that a lookup found names no account counts as done, so a gone account can't hold pushes for good.
+        let unresolved = 0;
         for (const container of ['mutes', 'blocks']) {
           // Entries that have ended count for nothing, and take no lookup.
           const entries = (
@@ -2869,19 +2872,16 @@ export const UserSettingsApiService = {
             const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
             return Number.isNaN(ends) || ends > now;
           });
-          // Bluesky mutes that name a handle only: resolved (a few per call, least recently tried first) and kept
-          // on the entry.
-          const toResolve =
-            container === 'mutes'
-              ? new Set(
-                  [
-                    ...this.muteEntriesToResolve(
-                      webId,
-                      entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
-                    )
-                  ].slice(0, NOTIFICATION_HANDLE_LOOKUPS)
-                )
-              : new Set<SettingsEntry>();
+          // Bluesky mutes and blocks that name a handle only: resolved (a few per call, least recently tried
+          // first) and kept on the entry.
+          const toResolve = new Set(
+            [
+              ...this.muteEntriesToResolve(
+                webId,
+                entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
+              )
+            ].slice(0, NOTIFICATION_HANDLE_LOOKUPS)
+          );
           for (const entry of entries) {
             const protocol = typeof entry?.subjectProtocol === 'string' ? entry.subjectProtocol : '';
             if (isAtprotoListProtocol(protocol) || isActivityPubListProtocol(protocol)) {
@@ -2909,19 +2909,23 @@ export const UserSettingsApiService = {
                 did = resolution.did;
               }
               if (did) dids.add(did);
+              else if (!named && !this.isKnownMissingMuteSubject(webId, entry)) unresolved += 1;
             } else if (!named && typeof entry?.subjectCanonicalId === 'string') {
               const handle = fediverseHandleOf(entry.subjectCanonicalId);
               if (handle) handles.add(handle);
             }
           }
         }
-        for (const uri of await this.fediverseHandleActors(ctx, [...handles])) actorUris.add(uri);
-        // complete: false when an entry couldn't be read; the list shows notifications anyway, push waits.
+        const handleReport = { unresolved: 0 };
+        for (const uri of await this.fediverseHandleActors(ctx, [...handles], handleReport)) actorUris.add(uri);
+        unresolved += handleReport.unresolved;
+        // complete: false when an entry couldn't be read or a handle isn't resolved yet; the list shows
+        // notifications anyway, push waits.
         return {
           actorUris: [...actorUris],
           dids: [...dids],
           lists: [...lists.values()],
-          complete: unread.count === 0
+          complete: unread.count === 0 && unresolved === 0
         };
       }
     },
@@ -5528,7 +5532,13 @@ export const UserSettingsApiService = {
      * resolver's own deadline): its answer is kept when it comes, and meanwhile the handle waits a minute, so the
      * next reads look up the others.
      */
-    async fediverseHandleActors(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, handles: string[]) {
+    /** report.unresolved counts handles left unknown: not looked up this time (over budget), or the lookup didn't answer in time. */
+    async fediverseHandleActors(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      handles: string[],
+      report?: { unresolved: number }
+    ) {
       if (!this._fediverseHandleActors) this._fediverseHandleActors = new Map();
       const cache = this._fediverseHandleActors;
       const keep = (handle: string, entry: { at: number; uri: string | null; pending?: boolean }) => {
@@ -5549,8 +5559,11 @@ export const UserSettingsApiService = {
             : FEDIVERSE_HANDLE_MISS_TTL_MS;
         if (known && now - known.at < ttl) {
           if (known.uri) uris.push(known.uri);
+          else if (known.pending && report) report.unresolved += 1;
         } else if (lookups.length < NOTIFICATION_HANDLE_LOOKUPS) {
           lookups.push(handle);
+        } else if (report) {
+          report.unresolved += 1;
         }
       }
       const found = await Promise.all(
@@ -5561,13 +5574,20 @@ export const UserSettingsApiService = {
             .call<{ actorUri?: unknown } | null>('activitypub.block-enforcement.resolveSubject', {
               subject: `@${handle}`
             })
-            .catch(() => null)
-            .then(result => {
-              const uri = result?.actorUri;
-              const actor = typeof uri === 'string' && /^https:\/\//i.test(uri) ? uri : null;
-              keep(handle, { at: Date.now(), uri: actor });
-              return actor;
-            });
+            .then(
+              result => {
+                const uri = result?.actorUri;
+                const actor = typeof uri === 'string' && /^https:\/\//i.test(uri) ? uri : null;
+                keep(handle, { at: Date.now(), uri: actor });
+                return actor;
+              },
+              () => {
+                // A failed lookup isn't an answer: kept as pending (tried again soon), and push waits meanwhile.
+                if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+                if (report) report.unresolved += 1;
+                return null;
+              }
+            );
           let timer: NodeJS.Timeout | undefined;
           const late = Symbol('late');
           const wait = new Promise<typeof late>(resolve => {
@@ -5577,6 +5597,7 @@ export const UserSettingsApiService = {
           clearTimeout(timer);
           if (answer !== late) return answer;
           if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+          if (report) report.unresolved += 1;
           return null;
         })
       );

@@ -633,6 +633,18 @@ describe('whom an account doesn’t hear from', () => {
       expect(value.actorUris).toEqual([`${BOB}3`]);
       expect(report.complete).toBe(false);
     }
+    const many = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [],
+        dids: [],
+        lists: Array.from({ length: 51 }, (_, i) => ({ protocol: 'activitypub-list', uri: `${LIST}${i}` }))
+      },
+      'moderation-lists.membersOf': { members: [], complete: true }
+    });
+    const tooMany = { complete: true };
+    await service.exclusionsFor(many, 'https://pod.example/fay', tooMany);
+    expect(tooMany.complete).toBe(false);
+    expect(service.exclusionsCache.has('https://pod.example/fay')).toBe(false);
     const whole = { complete: true };
     await service.exclusionsFor(
       ctxWith({ 'user-settings-api.notificationExclusions': { actorUris: [] } }),

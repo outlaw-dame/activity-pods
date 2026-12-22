@@ -688,9 +688,12 @@ const NotificationsService = {
       if (report && answer?.complete === false) report.complete = false;
       const actorUris = new Set(strings(answer?.actorUris));
       const dids = new Set(strings(answer?.dids));
-      const lists = (Array.isArray(answer?.lists) ? answer.lists : [])
-        .filter(list => typeof list?.protocol === 'string' && typeof list?.uri === 'string')
-        .slice(0, MAX_LISTS) as { protocol: string; uri: string }[];
+      const subscribed = (Array.isArray(answer?.lists) ? answer.lists : []).filter(
+        list => typeof list?.protocol === 'string' && typeof list?.uri === 'string'
+      ) as { protocol: string; uri: string }[];
+      const lists = subscribed.slice(0, MAX_LISTS);
+      // Lists past the first MAX_LISTS aren't read: the list leaves out what it read, push waits.
+      if (report && subscribed.length > MAX_LISTS) report.complete = false;
       let complete = true;
       let failed = false;
       if (lists.length > 0) {
@@ -720,7 +723,9 @@ const NotificationsService = {
       if (report && (!complete || failed)) report.complete = false;
       // With a list still unanswered the answer isn't kept: the next read has its members (kept by listMembers).
       // A failed or partly read list isn't kept either, so every read until it answers knows it is partial.
-      return complete && !failed && answer?.complete !== false ? remember(this.exclusionsCache, account, value) : value;
+      return complete && !failed && subscribed.length <= MAX_LISTS && answer?.complete !== false
+        ? remember(this.exclusionsCache, account, value)
+        : value;
     },
 
     async listMembers(this: NotificationsServiceThis, ctx: ApiContext, account: string, protocol: string, uri: string) {

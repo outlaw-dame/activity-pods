@@ -540,11 +540,11 @@ export function prepareSubscription(input: unknown): {
  * The moderation-lists service writes them as system, through ldp.* directly.
  */
 export function refuseDirectListWrites() {
-  type ForwardContext = {
+  interface ForwardContext {
     params?: { webId?: unknown };
     meta?: { webId?: unknown };
     call: (action: string, params: unknown) => unknown;
-  };
+  }
   const guard = (action: string) => ({
     handler(ctx: ForwardContext) {
       const caller = ctx.params?.webId || ctx.meta?.webId;

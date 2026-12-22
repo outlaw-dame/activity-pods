@@ -18,7 +18,6 @@ import {
   SHARED_DATASET,
   META_GRAPH,
   BODY_OF,
-  deleteBodiesUpdate,
   LAST_OPENED,
   KEPT,
   defaultState,
@@ -36,6 +35,7 @@ const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
 const DEFAULT_LIMIT = 2000;
 
 type JsonRecord = Record<string, unknown>;
+const isRecord = (value: unknown): value is JsonRecord => typeof value === 'object' && value !== null && !Array.isArray(value);
 type Row = Record<string, { value?: string } | undefined>;
 interface Ctx {
   params: { days?: number; limit?: number };
@@ -71,7 +71,7 @@ export const backfillQuery = (now: Date): string => `
 
 /** The posts of every thread whose posts were all last opened before the cutoff and none of which a local user touched. */
 export const candidatesQuery = (cutoff: Date, limit: number): string => `
-  SELECT DISTINCT ?post WHERE {
+  SELECT DISTINCT ?post ?thread WHERE {
     {
       SELECT ?thread WHERE {
         VALUES ?type { ${POST_TYPES.join(' ')} }
@@ -91,10 +91,30 @@ export const candidatesQuery = (cutoff: Date, limit: number): string => `
   }
   LIMIT ${limit}`;
 
-const valuesOf = (rows: unknown, key: string): string[] =>
-  (Array.isArray(rows) ? (rows as Row[]) : [])
-    .map(row => row[key]?.value)
-    .filter((value): value is string => typeof value === 'string' && IRI_BODY.test(value));
+/**
+ * The thread is still prunable: none of its posts (those sharing its context or conversation, or the thread's own post)
+ * was kept or opened since the cutoff. Checked inside each delete, in the same request, so a read or a bookmark that
+ * lands after the candidates were picked keeps the post.
+ */
+const stillPrunable = (post: string, thread: string, cutoff: Date): string => {
+  const at = `"${cutoff.toISOString()}"^^<${XSD_DATETIME}>`;
+  const member = (v: string) =>
+    `{ GRAPH <${META_GRAPH}> { ?gm_${v} <${BODY_OF}> ?${v} } GRAPH ?gm_${v} { ?${v} ?tp_${v} <${thread}> } FILTER(?tp_${v} IN (<${AS}context>, <${AS}conversation>)) }
+      UNION { VALUES ?${v} { <${thread}> <${post}> } }`;
+  return `
+    FILTER NOT EXISTS { ${member('keptMember')} GRAPH <${META_GRAPH}> { ?keptMember <${KEPT}> ?kept } }
+    FILTER NOT EXISTS { ${member('openedMember')} GRAPH <${META_GRAPH}> { ?openedMember <${LAST_OPENED}> ?opened } FILTER(?opened >= ${at}) }`;
+};
+
+/** Removes a post's bodies, their records and its dates and marks, only if its thread is still prunable. */
+export const pruneUpdate = (post: string, thread: string, cutoff: Date): string => {
+  const guard = stillPrunable(post, thread, cutoff);
+  return [
+    `DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${post}> } GRAPH ?g { ?s ?p ?o } ${guard} }`,
+    `DELETE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${post}> } } WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${post}> } ${guard} }`,
+    `DELETE { GRAPH <${META_GRAPH}> { <${post}> ?p ?o } } WHERE { GRAPH <${META_GRAPH}> { <${post}> ?p ?o } ${guard} }`
+  ].join(' ;\n');
+};
 
 const SharedRemotePruneService = {
   name: 'shared-remote-prune',
@@ -155,11 +175,20 @@ const SharedRemotePruneService = {
       const now = new Date();
       await call(backfillQuery(now));
       const cutoff = new Date(now.getTime() - days * DAY_MS);
-      const posts = valuesOf(await call(candidatesQuery(cutoff, limit), MIME_TYPES.JSON), 'post');
-      for (const post of posts) {
-        // Every version of the post (its whole bodies, as a Delete removes them), and its dates and marks.
+      const rows = await call(candidatesQuery(cutoff, limit), MIME_TYPES.JSON);
+      const posts: string[] = [];
+      for (const row of Array.isArray(rows) ? (rows as Row[]) : []) {
+        const post = row.post?.value;
+        const thread = row.thread?.value;
+        if (!post || !thread || !IRI_BODY.test(post) || !IRI_BODY.test(thread)) continue;
+        // Every version of the post (its whole bodies, as a Delete removes them), and its dates and marks, unless the
+        // thread was opened or kept since it was picked.
         // eslint-disable-next-line no-await-in-loop -- one post at a time keeps each update small
-        await call(deleteBodiesUpdate(post));
+        await call(pruneUpdate(post, thread, cutoff));
+        // eslint-disable-next-line no-await-in-loop
+        const left = await call(`ASK { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${post}> } }`, MIME_TYPES.JSON);
+        if (left === true || (isRecord(left) && left.boolean === true)) continue; // opened or kept meanwhile
+        posts.push(post);
         if (this.broker.cacher) {
           // eslint-disable-next-line no-await-in-loop
           await cleanCacheByUri(this.broker.cacher, 'ldp.remote.getStored', post);

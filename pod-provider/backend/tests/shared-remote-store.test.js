@@ -381,6 +381,9 @@ describe('what keeps a thread from being pruned', () => {
       'https://remote.example/notes/2'
     ]);
     expect(shared.interactedWith({ type: 'Follow', actor, object: AUTHOR })).toEqual([]);
+    // A bare object posted by a client counts as its own Create.
+    expect(shared.interactedWith({ type: 'Note', attributedTo: actor, inReplyTo: POST })).toEqual([POST]);
+    expect(shared.interactedWith({ type: 'Note', attributedTo: actor, content: 'hi' })).toEqual([]);
   });
 
   test('the mark is written after the outbox post, and bookmarks mark too', async () => {

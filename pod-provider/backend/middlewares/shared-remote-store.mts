@@ -794,8 +794,14 @@ export function interactedWith(activity: JsonRecord): string[] {
       if (id) uris.push(id);
     }
   }
-  if (types.some(t => AUTHORING_TYPES.has(t))) {
-    for (const object of arrayOf(activity.object)) {
+  // A client may post a bare object (the outbox wraps it in a Create), so a post type counts as its own Create.
+  const authored = types.some(t => AUTHORING_TYPES.has(t))
+    ? arrayOf(activity.object)
+    : types.some(t => POST_TYPES.has(t))
+      ? [activity]
+      : [];
+  if (authored.length > 0) {
+    for (const object of authored) {
       if (!isRecord(object)) continue;
       for (const term of ['inReplyTo', 'quote', 'quoteUrl', 'quoteUri']) {
         for (const value of valuesOf(object, term)) {

@@ -43,7 +43,10 @@ describe('a pruning pass', () => {
       call: jest.fn(async (action, params) => {
         calls.push({ action, params });
         if (action === 'triplestore.dataset.exist') return exists;
-        if (action === 'triplestore.query') return posts.map(value => ({ post: { value } }));
+        if (action === 'triplestore.query') {
+          if (params.query.startsWith('ASK')) return false;
+          return posts.map(value => ({ post: { value }, thread: { value } }));
+        }
         return undefined;
       })
     };
@@ -59,8 +62,10 @@ describe('a pruning pass', () => {
     const deletes = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('DELETE'));
     expect(deletes).toHaveLength(1);
     expect(deletes[0].params.query).toContain(`<${POST}>`);
-    expect(deletes[0].params.query).toContain(shared.deleteBodiesUpdate(POST));
+    expect(deletes[0].params.query).toContain(shared.BODY_OF);
     expect(deletes[0].params.query).toContain(shared.META_GRAPH);
+    expect(deletes[0].params.query).toContain(shared.KEPT);
+    expect(deletes[0].params.query).toContain(shared.LAST_OPENED);
     expect(deletes[0].params.dataset).toBe(shared.SHARED_DATASET);
     expect(shared.defaultState.recent.isCurrent(POST, 'h')).toBe(false);
   });
@@ -117,7 +122,9 @@ test('a pruning pass on Oxigraph removes the bodies, their records and the dates
     call: async (action, params) => {
       if (action === 'triplestore.dataset.exist') return true;
       if (action === 'triplestore.update') return store.update(params.query);
-      return [...store.query(params.query)].map(b => Object.fromEntries([...b.entries()].map(([k, v]) => [k, { value: v.value }])));
+      const answer = store.query(params.query);
+      if (typeof answer === 'boolean') return answer;
+      return [...answer].map(b => Object.fromEntries([...b.entries()].map(([k, v]) => [k, { value: v.value }])));
     }
   };
   const result = await prune.SharedRemotePruneService.methods.runPrune.call({ broker, logger: { info: jest.fn(), warn: jest.fn() } }, 90, 100);
@@ -125,4 +132,44 @@ test('a pruning pass on Oxigraph removes the bodies, their records and the dates
   expect(store.size).toBe(before / 2);
   expect(store.query(`ASK { GRAPH ?g { <https://a.example/new> ?p ?o } }`)).toBe(true);
   expect(store.query(`ASK { GRAPH ?g { <https://a.example/old> ?p ?o } }`)).toBe(false);
+});
+
+test('a post opened or kept after it was picked is not pruned, nor anything in its thread', () => {
+  const oxigraph = require('oxigraph');
+  const AS = 'https://www.w3.org/ns/activitystreams#';
+  const XSD = 'http://www.w3.org/2001/XMLSchema#dateTime';
+  const cutoff = new Date('2026-09-22T00:00:00Z');
+  const thread = 'https://a.example/t1';
+  const setUp = () => {
+    const store = new oxigraph.Store();
+    for (const uri of ['https://a.example/1', 'https://a.example/2']) {
+      store.update(
+        shared.replaceUnlessNewerUpdate(uri, `<${uri}> a <${AS}Note> .\n<${uri}> <${AS}context> <${thread}> .`, null, shared.bodyGraphOf(uri, ''))
+      );
+      store.update(`INSERT DATA { GRAPH <${shared.META_GRAPH}> { <${uri}> <${shared.LAST_OPENED}> "2026-01-01T00:00:00Z"^^<${XSD}> } }`);
+    }
+    return store;
+  };
+  const bodies = store => store.query(`ASK { GRAPH <${shared.META_GRAPH}> { ?g <${shared.BODY_OF}> <https://a.example/1> } }`);
+
+  // Still untouched: it goes.
+  let store = setUp();
+  store.update(prune.pruneUpdate('https://a.example/1', thread, cutoff));
+  expect(bodies(store)).toBe(false);
+
+  // Another post in its thread was bookmarked meanwhile: it stays.
+  store = setUp();
+  store.update(`INSERT DATA { GRAPH <${shared.META_GRAPH}> { <https://a.example/2> <${shared.KEPT}> true } }`);
+  store.update(prune.pruneUpdate('https://a.example/1', thread, cutoff));
+  expect(bodies(store)).toBe(true);
+
+  // It was opened meanwhile: it stays, with its new date.
+  store = setUp();
+  store.update(
+    `DELETE WHERE { GRAPH <${shared.META_GRAPH}> { <https://a.example/1> <${shared.LAST_OPENED}> ?d } } ;
+     INSERT DATA { GRAPH <${shared.META_GRAPH}> { <https://a.example/1> <${shared.LAST_OPENED}> "2026-12-22T00:00:00Z"^^<${XSD}> } }`
+  );
+  store.update(prune.pruneUpdate('https://a.example/1', thread, cutoff));
+  expect(bodies(store)).toBe(true);
+  expect(store.query(`ASK { GRAPH <${shared.META_GRAPH}> { <https://a.example/1> <${shared.LAST_OPENED}> ?d } }`)).toBe(true);
 });

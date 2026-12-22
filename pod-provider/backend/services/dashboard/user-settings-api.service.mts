@@ -667,6 +667,10 @@ interface LabelerCatalogEntry {
   directoryRank?: number;
 }
 
+/** What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. */
+const READ_FEEDS = 'read:feeds';
+const WRITE_FEEDS = 'write:feeds';
+
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
 type UserSettingsApiActions = (typeof UserSettingsApiService)['actions'];
@@ -675,7 +679,11 @@ type UserSettingsApiActions = (typeof UserSettingsApiService)['actions'];
 interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   settings: (typeof UserSettingsApiService)['settings'];
   logger: UserSettingsLogger;
-  broker: { call: CallAction; broadcast?: (event: string, payload: unknown) => Promise<void> | void };
+  broker: {
+    call: CallAction;
+    broadcast?: (event: string, payload: unknown) => Promise<void> | void;
+    emit?: (event: string, payload: unknown) => Promise<void> | void;
+  };
   actions: {
     whoami: LocalAction<Awaited<ReturnType<UserSettingsApiActions['whoami']>>>;
     listProviderInboxEventsInternal: LocalAction<
@@ -713,6 +721,8 @@ type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 const JSON_LD = 'application/ld+json';
 
 const ALLOWED = new Set(['filters', 'blocks', 'mutes', 'preferences', 'app-consents', 'trust-sources']);
+/** Emitted (to one node) when a person's domain blocklists change. */
+export const DOMAIN_BLOCKS_CHANGED_EVENT = 'user-settings.domain-blocks-changed';
 
 const IMMUTABLE_FIELDS = ['@context', '@id', 'id', 'type', '@type', 'createdAt', 'schemaVersion'];
 
@@ -947,6 +957,11 @@ export const UserSettingsApiService = {
     routePath: '/api/dashboard',
     mrfAdminBaseUrl: sidecarBaseUrl(process.env, ['MRF_ADMIN_BASE_URL']),
     mrfAdminToken: process.env.MRF_ADMIN_TOKEN || '',
+    // The sidecar keeps the set of followed hashtags (only a hash of each WebID) to follow fedi.buzz tag
+    // relays and match ATProto posts. FOLLOWED_TAGS_SIDECAR_SYNC=false stops telling it.
+    followedTagsSidecarUrl: sidecarBaseUrl(process.env, ['FOLLOWED_TAGS_SIDECAR_URL']),
+    followedTagsSidecarToken: process.env.SIDECAR_TOKEN || '',
+    followedTagsSidecarSync: process.env.FOLLOWED_TAGS_SIDECAR_SYNC !== 'false',
     internalBridgeToken:
       process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     mrfTimeoutMs: Number(process.env.MRF_TIMEOUT_MS) || 5000,
@@ -1108,6 +1123,8 @@ export const UserSettingsApiService = {
           'POST /hashtags/follows': 'user-settings-api.followHashtag',
           'DELETE /hashtags/follows': 'user-settings-api.unfollowHashtag',
           'POST /hashtags/follows/import': 'user-settings-api.importFollowedHashtags',
+          'GET /feeds/saved': 'user-settings-api.listSavedFeeds',
+          'POST /feeds/saved': 'user-settings-api.updateSavedFeed',
           'GET /app-consents': 'user-settings-api.listAppConsents',
           'POST /app-consents': 'user-settings-api.createAppConsent',
           // OIDC app-facing moderation filters API (delegated access via app-consents)
@@ -2855,6 +2872,7 @@ export const UserSettingsApiService = {
         this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
       }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
+      if (c === 'trust-sources') this.announceDomainBlocks(webId, [data]);
 
       return { data: created };
     },
@@ -2913,6 +2931,7 @@ export const UserSettingsApiService = {
       ) {
         await this.pushLabelersToPreferences(ctx, webId);
       }
+      if (container === 'trust-sources') this.announceDomainBlocks(webId, [existing, next]);
 
       return { data: next };
     },
@@ -3274,6 +3293,43 @@ export const UserSettingsApiService = {
       );
     },
 
+    /**
+     * The owner's saved and pinned feeds, kept as Bluesky keeps them (savedFeedsPrefV2
+     * in the account's private ATProto preferences), so Memory and Bluesky apps agree.
+     */
+    async listSavedFeeds(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      // The owner's own session, or an app acting for the owner with read:feeds (or write:feeds).
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, READ_FEEDS);
+      const result = await this.callSavedFeeds<{ items?: unknown }>(ctx, 'atproto.block-enforcement.getSavedFeeds', {
+        ownerUri: ownerWebId
+      });
+      return { data: { items: Array.isArray(result?.items) ? result.items : [] } };
+    },
+
+    /** Save, pin, unpin ({ type, value, pinned }) or remove ({ type, value, remove: true }) one feed. */
+    async updateSavedFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      // The owner's own session, or an app acting for the owner with write:feeds.
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, WRITE_FEEDS);
+      const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+      const type = input.type;
+      const value = typeof input.value === 'string' ? input.value.trim() : '';
+      if ((type !== 'feed' && type !== 'list' && type !== 'timeline') || !value || value.length > 2048) {
+        throw new MoleculerError('type must be feed, list or timeline, with a value', 400, 'INVALID_SAVED_FEED');
+      }
+      const remove = input.remove === true;
+      if (!remove && typeof input.pinned !== 'boolean') {
+        throw new MoleculerError('pinned must be true or false', 400, 'INVALID_SAVED_FEED');
+      }
+      const result = await this.callSavedFeeds<{ items?: unknown; changed?: unknown }>(
+        ctx,
+        'atproto.block-enforcement.updateSavedFeed',
+        { ownerUri: webId, type, value, ...(remove ? { remove: true } : { pinned: input.pinned }) }
+      );
+      return {
+        data: { items: Array.isArray(result?.items) ? result.items : [], changed: result?.changed === true }
+      };
+    },
+
     async listFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
@@ -3330,6 +3386,11 @@ export const UserSettingsApiService = {
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const parsed = this.parseHashtagFollowImportInput(input.tags);
       const replace = Boolean(input.replace);
+      // The same options for every imported tag, as followHashtag takes them; a Mastodon CSV import sends none,
+      // so it keeps notify on. An app following the tags for someone's interests sends notify: false.
+      const options = this.normalizeHashtagFollowOptions(
+        input.options && typeof input.options === 'object' ? (input.options as Record<string, unknown>) : {}
+      );
 
       let hashtags = replace ? [] : await this.getFollowedHashtags(ctx, webId);
       const existingByTag = new Map(hashtags.map(item => [String(item.tag || '').toLowerCase(), item]));
@@ -3343,9 +3404,7 @@ export const UserSettingsApiService = {
         const next = {
           tag: normalizedTag,
           displayTag: `#${normalizedTag}`,
-          notify: true,
-          includeCrossProtocol: true,
-          includeRelated: true,
+          ...options,
           createdAt: new Date().toISOString()
         };
 
@@ -3368,6 +3427,25 @@ export const UserSettingsApiService = {
   },
 
   methods: {
+    /**
+     * A domain blocklist added, changed or switched on: the starter packs service takes the accounts on those
+     * domains out of this person's packs (DOMAIN_BLOCKS_CHANGED_EVENT, handled once). Never fails the save.
+     */
+    announceDomainBlocks(this: UserSettingsApiServiceThis, webId: string, entries: unknown[]) {
+      const touches = entries.some(entry => {
+        const sourceType = (entry as { sourceType?: unknown } | null)?.sourceType;
+        const value =
+          sourceType && typeof sourceType === 'object' ? (sourceType as { '@value'?: unknown })['@value'] : sourceType;
+        return value === 'domain-blocklist';
+      });
+      if (!touches) return;
+      try {
+        Promise.resolve(this.broker.emit?.(DOMAIN_BLOCKS_CHANGED_EVENT, { webId })).catch(() => undefined);
+      } catch {
+        // The packs are checked again on the next change.
+      }
+    },
+
     /**
      * Remove a Settings entry of the owner (webId), with its effect on each protocol (removeSettingsEntry's
      * callers: the owner's remove action, and the app endpoints).
@@ -6481,6 +6559,25 @@ export const UserSettingsApiService = {
       };
     },
 
+    /** Calls the saved-feeds preferences through the sidecar, turning its errors into answers an app can act on. */
+    async callSavedFeeds<T>(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, action: string, params: object) {
+      try {
+        return await ctx.call<T>(action, params);
+      } catch (error) {
+        const failure = error as { status?: number; code?: string | number; message?: string; type?: string };
+        if (failure.status === 400 || failure.type === 'VALIDATION_ERROR') {
+          throw new MoleculerError(failure.message || 'Not a feed that can be saved', 400, 'INVALID_SAVED_FEED');
+        }
+        // Only the sidecar's own answer that no ATProto account is hosted here for this owner means that; any
+        // other 404 (a sidecar without these routes yet) is the feature being unavailable for now.
+        if (failure.status === 404 && failure.code === 'AccountNotFound') {
+          throw new MoleculerError('This account has no ATProto account hosted here', 409, 'NO_ATPROTO_ACCOUNT');
+        }
+        this.logger.warn('[user-settings] saved feeds unavailable: %s', failure.message);
+        throw new MoleculerError('Saved feeds are unavailable right now', 503, 'SAVED_FEEDS_UNAVAILABLE');
+      }
+    },
+
     requireWebId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller) {
       const webId = ctx.meta.webId;
       if (!webId || webId === 'anon') throw new MoleculerError('Unauthorized', 401);
@@ -6535,6 +6632,10 @@ export const UserSettingsApiService = {
       }
 
       if (requiredPermission === 'read:trust' && scopes.has('write:trust')) {
+        return true;
+      }
+
+      if (requiredPermission === READ_FEEDS && scopes.has(WRITE_FEEDS)) {
         return true;
       }
 
@@ -7109,6 +7210,7 @@ export const UserSettingsApiService = {
           webId
         });
         await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
+        this.syncFollowedTagsToSidecar(webId, nextHashtags);
         return nextHashtags;
       }
 
@@ -7116,7 +7218,36 @@ export const UserSettingsApiService = {
         category: HASHTAG_FOLLOWS_PREF_CATEGORY,
         value: encodePreferenceObject(value)
       });
+      this.syncFollowedTagsToSidecar(webId, nextHashtags);
       return nextHashtags;
+    },
+
+    /**
+     * Tells the sidecar this person's whole followed-tag list, so it follows a fedi.buzz tag relay for each
+     * followed tag and takes in ATProto posts with them. Runs in the background and never fails the save:
+     * the list is sent whole each time, so the next change sets it right.
+     */
+    syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string, hashtags: FollowedHashtag[]) {
+      const { followedTagsSidecarUrl, followedTagsSidecarToken, followedTagsSidecarSync } = this.settings;
+      if (!followedTagsSidecarSync || !followedTagsSidecarUrl || !followedTagsSidecarToken) return;
+      const tags = [...new Set(hashtags.map(item => String(item.tag || '').toLowerCase()).filter(Boolean))];
+      const send = () =>
+        fetch(`${followedTagsSidecarUrl}/internal/followed-tags`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${followedTagsSidecarToken}` },
+          body: JSON.stringify({ webId, tags }),
+          signal: AbortSignal.timeout(5000)
+        }).then(response => {
+          if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+        });
+      Promise.resolve()
+        .then(send)
+        .catch(() => new Promise(resolve => setTimeout(resolve, 1000)).then(send))
+        .catch((error: unknown) => {
+          this.logger.warn('[hashtag-follows] Could not tell the sidecar the followed tags', {
+            error: error instanceof Error ? error.message : String(error)
+          });
+        });
     },
 
     async upsertFollowedHashtag(

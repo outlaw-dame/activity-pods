@@ -6,6 +6,8 @@ export interface PrepareResult {
 }
 
 export const CURRENT_SCHEMA_VERSION = 1;
+// Same value as FEATURES_PREFERENCE_CATEGORY in lib/starter-packs.mts (kept literal: this module imports nothing).
+export const STARTER_PACK_FEATURES_CATEGORY = 'starter-pack-features';
 
 // write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
@@ -16,7 +18,10 @@ export const KNOWN_CONSENT_SCOPES: ReadonlySet<string> = new Set([
   'read:trust',
   'write:trust',
   'write:blocks',
-  'write:mutes'
+  'write:mutes',
+  // The owner's saved and pinned feeds (GET and POST /api/dashboard/feeds/saved).
+  'read:feeds',
+  'write:feeds'
 ]);
 export const TRUST_SOURCE_TYPES: ReadonlySet<string> = new Set([
   'relay',
@@ -243,6 +248,10 @@ export function validatePreference(data: SettingsData | null | undefined): strin
   if (typeof data.category !== 'string' || data.category.trim().length === 0) {
     return 'preference requires a non-empty category';
   }
+  // Whether being featured in someone's starter pack needs the owner's approval (services/starter-packs.service.mts).
+  if (data.category === STARTER_PACK_FEATURES_CATEGORY && !['automatic', 'manual'].includes(data.value as string)) {
+    return `${STARTER_PACK_FEATURES_CATEGORY} value must be automatic or manual`;
+  }
   return null;
 }
 
@@ -271,6 +280,9 @@ export function validateAppConsent(data: SettingsData | null | undefined): strin
   }
   if (scopeList.includes('write:trust') && !scopeList.includes('read:trust')) {
     return 'write:trust requires read:trust';
+  }
+  if (scopeList.includes('write:feeds') && !scopeList.includes('read:feeds')) {
+    return 'write:feeds requires read:feeds';
   }
   return null;
 }

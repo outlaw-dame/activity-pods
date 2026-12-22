@@ -11,6 +11,7 @@ import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { arrayOf } from '@semapps/ldp';
 import { deleteAccountRepo } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
+import { fillSharedBodies } from '../middlewares/shared-remote-store.mts';
 
 /** The parts of the @rdfjs/data-model factory the methods use. */
 interface RdfDataModel {
@@ -81,7 +82,8 @@ const CONFIG = require('../config/config.js') as Record<string, string>;
  * - sec:privateKeyPem: the RSA (ActivityPub) and secp256k1 (ATProto commit and rotation) keys of the `/key` container
  * - sec:secretKeyMultibase: Ed25519 Multikeys of the same container; the other sec: names are spellings no code here
  *   writes today, listed so that a key stored under one of them is not exported either
- * - mls:*PrivateKey: the MLS KeyPackage private keys that mls.keys keeps in the Pod dataset
+ * - mls:*PrivateKey: MLS KeyPackage private keys, which an earlier mls.keys service kept in the Pod dataset (MLS keys now
+ *   stay on the user's devices; still filtered so that a Pod holding old ones never exports them)
  * - semapps:hashedPassword and semapps:resetPasswordToken: the account record that `withSettings` adds
  */
 const EXPORT_SECRET_PREDICATES = [
@@ -192,6 +194,18 @@ export const ManagementService = {
 
         // Delete account information settings data.
         await ctx.call('auth.account.setTombstone', { webId: account.webId });
+
+        // Starter packs: the account leaves the packs it is featured in here, and the consent records of its own
+        // packs' members are deleted (bounded; it never throws, and the deletion goes on whatever happens there).
+        if (this.broker.registry.hasService('starter-packs')) {
+          await ctx
+            .call('starter-packs.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(
+                `[management] starter packs not cleared for a deleted account: ${(error as Error)?.message}`
+              )
+            );
+        }
 
         // Delete uploads.
         const uploadsPath = path.join('./uploads/', username);
@@ -504,15 +518,17 @@ export const ManagementService = {
             `,
             accept: MIME_TYPES.JSON
           });
+      // Each stub of a post whose body is in the provider's shared store gets that body back (shared-remote-store).
+      const filledDump = await fillSharedBodies((action, params) => this.broker.call(action, params), datasetDump);
       // Add settings graph to settings triples
       const settingsGraphNode = namedNode('http://semapps.org/ns/core#settings');
       settingsDump.forEach(record => {
         record.g = settingsGraphNode;
       });
       // Add settings triples to export dataset.
-      datasetDump.push(...settingsDump);
+      for (const record of settingsDump) filledDump.push(record);
       // Convert to rdf-js quads.
-      const allQuads = datasetDump.map(q => quad(q.s, q.p, q.o, q.g));
+      const allQuads = filledDump.map(q => quad(q.s, q.p, q.o, q.g));
       const serializedRdf = await this.serializeQuads(allQuads);
       return serializedRdf;
     }

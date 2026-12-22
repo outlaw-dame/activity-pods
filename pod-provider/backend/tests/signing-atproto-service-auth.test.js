@@ -1,0 +1,129 @@
+'use strict';
+
+// signing.signAtprotoServiceAuth signs the short-lived token the PDS sends to
+// the chat service (Bluesky direct messages). The signer builds the token
+// itself: it must sign only for the bound DID, only for an allowlisted
+// audience and only for a chat.bsky method, and the token must verify.
+
+const crypto = require('crypto');
+const signingSchema = require('../services/signing.service.mts').SigningService;
+
+const TOKEN = 'c'.repeat(64);
+const ACCOUNT = 'http://localhost:3000/alice';
+const DID = 'did:plc:abcdefghijklmnopqrstuvwx';
+const AUTH_META = { $headers: { authorization: `Bearer ${TOKEN}` } };
+
+const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
+const signingKey = {
+  privateKeyPem: pair.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' })
+};
+// secp256k1 order / 2: a valid ATProto signature has s at or below this.
+const HALF_N = BigInt('0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0');
+
+const activeBinding = {
+  canonicalAccountId: ACCOUNT,
+  webId: ACCOUNT,
+  atprotoSource: 'local',
+  atprotoManaged: true,
+  atSigningKeyRef: 'commit-key',
+  atprotoDid: DID,
+  status: 'active'
+};
+
+function sign(params, binding = activeBinding, keyReads = []) {
+  const handler = signingSchema.actions.signAtprotoServiceAuth.handler;
+  const service = { settings: { ...signingSchema.settings, auth: { bearerToken: TOKEN } }, ...signingSchema.methods };
+  return handler.call(service, {
+    params: { canonicalAccountId: ACCOUNT, did: DID, aud: 'did:web:api.bsky.chat', lxm: 'chat.bsky.convo.listConvos', ...params },
+    meta: AUTH_META,
+    async call(action, input) {
+      if (action === 'identitybindings.getByCanonicalAccountId') return binding;
+      if (action === 'keys.getAtprotoKeyPair') {
+        keyReads.push(input.keyRef);
+        return signingKey;
+      }
+      throw new Error(`unexpected call ${action}`);
+    }
+  });
+}
+
+describe('signing.signAtprotoServiceAuth', () => {
+  let savedAudiences;
+  beforeAll(() => {
+    savedAudiences = process.env.ATPROTO_SERVICE_AUTH_AUDIENCES;
+    delete process.env.ATPROTO_SERVICE_AUTH_AUDIENCES;
+  });
+  afterAll(() => {
+    if (savedAudiences === undefined) delete process.env.ATPROTO_SERVICE_AUTH_AUDIENCES;
+    else process.env.ATPROTO_SERVICE_AUTH_AUDIENCES = savedAudiences;
+  });
+
+  test('signs a 60-second ES256K token that verifies with the account key', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const { token, exp } = await sign({});
+    const [h, p, s] = token.split('.');
+    expect(JSON.parse(Buffer.from(h, 'base64url').toString())).toEqual({ typ: 'JWT', alg: 'ES256K' });
+    const payload = JSON.parse(Buffer.from(p, 'base64url').toString());
+    expect(payload).toMatchObject({ iss: DID, aud: 'did:web:api.bsky.chat', lxm: 'chat.bsky.convo.listConvos' });
+    expect(payload.iat).toBeGreaterThanOrEqual(before);
+    expect(payload.exp - payload.iat).toBe(60);
+    expect(exp).toBe(payload.exp);
+    expect(payload.jti).toMatch(/^[0-9a-f]{32}$/);
+
+    const signature = Buffer.from(s, 'base64url');
+    expect(signature).toHaveLength(64);
+    expect(BigInt(`0x${signature.subarray(32).toString('hex')}`) <= HALF_N).toBe(true);
+    const ok = crypto.verify(
+      'sha256',
+      Buffer.from(`${h}.${p}`, 'utf8'),
+      { key: signingKey.publicKeyPem, dsaEncoding: 'ieee-p1363' },
+      signature
+    );
+    expect(ok).toBe(true);
+  });
+
+  test('uses a fresh jti for every token', async () => {
+    const a = JSON.parse(Buffer.from((await sign({})).token.split('.')[1], 'base64url').toString());
+    const b = JSON.parse(Buffer.from((await sign({})).token.split('.')[1], 'base64url').toString());
+    expect(a.jti).not.toBe(b.jti);
+  });
+
+  test('refuses another audience, a non-chat method and a DID that is not bound', async () => {
+    const keyReads = [];
+    await expect(sign({ aud: 'did:web:evil.example' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+    await expect(sign({ lxm: 'com.atproto.server.deleteAccount' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+    await expect(sign({ lxm: 'chat.bsky.convo' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+    await expect(sign({ did: 'did:plc:someoneelseentirelyxxxx' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 400 });
+    expect(keyReads).toEqual([]);
+  });
+
+  test('refuses a binding that is not active', async () => {
+    await expect(sign({}, { ...activeBinding, status: 'pending-plc' })).rejects.toBeTruthy();
+  });
+
+  test('the audience list can be replaced from the environment', async () => {
+    process.env.ATPROTO_SERVICE_AUTH_AUDIENCES = 'did:web:chat.example.org';
+    try {
+      await expect(sign({})).rejects.toMatchObject({ code: 403 });
+      const { token } = await sign({ aud: 'did:web:chat.example.org' });
+      expect(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).aud).toBe('did:web:chat.example.org');
+    } finally {
+      delete process.env.ATPROTO_SERVICE_AUTH_AUDIENCES;
+    }
+  });
+
+  test('refuses a caller without the internal token', async () => {
+    const handler = signingSchema.actions.signAtprotoServiceAuth.handler;
+    const service = { settings: { ...signingSchema.settings, auth: { bearerToken: TOKEN } }, ...signingSchema.methods };
+    await expect(
+      handler.call(service, {
+        params: { canonicalAccountId: ACCOUNT, did: DID, aud: 'did:web:api.bsky.chat', lxm: 'chat.bsky.convo.listConvos' },
+        meta: { $headers: { authorization: 'Bearer wrong' } },
+        call: async () => {
+          throw new Error('must not be called');
+        }
+      })
+    ).rejects.toBeTruthy();
+  });
+});

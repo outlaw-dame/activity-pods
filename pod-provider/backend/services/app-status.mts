@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import { getDatasetFromUri } from '@semapps/ldp';
+import { appModifiedSince } from '../utils/app-modified-at.mts';
 
 // config/config.js is still CommonJS.
 const require = createRequire(import.meta.url);
@@ -71,7 +72,7 @@ export const AppStatusService = {
         installed,
         upgradeNeeded:
           onlineBackend && installed
-            ? (localAppData as AppData)['dc:modified'] != (remoteAppData as AppData)['dc:modified']
+            ? appModifiedSince((localAppData as AppData)['dc:modified'], (remoteAppData as AppData)['dc:modified'])
             : undefined,
         webhookChannels
       };

@@ -14,6 +14,12 @@ import {
 } from './activitypub-delivery-plan.mts';
 import { toFederationWireActivity } from './activitypub-federation-wire.mts';
 import { resolvePublicSearchConsent } from './search-consent.mts';
+import { readSearchConsentActor } from './search-consent-actor.mts';
+import type { ConsentActorLookup } from './search-consent-actor.mts';
+import { embedSelfActor } from './embed-self-actor.mts';
+
+// An actor's Update of itself goes out with the public actor embedded (off switch: SEMAPPS_ACTOR_PROFILE_UPDATE=false).
+const EMBED_SELF_ACTOR = process.env.SEMAPPS_ACTOR_PROFILE_UPDATE !== 'false';
 import type {
   DeliveryPlanV1,
   DeliveryVisibility,
@@ -365,8 +371,9 @@ export function assertSourceRecipientCoverage(activity: unknown, localRecipientU
 }
 
 /** Attach a consent observation to a newly committed local content plan.
- * Failure of the bounded provider actor lookup disables indexing, not
- * federation or Stream1 observation. Never derive a new grant from a
+ * If the bounded provider actor lookup keeps failing, consent is marked
+ * unresolved: nothing new is indexed and nothing indexed is removed.
+ * Federation and Stream1 observation go on. Never derive a new grant from a
  * historical/reconstructed Delivery Plan. */
 async function captureCommittedSearchConsent(
   ctx: PlannerContext, activity: unknown, actorUri: string, visibility: DeliveryVisibility
@@ -383,21 +390,24 @@ async function captureCommittedSearchConsent(
   // provider consent observation; do not infer an author from recipients.
   const attributedTo = object.attributedTo;
   const author = normalizeActorUri(Array.isArray(attributedTo) && attributedTo.length === 1 ? attributedTo[0] : attributedTo);
-  let exactActor: JsonObject | null = null;
+  let lookup: ConsentActorLookup = { actor: null, unavailable: false };
   if (author === actorUri && determineActivityVisibility(object) === 'public') {
-    try {
-      const row = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' }, { timeout: 1000, retries: 0 });
-      if (row && typeof row === 'object' && !Array.isArray(row)) {
-        const candidate = row as JsonObject;
-        if ((candidate.id ?? candidate['@id']) === actorUri &&
-            (candidate.id === undefined || candidate.id === actorUri) &&
-            (candidate['@id'] === undefined || candidate['@id'] === actorUri)) exactActor = candidate;
-      }
-    } catch {
-      // Ordinary delivery is independent of optional public-index consent.
-    }
+    // Ordinary delivery is independent of optional public-index consent.
+    lookup = await readSearchConsentActor(
+      (action, params, options) => ctx.call(action, params, options),
+      actorUri,
+      error =>
+        console.warn('[delivery-plan] Author profile unavailable; search consent unknown', {
+          actorUri,
+          error: error instanceof Error ? error.message : String(error)
+        })
+    );
   }
-  const consent = resolvePublicSearchConsent(object, { attributedToActor: exactActor, localActor: true });
+  const consent = resolvePublicSearchConsent(object, {
+    attributedToActor: lookup.actor,
+    localActor: true,
+    actorUnavailable: lookup.unavailable
+  });
   return {
     searchConsent: { ...consent },
     isPublicIndexable: consent.isPublic && consent.explicitlySet && consent.policyOptOut !== true
@@ -471,7 +481,10 @@ export async function buildDeliveryPlanV1(
     .map(target => target.value as RemoteDeliveryTarget);
 
   const visibility = determineVisibility(activity);
-  const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(activity));
+  const wireSource = EMBED_SELF_ACTOR
+    ? await embedSelfActor(activity as JsonObject, actorUri as string, (action, params) => Promise.resolve(ctx.call(action, params)))
+    : activity;
+  const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(wireSource));
   const plan: DeliveryPlanV1 = {
     schema: DELIVERY_PLAN_SCHEMA,
     intentId: createDeliveryIntentId({

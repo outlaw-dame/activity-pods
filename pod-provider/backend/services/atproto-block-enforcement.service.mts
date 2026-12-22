@@ -101,6 +101,10 @@ interface AtprotoBlockEnforcementParams extends Record<string, unknown> {
   list: string;
   labelers: string[];
   canonicalAccountId?: unknown;
+  type?: string;
+  value?: string;
+  pinned?: boolean;
+  remove?: boolean;
 }
 /** The parts of a Moleculer Context the route hooks, the actions, the event handler and the methods use. */
 interface AtprotoBlockEnforcementContext {
@@ -139,7 +143,7 @@ interface AtprotoBlockEnforcementServiceThis {
     ctx: AtprotoBlockEnforcementContext,
     ownerUri: string,
     did: string,
-    options?: { fresh?: boolean }
+    options?: { fresh?: boolean; complete?: boolean }
   ) => Promise<Relationship>;
   blockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
   unblockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
@@ -266,11 +270,39 @@ export const AtprotoBlockEnforcementService = {
       params: {
         ownerUri: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 },
-        fresh: { type: 'boolean', optional: true }
+        fresh: { type: 'boolean', optional: true },
+        // Throw rather than answer from part of the sources (for a caller that must not fail open).
+        complete: { type: 'boolean', optional: true }
       },
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
-        const { ownerUri, did, fresh } = ctx.params;
-        return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true });
+        const { ownerUri, did, fresh, complete } = ctx.params;
+        return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true, complete: complete === true });
+      }
+    },
+    /** relationship for many DIDs of one owner (at most 100): { [did]: { blocking, blockedBy } }. */
+    relationships: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        dids: { type: 'array', items: 'string', max: 100 },
+        fresh: { type: 'boolean', optional: true },
+        complete: { type: 'boolean', optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const { ownerUri, dids, fresh, complete } = ctx.params as unknown as {
+          ownerUri: string;
+          dids: string[];
+          fresh?: boolean;
+          complete?: boolean;
+        };
+        const answers: Record<string, Relationship> = {};
+        for (const did of [...new Set(dids)]) {
+          answers[did] = await this.relationshipOf(ctx, ownerUri, did, {
+            fresh: fresh === true,
+            complete: complete === true
+          });
+        }
+        return answers;
       }
     },
     filterRecipients: {
@@ -410,6 +442,35 @@ export const AtprotoBlockEnforcementService = {
           'GET',
           `/api/internal/atproto/preferences?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
         );
+      }
+    },
+    getSavedFeeds: {
+      visibility: 'public',
+      params: { ownerUri: { type: 'string', min: 1 } },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest(
+          'GET',
+          `/api/internal/atproto/preferences/saved-feeds?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
+        );
+      }
+    },
+    updateSavedFeed: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        type: { type: 'enum', values: ['feed', 'list', 'timeline'] },
+        value: { type: 'string', min: 1, max: 2048 },
+        pinned: { type: 'boolean', optional: true },
+        remove: { type: 'boolean', optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const { ownerUri, type, value, pinned, remove } = ctx.params;
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/saved-feeds', {
+          canonicalAccountId: ownerUri,
+          type,
+          value,
+          ...(remove === true ? { remove: true } : { pinned })
+        });
       }
     },
     setLabelers: {
@@ -609,7 +670,7 @@ export const AtprotoBlockEnforcementService = {
       ctx: AtprotoBlockEnforcementContext,
       ownerUri: string,
       did: string,
-      { fresh = false }: { fresh?: boolean } = {}
+      { fresh = false, complete = false }: { fresh?: boolean; complete?: boolean } = {}
     ) {
       const none: Relationship = { blocking: false, blockedBy: false };
       if (!isHttpUri(ownerUri) || !isDid(did)) return none;
@@ -643,6 +704,7 @@ export const AtprotoBlockEnforcementService = {
         else failure = error;
       }
       if (!remote && !listedKnown) throw failure;
+      if (complete && failure) throw failure;
 
       const value = {
         blocking: listed || Boolean(remote && remote.blocking),

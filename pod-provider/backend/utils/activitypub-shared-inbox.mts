@@ -26,6 +26,30 @@ export function isSharedInboxEnabled(env: NodeJS.ProcessEnv = process.env): bool
   return !['0', 'false', 'off', 'no'].includes(raw);
 }
 
+export const SHARED_INBOX_URL_ENV = 'APDM_SHARED_INBOX_URL';
+
+/**
+ * Where the provider's actors say their shared inbox is, when it is not the Pod's own `/inbox`: the
+ * federation sidecar's `/sharedInbox`, which verifies each delivery once and passes it to this provider's
+ * shared inbox over the internal bridge, so each Pod still gets its own write. Unset, empty or not a clean
+ * https URL (http only for loopback) whose path ends in /inbox or /sharedInbox: the Pod's own `/inbox`.
+ */
+export function sharedInboxUrlOverride(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = String(env[SHARED_INBOX_URL_ENV] ?? '').trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null;
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (!/\/(inbox|sharedInbox)$/.test(url.pathname)) return null;
+  return url.toString();
+}
+
 function isPlainObject(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -114,4 +138,45 @@ export function planSharedInboxRecipients(
   const aboutSelf = ACTOR_SELF_TYPES.has(type) && idOf(object) === senderUri;
 
   return { candidateActors: [...candidates], includeSenderFollowers: followersAddressed || aboutSelf };
+}
+
+/**
+ * What a refused delivery's signature looked like, for the log: never the signature itself, the body or
+ * any header value but the public key id's host, the algorithm and which headers were signed.
+ */
+export function describeSignature(headers: Record<string, string | undefined>, activity: JsonObject) {
+  const get = (name: string) => {
+    const found = Object.keys(headers || {}).find(key => key.toLowerCase() === name);
+    return found ? headers[found] : undefined;
+  };
+  const signatureInput = get('signature-input') || '';
+  const rfc9421 = Boolean(signatureInput);
+  const cavage = rfc9421 ? '' : get('signature') || '';
+  const param = (name: string) =>
+    rfc9421
+      ? (new RegExp(`;\\s*${name.toLowerCase()}="([^"]*)"`, 'u').exec(signatureInput)?.[1] ?? null)
+      : (new RegExp(`${name}="([^"]*)"`, 'u').exec(cavage)?.[1] ?? null);
+  const hostOf = (value: unknown) => {
+    try {
+      return typeof value === 'string' ? new URL(value).host : null;
+    } catch {
+      return null;
+    }
+  };
+  const algorithm = rfc9421 ? param('alg') : param('algorithm');
+  // RFC 9421 lists its signed components as an inner list: ("@method" "@target-uri" "content-digest").
+  const signedHeaders = rfc9421
+    ? (/=\(([^)]*)\)/u.exec(signatureInput)?.[1]?.replace(/"/gu, '') ?? null)
+    : param('headers');
+  return {
+    scheme: rfc9421 ? 'rfc9421' : cavage ? 'cavage' : 'none',
+    keyIdHost: hostOf(param('keyId')),
+    senderHost: hostOf(idOf(activity.actor)),
+    activityType: typeof activity.type === 'string' ? activity.type : null,
+    algorithm: algorithm && /^[\w-]{1,40}$/u.test(algorithm) ? algorithm : null,
+    signedHeaders: signedHeaders && /^[\w()@ -]{1,200}$/u.test(signedHeaders) ? signedHeaders : null,
+    hasDigest: Boolean(get('digest')),
+    hasContentDigest: Boolean(get('content-digest')),
+    forwardedHost: Boolean(get('x-forwarded-host'))
+  };
 }

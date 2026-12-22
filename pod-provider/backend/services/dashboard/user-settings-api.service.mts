@@ -5479,9 +5479,10 @@ export const UserSettingsApiService = {
     },
 
     /**
-     * The actor URIs of these fediverse handles, by WebFinger: kept 6 h (a miss 10 min), at most a few looked up
-     * per call, each within 2 s. A lookup that doesn't answer in time keeps going: its answer is kept when it comes,
-     * and meanwhile the handle waits a minute, so the next reads look up the others.
+     * The actor URIs of these fediverse handles, by the guarded WebFinger resolver: kept 6 h (a miss 10 min), a few
+     * looked up per call, each waited for 2 s. A lookup that doesn't answer in time keeps going (within the
+     * resolver's own deadline): its answer is kept when it comes, and meanwhile the handle waits a minute, so the
+     * next reads look up the others.
      */
     async fediverseHandleActors(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, handles: string[]) {
       if (!this._fediverseHandleActors) this._fediverseHandleActors = new Map();
@@ -5510,11 +5511,16 @@ export const UserSettingsApiService = {
       }
       const found = await Promise.all(
         lookups.map(async handle => {
+          // Through the guarded resolver blocks use (HTTPS only, no private addresses, redirects checked, its own
+          // deadline): the handle is the account's own text, so it must not reach anything the provider can.
           const lookup = ctx
-            .call<string | null>('webfinger.getRemoteUri', { account: handle })
+            .call<{ actorUri?: unknown } | null>('activitypub.block-enforcement.resolveSubject', {
+              subject: `@${handle}`
+            })
             .catch(() => null)
-            .then(uri => {
-              const actor = typeof uri === 'string' && /^https?:\/\//i.test(uri) ? uri : null;
+            .then(result => {
+              const uri = result?.actorUri;
+              const actor = typeof uri === 'string' && /^https:\/\//i.test(uri) ? uri : null;
               keep(handle, { at: Date.now(), uri: actor });
               return actor;
             });

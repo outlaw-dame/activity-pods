@@ -2841,11 +2841,10 @@ export const UserSettingsApiService = {
           if (contexts.length > 0 && !contexts.includes('notifications')) continue;
           const terms = (Array.isArray(entry.terms) ? entry.terms : [entry.pattern])
             .filter((term: unknown): term is string => typeof term === 'string' && term.trim().length > 0)
-            .map((term: string) => term.trim().slice(0, 200))
-            .slice(0, 50);
+            // A long term cut short matches more often, never less: push errs toward showing less.
+            .map((term: string) => term.trim().slice(0, 200));
           if (terms.length === 0) continue;
           filters.push({ action: typeof entry.action === 'string' && entry.action ? entry.action : 'warn', terms });
-          if (filters.length >= 200) break;
         }
         return { filters };
       }

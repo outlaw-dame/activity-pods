@@ -708,10 +708,11 @@ const NotificationsService = {
         }
       }
       const value = { actorUris: [...actorUris], dids: [...dids] };
-      // A list that failed is left out (as feeds do) and the answer is kept: the next read tries it after 30 s.
+      // A list that failed is left out (as feeds do), and the next read tries it again.
       if (report && (!complete || failed)) report.complete = false;
       // With a list still unanswered the answer isn't kept: the next read has its members (kept by listMembers).
-      return complete && answer?.complete !== false ? remember(this.exclusionsCache, account, value) : value;
+      // A failed or partly read list isn't kept either, so every read until it answers knows it is partial.
+      return complete && !failed && answer?.complete !== false ? remember(this.exclusionsCache, account, value) : value;
     },
 
     async listMembers(this: NotificationsServiceThis, ctx: ApiContext, account: string, protocol: string, uri: string) {

@@ -592,6 +592,38 @@ describe('whom an account doesn’t hear from', () => {
     });
     await expect(service.exclusionsFor(ctx, ALICE)).resolves.toEqual({ actorUris: [`${BOB}1`], dids: [] });
   });
+
+  test('push hears every time that a list or an entry failed: a partial answer is never kept', async () => {
+    const service = make();
+    const failing = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [`${BOB}1`],
+        dids: [],
+        lists: [{ protocol: 'activitypub-list', uri: LIST }]
+      },
+      'moderation-lists.membersOf': new Error('gone')
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const report = { complete: true };
+      await service.exclusionsFor(failing, ALICE, report);
+      expect(report.complete).toBe(false);
+    }
+    const partly = ctxWith({
+      'user-settings-api.notificationExclusions': { actorUris: [], dids: [], complete: false }
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const report = { complete: true };
+      await service.exclusionsFor(partly, 'https://pod.example/carol', report);
+      expect(report.complete).toBe(false);
+    }
+    const whole = { complete: true };
+    await service.exclusionsFor(
+      ctxWith({ 'user-settings-api.notificationExclusions': { actorUris: [] } }),
+      'https://pod.example/dan',
+      whole
+    );
+    expect(whole.complete).toBe(true);
+  });
 });
 
 describe('who may read an account’s notifications', () => {

@@ -2789,7 +2789,7 @@ export const UserSettingsApiService = {
         for (const entry of atEntries) {
           let did = atprotoEntryDid(entry);
           if (!did && toResolve.has(entry)) {
-            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container);
+            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
             this.noteMuteResolution(webId, entry, resolution.status);
             did = resolution.did;
           }
@@ -2904,7 +2904,7 @@ export const UserSettingsApiService = {
             if (isAtprotoProtocol(protocol)) {
               let did = atprotoEntryDid(entry);
               if (!did && toResolve.has(entry)) {
-                const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+                const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container);
                 this.noteMuteResolution(webId, entry, resolution.status);
                 did = resolution.did;
               }

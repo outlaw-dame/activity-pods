@@ -897,4 +897,53 @@ describe('delegated-moderation-api', () => {
       );
     });
   });
+
+  describe('Authorization - SAI special rights', () => {
+    const APP = 'https://pod.example/apps/memory#me';
+    const OWNER = 'https://pod.example/users/bob#me';
+    const ctxWithRights = rights =>
+      createCtx({
+        meta: { webId: APP, impersonatedUser: OWNER, tokenPayload: {} },
+        call: jest.fn(async (actionName, params) => {
+          if (actionName === 'access-authorizations.getSpecialRights') {
+            expect(params).toEqual({ appUri: APP, podOwner: OWNER });
+            return rights;
+          }
+          if (actionName === 'user-settings-api.create') return { data: { id: 'created-123', ...params.data } };
+          throw new Error(`Unexpected action: ${actionName}`);
+        })
+      });
+
+    test('apods:ReadModeration granted on the SAI screen lets the app read moderation', async () => {
+      const service = createService({ listByContainer: jest.fn().mockResolvedValue([]) });
+      const result = await serviceDefinition.actions.listAppModerationPreferences.call(
+        service,
+        ctxWithRights(['apods:ReadInbox', 'apods:ReadModeration'])
+      );
+      expect(Array.isArray(result.data)).toBe(true);
+    });
+
+    test('apods:WriteModeration also answers a read', async () => {
+      const service = createService({ listByContainer: jest.fn().mockResolvedValue([]) });
+      const result = await serviceDefinition.actions.listAppModerationPreferences.call(
+        service,
+        ctxWithRights(['http://activitypods.org/ns/core#WriteModeration'])
+      );
+      expect(Array.isArray(result.data)).toBe(true);
+    });
+
+    test('apods:ReadModeration does not let the app write', async () => {
+      const service = createService();
+      await expect(
+        serviceDefinition.actions.createAppModerationPreference.call(service, ctxWithRights(['apods:ReadModeration']))
+      ).rejects.toMatchObject({ code: 403, type: 'APP_CONSENT_REQUIRED' });
+    });
+
+    test('other special rights grant no moderation access', async () => {
+      const service = createService();
+      await expect(
+        serviceDefinition.actions.listAppModerationPreferences.call(service, ctxWithRights(['apods:ReadInbox']))
+      ).rejects.toMatchObject({ code: 403, type: 'APP_CONSENT_REQUIRED' });
+    });
+  });
 });

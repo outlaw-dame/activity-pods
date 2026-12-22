@@ -23,6 +23,7 @@ import {
   WRITE_BLOCKS,
   WRITE_MUTES,
   isOwnerGrantedScope,
+  isSpecialRightScope,
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
@@ -6742,10 +6743,12 @@ export const UserSettingsApiService = {
 
       const consent = await this.findAppConsentForClient(ctx, impersonatedUser, actingWebId);
       const permissions = [...tokenPermissions, ...this.parseConsentPermissions(consent?.permissions)];
+      // The special rights granted on the SAI screen (blocks, mutes, moderation) are read only when the token and
+      // the app consent fall short of a scope that such a right can carry.
       const needsSpecialRights =
         (!this.hasAnyConsentPermission(permissions, requiredPermissions) &&
-          requiredPermissions.some(isOwnerGrantedScope)) ||
-        want.some(permission => isOwnerGrantedScope(permission) && lacks(permissions, permission));
+          requiredPermissions.some(isSpecialRightScope)) ||
+        want.some(permission => isSpecialRightScope(permission) && lacks(permissions, permission));
       if (needsSpecialRights) {
         permissions.push(...(await this.appSpecialRightPermissions(ctx, impersonatedUser, actingWebId)));
       }

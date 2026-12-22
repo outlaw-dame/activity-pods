@@ -12,6 +12,7 @@ import ManageAccountsIcon from '@mui/icons-material/ManageAccounts';
 import HelpOutlineIcon from '@mui/icons-material/HelpOutline';
 import BlockIcon from '@mui/icons-material/Block';
 import VolumeOffIcon from '@mui/icons-material/VolumeOff';
+import ShieldIcon from '@mui/icons-material/Shield';
 import { arrayOf } from '../../utils';
 import useFetchShapeTree from '../../hooks/useFetchShapeTree';
 
@@ -63,6 +64,18 @@ const specialRights = {
     label: 'app.authorization.write_mutes',
     help: 'app.authorization.write_mutes_help',
     icon: VolumeOffIcon
+  },
+  // read:moderation and write:moderation on the Pod's app endpoints: the owner's filters, mutes, blocks, preferences
+  // and trusted moderation sources.
+  'apods:ReadModeration': {
+    label: 'app.authorization.read_moderation',
+    help: 'app.authorization.read_moderation_help',
+    icon: ShieldIcon
+  },
+  'apods:WriteModeration': {
+    label: 'app.authorization.write_moderation',
+    help: 'app.authorization.write_moderation_help',
+    icon: ShieldIcon
   }
 };
 

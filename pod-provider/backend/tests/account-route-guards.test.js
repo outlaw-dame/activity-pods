@@ -4,6 +4,8 @@
  * mixed-case email (and comparing `undefined` when it was left out), and email lookups that missed
  * addresses typed with capitals.
  */
+process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
+process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 const { AccountRouteGuardsMiddleware, isOwnRedirect } = require('../middlewares/account-route-guards.mts');
 
 const OWN = ['https://app.example.org', 'https://pods.example.org'];
@@ -96,6 +98,69 @@ describe('auth.account.updateAccountSettings', () => {
     });
     await handler(ctx({ currentPassword: 'old', newPassword: 'long enough password' }));
     expect(seen[0]).toEqual({ currentPassword: 'old', newPassword: 'long enough password', email: 'alice@example.org' });
+  });
+
+  const WEBID = 'https://pods.example.org/alice';
+  const change = { currentPassword: 'old', newPassword: 'long enough password', email: 'a@example.org' };
+  const stored = { webId: WEBID, username: 'alice' };
+  function withPassword(outcomes = {}) {
+    return (action, params) => {
+      if (outcomes[action]) throw new Error(outcomes[action]);
+      if (action === 'auth.account.findByWebId') return stored;
+      if (action === 'auth.account.verify') {
+        if (params.password !== 'old') throw new Error('account.not-found');
+        return stored;
+      }
+      return null;
+    };
+  }
+  const signOuts = calls => calls.map(call => call.action).filter(action => !action.startsWith('auth.account.'));
+
+  test('a new password signs out Solid-OIDC apps before and after, and ATProto apps, and keeps app passwords', async () => {
+    const { handler, calls, ctx } = wrap('auth.account.updateAccountSettings', { callImpl: withPassword() });
+    await handler(ctx(change));
+    expect(signOuts(calls)).toEqual(['triplestore.update', 'triplestore.update', 'app-passwords-api.revokeAtprotoSessions']);
+    const { query } = calls.find(call => call.action === 'triplestore.update').p;
+    expect(query).toContain('/_sign-in-fence/');
+    expect(query).not.toContain('/_credential-fence/');
+  });
+
+  test('keeps the old password when Solid-OIDC apps cannot be signed out', async () => {
+    const { handler, seen, ctx } = wrap('auth.account.updateAccountSettings', {
+      callImpl: withPassword({ 'triplestore.update': 'refused' })
+    });
+    await expect(handler(ctx(change))).rejects.toMatchObject({ code: 503, type: 'ACCOUNT_SETTINGS_UNAVAILABLE' });
+    expect(seen).toHaveLength(0);
+  });
+
+  test('never answers with the password hash or the reset token', async () => {
+    const mw = AccountRouteGuardsMiddleware({ ownUrls: OWN });
+    const handler = mw.localAction(async () => ({ email: 'a@example.org', hashedPassword: '$2b$', resetPasswordToken: 'a' }),
+      { name: 'auth.account.updateAccountSettings' });
+    const { ctx } = wrap('auth.account.updateAccountSettings');
+    await expect(handler(ctx({ currentPassword: 'old', email: 'a@example.org' }))).resolves.toEqual({ email: 'a@example.org' });
+  });
+
+  test("logs through the broker when no logger is given", async () => {
+    const warn = jest.fn();
+    const mw = AccountRouteGuardsMiddleware({ ownUrls: OWN });
+    mw.created({ logger: { warn } });
+    const handler = mw.localAction(async () => 'ran', { name: 'auth.account.updateAccountSettings' });
+    const { ctx } = wrap('auth.account.updateAccountSettings', {
+      callImpl: withPassword({ 'app-passwords-api.revokeAtprotoSessions': 'sidecar down' })
+    });
+    await handler(ctx(change));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('sidecar down'));
+  });
+
+  test('signs nothing out when only the email changes, or the current password is wrong', async () => {
+    const { handler, calls, ctx } = wrap('auth.account.updateAccountSettings', { callImpl: withPassword() });
+    await handler(ctx({ currentPassword: 'old', email: 'a@example.org' }));
+    const refused = AccountRouteGuardsMiddleware({ ownUrls: OWN }).localAction(async () => {
+      throw new Error('auth.account.invalid_password');
+    }, { name: 'auth.account.updateAccountSettings' });
+    await expect(refused(ctx({ ...change, currentPassword: 'no' }))).rejects.toThrow('auth.account.invalid_password');
+    expect(signOuts(calls)).toEqual([]);
   });
 });
 

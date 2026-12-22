@@ -304,3 +304,67 @@ test.each(['webid.createWebId', 'activitypub-provisioning.provisionForAccount'])
     });
   }
 );
+
+// A known address stores a token and sends an email, so waiting for either would tell it from an unknown one.
+test('a password reset request answers without waiting for the account lookup or the email', async () => {
+  const actions = [];
+  const ctx = {
+    params: { email: 'alice@mail.provider.net' },
+    call: action => { actions.push(action); return new Promise(() => {}); }
+  };
+  const service = { logger: { info() {}, warn() {} }, passwordResetRedis: async () => ({}) };
+  await expect(loadSignup().actions.resetPassword.call(service, ctx)).resolves.toEqual({ ok: true });
+  expect(actions).toEqual(['auth.account.findByEmail']);
+});
+
+describe('completing a password reset', () => {
+  const token = 'a'.repeat(64);
+  const webId = 'https://paper.example.org/alice';
+  const account = { webId, email: 'alice@mail.provider.net', hashedPassword: 'old', resetPasswordToken: token };
+
+  async function complete(failing, failsAfterReset = false) {
+    const { resetMarker } = require('../utils/password-reset.mts');
+    const actions = [];
+    const ctx = {
+      params: { email: account.email, token, password: 'correct horse battery' },
+      call: async action => {
+        actions.push(action);
+        if (action === 'auth.account.findByEmail') return account;
+        if (action === failing && (!failsAfterReset || actions.includes('auth.account.setNewPassword'))) throw new Error('sidecar down');
+        return {};
+      }
+    };
+    const service = { settings: {}, logger: { warn() {} }, passwordResetRedis: async () => ({ eval: async () => resetMarker(account) }) };
+    const outcome = await loadSignup().actions.setNewPassword.call(service, ctx).catch(error => error);
+    return { actions, outcome };
+  }
+
+  test('changes nothing when ATProto apps cannot be signed out', async () => {
+    const { actions, outcome } = await complete('app-passwords-api.revokeAtprotoSessions');
+    expect(outcome).toMatchObject({ code: 503, type: 'PASSWORD_RESET_UNAVAILABLE' });
+    expect(actions).toEqual(['auth.account.findByEmail', 'app-passwords-api.revokeAtprotoSessions']);
+  });
+
+  test('keeps the passkeys and the password when app passwords cannot be removed', async () => {
+    const { actions, outcome } = await complete('app-passwords-api.removeAllForWebId');
+    expect(outcome).toMatchObject({ code: 503, type: 'PASSWORD_RESET_UNAVAILABLE' });
+    expect(actions).not.toContain('passkeys-api.removeAllForWebId');
+    expect(actions).not.toContain('auth.account.setNewPassword');
+  });
+
+  const removals = ['app-passwords-api.removeAllForWebId', 'passkeys-api.removeAllForWebId'];
+
+  test('removes credentials again once the old password is dead', async () => {
+    const { actions, outcome } = await complete();
+    expect(outcome).toEqual({ ok: true });
+    expect(actions.slice(1)).toEqual([
+      'app-passwords-api.revokeAtprotoSessions', ...removals, 'auth.account.setNewPassword', ...removals
+    ]);
+  });
+
+  test('a failure after the password is set stops neither the reset nor the other removals', async () => {
+    const { actions, outcome } = await complete('app-passwords-api.removeAllForWebId', true);
+    expect(outcome).toEqual({ ok: true });
+    expect(actions.slice(-2)).toEqual(removals);
+  });
+});

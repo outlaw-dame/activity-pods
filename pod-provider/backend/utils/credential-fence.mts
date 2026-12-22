@@ -8,6 +8,9 @@
  * session that was signed in at or before that time is refused (and removed again if it was already stored),
  * however late its write lands. The owner signs in again with the new password, which starts a session after
  * the fence, and adds credentials as usual. The fence is never cleared; the next reset moves it forward.
+ *
+ * A password change in the settings ends sign-ins but keeps passkeys and app passwords, so it raises a second
+ * fence, for sign-ins only. Solid-OIDC sign-ins (utils/oidc-credential-fence.mts) are held to the later of both.
  */
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -23,9 +26,11 @@ const literal = (value: unknown) => JSON.stringify(String(value));
 
 export type TriplestoreCall = (action: string, params: Record<string, unknown>) => Promise<unknown>;
 
-function fenceUri(webId: string): string {
+type FenceKind = 'credential' | 'sign-in';
+
+function fenceUri(webId: string, kind: FenceKind): string {
   const digest = crypto.createHash('sha256').update(webId).digest('hex');
-  return `${String(CONFIG.BASE_URL || 'urn:activitypods').replace(/\/$/, '')}/_credential-fence/${digest}`;
+  return `${String(CONFIG.BASE_URL || 'urn:activitypods').replace(/\/$/, '')}/_${kind}-fence/${digest}`;
 }
 
 function isRetryable(error: unknown): boolean {
@@ -43,9 +48,8 @@ function settings(call: TriplestoreCall, action: 'triplestore.query' | 'triplest
   });
 }
 
-/** Raise (or move forward) the fence for an account. Errors are thrown, so the reset stops. */
-export async function raiseCredentialFence(call: TriplestoreCall, webId: string, nowMs: number): Promise<void> {
-  const uri = fenceUri(webId);
+async function raiseFence(call: TriplestoreCall, webId: string, nowMs: number, kind: FenceKind): Promise<void> {
+  const uri = fenceUri(webId, kind);
   await settings(call, 'triplestore.update', `
     PREFIX apods: <${APODS}>
     DELETE { <${uri}> ?p ?o . }
@@ -58,12 +62,23 @@ export async function raiseCredentialFence(call: TriplestoreCall, webId: string,
   `);
 }
 
-/** When the account's latest reset began, in ms, or 0 when it never had one. Errors are thrown. */
-export async function credentialFenceAt(call: TriplestoreCall, webId: string): Promise<number> {
+/** Raise (or move forward) the fence for an account. Errors are thrown, so the reset stops. */
+export const raiseCredentialFence = (call: TriplestoreCall, webId: string, nowMs: number): Promise<void> =>
+  raiseFence(call, webId, nowMs, 'credential');
+
+/** Raise the fence for sign-ins only: a password change, which keeps passkeys and app passwords. */
+export const raiseSignInFence = (call: TriplestoreCall, webId: string, nowMs: number): Promise<void> =>
+  raiseFence(call, webId, nowMs, 'sign-in');
+
+/** The latest of the account's fences of these kinds, in ms, or 0 when it has none. Errors are thrown. */
+async function latestFenceAt(call: TriplestoreCall, webId: string, kinds: FenceKind[]): Promise<number> {
   const rows = (await settings(call, 'triplestore.query', `
     PREFIX apods: <${APODS}>
     SELECT ?fencedAt
-    WHERE { <${fenceUri(webId)}> apods:webId ${literal(webId)} ; apods:fencedAt ?fencedAt . }
+    WHERE {
+      VALUES ?fence { ${kinds.map(kind => `<${fenceUri(webId, kind)}>`).join(' ')} }
+      ?fence apods:webId ${literal(webId)} ; apods:fencedAt ?fencedAt .
+    }
   `)) as Record<string, unknown>[] | null;
   let latest = 0;
   for (const row of rows || []) {
@@ -74,6 +89,14 @@ export async function credentialFenceAt(call: TriplestoreCall, webId: string): P
   }
   return latest;
 }
+
+/** When the account's latest reset began, in ms, or 0 when it never had one. Errors are thrown. */
+export const credentialFenceAt = (call: TriplestoreCall, webId: string): Promise<number> =>
+  latestFenceAt(call, webId, ['credential']);
+
+/** When the account's latest reset began or password change was made, whichever is later. Errors are thrown. */
+export const signInFenceAt = (call: TriplestoreCall, webId: string): Promise<number> =>
+  latestFenceAt(call, webId, ['credential', 'sign-in']);
 
 /** Whether a session signed in at iatSeconds started at or before the fence (or its time is unknown). */
 export function predatesFence(iatSeconds: unknown, fenceAtMs: number): boolean {

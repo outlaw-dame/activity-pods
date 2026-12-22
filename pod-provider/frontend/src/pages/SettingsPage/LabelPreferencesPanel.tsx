@@ -50,6 +50,10 @@ const GLOBAL_LABEL_NAMES: Record<string, string> = {
   'graphic-media': 'Graphic media (violence, gore)'
 };
 
+// Own keys only, so a label named like an Object member (constructor) shows as itself.
+const globalLabelName = (label: string): string =>
+  (Object.prototype.hasOwnProperty.call(GLOBAL_LABEL_NAMES, label) && GLOBAL_LABEL_NAMES[label]) || label;
+
 const VISIBILITY_NAMES: Record<Visibility, string> = {
   ignore: 'Off (show normally)',
   warn: 'Warn (show behind a warning)',
@@ -179,7 +183,7 @@ const LabelPreferencesPanel = ({ refreshKey }: { refreshKey?: unknown }) => {
                     alignItems={{ xs: 'stretch', md: 'center' }}
                   >
                     <Box>
-                      <Typography variant="body2">{GLOBAL_LABEL_NAMES[item.label] || item.label}</Typography>
+                      <Typography variant="body2">{globalLabelName(item.label)}</Typography>
                       <Typography variant="caption" color="text.secondary">
                         {locked
                           ? 'Hidden while adult content is off'

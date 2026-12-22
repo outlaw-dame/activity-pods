@@ -92,8 +92,19 @@ export const ADULT_CONTENT_WEB_ONLY = 'ADULT_CONTENT_WEB_ONLY';
 export const CONTENT_LABEL_PREF = 'app.bsky.actor.defs#contentLabelPref';
 export const ADULT_CONTENT_PREF = 'app.bsky.actor.defs#adultContentPref';
 
+// Every lookup table below has no prototype and is read only through ownValue, so a label value that names an
+// Object.prototype member (constructor, __proto__, toString) is a key like any other, never an inherited value.
+function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
+  return Object.freeze(Object.assign(Object.create(null) as Record<string, T>, entries));
+}
+
+/** The table's own value for key; undefined for a key it does not hold (inherited members included). */
+function ownValue<T>(lookup: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(lookup, key) ? lookup[key] : undefined;
+}
+
 /** Bluesky's DEFAULT_LABEL_SETTINGS. */
-export const DEFAULT_LABEL_SETTINGS: Readonly<Record<string, LabelVisibility>> = Object.freeze({
+export const DEFAULT_LABEL_SETTINGS: Readonly<Record<string, LabelVisibility>> = table<LabelVisibility>({
   porn: 'hide',
   sexual: 'warn',
   nudity: 'ignore',
@@ -101,7 +112,7 @@ export const DEFAULT_LABEL_SETTINGS: Readonly<Record<string, LabelVisibility>> =
 });
 
 /** Bluesky's configurable global labels (LABELS without the system ones), with the flags that matter here. */
-export const GLOBAL_LABEL_DEFINITIONS: Readonly<Record<string, LabelDefinition>> = Object.freeze({
+export const GLOBAL_LABEL_DEFINITIONS: Readonly<Record<string, LabelDefinition>> = table<LabelDefinition>({
   porn: { identifier: 'porn', adultOnly: true, defaultSetting: 'hide', configurable: true },
   sexual: { identifier: 'sexual', adultOnly: true, defaultSetting: 'warn', configurable: true },
   nudity: { identifier: 'nudity', adultOnly: false, defaultSetting: 'ignore', configurable: true },
@@ -109,19 +120,19 @@ export const GLOBAL_LABEL_DEFINITIONS: Readonly<Record<string, LabelDefinition>>
 });
 
 /** System labels: never configurable. !no-unauthenticated only hides from signed-out viewers. */
-const SYSTEM_LABELS: Readonly<Record<string, LabelVisibility>> = Object.freeze({
+const SYSTEM_LABELS: Readonly<Record<string, LabelVisibility>> = table<LabelVisibility>({
   '!hide': 'hide',
   '!warn': 'warn',
   '!no-unauthenticated': 'ignore'
 });
 
 /** Old names of the global labels; Bluesky still writes a copy under them and reads them as the new ones. */
-const LEGACY_TO_GLOBAL: Readonly<Record<string, string>> = Object.freeze({
+const LEGACY_TO_GLOBAL: Readonly<Record<string, string>> = table({
   gore: 'graphic-media',
   nsfw: 'porn',
   suggestive: 'sexual'
 });
-const GLOBAL_TO_LEGACY: Readonly<Record<string, string>> = Object.freeze({
+const GLOBAL_TO_LEGACY: Readonly<Record<string, string>> = table({
   'graphic-media': 'gore',
   porn: 'nsfw',
   sexual: 'suggestive'
@@ -146,12 +157,17 @@ export function isLabelVisibility(value: unknown): value is LabelVisibility {
 
 /** The current name of a global label given under its old name; any other value as it is. */
 export function canonicalLabel(label: string): string {
-  return (Object.prototype.hasOwnProperty.call(LEGACY_TO_GLOBAL, label) && LEGACY_TO_GLOBAL[label]) || label;
+  return ownValue(LEGACY_TO_GLOBAL, label) || label;
 }
 
+/**
+ * Is the label adult-only? A labeler's own definition decides alone (adultOnly: true, nothing else), even for a
+ * value named like a global label: it is that labeler's label, not the global one. With no definition, the global
+ * label's flag (an old name counting as the global label it was renamed to).
+ */
 export function isAdultOnlyLabel(label: string, definition?: LabelDefinition | null): boolean {
-  if (definition && typeof definition.adultOnly === 'boolean') return definition.adultOnly;
-  return Boolean(GLOBAL_LABEL_DEFINITIONS[canonicalLabel(label)]?.adultOnly);
+  if (definition) return definition.adultOnly === true;
+  return ownValue(GLOBAL_LABEL_DEFINITIONS, canonicalLabel(label))?.adultOnly === true;
 }
 
 function keyOf(pref: { labeler: string | null; label: string }): string {
@@ -399,21 +415,23 @@ export function effectiveLabelVisibility(
   }: { label: string; labeler?: string | null; definition?: LabelDefinition | null },
   state: LabelPreferencesState
 ): LabelVisibility {
-  const system = Object.prototype.hasOwnProperty.call(SYSTEM_LABELS, label) ? SYSTEM_LABELS[label] : undefined;
+  const system = ownValue(SYSTEM_LABELS, label);
   if (system) return system;
   // A labeler's own definition makes the value that labeler's label, even one named like an old global label; with
   // none, an old name counts as the global label it was renamed to.
   const identifier = definition ? label : canonicalLabel(label);
-  const def = definition || GLOBAL_LABEL_DEFINITIONS[identifier] || null;
+  const def = definition || ownValue(GLOBAL_LABEL_DEFINITIONS, identifier) || null;
   if (def && def.configurable === false) return def.defaultSetting || 'hide';
-  if (isAdultOnlyLabel(identifier, def) && state.adultContentEnabled !== true) return 'hide';
+  // A supplied definition alone says whether the label is adult-only; the global one counts only without it.
+  if (isAdultOnlyLabel(identifier, definition || null) && state.adultContentEnabled !== true) return 'hide';
   // A labeler-specific preference is stored under the labeler's own value (see parseLabelPreference).
   const forLabeler = (value: string) => state.labels.find(pref => pref.labeler === labeler && pref.label === value);
   const own = labeler ? forLabeler(label) || (identifier !== label ? forLabeler(identifier) : undefined) : undefined;
   if (own) return own.visibility;
   const global = state.labels.find(pref => pref.labeler === null && pref.label === identifier);
   if (global) return global.visibility;
-  if (def) return def.defaultSetting || DEFAULT_LABEL_SETTINGS[identifier] || 'ignore';
+  if (definition) return definition.defaultSetting || 'ignore';
+  if (def) return def.defaultSetting || ownValue(DEFAULT_LABEL_SETTINGS, identifier) || 'ignore';
   return 'ignore';
 }
 
@@ -441,7 +459,7 @@ export function toAtprotoModerationPreferences(state: LabelPreferencesState) {
     const item: Record<string, unknown> = { $type: CONTENT_LABEL_PREF, label: pref.label, visibility: pref.visibility };
     if (pref.labeler) item.labelerDid = pref.labeler;
     contentLabelPrefs.push(item);
-    const legacy = !pref.labeler ? GLOBAL_TO_LEGACY[pref.label] : undefined;
+    const legacy = !pref.labeler ? ownValue(GLOBAL_TO_LEGACY, pref.label) : undefined;
     if (legacy) contentLabelPrefs.push({ $type: CONTENT_LABEL_PREF, label: legacy, visibility: pref.visibility });
   }
   return {
@@ -473,9 +491,7 @@ export function fromAtprotoPreferences(preferences: unknown): {
     if (record.$type !== CONTENT_LABEL_PREF) continue;
     const visibility = record.visibility === 'show' ? 'ignore' : record.visibility;
     const isLegacy =
-      typeof record.label === 'string' &&
-      !record.labelerDid &&
-      Object.prototype.hasOwnProperty.call(LEGACY_TO_GLOBAL, record.label);
+      typeof record.label === 'string' && !record.labelerDid && ownValue(LEGACY_TO_GLOBAL, record.label) !== undefined;
     const { pref } = parseLabelPreference({ labeler: record.labelerDid ?? null, label: record.label, visibility });
     if (!pref) continue;
     (isLegacy ? legacy : current).set(keyOf(pref), pref);

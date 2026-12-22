@@ -10,6 +10,7 @@ const {
   describeGlobalLabels,
   effectiveLabelVisibility,
   fromAtprotoPreferences,
+  isAdultOnlyLabel,
   isLabelValue,
   markPendingLabelChanges,
   mergeAtprotoLabelPreferences,
@@ -100,6 +101,73 @@ describe('label preferences: defaults and the effective rule', () => {
       { label: 'nudity', adultOnly: false, defaultVisibility: 'ignore', visibility: 'warn', effective: 'warn' },
       { label: 'graphic-media', adultOnly: true, defaultVisibility: 'warn', visibility: null, effective: 'hide' }
     ]);
+  });
+});
+
+describe('label preferences: labels named like Object members and labelers own definitions', () => {
+  const NAMES = ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf'];
+
+  test('a label named like an Object member is a label like any other, never an inherited value', () => {
+    const adultOn = { adultContentEnabled: true, labels: [] };
+    for (const name of NAMES) {
+      expect(effectiveLabelVisibility({ label: name }, EMPTY)).toBe('ignore');
+      expect(effectiveLabelVisibility({ label: name, labeler: LABELER }, adultOn)).toBe('ignore');
+      expect(isAdultOnlyLabel(name)).toBe(false);
+    }
+    // Set by the owner, the preference is what counts.
+    const state = { adultContentEnabled: false, labels: [{ labeler: null, label: 'constructor', visibility: 'warn' }] };
+    expect(effectiveLabelVisibility({ label: 'constructor' }, state)).toBe('warn');
+  });
+
+  test('a global preference for constructor syncs as one well-formed contentLabelPref, with no legacy copy', () => {
+    const set = applyLabelChanges(EMPTY, [{ labeler: null, label: 'constructor', visibility: 'hide' }]);
+    expect(set.error).toBeNull();
+    const out = toAtprotoModerationPreferences(set.state);
+    expect(out.contentLabelPrefs).toEqual([
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'constructor', visibility: 'hide' }
+    ]);
+    for (const item of out.contentLabelPrefs) expect(typeof item.label).toBe('string');
+    expect(() => JSON.stringify(out)).not.toThrow();
+    // And back: constructor is not taken for an old name of a global label.
+    const back = fromAtprotoPreferences(out.contentLabelPrefs);
+    expect(back.labels).toEqual([{ labeler: null, label: 'constructor', visibility: 'hide' }]);
+    // __proto__ and toString are no label values at all.
+    for (const name of ['__proto__', 'toString']) {
+      expect(isLabelValue(name)).toBe(false);
+      expect(applyLabelChanges(EMPTY, [{ label: name, visibility: 'hide' }]).error).toMatch(/label must be/);
+      expect(
+        fromAtprotoPreferences([{ $type: 'app.bsky.actor.defs#contentLabelPref', label: name, visibility: 'hide' }])
+          .labels
+      ).toEqual([]);
+    }
+  });
+
+  test('a labeler that defines gore, nsfw or suggestive without adultOnly is not held to the adult rule', () => {
+    const state = {
+      adultContentEnabled: false,
+      labels: [
+        { labeler: LABELER, label: 'gore', visibility: 'ignore' },
+        { labeler: LABELER, label: 'nsfw', visibility: 'ignore' },
+        { labeler: LABELER, label: 'suggestive', visibility: 'ignore' }
+      ]
+    };
+    for (const label of ['gore', 'nsfw', 'suggestive']) {
+      const definition = { identifier: label, defaultSetting: 'warn' };
+      expect(isAdultOnlyLabel(label, definition)).toBe(false);
+      // The labeler's own preference (ignore) holds while adult content is off.
+      expect(effectiveLabelVisibility({ label, labeler: LABELER, definition }, state)).toBe('ignore');
+      // With no preference, the definition's own default, not the global label's.
+      expect(effectiveLabelVisibility({ label, labeler: OTHER_LABELER, definition }, EMPTY)).toBe('warn');
+      // Declared adultOnly, it hides while adult content is off.
+      const adult = { ...definition, adultOnly: true };
+      expect(effectiveLabelVisibility({ label, labeler: LABELER, definition: adult }, state)).toBe('hide');
+      // With no definition the old name still counts as the global adult label.
+      expect(effectiveLabelVisibility({ label, labeler: OTHER_LABELER }, EMPTY)).toBe('hide');
+    }
+    // The same for a labeler's own label named like a current global label.
+    const porn = { identifier: 'porn' };
+    expect(effectiveLabelVisibility({ label: 'porn', labeler: LABELER, definition: porn }, EMPTY)).toBe('ignore');
+    expect(effectiveLabelVisibility({ label: 'porn' }, EMPTY)).toBe('hide');
   });
 });
 

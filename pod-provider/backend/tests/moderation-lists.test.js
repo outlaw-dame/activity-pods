@@ -50,6 +50,12 @@ describe('moderation list input', () => {
     expect(() => lib.normalizeMember('http://elsewhere.example/u', 'https://pods.example.org')).toThrow();
     expect(() => lib.normalizeMember('https://m.example/u?x=1', null)).toThrow();
     expect(() => lib.membersInput({ members: Array(101).fill(DID) })).toThrow(/at most 100/);
+    // A protocol named like an Object member is no alias.
+    for (const subjectProtocol of ['constructor', '__proto__', 'toString']) {
+      expect(() => lib.normalizeMember({ subjectCanonicalId: DID, subjectProtocol }, null)).toThrow(
+        /is not an account of/
+      );
+    }
   });
 
   test('subscriptions: the protocol comes from the address', () => {

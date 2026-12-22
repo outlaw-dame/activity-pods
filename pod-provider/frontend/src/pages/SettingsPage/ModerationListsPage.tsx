@@ -82,7 +82,8 @@ const PROTOCOL_LABELS: Record<string, string> = {
   'activitypub-list': 'ActivityPub list'
 };
 
-const protocolLabel = (protocol: string): string => PROTOCOL_LABELS[protocol] || 'ActivityPub';
+const protocolLabel = (protocol: string): string =>
+  (Object.prototype.hasOwnProperty.call(PROTOCOL_LABELS, protocol) && PROTOCOL_LABELS[protocol]) || 'ActivityPub';
 
 const LIST_META: Record<
   ListKind,

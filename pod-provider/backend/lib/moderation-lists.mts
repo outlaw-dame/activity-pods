@@ -238,7 +238,9 @@ export function normalizeMember(value: unknown, localOrigin: string | null): Mem
   }
   const subjectProtocol = protocolOfMember(subjectCanonicalId);
   if (protocol !== undefined && protocol !== null && protocol !== '') {
-    const named = PROTOCOL_ALIASES[String(protocol).trim().toLowerCase()];
+    const alias = String(protocol).trim().toLowerCase();
+    // Own keys only: a protocol named constructor or __proto__ is no alias.
+    const named = Object.prototype.hasOwnProperty.call(PROTOCOL_ALIASES, alias) ? PROTOCOL_ALIASES[alias] : undefined;
     if (named !== subjectProtocol) {
       throw new ModerationListInputError('members', `${subjectCanonicalId} is not an account of ${String(protocol)}`);
     }
@@ -642,7 +644,11 @@ export function parseListCollection(body: unknown): ParsedListPage {
       next = stringOf(property(page, 'next', AS, 'as')[0]);
     } else if (!isPage) {
       // A reference to the first page (a Link, or an object with only an address): that page is read next.
-      next = stringOf(property(page, 'href', AS, 'as')[0]) || stringOf(page.href) || stringOf(page.id) || stringOf(page['@id']);
+      next =
+        stringOf(property(page, 'href', AS, 'as')[0]) ||
+        stringOf(page.href) ||
+        stringOf(page.id) ||
+        stringOf(page['@id']);
     }
   } else if (!isPage) {
     next = stringOf(first);

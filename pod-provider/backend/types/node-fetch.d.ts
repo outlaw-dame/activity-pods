@@ -24,7 +24,7 @@ declare module 'node-fetch' {
   interface RequestInit {
     method?: string;
     headers?: Record<string, string>;
-    body?: string | NodeJS.ReadableStream;
+    body?: string | Buffer | NodeJS.ReadableStream;
     redirect?: 'follow' | 'manual' | 'error';
     signal?: AbortSignal;
     follow?: number;

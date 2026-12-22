@@ -27,6 +27,22 @@ export interface PoolLike extends Queryable {
   end?: () => Promise<void>;
 }
 
+/** A notification just written, as push needs it. */
+export interface CreatedNotification {
+  id: string;
+  account: string;
+  kind: NotificationKind;
+  protocol: string;
+  actorUri: string | null;
+  actorDid: string | null;
+  actorHandle: string | null;
+  statusUri: string | null;
+  subjectUri: string | null;
+  emoji: string | null;
+  excerpt: string | null;
+  groupKey: string;
+}
+
 export interface NotificationRow {
   id: string;
   account: string;
@@ -221,16 +237,25 @@ export class NotificationsStore {
     return this.ready;
   }
 
-  /** Writes drafts for one account; returns how many were new. */
-  async insert(account: string, drafts: NotificationDraft[], db: Queryable = this.pool): Promise<number> {
+  /**
+   * Writes drafts for one account; returns how many were new. `created`, when given, receives each new row
+   * (for push: a redelivery writes nothing, so it pushes nothing).
+   */
+  async insert(
+    account: string,
+    drafts: NotificationDraft[],
+    db: Queryable = this.pool,
+    created?: CreatedNotification[]
+  ): Promise<number> {
     let added = 0;
     for (const d of drafts) {
-      const res = await db.query(
+      const res = await db.query<{ id: string }>(
         `INSERT INTO pod_notifications
            (account, kind, protocol, actor_uri, actor_did, actor_handle, subject_uri, subject_at_uri, status_uri,
             activity_uri, emoji, emoji_url, excerpt, group_key, dedupe_key, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-         ON CONFLICT ON CONSTRAINT pod_notifications_account_dedupe DO NOTHING`,
+         ON CONFLICT ON CONSTRAINT pod_notifications_account_dedupe DO NOTHING
+         RETURNING id::text AS id`,
         [
           account,
           d.kind,
@@ -251,6 +276,22 @@ export class NotificationsStore {
         ]
       );
       added += res.rowCount ?? 0;
+      if (created && res.rows[0]) {
+        created.push({
+          id: res.rows[0].id,
+          account,
+          kind: d.kind,
+          protocol: d.protocol,
+          actorUri: d.actorUri ?? null,
+          actorDid: d.actorDid ?? null,
+          actorHandle: d.actorHandle ?? null,
+          statusUri: d.statusUri ?? null,
+          subjectUri: d.subjectUri ?? null,
+          emoji: d.emoji ?? null,
+          excerpt: d.excerpt ?? null,
+          groupKey: d.groupKey
+        });
+      }
     }
     return added;
   }
@@ -460,7 +501,8 @@ export class NotificationsStore {
    */
   async recordIntent(
     intentId: string,
-    perAccount: { account: string; drafts: NotificationDraft[] }[]
+    perAccount: { account: string; drafts: NotificationDraft[] }[],
+    created?: CreatedNotification[]
   ): Promise<{ duplicate: boolean; recipients: number }> {
     const client = await this.pool.connect();
     try {
@@ -479,8 +521,11 @@ export class NotificationsStore {
         );
         return { duplicate: true, recipients: Number(prior.rows[0]?.recipients ?? 0) };
       }
-      for (const { account, drafts } of perAccount) await this.insert(account, drafts, client);
+      const rows: CreatedNotification[] = [];
+      for (const { account, drafts } of perAccount) await this.insert(account, drafts, client, rows);
       await client.query('COMMIT');
+      // Only once committed: a rolled-back intent pushes nothing.
+      created?.push(...rows);
       return { duplicate: false, recipients: perAccount.length };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);

@@ -2813,6 +2813,43 @@ export const UserSettingsApiService = {
      * (user@host, as the mute form and the Mastodon import take it) is looked up by WebFinger, a few per call and
      * kept 6 h (a miss 10 min); a Bluesky handle is resolved to its DID as listAtprotoMuteDids does, and keeps it.
      */
+    /**
+     * Internal (push): the owner's keyword filters that apply to notifications (no contexts listed, or
+     * notifications among them), on and not ended, as action and terms. Push only needs to know whether a
+     * notification's text may be shown, so it matches these loosely and errs toward showing less.
+     */
+    notificationFilters: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
+        const now = Date.now();
+        const unread = { count: 0 };
+        const entries = await this.listByContainer(ctx, ctx.params.webId, 'filters', {
+          skipAtprotoMirror: true,
+          unread
+        });
+        // A filter that couldn't be read might be one that covers this text: push then shows no text at all.
+        if (unread.count > 0) {
+          throw new MoleculerError('Some keyword filters could not be read', 503, 'FILTERS_INCOMPLETE');
+        }
+        const filters: { action: string; terms: string[] }[] = [];
+        for (const entry of entries) {
+          if (!entry || entry.enabled === false) continue;
+          const ends = Date.parse(typeof entry.expiresAt === 'string' ? entry.expiresAt : '');
+          if (Number.isFinite(ends) && ends <= now) continue;
+          const contexts = Array.isArray(entry.contexts) ? entry.contexts : [];
+          if (contexts.length > 0 && !contexts.includes('notifications')) continue;
+          const terms = (Array.isArray(entry.terms) ? entry.terms : [entry.pattern])
+            .filter((term: unknown): term is string => typeof term === 'string' && term.trim().length > 0)
+            // A long term cut short matches more often, never less: push errs toward showing less.
+            .map((term: string) => term.trim().slice(0, 200));
+          if (terms.length === 0) continue;
+          filters.push({ action: typeof entry.action === 'string' && entry.action ? entry.action : 'warn', terms });
+        }
+        return { filters };
+      }
+    },
+
     notificationExclusions: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 } },
@@ -2823,27 +2860,28 @@ export const UserSettingsApiService = {
         const dids = new Set<string>();
         const lists = new Map<string, { protocol: string; uri: string }>();
         const handles = new Set<string>();
+        const unread = { count: 0 };
+        // Handle-only entries whose account isn't known yet (not looked up this time, or the lookup didn't answer).
+        // One that a lookup found names no account counts as done, so a gone account can't hold pushes for good.
+        let unresolved = 0;
         for (const container of ['mutes', 'blocks']) {
           // Entries that have ended count for nothing, and take no lookup.
-          const entries = (await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true })).filter(
-            entry => {
-              const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
-              return Number.isNaN(ends) || ends > now;
-            }
+          const entries = (
+            await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true, unread })
+          ).filter(entry => {
+            const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
+            return Number.isNaN(ends) || ends > now;
+          });
+          // Bluesky mutes and blocks that name a handle only: resolved (a few per call, least recently tried
+          // first) and kept on the entry.
+          const toResolve = new Set(
+            [
+              ...this.muteEntriesToResolve(
+                webId,
+                entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
+              )
+            ].slice(0, NOTIFICATION_HANDLE_LOOKUPS)
           );
-          // Bluesky mutes that name a handle only: resolved (a few per call, least recently tried first) and kept
-          // on the entry.
-          const toResolve =
-            container === 'mutes'
-              ? new Set(
-                  [
-                    ...this.muteEntriesToResolve(
-                      webId,
-                      entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
-                    )
-                  ].slice(0, NOTIFICATION_HANDLE_LOOKUPS)
-                )
-              : new Set<SettingsEntry>();
           for (const entry of entries) {
             const protocol = typeof entry?.subjectProtocol === 'string' ? entry.subjectProtocol : '';
             if (isAtprotoListProtocol(protocol) || isActivityPubListProtocol(protocol)) {
@@ -2866,19 +2904,29 @@ export const UserSettingsApiService = {
             if (isAtprotoProtocol(protocol)) {
               let did = atprotoEntryDid(entry);
               if (!did && toResolve.has(entry)) {
-                const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+                const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container);
                 this.noteMuteResolution(webId, entry, resolution.status);
                 did = resolution.did;
               }
               if (did) dids.add(did);
+              else if (!named && !this.isKnownMissingMuteSubject(webId, entry)) unresolved += 1;
             } else if (!named && typeof entry?.subjectCanonicalId === 'string') {
               const handle = fediverseHandleOf(entry.subjectCanonicalId);
               if (handle) handles.add(handle);
             }
           }
         }
-        for (const uri of await this.fediverseHandleActors(ctx, [...handles])) actorUris.add(uri);
-        return { actorUris: [...actorUris], dids: [...dids], lists: [...lists.values()] };
+        const handleReport = { unresolved: 0 };
+        for (const uri of await this.fediverseHandleActors(ctx, [...handles], handleReport)) actorUris.add(uri);
+        unresolved += handleReport.unresolved;
+        // complete: false when an entry couldn't be read or a handle isn't resolved yet; the list shows
+        // notifications anyway, push waits.
+        return {
+          actorUris: [...actorUris],
+          dids: [...dids],
+          lists: [...lists.values()],
+          complete: unread.count === 0 && unresolved === 0
+        };
       }
     },
 
@@ -5484,7 +5532,13 @@ export const UserSettingsApiService = {
      * resolver's own deadline): its answer is kept when it comes, and meanwhile the handle waits a minute, so the
      * next reads look up the others.
      */
-    async fediverseHandleActors(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, handles: string[]) {
+    /** report.unresolved counts handles left unknown: not looked up this time (over budget), or the lookup didn't answer in time. */
+    async fediverseHandleActors(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      handles: string[],
+      report?: { unresolved: number }
+    ) {
       if (!this._fediverseHandleActors) this._fediverseHandleActors = new Map();
       const cache = this._fediverseHandleActors;
       const keep = (handle: string, entry: { at: number; uri: string | null; pending?: boolean }) => {
@@ -5505,8 +5559,11 @@ export const UserSettingsApiService = {
             : FEDIVERSE_HANDLE_MISS_TTL_MS;
         if (known && now - known.at < ttl) {
           if (known.uri) uris.push(known.uri);
+          else if (known.pending && report) report.unresolved += 1;
         } else if (lookups.length < NOTIFICATION_HANDLE_LOOKUPS) {
           lookups.push(handle);
+        } else if (report) {
+          report.unresolved += 1;
         }
       }
       const found = await Promise.all(
@@ -5517,13 +5574,20 @@ export const UserSettingsApiService = {
             .call<{ actorUri?: unknown } | null>('activitypub.block-enforcement.resolveSubject', {
               subject: `@${handle}`
             })
-            .catch(() => null)
-            .then(result => {
-              const uri = result?.actorUri;
-              const actor = typeof uri === 'string' && /^https:\/\//i.test(uri) ? uri : null;
-              keep(handle, { at: Date.now(), uri: actor });
-              return actor;
-            });
+            .then(
+              result => {
+                const uri = result?.actorUri;
+                const actor = typeof uri === 'string' && /^https:\/\//i.test(uri) ? uri : null;
+                keep(handle, { at: Date.now(), uri: actor });
+                return actor;
+              },
+              () => {
+                // A failed lookup isn't an answer: kept as pending (tried again soon), and push waits meanwhile.
+                if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+                if (report) report.unresolved += 1;
+                return null;
+              }
+            );
           let timer: NodeJS.Timeout | undefined;
           const late = Symbol('late');
           const wait = new Promise<typeof late>(resolve => {
@@ -5533,6 +5597,7 @@ export const UserSettingsApiService = {
           clearTimeout(timer);
           if (answer !== late) return answer;
           if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+          if (report) report.unresolved += 1;
           return null;
         })
       );
@@ -9046,7 +9111,12 @@ export const UserSettingsApiService = {
       ctx: UserSettingsCaller,
       webId: string,
       container: string,
-      options: { skipAtprotoMirror?: boolean; seedProviderDefaults?: boolean } = {}
+      options: {
+        skipAtprotoMirror?: boolean;
+        seedProviderDefaults?: boolean;
+        /** Counts the entries that couldn't be read (they are left out of the answer). */
+        unread?: { count: number };
+      } = {}
     ): Promise<SettingsEntry[]> {
       if (options.skipAtprotoMirror !== true) {
         await this.maybeSyncAtprotoModerationMirror(ctx, webId, container);
@@ -9090,6 +9160,7 @@ export const UserSettingsApiService = {
               jsonContext: CONTEXT
             });
           } catch {
+            if (options.unread) options.unread.count += 1;
             return null;
           }
         })

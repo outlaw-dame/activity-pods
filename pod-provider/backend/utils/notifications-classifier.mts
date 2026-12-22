@@ -160,6 +160,11 @@ export function excerptOf(content: unknown): string | null {
   return plain.length > MAX_EXCERPT ? `${plain.slice(0, MAX_EXCERPT - 1)}…` : plain;
 }
 
+/** True when excerptOf cut the text short, so a filter can't be judged from it alone. */
+export function excerptIsCut(excerpt: unknown): boolean {
+  return typeof excerpt === 'string' && excerpt.length >= MAX_EXCERPT && excerpt.endsWith('…');
+}
+
 function publishedOf(activity: Obj, object: Obj | null): string {
   for (const v of [activity.published, object?.published]) {
     if (typeof v === 'string' && Number.isFinite(Date.parse(v))) return new Date(v).toISOString();

@@ -138,8 +138,8 @@ describe('validateFilter', () => {
     expect(validateFilter({ pattern: 'spam', action: '' })).toMatch(/action/);
   });
 
-  test('FILTER_ACTIONS covers hide, warn, filter', () => {
-    expect([...FILTER_ACTIONS].sort()).toEqual(['filter', 'hide', 'warn']);
+  test('FILTER_ACTIONS covers hide, warn, filter, blur', () => {
+    expect([...FILTER_ACTIONS].sort()).toEqual(['blur', 'filter', 'hide', 'warn']);
   });
 
   test('FILTER_MATCH_TYPES and FILTER_DURATIONS stay stable', () => {

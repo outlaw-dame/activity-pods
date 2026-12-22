@@ -1,5 +1,7 @@
 const crypto = require('crypto');
 
+jest.mock('../config/config.js', () => ({ BASE_URL: 'https://example.com/' }));
+const { paperAppAccess } = require('../candidates/local-paper-app-access.js');
 jest.mock('../candidates/local-paper-app-access.js', () => ({
   paperAppAccess: jest.fn(async () => true)
 }));
@@ -10,6 +12,7 @@ const {
 function createService(overrides = {}) {
   return {
     settings: {
+      baseUrl: serviceDefinition.settings.baseUrl,
       auth: {
         bearerToken: 'internal-token',
         oauthSessionCookieName: 'oauth_session',
@@ -104,6 +107,8 @@ describe('internal-streaming-principal-api', () => {
       principal: ALICE,
       auth_type: 'bearer'
     });
+    // The issuer goes to the admission check as solid-oidc gives it, trailing slash kept.
+    expect(paperAppAccess).toHaveBeenCalledWith(undefined, ALICE, APP, 'https://example.com/');
     const without = { params: { authorization: 'Bearer app-token' }, meta: {}, call: app([]) };
     await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), without)).rejects.toMatchObject({
       code: 401

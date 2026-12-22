@@ -5,6 +5,7 @@ import moleculer from 'moleculer';
 import { resolveOauthSessionSecret } from '../lib/oauth-session-secret.mts';
 
 const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { BASE_URL: string };
 const { paperAppAccess } = require('../candidates/local-paper-app-access.js') as {
   paperAppAccess: (
     broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> },
@@ -156,7 +157,8 @@ export const InternalStreamingPrincipalApiService = {
         .filter(Boolean)
     },
     routePath: '/api/internal/streaming',
-    baseUrl: (process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, '')
+    // The issuer exactly as solid-oidc passes it to the app admission check (CONFIG.BASE_URL, its trailing slash kept).
+    baseUrl: CONFIG.BASE_URL
   },
 
   created(this: StreamingPrincipalServiceThis) {

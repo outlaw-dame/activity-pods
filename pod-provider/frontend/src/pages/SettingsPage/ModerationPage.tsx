@@ -29,7 +29,7 @@ import { dashboardApi } from './dashboardApi';
 
 type LdpResource = { '@id': string };
 
-type FilterAction = 'hide' | 'warn' | 'filter';
+type FilterAction = 'hide' | 'warn' | 'filter' | 'blur';
 type FilterMatchType = 'word' | 'phrase';
 type FilterDuration = 'indefinite' | '12h' | '1d' | '1w' | '1m';
 type SubjectProtocol = 'ap' | 'atproto';
@@ -1167,6 +1167,7 @@ const ModerationPage = () => {
           >
             <MenuItem value="hide">Hide</MenuItem>
             <MenuItem value="warn">Warn</MenuItem>
+            <MenuItem value="blur">Blur media</MenuItem>
             <MenuItem value="filter">Filter</MenuItem>
           </Select>
           <Select

@@ -104,6 +104,13 @@ describe('validateFilter', () => {
     expect(cleared.data.expiresAt).toBeUndefined();
   });
 
+  test('clearing the end date of a timed filter makes it indefinite instead of giving it a new end date', () => {
+    const { data, error } = prepareForContainer('filters', { pattern: 'x', duration: '1d', expiresAt: null });
+    expect(error).toBeNull();
+    expect(data.expiresAt).toBeUndefined();
+    expect(data.duration).toBe('indefinite');
+  });
+
   test('a single context is kept as a list', () => {
     const { data } = prepareForContainer('filters', { pattern: 'x', contexts: ['home'] });
     expect(data.contexts).toEqual(['home']);

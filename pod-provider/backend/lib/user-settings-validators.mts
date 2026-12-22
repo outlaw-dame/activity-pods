@@ -165,12 +165,17 @@ function prepareFilter(data: SettingsData | null | undefined): PrepareResult {
     prepared.duration = 'indefinite';
   }
 
-  // null or empty clears the end date (a filter made indefinite again).
-  if (prepared.expiresAt === null || prepared.expiresAt === '') delete prepared.expiresAt;
+  // An explicit null or empty end date clears it: the filter no longer ends, so its duration is indefinite too (an
+  // update merges the change over the stored filter, whose timed duration would otherwise give it a new end date).
+  if (prepared.expiresAt === null || prepared.expiresAt === '') {
+    delete prepared.expiresAt;
+    prepared.duration = 'indefinite';
+  }
 
   // A duration with no end date gets one, counted from now, so a filter an app sends with only a duration ends.
-  if (!prepared.expiresAt && typeof prepared.duration === 'string' && FILTER_DURATION_MS[prepared.duration]) {
-    prepared.expiresAt = new Date(Date.now() + FILTER_DURATION_MS[prepared.duration]).toISOString();
+  const durationMs = typeof prepared.duration === 'string' ? FILTER_DURATION_MS[prepared.duration] : undefined;
+  if (!prepared.expiresAt && durationMs !== undefined) {
+    prepared.expiresAt = new Date(Date.now() + durationMs).toISOString();
   }
 
   // An empty title or presentation clears it.

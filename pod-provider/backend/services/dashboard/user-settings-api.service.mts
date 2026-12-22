@@ -773,7 +773,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
-  _fediverseHandleActors?: Map<string, { at: number; uri: string | null }>;
+  _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 
@@ -831,6 +831,7 @@ const NOTIFICATION_HANDLE_LOOKUPS = 3;
 const FEDIVERSE_HANDLE_TTL_MS = 6 * 60 * 60 * 1000;
 const FEDIVERSE_HANDLE_MISS_TTL_MS = 10 * 60 * 1000;
 const FEDIVERSE_HANDLE_WAIT_MS = 2000;
+const FEDIVERSE_HANDLE_PENDING_MS = 60 * 1000;
 const FEDIVERSE_HANDLE_CACHE_MAX = 10000;
 
 /** user@host from "@user@host", "user@host" or "acct:user@host" (lower case), or null. */
@@ -2823,8 +2824,15 @@ export const UserSettingsApiService = {
         const lists = new Map<string, { protocol: string; uri: string }>();
         const handles = new Set<string>();
         for (const container of ['mutes', 'blocks']) {
-          const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
-          // Bluesky mutes that name a handle only: resolved (a few per call) and kept on the entry.
+          // Entries that have ended count for nothing, and take no lookup.
+          const entries = (await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true })).filter(
+            entry => {
+              const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
+              return Number.isNaN(ends) || ends > now;
+            }
+          );
+          // Bluesky mutes that name a handle only: resolved (a few per call, least recently tried first) and kept
+          // on the entry.
           const toResolve =
             container === 'mutes'
               ? new Set(
@@ -2837,8 +2845,6 @@ export const UserSettingsApiService = {
                 )
               : new Set<SettingsEntry>();
           for (const entry of entries) {
-            const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
-            if (!Number.isNaN(ends) && ends <= now) continue;
             const protocol = typeof entry?.subjectProtocol === 'string' ? entry.subjectProtocol : '';
             if (isAtprotoListProtocol(protocol) || isActivityPubListProtocol(protocol)) {
               const uri = typeof entry.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
@@ -5473,23 +5479,29 @@ export const UserSettingsApiService = {
     },
 
     /**
-     * The handle-named mutes to look up in this call: at most ATPROTO_MUTE_RESOLVE_LIMIT, those never tried first,
-     * then the ones tried longest ago. Without this, the same unresolvable handles (gone, or failing lookups) would
-     * take the whole budget on every call and a later handle would never be looked up. Kept per process.
-     */
-    /**
      * The actor URIs of these fediverse handles, by WebFinger: kept 6 h (a miss 10 min), at most a few looked up
-     * per call, each within 2 s. Handles not answered yet are left out this time.
+     * per call, each within 2 s. A lookup that doesn't answer in time keeps going: its answer is kept when it comes,
+     * and meanwhile the handle waits a minute, so the next reads look up the others.
      */
     async fediverseHandleActors(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, handles: string[]) {
       if (!this._fediverseHandleActors) this._fediverseHandleActors = new Map();
       const cache = this._fediverseHandleActors;
+      const keep = (handle: string, entry: { at: number; uri: string | null; pending?: boolean }) => {
+        if (!cache.has(handle) && cache.size >= FEDIVERSE_HANDLE_CACHE_MAX) {
+          cache.delete(cache.keys().next().value as string);
+        }
+        cache.set(handle, entry);
+      };
       const now = Date.now();
       const uris: string[] = [];
       const lookups: string[] = [];
       for (const handle of handles) {
         const known = cache.get(handle);
-        const ttl = known?.uri ? FEDIVERSE_HANDLE_TTL_MS : FEDIVERSE_HANDLE_MISS_TTL_MS;
+        const ttl = known?.pending
+          ? FEDIVERSE_HANDLE_PENDING_MS
+          : known?.uri
+            ? FEDIVERSE_HANDLE_TTL_MS
+            : FEDIVERSE_HANDLE_MISS_TTL_MS;
         if (known && now - known.at < ttl) {
           if (known.uri) uris.push(known.uri);
         } else if (lookups.length < NOTIFICATION_HANDLE_LOOKUPS) {
@@ -5498,28 +5510,35 @@ export const UserSettingsApiService = {
       }
       const found = await Promise.all(
         lookups.map(async handle => {
+          const lookup = ctx
+            .call<string | null>('webfinger.getRemoteUri', { account: handle })
+            .catch(() => null)
+            .then(uri => {
+              const actor = typeof uri === 'string' && /^https?:\/\//i.test(uri) ? uri : null;
+              keep(handle, { at: Date.now(), uri: actor });
+              return actor;
+            });
           let timer: NodeJS.Timeout | undefined;
           const late = Symbol('late');
           const wait = new Promise<typeof late>(resolve => {
             timer = setTimeout(() => resolve(late), FEDIVERSE_HANDLE_WAIT_MS);
           });
-          const uri = await Promise.race([
-            ctx.call<string | null>('webfinger.getRemoteUri', { account: handle }).catch(() => null),
-            wait
-          ]);
+          const answer = await Promise.race([lookup, wait]);
           clearTimeout(timer);
-          // Not answered in time: not kept, so the next read asks again.
-          if (uri === late) return null;
-          const actor = typeof uri === 'string' && /^https?:\/\//i.test(uri) ? uri : null;
-          if (cache.size >= FEDIVERSE_HANDLE_CACHE_MAX) cache.delete(cache.keys().next().value as string);
-          cache.set(handle, { at: Date.now(), uri: actor });
-          return actor;
+          if (answer !== late) return answer;
+          if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+          return null;
         })
       );
       for (const uri of found) if (uri) uris.push(uri);
       return uris;
     },
 
+    /**
+     * The handle-named mutes to look up in this call: at most ATPROTO_MUTE_RESOLVE_LIMIT, those never tried first,
+     * then the ones tried longest ago. Without this, the same unresolvable handles (gone, or failing lookups) would
+     * take the whole budget on every call and a later handle would never be looked up. Kept per process.
+     */
     muteEntriesToResolve(this: UserSettingsApiServiceThis, webId: string, entries: SettingsEntry[]) {
       const attempts = this.muteResolveAttempts();
       const pending = entries

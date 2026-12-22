@@ -124,8 +124,8 @@ interface NotificationsServiceThis {
   pruneTimer: NodeJS.Timeout | null;
   exclusionsCache: Map<string, { at: number; value: Exclusions }>;
   listMembersCache: Map<string, { at: number; value: string[] }>;
-  exclusionsFor: (ctx: ApiContext, account: string) => Promise<Exclusions>;
-  listMembers: (ctx: ApiContext, account: string, protocol: string, uri: string) => Promise<string[]>;
+  exclusionsFor: (ctx: ApiContext, account: string, report?: { complete: boolean }) => Promise<Exclusions>;
+  listMembers: (ctx: ApiContext, account: string, protocol: string, uri: string) => Promise<string[] | null>;
   broker: { call: (action: string, params?: object) => Promise<unknown> };
   logger: { info: (...a: unknown[]) => void; warn: (...a: unknown[]) => void; error: (...a: unknown[]) => void };
   requireWebId: (ctx: ApiContext) => Promise<string>;
@@ -509,7 +509,14 @@ const NotificationsService = {
           const subs = await pushStore.forAccount(account);
           if (subs.length === 0) continue;
           const ctx = this.backgroundCtx();
-          const exclusions = await this.exclusionsFor(ctx, account);
+          // A push can't be taken back, so it waits for mutes and blocks that were read in full: a list that
+          // failed or didn't answer in time stops these pushes (the list still has them).
+          const report = { complete: true };
+          const exclusions = await this.exclusionsFor(ctx, account, report);
+          if (!report.complete) {
+            this.logger.warn('[notifications] Mutes and blocks not read in full, no push', { account });
+            continue;
+          }
           const actorUris = new Set(exclusions.actorUris);
           const dids = new Set(exclusions.dids);
           const filters = await this.pushFiltersFor(account);
@@ -611,7 +618,12 @@ const NotificationsService = {
      * members of the moderation lists it mutes or blocks. Kept 30 s per account; lists 5 min each. A read that
      * fails shows the notifications (as feeds do), and is not kept, so the next read tries again.
      */
-    async exclusionsFor(this: NotificationsServiceThis, ctx: ApiContext, account: string): Promise<Exclusions> {
+    async exclusionsFor(
+      this: NotificationsServiceThis,
+      ctx: ApiContext,
+      account: string,
+      report?: { complete: boolean }
+    ): Promise<Exclusions> {
       const cached = this.exclusionsCache.get(account);
       if (cached && Date.now() - cached.at < EXCLUSIONS_TTL_MS) return cached.value;
       let answer: ExclusionsAnswer;
@@ -619,6 +631,7 @@ const NotificationsService = {
         answer = await ctx.call<ExclusionsAnswer>('user-settings-api.notificationExclusions', { webId: account });
       } catch (error) {
         this.logger.warn('[notifications] Mutes and blocks unavailable, nothing left out', (error as Error).message);
+        if (report) report.complete = false;
         return { actorUris: [], dids: [] };
       }
       const actorUris = new Set(strings(answer?.actorUris));
@@ -630,9 +643,11 @@ const NotificationsService = {
       if (lists.length > 0) {
         // Each list counts as soon as it answers; one slow list doesn't drop the others.
         const answered: string[][] = [];
+        let failed = false;
         const reads = lists.map(list =>
           this.listMembers(ctx, account, list.protocol, list.uri).then(ids => {
-            answered.push(ids);
+            if (ids) answered.push(ids);
+            else failed = true;
           })
         );
         let timer: NodeJS.Timeout | undefined;
@@ -648,6 +663,8 @@ const NotificationsService = {
         }
       }
       const value = { actorUris: [...actorUris], dids: [...dids] };
+      // A list that failed is left out (as feeds do) and the answer is kept: the next read tries it after 30 s.
+      if (report && (!complete || failed)) report.complete = false;
       // With a list still unanswered the answer isn't kept: the next read has its members (kept by listMembers).
       return complete ? remember(this.exclusionsCache, account, value) : value;
     },
@@ -668,7 +685,7 @@ const NotificationsService = {
         return remember(this.listMembersCache, key, ids);
       } catch (error) {
         this.logger.warn('[notifications] A muted or blocked list could not be read', (error as Error).message);
-        return [];
+        return null;
       }
     },
 

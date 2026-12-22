@@ -274,7 +274,13 @@ describe('who gets pushed', () => {
         sent.push(m);
         return m.endpoint.endsWith('gone') ? 'gone' : 'sent';
       }),
-      exclusionsFor: jest.fn(async () => exclusions),
+      exclusionsFor: jest.fn(async (ctx, account, report) => {
+        if (exclusions === 'partial') {
+          report.complete = false;
+          return { actorUris: [], dids: [] };
+        }
+        return exclusions;
+      }),
       pushFiltersFor: jest.fn(async () => filters),
       backgroundCtx: () => ({})
     };
@@ -314,6 +320,12 @@ describe('who gets pushed', () => {
     const unknown = service([sub('phone', { reply: true })], { filters: null });
     await unknown.run([row()]);
     expect(JSON.parse(unknown.sent[0].payload).body).toBe('');
+  });
+
+  test('no push while mutes and blocks could not be read in full: a push cannot be taken back', async () => {
+    const partial = service([sub('phone', { reply: true })], { exclusions: 'partial' });
+    await partial.run([row()]);
+    expect(partial.sent).toHaveLength(0);
   });
 
   test('a gone device is dropped, a delivered one is marked; no devices means no settings read', async () => {

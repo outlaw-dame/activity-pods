@@ -224,6 +224,90 @@ describe('label preferences: ATProto preferences, both ways', () => {
     expect(fromAtprotoPreferences([]).adultContentEnabled).toBeNull();
   });
 
+  test("old global label names are renamed only for global preferences, not a labeler's own labels", () => {
+    const set = applyLabelChanges(EMPTY, [
+      { labeler: null, label: 'nsfw', visibility: 'warn' },
+      { labeler: LABELER, label: 'gore', visibility: 'hide' },
+      { labeler: LABELER, label: 'suggestive', visibility: 'warn' }
+    ]);
+    expect(set.error).toBeNull();
+    expect(set.state.labels).toEqual(
+      expect.arrayContaining([
+        { labeler: null, label: 'porn', visibility: 'warn' },
+        { labeler: LABELER, label: 'gore', visibility: 'hide' },
+        { labeler: LABELER, label: 'suggestive', visibility: 'warn' }
+      ])
+    );
+    expect(set.state.labels).toHaveLength(3);
+
+    // Read back from the stored value: still the labeler's own names.
+    const stored = readLabelPreferences(serializeLabelPreferences(set.state, '2026-12-22T00:00:00.000Z'));
+    expect(stored.labels).toEqual(expect.arrayContaining([{ labeler: LABELER, label: 'gore', visibility: 'hide' }]));
+
+    // The labeler's custom label is the one configured, with or without the labeler's definition.
+    const customGore = { identifier: 'gore', defaultSetting: 'ignore', adultOnly: false };
+    const adultOn = { ...set.state, adultContentEnabled: true };
+    expect(effectiveLabelVisibility({ label: 'gore', labeler: LABELER, definition: customGore }, adultOn)).toBe('hide');
+    expect(effectiveLabelVisibility({ label: 'gore', labeler: LABELER }, adultOn)).toBe('hide');
+    // A custom label named like an old adult label is not hidden as adult content when the labeler defines it.
+    expect(
+      effectiveLabelVisibility(
+        { label: 'suggestive', labeler: LABELER, definition: { identifier: 'suggestive', adultOnly: false } },
+        set.state
+      )
+    ).toBe('warn');
+
+    // Settings -> ATProto writes the labeler's label under its own name, with no legacy copy.
+    const out = toAtprotoModerationPreferences(set.state);
+    expect(out.contentLabelPrefs).toEqual(
+      expect.arrayContaining([
+        { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'gore', visibility: 'hide', labelerDid: LABELER }
+      ])
+    );
+    expect(out.contentLabelPrefs.filter(item => item.labelerDid === LABELER && item.label === 'graphic-media')).toEqual(
+      []
+    );
+  });
+
+  test('an ATProto labeler-specific preference named like an old global label is kept under that name', () => {
+    const upstream = [
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'nsfw', visibility: 'hide', labelerDid: LABELER },
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'porn', visibility: 'warn', labelerDid: LABELER },
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'gore', visibility: 'warn' }
+    ];
+    const read = fromAtprotoPreferences(upstream);
+    expect(read.labels).toEqual(
+      expect.arrayContaining([
+        { labeler: LABELER, label: 'nsfw', visibility: 'hide' },
+        { labeler: LABELER, label: 'porn', visibility: 'warn' },
+        { labeler: null, label: 'graphic-media', visibility: 'warn' }
+      ])
+    );
+    expect(read.labels).toHaveLength(3);
+
+    // Reconciliation does not replace the labeler's porn preference with its nsfw one.
+    const state = { labels: [{ labeler: LABELER, label: 'porn', visibility: 'warn' }], adultContentEnabled: false };
+    const merged = mergeAtprotoLabelPreferences(state, upstream);
+    expect(merged.state.labels).toEqual(
+      expect.arrayContaining([
+        { labeler: LABELER, label: 'porn', visibility: 'warn' },
+        { labeler: LABELER, label: 'nsfw', visibility: 'hide' }
+      ])
+    );
+    const reconciled = reconcileAtprotoLabelPreferences(state, upstream, {
+      pending: true,
+      baseline: null,
+      pendingLabels: [{ labeler: LABELER, label: 'porn' }],
+      pendingAdult: false,
+      localUpdatedAt: null,
+      pushedAt: null
+    });
+    expect(reconciled.state.labels).toEqual(
+      expect.arrayContaining([{ labeler: LABELER, label: 'porn', visibility: 'warn' }])
+    );
+    expect(atprotoDiffersFrom(merged.state, upstream)).toBe(false);
+  });
+
   test('an ATProto app may turn adult content off, never on', () => {
     const on = { labels: [], adultContentEnabled: true };
     const off = mergeAtprotoLabelPreferences(on, [{ $type: 'app.bsky.actor.defs#adultContentPref', enabled: false }]);

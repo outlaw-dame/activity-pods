@@ -194,7 +194,10 @@ export function parseLabelPreference(input: unknown): { pref: LabelPreference | 
     return { pref: null, error: 'visibility must be ignore, warn or hide' };
   }
   const labeler = typeof labelerRaw === 'string' && labelerRaw ? labelerRaw : null;
-  return { pref: { labeler, label: canonicalLabel(raw.label), visibility: raw.visibility }, error: null };
+  // Only a global preference can use an old name of a global label: a labeler's own label named gore, nsfw or
+  // suggestive is that labeler's label, kept as it is (as Bluesky's agent reads them).
+  const label = labeler ? raw.label : canonicalLabel(raw.label);
+  return { pref: { labeler, label, visibility: raw.visibility }, error: null };
 }
 
 function parseStoredObject(raw: unknown): Record<string, unknown> {
@@ -398,11 +401,15 @@ export function effectiveLabelVisibility(
 ): LabelVisibility {
   const system = Object.prototype.hasOwnProperty.call(SYSTEM_LABELS, label) ? SYSTEM_LABELS[label] : undefined;
   if (system) return system;
-  const identifier = canonicalLabel(label);
+  // A labeler's own definition makes the value that labeler's label, even one named like an old global label; with
+  // none, an old name counts as the global label it was renamed to.
+  const identifier = definition ? label : canonicalLabel(label);
   const def = definition || GLOBAL_LABEL_DEFINITIONS[identifier] || null;
   if (def && def.configurable === false) return def.defaultSetting || 'hide';
   if (isAdultOnlyLabel(identifier, def) && state.adultContentEnabled !== true) return 'hide';
-  const own = labeler ? state.labels.find(pref => pref.labeler === labeler && pref.label === identifier) : undefined;
+  // A labeler-specific preference is stored under the labeler's own value (see parseLabelPreference).
+  const forLabeler = (value: string) => state.labels.find(pref => pref.labeler === labeler && pref.label === value);
+  const own = labeler ? forLabeler(label) || (identifier !== label ? forLabeler(identifier) : undefined) : undefined;
   if (own) return own.visibility;
   const global = state.labels.find(pref => pref.labeler === null && pref.label === identifier);
   if (global) return global.visibility;

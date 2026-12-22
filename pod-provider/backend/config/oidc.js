@@ -38,8 +38,8 @@ function unexpectedErrorKind(error) {
 // Inspired from https://github.com/CommunitySolidServer/CommunitySolidServer/blob/15a929a87e4ce00c0ed266e296405c8e4a22d4a7/config/identity/handler/base/provider-factory.json#L30
 module.exports = (settings, privateJwk) => ({
   claims: {
-    // auth_time lets middlewares/oidc-token-fence.mts refuse a token by when the person signed in.
-    openid: ['azp', 'auth_time'],
+    // auth_time and amr let middlewares/oidc-token-fence.mts refuse a token by when and how the person signed in.
+    openid: ['azp', 'auth_time', 'amr'],
     webid: ['webid']
   },
   extraParams: [

@@ -9,7 +9,7 @@ import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
 import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
-import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
+import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
 interface WebErrorsUsed {
@@ -32,6 +32,7 @@ interface LoginUser {
   webId?: string;
   azp?: unknown;
   iat?: number;
+  cid?: string;
 }
 /** An HTTP request, as the actions and the methods read it. */
 type OidcRequest = IncomingMessage & {
@@ -141,10 +142,10 @@ export const SolidOidcService = {
       broker: this.broker, issuer: this.settings.baseUrl, AccessDenied: errors.AccessDenied
     });
 
-    // A password reset or change ends the owner's OIDC sign-ins too.
+    // A password reset or change, or removing the passkey used, ends the owner's OIDC sign-ins too.
     installOidcCredentialFence(config, {
       interactionPolicy,
-      fenceAt: webId => signInFenceAt((action, params) => this.broker.call(action, params), webId)
+      call: (action, params) => this.broker.call(action, params)
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -381,8 +382,8 @@ export const SolidOidcService = {
         }
         const returnTo = await (this.oidc as OidcProvider).interactionResult(req, res, {
           // ts: when the person really signed in. Without it the provider uses the time returnTo is opened, so one
-          // kept back until after a reset would count as a new sign-in.
-          login: { accountId: webId, remember: true, ts: signedInAt }
+          // kept back until after a reset would count as a new sign-in. amr: the passkey used, if one was.
+          login: { accountId: webId, remember: true, ts: signedInAt, amr: amrForPasskey(user.cid) }
         }, { mergeWithLastSubmission: false });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ returnTo }));

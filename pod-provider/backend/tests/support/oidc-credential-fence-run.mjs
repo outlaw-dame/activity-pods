@@ -13,7 +13,6 @@ import { fileURLToPath } from 'node:url';
 import Provider, { interactionPolicy } from 'oidc-provider';
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose';
 import { SolidOidcService } from '../../services/solid/solid-oidc.mts';
-import { signInFenceAt } from '../../utils/credential-fence.mts';
 import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
 const require = createRequire(import.meta.url);
@@ -39,10 +38,19 @@ config.clients = [{
   grant_types: ['authorization_code', 'refresh_token'], response_types: ['code']
 }];
 let fence = 0;
-const broker = { call: async () => (fence ? [{ fencedAt: { value: new Date(fence).toISOString() } }] : []) };
+const PASSKEY = 'a'.repeat(64);
+let passkeyStored = true;
+const broker = {
+  call: async (action, params) => {
+    if (action === 'passkeys-api.isCredentialActive') {
+      return passkeyStored && params.webId === WEB_ID && params.cid === PASSKEY;
+    }
+    return fence ? [{ fencedAt: { value: new Date(fence).toISOString() } }] : [];
+  }
+};
 installOidcCredentialFence(config, {
   interactionPolicy,
-  fenceAt: webId => signInFenceAt(broker.call, webId)
+  call: broker.call
 });
 const provider = new Provider(issuer, config);
 const callback = provider.callback();
@@ -50,7 +58,7 @@ server.on('request', (req, res) => {
   if (!req.url.startsWith('/.oidc/login-completed')) return callback(req, res);
   const { searchParams } = new URL(req.url, issuer);
   req.$params = Object.fromEntries(searchParams);
-  req.$ctx = { meta: { webId: WEB_ID, user: { webId: WEB_ID, iat: Number(searchParams.get('iat')) } } };
+  req.$ctx = { meta: { webId: WEB_ID, user: { webId: WEB_ID, iat: Number(searchParams.get('iat')), cid: searchParams.get('cid') ?? undefined } } };
   const service = {
     oidc: provider, broker, dpopRedis: { set: async () => 'OK' },
     settings: { baseUrl: issuer, frontendUrl: 'https://pod.example' }
@@ -79,10 +87,10 @@ class Browser {
   }
   /**
    * Follows an authorization request to the app; `prompted` when it went through the login form, `refused` when
-   * the login was not accepted. `iat` is when the provider session used there signed in; `beforeResume` runs
+   * the login was not accepted. `cid` is the passkey used; `iat` is when the provider session used there signed in; `beforeResume` runs
    * between the login and opening its return URL.
    */
-  async authorize(extra = {}, { iat = Math.floor(Date.now() / 1000), beforeResume = async () => {} } = {}) {
+  async authorize(extra = {}, { cid, iat = Math.floor(Date.now() / 1000), beforeResume = async () => {} } = {}) {
     const verifier = crypto.randomBytes(32).toString('base64url');
     let url = `${issuer}/auth?${new URLSearchParams({
       client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, response_type: 'code', scope: 'openid offline_access webid',
@@ -102,7 +110,7 @@ class Browser {
       if (url.startsWith('https://pod.example/login')) {
         prompted = true;
         const interactionId = new URL(url).searchParams.get('interaction_id');
-        const login = await this.get(`${issuer}/.oidc/login-completed?${new URLSearchParams({ interactionId, iat })}`, 'POST');
+        const login = await this.get(`${issuer}/.oidc/login-completed?${new URLSearchParams({ interactionId, iat, ...(cid ? { cid } : {}) })}`, 'POST');
         if (login.status !== 200) return { prompted, refused: login.status };
         url = (await login.json()).returnTo;
         await beforeResume();
@@ -124,14 +132,14 @@ async function token(params) {
 const redeem = ({ code, verifier }) =>
   token({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT_URI, code_verifier: verifier });
 /** Refresh tokens from a sign-in at `authTime`, by redeeming a saved code (the login is not under test here). */
-async function offlineTokens(authTime) {
+async function offlineTokens(authTime, amr) {
   const scope = 'openid offline_access webid';
   const grant = new provider.Grant({ clientId: CLIENT_ID, accountId: WEB_ID });
   grant.addOIDCScope(scope);
   const verifier = crypto.randomBytes(32).toString('base64url');
   const code = await new provider.AuthorizationCode({
     accountId: WEB_ID, client: await provider.Client.find(CLIENT_ID), grantId: await grant.save(),
-    redirectUri: REDIRECT_URI, scope, authTime, codeChallengeMethod: 'S256',
+    redirectUri: REDIRECT_URI, scope, authTime, amr, codeChallengeMethod: 'S256',
     codeChallenge: crypto.createHash('sha256').update(verifier).digest('base64url')
   }).save();
   return redeem({ code, verifier });
@@ -165,6 +173,25 @@ try {
   const newTokens = await offlineTokens(Math.floor(Date.now() / 1000));
   out.refreshAgain = (await refresh(newTokens.refreshToken)).status;
   out.rememberedAgainPrompted = (await browser.authorize()).prompted;
+
+  // One browser signs in with a passkey, another with the password; then the passkey is removed.
+  const [byPasskey, byPassword] = [new Browser(), new Browser()];
+  const passkeyTokens = await redeem(await byPasskey.authorize({}, { cid: PASSKEY }));
+  await redeem(await byPassword.authorize());
+  const { amr } = decodeJwt(passkeyTokens.idToken);
+  out.passkeyAmr = amr;
+  const passkeyOffline = await refresh((await offlineTokens(Math.floor(Date.now() / 1000), amr)).refreshToken);
+  const passkeyCode = await byPasskey.authorize();
+  out.passkeyRemembered = !passkeyCode.prompted;
+  passkeyStored = false;
+  out.passkeyRemoved = {
+    prompted: (await byPasskey.authorize({ prompt: 'none' })).error,
+    code: (await redeem(passkeyCode)).error,
+    refresh: (await refresh(passkeyOffline.refreshToken)).error,
+    passwordBrowserPrompted: (await byPassword.authorize()).prompted
+  };
+  // Signing in with the password in the same browser is not tied to the removed passkey.
+  out.passkeyThenPassword = (await redeem(await byPasskey.authorize())).status;
 
   // Another browser completes the login, and opens the return URL only after the next reset.
   const heldBack = await new Browser().authorize({ prompt: 'login' }, {

@@ -1,7 +1,7 @@
 /**
  * A password reset or change ends the owner's Solid-OIDC sign-ins. Before: the provider's browser session, refresh
  * tokens and year-long ID tokens all kept working, so whoever signed in to an app with a stolen password kept
- * access after the owner reset or changed it.
+ * access after the owner reset or changed it. Removing a passkey likewise ends the app sign-ins made with it.
  */
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
@@ -34,6 +34,13 @@ test('a reset ends browser sessions, codes and refresh tokens, and a new login w
     redeemAgain: 200,
     refreshAgain: 200,
     rememberedAgainPrompted: false,
+    // A passkey sign-in, then that passkey removed.
+    passkeyAmr: [`passkey:${'a'.repeat(64)}`],
+    passkeyRemembered: true,
+    passkeyRemoved: {
+      prompted: 'login_required', code: 'invalid_grant', refresh: 'invalid_grant', passwordBrowserPrompted: false
+    },
+    passkeyThenPassword: 200,
     // A login completed before a reset and resumed after it.
     heldBackTokens: false
   });
@@ -71,6 +78,25 @@ describe('OidcTokenFenceMiddleware', () => {
 
   test('checks the subject of a token without the webid scope', async () => {
     await expect(setup({ payload: { sub: WEBID, iat: FENCE / 1000 - 60 } }).verify()).resolves.toBeUndefined();
+  });
+
+  test('refuses a token from a removed passkey at once, and keeps other tokens', async () => {
+    const stored = { active: true };
+    const middleware = OidcTokenFenceMiddleware({ now: () => 0 });
+    const broker = {
+      call: async (action, params) => {
+        if (action !== 'passkeys-api.isCredentialActive') return [];
+        expect(params).toEqual({ webId: WEBID, cid: 'c'.repeat(64) });
+        return stored.active;
+      }
+    };
+    const verify = amr => middleware
+      .localAction(async () => ({ webid: WEBID, auth_time: 1, ...(amr ? { amr } : {}) }), { name: 'jwk.verifyToken' })({ broker });
+    const amr = [`passkey:${'c'.repeat(64)}`];
+    await expect(verify(amr)).resolves.toBeDefined();
+    await middleware.localAction(async () => { stored.active = false; }, { name: 'passkeys-api.deleteCredential' })({ broker });
+    await expect(verify(amr)).resolves.toBeUndefined();
+    await expect(verify()).resolves.toBeDefined();
   });
 
   test('does not keep an answer that a password change overtook', async () => {

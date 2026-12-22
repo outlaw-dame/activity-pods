@@ -27,7 +27,8 @@ import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
  *   own. An emailed password reset removes every passkey (services/core/auth.mts).
  * - Each challenge works once (utils/passkey-challenges.mts) and lapses after 2 minutes.
  * - A session started with a passkey carries cid, the passkey's digest; removing that passkey ends the
- *   sessions it started (middlewares/session-lifetime.mts checks cid through isCredentialActive).
+ *   sessions it started (middlewares/session-lifetime.mts checks cid through isCredentialActive) and the
+ *   Solid-OIDC app sign-ins made from them (utils/oidc-credential-fence.mts).
  * - Sign-in is rate limited per passkey and per client address; an account holds at most 20 passkeys; a
  *   credential ID already registered (to any account) is refused; a deleted account cannot sign in.
  */
@@ -503,7 +504,7 @@ export const PasskeysApiService = {
 
     /**
      * Whether the passkey a session was started with (its cid) is still stored for that account. Called by
-     * middlewares/session-lifetime.mts; not reachable over HTTP.
+     * middlewares/session-lifetime.mts and utils/oidc-credential-fence.mts; not reachable over HTTP.
      */
     isCredentialActive: {
       visibility: 'public',

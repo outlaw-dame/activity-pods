@@ -70,6 +70,13 @@ interface ExclusionsAnswer {
 }
 interface ListMembers {
   members?: { subjectCanonicalId?: unknown; subjectProtocol?: unknown }[];
+  complete?: unknown;
+}
+
+/** A list's member IDs, and whether every page was read (a stale copy or a cut-short read is partial). */
+interface ListMemberIds {
+  ids: string[];
+  complete: boolean;
 }
 
 function strings(value: unknown): string[] {
@@ -126,9 +133,9 @@ interface NotificationsServiceThis {
   backgroundCtx: () => ApiContext;
   pruneTimer: NodeJS.Timeout | null;
   exclusionsCache: Map<string, { at: number; value: Exclusions }>;
-  listMembersCache: Map<string, { at: number; value: string[] }>;
+  listMembersCache: Map<string, { at: number; value: ListMemberIds }>;
   exclusionsFor: (ctx: ApiContext, account: string, report?: { complete: boolean }) => Promise<Exclusions>;
-  listMembers: (ctx: ApiContext, account: string, protocol: string, uri: string) => Promise<string[] | null>;
+  listMembers: (ctx: ApiContext, account: string, protocol: string, uri: string) => Promise<ListMemberIds | null>;
   broker: { call: (action: string, params?: object) => Promise<unknown> };
   logger: { info: (...a: unknown[]) => void; warn: (...a: unknown[]) => void; error: (...a: unknown[]) => void };
   requireWebId: (ctx: ApiContext) => Promise<string>;
@@ -690,9 +697,10 @@ const NotificationsService = {
         // Each list counts as soon as it answers; one slow list doesn't drop the others.
         const answered: string[][] = [];
         const reads = lists.map(list =>
-          this.listMembers(ctx, account, list.protocol, list.uri).then(ids => {
-            if (ids) answered.push(ids);
-            else failed = true;
+          this.listMembers(ctx, account, list.protocol, list.uri).then(read => {
+            // A partial list still leaves out who it names; push waits until every page was read.
+            if (read) answered.push(read.ids);
+            if (!read || !read.complete) failed = true;
           })
         );
         let timer: NodeJS.Timeout | undefined;
@@ -728,7 +736,9 @@ const NotificationsService = {
         const ids = (Array.isArray(answer?.members) ? answer.members : [])
           .map(member => (typeof member?.subjectCanonicalId === 'string' ? member.subjectCanonicalId : ''))
           .filter(Boolean);
-        return remember(this.listMembersCache, key, ids);
+        const read = { ids, complete: answer?.complete !== false };
+        // Only a whole list is kept; a partial one is read again next time.
+        return read.complete ? remember(this.listMembersCache, key, read) : read;
       } catch (error) {
         this.logger.warn('[notifications] A muted or blocked list could not be read', (error as Error).message);
         return null;

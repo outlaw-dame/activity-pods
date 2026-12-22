@@ -616,6 +616,23 @@ describe('whom an account doesn’t hear from', () => {
       await service.exclusionsFor(partly, 'https://pod.example/carol', report);
       expect(report.complete).toBe(false);
     }
+    const partList = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [],
+        dids: [],
+        lists: [{ protocol: 'activitypub-list', uri: LIST }]
+      },
+      'moderation-lists.membersOf': {
+        members: [{ subjectCanonicalId: `${BOB}3`, subjectProtocol: 'activitypub' }],
+        complete: false
+      }
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const report = { complete: true };
+      const value = await service.exclusionsFor(partList, 'https://pod.example/erin', report);
+      expect(value.actorUris).toEqual([`${BOB}3`]);
+      expect(report.complete).toBe(false);
+    }
     const whole = { complete: true };
     await service.exclusionsFor(
       ctxWith({ 'user-settings-api.notificationExclusions': { actorUris: [] } }),

@@ -16,7 +16,12 @@ import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../../utils/
 import { invitationRequired } from '../../utils/provider-invitations.mts';
 import { assertOperatorCall } from '../../lib/atproto-staging-did-retirement.mts';
 import type { OperatorCallContext } from '../../lib/atproto-staging-did-retirement.mts';
-import { prepareForContainer, prepareAppConsent } from '../../lib/user-settings-validators.mts';
+import {
+  EXPAND_CW_CATEGORY,
+  SENSITIVE_MEDIA_CATEGORY,
+  prepareForContainer,
+  prepareAppConsent
+} from '../../lib/user-settings-validators.mts';
 import { normalizeHashtag } from '../../utils/hashtags.mts';
 import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../../lib/block-enforcement.mts';
 import {
@@ -36,6 +41,26 @@ import {
 } from '../../lib/moderation-lists.mts';
 import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
 import { sameIri } from '../../lib/actor-binding.mts';
+import {
+  ADULT_CONTENT_WEB_ONLY,
+  DEFAULT_LABEL_SETTINGS,
+  LABEL_PREFERENCES_CATEGORY,
+  MAX_LABELER_CHANGES_PER_REQUEST,
+  applyLabelChanges,
+  atprotoDiffersFrom,
+  describeGlobalLabels,
+  isLabelerDid,
+  markPendingLabelChanges,
+  pendingLabelRemovals,
+  planAtprotoLabelPush,
+  pushedLabelSync,
+  readLabelPreferences,
+  readLabelPreferencesSync,
+  reconcileAtprotoLabelPreferences,
+  sameLabelSnapshot,
+  serializeLabelPreferences
+} from '../../lib/label-preferences.mts';
+import type { LabelKey, LabelPreferencesState, LabelPreferencesSync } from '../../lib/label-preferences.mts';
 import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
@@ -193,7 +218,29 @@ interface AtprotoLabelersPref {
 /** The ATProto preferences the sidecar keeps for an account hosted here. */
 interface AtprotoPreferences {
   labelers?: unknown[];
+  /** The whole app.bsky.actor.getPreferences array (contentLabelPref, adultContentPref, ...). */
+  preferences?: unknown[];
 }
+
+/** The ATProto preferences of an account hosted here, read before a label push (see readHostedAtprotoPreferences). */
+type HostedAtprotoPreferencesRead =
+  | { status: 'read'; preferences: unknown[] }
+  | { status: 'skipped' }
+  | { status: 'failed' };
+
+/** The Mastodon-style settings (the "Sensitive content" section) the labels endpoint reads and changes. */
+const SENSITIVE_MEDIA_VALUES: ReadonlySet<string> = new Set(['hide', 'warn', 'off']);
+/** The fields PUT/PATCH /apps/moderation/labels takes. */
+const LABEL_REQUEST_FIELDS: ReadonlySet<string> = new Set([
+  'labels',
+  'labelers',
+  'sensitiveMedia',
+  'expandContentWarnings',
+  'adultContentEnabled'
+]);
+// POD_LABEL_PREFERENCES_ATPROTO_SYNC=false stops writing the label preferences to the account's ATProto
+// preferences (Settings keeps them either way).
+const labelPreferencesAtprotoSync = () => process.env.POD_LABEL_PREFERENCES_ATPROTO_SYNC !== 'false';
 
 /** A subject of the Pod's own block-record writes: an account by DID, or a block list by URI. */
 interface OwnRepoSubject {
@@ -725,6 +772,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _queuedUnblocks?: Set<string>;
   _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
+  _labelPreferenceChains?: Map<string, Promise<unknown>>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 
@@ -1122,6 +1170,10 @@ export const UserSettingsApiService = {
           'POST /moderation/atproto/lists/fetch': 'user-settings-api.fetchAtprotoUserLists',
           'POST /moderation/atproto/lists/sync': 'user-settings-api.syncAtprotoUserLists',
           'GET /moderation/atproto/labelers/catalog': 'user-settings-api.listAtprotoLabelerCatalog',
+          // The owner's Settings page: the same as /apps/moderation/labels, and the only place adult content is
+          // turned on.
+          'GET /moderation/labels': 'user-settings-api.getOwnerLabelPreferences',
+          'PUT /moderation/labels': 'user-settings-api.updateOwnerLabelPreferences',
           'GET /moderation/atproto/sync/config': 'user-settings-api.getAtprotoSyncConfig',
           'POST /moderation/atproto/sync/config': 'user-settings-api.setAtprotoSyncConfig',
           'POST /moderation/atproto/sync/run': 'user-settings-api.runAtprotoSyncNow',
@@ -1174,6 +1226,11 @@ export const UserSettingsApiService = {
           'POST /apps/moderation/lists/:id/members': 'user-settings-api.addAppModerationListMembers',
           'DELETE /apps/moderation/lists/:id/members': 'user-settings-api.removeAppModerationListMembers',
           'POST /apps/moderation/lists/:id/members/remove': 'user-settings-api.removeAppModerationListMembers',
+          // Label preferences (Bluesky contentLabelPref / adultContentPref) and the Mastodon-style sensitive-media
+          // settings. Apps read and change them; only the owner's own session changes adultContentEnabled.
+          'GET /apps/moderation/labels': 'user-settings-api.getAppLabelPreferences',
+          'PUT /apps/moderation/labels': 'user-settings-api.updateAppLabelPreferences',
+          'PATCH /apps/moderation/labels': 'user-settings-api.updateAppLabelPreferences',
           'GET /apps/moderation/filters': 'user-settings-api.listAppModerationFilters',
           'POST /apps/moderation/filters': 'user-settings-api.createAppModerationFilter',
           'PUT /apps/moderation/filters': 'user-settings-api.updateAppModerationFilter',
@@ -1581,8 +1638,11 @@ export const UserSettingsApiService = {
       ) {
         assertOperatorCall(ctx);
         if (!invitationRequired()) {
-          throw new MoleculerError('Operator invitations exist only on invitation-only hosted staging', 403,
-            'SIGNUP_INVITATION_NOT_RELEASED');
+          throw new MoleculerError(
+            'Operator invitations exist only on invitation-only hosted staging',
+            403,
+            'SIGNUP_INVITATION_NOT_RELEASED'
+          );
         }
         const { maxUses, expiresAt, note } = ctx.params;
         return { data: await this.addInvitation('operator', { maxUses, expiresAt, note }) };
@@ -2689,6 +2749,11 @@ export const UserSettingsApiService = {
         });
         const labelers = Array.isArray(preferences?.labelers) ? preferences.labelers.filter(isDid) : [];
         await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, labelers);
+        // Label preferences (contentLabelPref, adultContentPref) follow too, read again inside the owner's lock; a
+        // failure leaves the labelers synced.
+        await this.syncAtprotoLabelPreferencesIntoSettings(ctx, webId).catch(error => {
+          this.logger.warn('[ATProtoSync] Could not sync label preferences: %s', (error as Error).message);
+        });
         return { labelers: labelers.length };
       }
     },
@@ -3030,6 +3095,9 @@ export const UserSettingsApiService = {
       }
 
       this.assertImmutableFields(existing, data || {}, container);
+      if (ctx.params.delegatedContainer !== undefined && container === 'preferences') {
+        this.assertNotLabelPreferences(data?.category);
+      }
 
       const candidate = {
         ...existing,
@@ -3157,6 +3225,8 @@ export const UserSettingsApiService = {
 
     async createAppModerationPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      // The label preferences (adultContentEnabled among them) change only through /apps/moderation/labels.
+      this.assertNotLabelPreferences(ctx.params.data?.category);
 
       return ctx.call(
         'user-settings-api.create',
@@ -3205,6 +3275,40 @@ export const UserSettingsApiService = {
           }
         }
       );
+    },
+
+    /**
+     * GET /apps/moderation/labels (read:moderation): the labelers the owner subscribes to, the label preferences
+     * (Bluesky contentLabelPref items, as { labeler, label, visibility }), adultContentEnabled, and the Mastodon-style
+     * settings (sensitive media hide / warn / off, expand content warnings).
+     */
+    async getAppLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      return { data: await this.describeLabelPreferences(ctx, delegated) };
+    },
+
+    /**
+     * PUT / PATCH /apps/moderation/labels (write:moderation): change label preferences ({ labels: [{ labeler, label,
+     * visibility }] }, visibility null drops one), the Mastodon-style settings ({ sensitiveMedia, expandContentWarnings
+     * }) and the subscribed labelers ({ labelers: { add: [DID], remove: [DID] } }). Only what is sent changes.
+     * adultContentEnabled is the owner's alone, on the Pod's Settings page: an app that sends it is refused (403
+     * ADULT_CONTENT_WEB_ONLY) and nothing changes.
+     */
+    async updateAppLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return { data: await this.changeLabelPreferences(ctx, delegated, ctx.params?.data || ctx.params || {}) };
+    },
+
+    /** GET /moderation/labels: the owner's own session only (the Settings page). */
+    async getOwnerLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const owner = this.requireOwnerSession(ctx);
+      return { data: await this.describeLabelPreferences(ctx, owner) };
+    },
+
+    /** PUT /moderation/labels: as PUT /apps/moderation/labels, and adultContentEnabled may change here. */
+    async updateOwnerLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const owner = this.requireOwnerSession(ctx);
+      return { data: await this.changeLabelPreferences(ctx, owner, ctx.params?.data || ctx.params || {}) };
     },
 
     async listAppTrustSources(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -4110,6 +4214,7 @@ export const UserSettingsApiService = {
       if (!container || container !== delegatedContainer) {
         throw new MoleculerError('This endpoint cannot change that resource', 403, 'RESOURCE_TYPE_MISMATCH');
       }
+      if (container === 'preferences') this.assertNotLabelPreferences(existing?.category);
       if (container === 'blocks' && !anyBlock && !this.isSettingsOnlyBlock(existing)) {
         throw new MoleculerError('Only a block an app made can be changed by an app', 403, 'BLOCK_NOT_APP_MANAGED');
       }
@@ -4662,6 +4767,513 @@ export const UserSettingsApiService = {
       } catch {
         return false;
       }
+    },
+
+    /** An app may not change the label preferences entry through the generic preferences endpoints. */
+    assertNotLabelPreferences(this: UserSettingsApiServiceThis, category: unknown) {
+      if (typeof category === 'string' && category.trim() === LABEL_PREFERENCES_CATEGORY) {
+        throw new MoleculerError(
+          'Label preferences change through /apps/moderation/labels',
+          403,
+          'LABEL_PREFERENCES_ROUTE_ONLY'
+        );
+      }
+    },
+
+    /** The owner's own session (the Pod's Settings page), never an app acting for the owner. */
+    requireOwnerSession(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller): DelegatedAccess {
+      const webId = this.requireWebId(ctx);
+      const impersonated = typeof ctx.meta?.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
+      if (impersonated && impersonated !== webId) {
+        throw new MoleculerError('Only the account owner can use this page', 403, 'OWNER_SESSION_REQUIRED');
+      }
+      return { ownerWebId: webId, clientId: null, consent: null };
+    },
+
+    /** Changes to one owner's label preferences run one at a time (each reads, changes and writes one entry). */
+    withLabelPreferenceLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
+      if (!this._labelPreferenceChains) this._labelPreferenceChains = new Map();
+      const chains = this._labelPreferenceChains;
+      const previous = chains.get(webId) || Promise.resolve();
+      const run = previous.then(task, task);
+      const settled = run.then(
+        () => undefined,
+        () => undefined
+      );
+      chains.set(webId, settled);
+      void settled.then(() => {
+        if (chains.get(webId) === settled) chains.delete(webId);
+      });
+      return run;
+    },
+
+    /** The stored label preferences and the Mastodon-style sensitive-media settings, with their entries. */
+    async readLabelPreferenceSettings(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const preferences = await this.listByContainer(ctx, webId, 'preferences');
+      const labels = pickPreference(preferences, LABEL_PREFERENCES_CATEGORY);
+      const sensitive = pickPreference(preferences, SENSITIVE_MEDIA_CATEGORY);
+      const expand = pickPreference(preferences, EXPAND_CW_CATEGORY);
+      const sensitiveValue = sensitive.pref?.value;
+      const expandValue = expand.pref?.value;
+      return {
+        state: readLabelPreferences(labels.pref?.value),
+        sync: readLabelPreferencesSync(labels.pref?.value),
+        entry: labels.pref,
+        resourceUri: labels.resourceUri,
+        duplicateUris: labels.duplicateUris,
+        sensitiveMedia: {
+          value:
+            typeof sensitiveValue === 'string' && SENSITIVE_MEDIA_VALUES.has(sensitiveValue) ? sensitiveValue : 'warn',
+          entry: sensitive.pref
+        },
+        expandContentWarnings: { value: expandValue === true || expandValue === 'true', entry: expand.pref }
+      };
+    },
+
+    /** The answer of GET /apps/moderation/labels (and of a change). */
+    async describeLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, access: DelegatedAccess) {
+      const webId = access.ownerWebId;
+      const settings = await this.readLabelPreferenceSettings(ctx, webId);
+      const sources = await this.listByContainer(ctx, webId, 'trust-sources', {
+        seedProviderDefaults: false,
+        skipAtprotoMirror: true
+      });
+      const labelers = new Map<string, JsonObject>();
+      for (const item of sources) {
+        const did = typeof item?.source === 'string' ? item.source.trim() : '';
+        if (!this.isAtprotoLabelerSource(item) || !isLabelerDid(did) || labelers.has(did)) continue;
+        labelers.set(did, {
+          did,
+          name: typeof item.name === 'string' && item.name ? item.name : null,
+          enabled: item.enabled !== false,
+          resourceUri: item['@id'] || item.id || null,
+          default: this.isDefaultBlueskyTrustSourceSafe(item)
+        });
+      }
+      const { state } = settings;
+      return {
+        labelers: [...labelers.values()],
+        labels: state.labels,
+        globalLabels: describeGlobalLabels(state),
+        defaults: { ...DEFAULT_LABEL_SETTINGS },
+        adultContentEnabled: state.adultContentEnabled,
+        // Only the owner's own session, on the Pod's Settings page, may turn adult content on or off.
+        adultContentChangeable: !access.clientId,
+        sensitiveMedia: settings.sensitiveMedia.value,
+        expandContentWarnings: settings.expandContentWarnings.value
+      };
+    },
+
+    /** Check a change request (see updateAppLabelPreferences) before anything is written. */
+    checkLabelPreferencesRequest(this: UserSettingsApiServiceThis, access: DelegatedAccess, input: unknown) {
+      const body = this.requirePlainObject(input, 'data');
+      const invalid = (message: string) => new MoleculerError(message, 400, 'INVALID_LABEL_PREFERENCES');
+      const unknownField = Object.keys(body).find(key => !LABEL_REQUEST_FIELDS.has(key));
+      if (unknownField) throw invalid(`unknown field ${unknownField.slice(0, 64)}`);
+      if (body.adultContentEnabled !== undefined) {
+        if (access.clientId) {
+          throw new MoleculerError(
+            "Adult content is turned on or off only by the account owner, on the Pod's Settings page",
+            403,
+            ADULT_CONTENT_WEB_ONLY
+          );
+        }
+        if (typeof body.adultContentEnabled !== 'boolean') throw invalid('adultContentEnabled must be true or false');
+      }
+      if (body.sensitiveMedia !== undefined && !SENSITIVE_MEDIA_VALUES.has(body.sensitiveMedia as string)) {
+        throw invalid('sensitiveMedia must be hide, warn or off');
+      }
+      if (body.expandContentWarnings !== undefined && typeof body.expandContentWarnings !== 'boolean') {
+        throw invalid('expandContentWarnings must be true or false');
+      }
+      if (body.labels !== undefined) {
+        const { error } = applyLabelChanges({ labels: [], adultContentEnabled: false }, body.labels);
+        if (error) throw invalid(error);
+      }
+      let add: string[] = [];
+      let remove: string[] = [];
+      if (body.labelers !== undefined) {
+        const labelers = this.requirePlainObject(body.labelers, 'labelers');
+        const extra = Object.keys(labelers).find(key => key !== 'add' && key !== 'remove');
+        if (extra) throw invalid(`unknown field labelers.${extra.slice(0, 64)}`);
+        const dids = (value: unknown, name: string) => {
+          if (value === undefined) return [];
+          if (!Array.isArray(value) || value.some(did => !isLabelerDid(did))) {
+            throw invalid(`labelers.${name} must be a list of DIDs`);
+          }
+          return [...new Set(value as string[])];
+        };
+        add = dids(labelers.add, 'add');
+        remove = dids(labelers.remove, 'remove');
+        if (add.length + remove.length > MAX_LABELER_CHANGES_PER_REQUEST) {
+          throw invalid(`at most ${MAX_LABELER_CHANGES_PER_REQUEST} labeler changes at once`);
+        }
+        if (add.some(did => remove.includes(did))) throw invalid('a labeler cannot be added and removed at once');
+      }
+      return { body, add, remove };
+    },
+
+    /** Apply a checked change request; answers as describeLabelPreferences. */
+    async changeLabelPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      access: DelegatedAccess,
+      input: unknown
+    ) {
+      const { body, add, remove } = this.checkLabelPreferencesRequest(access, input);
+      const webId = access.ownerWebId;
+      await this.withLabelPreferenceLock(webId, async () => {
+        const settings = await this.readLabelPreferenceSettings(ctx, webId);
+        let state = settings.state;
+        let sync = settings.sync;
+        // The push replaces the account's whole contentLabelPref collection, so it is built on what the ATProto side
+        // holds now: read inside the owner's lock and folded in as the mirror folds it (a change pending on the Pod
+        // keeps its value), before the requested change is applied. When it cannot be read the change is kept
+        // pending and not pushed, and the mirror pushes it once it can read the ATProto side.
+        let upstream: HostedAtprotoPreferencesRead = { status: 'skipped' };
+        let reconciled = false;
+        let refusedAdultEnable = false;
+        if (body.labels !== undefined || typeof body.adultContentEnabled === 'boolean') {
+          upstream = await this.readHostedAtprotoPreferences(ctx, webId);
+          if (upstream.status === 'read') {
+            const merged = reconcileAtprotoLabelPreferences(state, upstream.preferences, sync);
+            state = merged.state;
+            reconciled = merged.changed;
+            refusedAdultEnable = merged.refusedAdultEnable;
+            sync = { ...sync, baseline: merged.upstream };
+          }
+        }
+        let changedLabels: LabelKey[] = [];
+        let adultChanged = false;
+        if (body.labels !== undefined) {
+          const result = applyLabelChanges(state, body.labels);
+          if (result.error) throw new MoleculerError(result.error, 400, 'INVALID_LABEL_PREFERENCES');
+          state = result.state;
+          changedLabels = result.changedKeys;
+        }
+        if (typeof body.adultContentEnabled === 'boolean' && body.adultContentEnabled !== state.adultContentEnabled) {
+          state = { ...state, adultContentEnabled: body.adultContentEnabled };
+          adultChanged = true;
+        }
+        const localChange = changedLabels.length > 0 || adultChanged;
+        // Kept as pending, with what it touched, until the ATProto preferences have it: a failed push is retried by
+        // the next mirror instead of the unchanged ATProto side being read back over it, and preferences it did not
+        // touch are still taken from there.
+        let next = localChange
+          ? markPendingLabelChanges(
+              sync,
+              { labels: changedLabels, adult: adultChanged },
+              new Date().toISOString(),
+              labelPreferencesAtprotoSync()
+            )
+          : sync;
+        let push = false;
+        if (upstream.status === 'read') {
+          push =
+            refusedAdultEnable || atprotoDiffersFrom(state, upstream.preferences, pendingLabelRemovals(state, next));
+          next = push
+            ? { ...next, pending: true }
+            : { ...next, pending: false, pendingLabels: [], pendingAdult: false };
+        }
+        const baselineMoved =
+          settings.sync.baseline !== null && !sameLabelSnapshot(settings.sync.baseline, next.baseline);
+        if (localChange || reconciled || push || next.pending !== settings.sync.pending || baselineMoved) {
+          const resourceUri = await this.saveLabelPreferences(ctx, webId, state, settings, next);
+          if (
+            push &&
+            upstream.status === 'read' &&
+            (await this.pushLabelPreferencesToAtproto(
+              ctx,
+              webId,
+              state,
+              upstream.preferences,
+              pendingLabelRemovals(state, next)
+            )) === 'pushed'
+          ) {
+            await this.saveLabelPreferences(
+              ctx,
+              webId,
+              state,
+              {
+                entry: { createdAt: settings.entry?.createdAt || new Date().toISOString() },
+                resourceUri,
+                duplicateUris: []
+              },
+              pushedLabelSync(next, state, new Date().toISOString())
+            );
+          }
+        }
+        if (body.sensitiveMedia !== undefined && body.sensitiveMedia !== settings.sensitiveMedia.value) {
+          await this.saveSimplePreference(
+            ctx,
+            webId,
+            SENSITIVE_MEDIA_CATEGORY,
+            body.sensitiveMedia,
+            settings.sensitiveMedia.entry
+          );
+        }
+        if (
+          body.expandContentWarnings !== undefined &&
+          body.expandContentWarnings !== settings.expandContentWarnings.value
+        ) {
+          await this.saveSimplePreference(
+            ctx,
+            webId,
+            EXPAND_CW_CATEGORY,
+            body.expandContentWarnings,
+            settings.expandContentWarnings.entry
+          );
+        }
+      });
+      if (add.length || remove.length) await this.changeSubscribedLabelers(ctx, webId, add, remove);
+      return this.describeLabelPreferences(ctx, access);
+    },
+
+    async saveLabelPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      state: LabelPreferencesState,
+      settings: { entry: Partial<SettingsEntry> | null; resourceUri: string | null; duplicateUris: string[] },
+      sync: LabelPreferencesSync | null = null
+    ) {
+      const updatedAt = new Date().toISOString();
+      const value = serializeLabelPreferences(state, updatedAt, sync);
+      if (settings.resourceUri) {
+        await ctx.call('ldp.resource.put', {
+          resourceUri: settings.resourceUri,
+          resource: {
+            '@context': CONTEXT,
+            // ldp.resource.put takes the URI from the resource itself; without it the call fails validation.
+            id: settings.resourceUri,
+            type: this.resourceTypeForContainer('preferences'),
+            category: LABEL_PREFERENCES_CATEGORY,
+            value,
+            createdAt: settings.entry?.createdAt || updatedAt,
+            updatedAt
+          },
+          contentType: JSON_LD,
+          webId
+        });
+        await this.removeDuplicatePreferences(ctx, webId, settings.duplicateUris);
+        return settings.resourceUri;
+      }
+      return this.createSettingsResource(ctx, webId, 'preferences', { category: LABEL_PREFERENCES_CATEGORY, value });
+    },
+
+    /** Store a plain preference value (a string or a boolean) in its category's entry, made if missing. */
+    async saveSimplePreference(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      category: string,
+      value: unknown,
+      entry: SettingsEntry | null
+    ) {
+      const resourceUri = entry ? String(entry['@id'] || entry.id || '') : '';
+      const updatedAt = new Date().toISOString();
+      if (resourceUri) {
+        await ctx.call('ldp.resource.put', {
+          resourceUri,
+          resource: {
+            '@context': CONTEXT,
+            id: resourceUri,
+            type: this.resourceTypeForContainer('preferences'),
+            category,
+            value,
+            createdAt: entry?.createdAt || updatedAt,
+            updatedAt
+          },
+          contentType: JSON_LD,
+          webId
+        });
+        return resourceUri;
+      }
+      return this.createSettingsResource(ctx, webId, 'preferences', { category, value });
+    },
+
+    /** Subscribe to (or turn back on) and unsubscribe from ATProto labelers: the owner's trust sources. */
+    async changeSubscribedLabelers(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      add: string[],
+      remove: string[]
+    ) {
+      const sources = await this.listByContainer(ctx, webId, 'trust-sources', {
+        seedProviderDefaults: false,
+        skipAtprotoMirror: true
+      });
+      const entriesOf = (did: string) =>
+        sources.filter(
+          item =>
+            this.isAtprotoLabelerSource(item) &&
+            String(item?.source || '')
+              .trim()
+              .toLowerCase() === did.toLowerCase()
+        );
+      const asOwner = { meta: { webId } };
+      for (const did of add) {
+        const existing = entriesOf(did);
+        if (existing.length > 0) {
+          for (const item of existing) {
+            if (item.enabled !== false) continue;
+            await ctx.call(
+              'user-settings-api.update',
+              { resourceUri: item['@id'] || item.id, data: { enabled: true }, delegatedContainer: 'trust-sources' },
+              asOwner
+            );
+          }
+          continue;
+        }
+        await ctx.call(
+          'user-settings-api.create',
+          {
+            container: 'trust-sources',
+            data: {
+              source: did,
+              sourceType: 'atproto-labeler',
+              enabled: true,
+              weight: 1,
+              priority: 100,
+              scopes: ['label:content', 'label:actor', 'filter:content', 'filter:actor'],
+              name: `ATProto labeler ${did}`
+            }
+          },
+          asOwner
+        );
+      }
+      for (const did of remove) {
+        for (const item of entriesOf(did)) {
+          await ctx.call(
+            'user-settings-api.remove',
+            { resourceUri: item['@id'] || item.id, delegatedContainer: 'trust-sources' },
+            asOwner
+          );
+        }
+      }
+    },
+
+    /**
+     * The ATProto preferences of the account hosted here, read for a label push to be built on: 'skipped' when there
+     * is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto account hosted here), 'failed'
+     * when they could not be read (a push then could delete preferences set there, so none is made).
+     */
+    async readHostedAtprotoPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string
+    ): Promise<HostedAtprotoPreferencesRead> {
+      if (!labelPreferencesAtprotoSync()) return { status: 'skipped' };
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return { status: 'skipped' };
+        const read = await ctx.call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', {
+          ownerUri: webId
+        });
+        if (Array.isArray(read?.preferences)) return { status: 'read', preferences: read.preferences };
+        this.logger.warn(
+          '[user-settings] the ATProto preferences answer held no preferences; the change stays pending'
+        );
+        return { status: 'failed' };
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not read the ATProto preferences before a label change; it stays pending: %s',
+          (error as Error).message
+        );
+        return { status: 'failed' };
+      }
+    },
+
+    /**
+     * Settings -> ATProto preferences: the label preferences become the contentLabelPref items and the
+     * adultContentPref the sidecar keeps for an account hosted there (other preferences are kept). The sidecar
+     * replaces the whole contentLabelPref collection, so the push is built on `upstreamPreferences` (what the ATProto
+     * side holds, read inside the owner's lock): every item there the state lacks is carried over unless `removed`
+     * names it, and nothing is pushed when that cannot be done (planAtprotoLabelPush). Logged, never fatal: 'pushed'
+     * when the sidecar took them, 'failed' when it did not or the push was refused (the caller keeps the change
+     * pending), 'skipped' when there is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto
+     * account hosted here).
+     */
+    async pushLabelPreferencesToAtproto(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      state: LabelPreferencesState,
+      upstreamPreferences: unknown,
+      removed: readonly LabelKey[] = []
+    ): Promise<'pushed' | 'failed' | 'skipped'> {
+      if (!labelPreferencesAtprotoSync()) return 'skipped';
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return 'skipped';
+        const plan = planAtprotoLabelPush(state, upstreamPreferences, removed);
+        if (plan.error) {
+          this.logger.warn(
+            '[user-settings] the ATProto label preferences were not pushed, the change stays pending: %s',
+            plan.error
+          );
+          return 'failed';
+        }
+        await ctx.call('atproto.block-enforcement.setModerationPreferences', {
+          ownerUri: webId,
+          contentLabelPrefs: plan.contentLabelPrefs,
+          adultContentEnabled: plan.adultContentEnabled
+        });
+        return 'pushed';
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not set the ATProto label preferences from Settings: %s',
+          (error as Error).message
+        );
+        return 'failed';
+      }
+    },
+
+    /**
+     * ATProto preferences -> Settings: label preferences set in an ATProto app are kept; adult content may be turned
+     * off there but never on (the Pod's value is put back). The Pod's own state is written back when the two differ.
+     * Only what changed on the ATProto side since the last sync (the stored baseline) counts as an edit made there,
+     * so a Settings change whose push failed is pushed again here, not overwritten by the old ATProto value; it
+     * stays pending until a push goes through. POD_LABEL_PREFERENCES_ATPROTO_SYNC=false stops both directions.
+     * The ATProto preferences are read inside the owner's lock: a snapshot read before a Settings save that holds
+     * the lock would be compared with the baseline that save's push moved, and read as an edit made over it.
+     */
+    async syncAtprotoLabelPreferencesIntoSettings(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string
+    ) {
+      if (!labelPreferencesAtprotoSync()) return { changed: false, refusedAdultEnable: false };
+      return this.withLabelPreferenceLock(webId, async () => {
+        const read = await ctx.call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', {
+          ownerUri: webId
+        });
+        const preferences = read?.preferences;
+        if (!Array.isArray(preferences)) return { changed: false, refusedAdultEnable: false };
+        const settings = await this.readLabelPreferenceSettings(ctx, webId);
+        const { sync } = settings;
+        const merged = reconcileAtprotoLabelPreferences(settings.state, preferences, sync);
+        const removed = pendingLabelRemovals(merged.state, sync);
+        const needsPush = merged.refusedAdultEnable || atprotoDiffersFrom(merged.state, preferences, removed);
+        const pushed =
+          needsPush &&
+          (await this.pushLabelPreferencesToAtproto(ctx, webId, merged.state, preferences, removed)) === 'pushed';
+        const next: LabelPreferencesSync = pushed
+          ? pushedLabelSync(sync, merged.state, new Date().toISOString())
+          : {
+              ...sync,
+              pending: needsPush,
+              ...(needsPush ? {} : { pendingLabels: [], pendingAdult: false }),
+              baseline: merged.upstream
+            };
+        // Written only when something changed: the labels, pending, or a baseline kept before (or set by a push).
+        const baselineMoved = (sync.baseline !== null || needsPush) && !sameLabelSnapshot(sync.baseline, next.baseline);
+        if (merged.changed || next.pending !== sync.pending || baselineMoved) {
+          await this.saveLabelPreferences(ctx, webId, merged.state, settings, next);
+        }
+        return { changed: merged.changed, refusedAdultEnable: merged.refusedAdultEnable };
+      });
     },
 
     /** Mutes, blocks and labelers of an account hosted on this PDS, from this Pod and the sidecar (no AppView). */
@@ -8369,6 +8981,10 @@ export const UserSettingsApiService = {
           if (preferences && Array.isArray(preferences.labelers)) {
             await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, preferences.labelers.filter(isDid));
           }
+          // Read again inside the owner's lock, so a Settings save running now is not overwritten by this snapshot.
+          await this.syncAtprotoLabelPreferencesIntoSettings(ctx, webId).catch(error => {
+            this.logger.warn('[ATProtoSync] Could not sync label preferences: %s', error.message);
+          });
           return;
         }
 

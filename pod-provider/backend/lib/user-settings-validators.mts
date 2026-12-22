@@ -8,6 +8,11 @@ export interface PrepareResult {
 export const CURRENT_SCHEMA_VERSION = 1;
 // Same value as FEATURES_PREFERENCE_CATEGORY in lib/starter-packs.mts (kept literal: this module imports nothing).
 export const STARTER_PACK_FEATURES_CATEGORY = 'starter-pack-features';
+// Same values as LABEL_PREFERENCES_CATEGORY in lib/label-preferences.mts and the categories the labels endpoint
+// changes (services/dashboard/user-settings-api.service.mts).
+export const LABEL_PREFERENCES_CATEGORY = 'content-label-preferences';
+export const SENSITIVE_MEDIA_CATEGORY = 'sensitive-media-display';
+export const EXPAND_CW_CATEGORY = 'sensitive-expand-cw';
 
 // write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
@@ -329,6 +334,54 @@ export function validatePreference(data: SettingsData | null | undefined): strin
   // Whether being featured in someone's starter pack needs the owner's approval (services/starter-packs.service.mts).
   if (data.category === STARTER_PACK_FEATURES_CATEGORY && !['automatic', 'manual'].includes(data.value as string)) {
     return `${STARTER_PACK_FEATURES_CATEGORY} value must be automatic or manual`;
+  }
+  if (data.category === SENSITIVE_MEDIA_CATEGORY && !['hide', 'warn', 'off'].includes(data.value as string)) {
+    return `${SENSITIVE_MEDIA_CATEGORY} value must be hide, warn or off`;
+  }
+  if (data.category === EXPAND_CW_CATEGORY && typeof data.value !== 'boolean') {
+    return `${EXPAND_CW_CATEGORY} value must be true or false`;
+  }
+  if (data.category === LABEL_PREFERENCES_CATEGORY) return validateLabelPreferencesValue(data.value);
+  return null;
+}
+
+// The stored label preferences: { labels: [{ labeler, label, visibility }], adultContentEnabled }, as JSON.
+function validateLabelPreferencesValue(raw: unknown): string | null {
+  let value = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return `${LABEL_PREFERENCES_CATEGORY} value must be JSON`;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return `${LABEL_PREFERENCES_CATEGORY} value must be an object`;
+  }
+  const object = value as Record<string, unknown>;
+  if (object.adultContentEnabled !== undefined && typeof object.adultContentEnabled !== 'boolean') {
+    return 'adultContentEnabled must be true or false';
+  }
+  if (object.labels === undefined) return null;
+  if (!Array.isArray(object.labels) || object.labels.length > 150) {
+    return 'labels must be a list of at most 150 label preferences';
+  }
+  for (const item of object.labels) {
+    const pref = item as Record<string, unknown> | null;
+    if (
+      !pref ||
+      typeof pref !== 'object' ||
+      typeof pref.label !== 'string' ||
+      !/^[a-z!][a-z0-9-]{0,127}$/u.test(pref.label) ||
+      !['ignore', 'warn', 'hide'].includes(pref.visibility as string) ||
+      !(
+        pref.labeler === null ||
+        pref.labeler === undefined ||
+        (typeof pref.labeler === 'string' && /^did:[a-z]+:/u.test(pref.labeler))
+      )
+    ) {
+      return 'each label preference needs a label, a visibility (ignore, warn or hide) and a labeler DID or null';
+    }
   }
   return null;
 }

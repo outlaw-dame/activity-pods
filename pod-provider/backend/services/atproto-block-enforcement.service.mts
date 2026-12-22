@@ -17,8 +17,9 @@
 //    (app.bsky.graph.listblock records in the owner's repo). A subscription blocks every member of the moderation
 //    list, mutually, like a block; the sidecar reads the members from the list owner's repo and folds them into
 //    its relationships answer, so the checks here cover list blocks unchanged.
-//  - getPreferences / setLabelers: the owner's ATProto preferences, kept by the sidecar for accounts hosted
-//    there (app.bsky.actor.getPreferences), and the labelers chosen in Settings.
+//  - getPreferences / setLabelers / setModerationPreferences: the owner's ATProto preferences, kept by the sidecar
+//    for accounts hosted there (app.bsky.actor.getPreferences), the labelers chosen in Settings, and the label
+//    preferences (contentLabelPref, adultContentPref) set in Settings.
 //  - POST /api/internal/atproto-blocks/notify: the sidecar's notice of a block record change, a block-list
 //    subscription change, a change of a subscribed list's members, or a preferences change.
 //  - POST /api/internal/atproto-moderation/mutes[/add|/remove]: the sidecar serves app.bsky.graph.muteActor,
@@ -488,6 +489,25 @@ export const AtprotoBlockEnforcementService = {
         return this.sidecarRequest('POST', '/api/internal/atproto/preferences/labelers', {
           canonicalAccountId: ctx.params.ownerUri,
           labelers: ctx.params.labelers
+        });
+      }
+    },
+    /**
+     * The owner's label preferences from Settings: the sidecar replaces the account's contentLabelPref items and its
+     * adultContentPref with these, keeping every other preference (not announced back: the Pod is the origin).
+     */
+    setModerationPreferences: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        contentLabelPrefs: { type: 'array', items: 'object', max: 200 },
+        adultContentEnabled: { type: 'boolean' }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/moderation', {
+          canonicalAccountId: ctx.params.ownerUri,
+          contentLabelPrefs: ctx.params.contentLabelPrefs,
+          adultContentEnabled: ctx.params.adultContentEnabled
         });
       }
     },

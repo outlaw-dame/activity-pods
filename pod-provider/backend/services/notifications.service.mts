@@ -19,7 +19,7 @@ import moleculer from 'moleculer';
 import { classifyReceived, NOTIFICATION_KINDS } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 import { NotificationsStore, parseId } from '../utils/notifications-store.mts';
-import type { PoolLike } from '../utils/notifications-store.mts';
+import type { Exclusions, PoolLike } from '../utils/notifications-store.mts';
 
 const require = createRequire(import.meta.url);
 const { MoleculerError } = moleculer.Errors;
@@ -28,6 +28,33 @@ const CONFIG = require('../config/config.js') as { BASE_URL?: string };
 
 const KIND_SET = new Set<string>(NOTIFICATION_KINDS);
 const HOUR_MS = 60 * 60 * 1000;
+/** How long an account's mutes and blocks are reused between reads; a new mute shows within this. */
+const EXCLUSIONS_TTL_MS = 30_000;
+/** How long a muted or blocked list's members are reused (they are read from their owner, maybe elsewhere). */
+const LIST_MEMBERS_TTL_MS = 5 * 60_000;
+/** The most lists read per account, and the wait for them, as Memory applies them in feeds. */
+const MAX_LISTS = 50;
+const LISTS_WAIT_MS = 2500;
+const CACHE_MAX = 5000;
+
+interface ExclusionsAnswer {
+  actorUris?: unknown;
+  dids?: unknown;
+  lists?: { protocol?: unknown; uri?: unknown }[];
+}
+interface ListMembers {
+  members?: { subjectCanonicalId?: unknown; subjectProtocol?: unknown }[];
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
+}
+
+function remember<T>(cache: Map<string, { at: number; value: T }>, key: string, value: T): T {
+  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value as string);
+  cache.set(key, { at: Date.now(), value });
+  return value;
+}
 
 interface ApiContext {
   params: Record<string, unknown>;
@@ -54,6 +81,10 @@ interface NotificationsServiceThis {
   };
   store: NotificationsStore | null;
   pruneTimer: NodeJS.Timeout | null;
+  exclusionsCache: Map<string, { at: number; value: Exclusions }>;
+  listMembersCache: Map<string, { at: number; value: string[] }>;
+  exclusionsFor: (ctx: ApiContext, account: string) => Promise<Exclusions>;
+  listMembers: (ctx: ApiContext, account: string, protocol: string, uri: string) => Promise<string[]>;
   broker: { call: (action: string, params?: object) => Promise<unknown> };
   logger: { info: (...a: unknown[]) => void; warn: (...a: unknown[]) => void; error: (...a: unknown[]) => void };
   requireWebId: (ctx: ApiContext) => Promise<string>;
@@ -85,6 +116,8 @@ const NotificationsService = {
   created(this: NotificationsServiceThis) {
     this.store = null;
     this.pruneTimer = null;
+    this.exclusionsCache = new Map();
+    this.listMembersCache = new Map();
   },
 
   async started(this: NotificationsServiceThis) {
@@ -161,7 +194,9 @@ const NotificationsService = {
     list: {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
         const store = this.requireStore(ctx);
-        const { items } = await store.list(await this.requireWebId(ctx), {
+        const account = await this.requireWebId(ctx);
+        const { items } = await store.list(account, {
+          exclude: await this.exclusionsFor(ctx, account),
           limit: ctx.params.limit as number | undefined,
           maxId: ctx.params.max_id as string | undefined,
           sinceId: ctx.params.since_id as string | undefined,
@@ -175,7 +210,9 @@ const NotificationsService = {
     grouped: {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
         const store = this.requireStore(ctx);
-        const { groups, nextMaxId } = await store.grouped(await this.requireWebId(ctx), {
+        const account = await this.requireWebId(ctx);
+        const { groups, nextMaxId } = await store.grouped(account, {
+          exclude: await this.exclusionsFor(ctx, account),
           limit: ctx.params.limit as number | undefined,
           maxId: ctx.params.max_id as string | undefined,
           sinceId: ctx.params.since_id as string | undefined,
@@ -187,7 +224,9 @@ const NotificationsService = {
     },
     unreadCount: {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
-        return { count: await this.requireStore(ctx).unreadCount(await this.requireWebId(ctx)) };
+        const store = this.requireStore(ctx);
+        const account = await this.requireWebId(ctx);
+        return { count: await store.unreadCount(account, await this.exclusionsFor(ctx, account)) };
       }
     },
     getMarker: {
@@ -274,6 +313,64 @@ const NotificationsService = {
   },
 
   methods: {
+    /**
+     * The accounts whose notifications `account` doesn't see: its mutes and blocks on both protocols, and the
+     * members of the moderation lists it mutes or blocks. Kept 30 s per account; lists 5 min each. A read that
+     * fails shows the notifications (as feeds do), and is not kept, so the next read tries again.
+     */
+    async exclusionsFor(this: NotificationsServiceThis, ctx: ApiContext, account: string): Promise<Exclusions> {
+      const cached = this.exclusionsCache.get(account);
+      if (cached && Date.now() - cached.at < EXCLUSIONS_TTL_MS) return cached.value;
+      let answer: ExclusionsAnswer;
+      try {
+        answer = await ctx.call<ExclusionsAnswer>('user-settings-api.notificationExclusions', { webId: account });
+      } catch (error) {
+        this.logger.warn('[notifications] Mutes and blocks unavailable, nothing left out', (error as Error).message);
+        return { actorUris: [], dids: [] };
+      }
+      const actorUris = new Set(strings(answer?.actorUris));
+      const dids = new Set(strings(answer?.dids));
+      const lists = (Array.isArray(answer?.lists) ? answer.lists : [])
+        .filter(list => typeof list?.protocol === 'string' && typeof list?.uri === 'string')
+        .slice(0, MAX_LISTS) as { protocol: string; uri: string }[];
+      if (lists.length > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        const wait = new Promise<null>(resolve => {
+          timer = setTimeout(() => resolve(null), LISTS_WAIT_MS);
+        });
+        const read = Promise.all(lists.map(list => this.listMembers(ctx, account, list.protocol, list.uri)));
+        const members = await Promise.race([read, wait]);
+        clearTimeout(timer);
+        for (const id of (members ?? []).flat()) {
+          if (/^https?:\/\//i.test(id)) actorUris.add(id);
+          else if (id.startsWith('did:')) dids.add(id);
+        }
+        // Lists that didn't answer in time are read again on the next request, not cached as empty.
+        if (!members) return { actorUris: [...actorUris], dids: [...dids] };
+      }
+      return remember(this.exclusionsCache, account, { actorUris: [...actorUris], dids: [...dids] });
+    },
+
+    async listMembers(this: NotificationsServiceThis, ctx: ApiContext, account: string, protocol: string, uri: string) {
+      const key = `${account} ${protocol} ${uri}`;
+      const cached = this.listMembersCache.get(key);
+      if (cached && Date.now() - cached.at < LIST_MEMBERS_TTL_MS) return cached.value;
+      try {
+        const answer = await ctx.call<ListMembers>('moderation-lists.membersOf', {
+          ownerWebId: account,
+          protocol,
+          uri
+        });
+        const ids = (Array.isArray(answer?.members) ? answer.members : [])
+          .map(member => (typeof member?.subjectCanonicalId === 'string' ? member.subjectCanonicalId : ''))
+          .filter(Boolean);
+        return remember(this.listMembersCache, key, ids);
+      } catch (error) {
+        this.logger.warn('[notifications] A muted or blocked list could not be read', (error as Error).message);
+        return [];
+      }
+    },
+
     /**
      * The account whose notifications these are: the signed-in user, or the user behind an app's
      * token (Solid-OIDC carries the app as webId and the user as impersonatedUser). An app must be

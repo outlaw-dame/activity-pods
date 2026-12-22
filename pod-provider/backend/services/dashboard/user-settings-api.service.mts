@@ -2792,6 +2792,46 @@ export const UserSettingsApiService = {
     },
 
     /**
+     * Internal (notifications): whom the owner doesn't hear from, on both protocols. Every mute and block in
+     * Settings, past its end date or not yet: the accounts by actor URI and DID, and the moderation lists muted or
+     * blocked, by protocol and address, for the caller to read their members. Handles are left to the DID the entry
+     * keeps (no lookups here: this runs on every notification read).
+     */
+    notificationExclusions: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
+        const { webId } = ctx.params;
+        const now = Date.now();
+        const actorUris = new Set<string>();
+        const dids = new Set<string>();
+        const lists = new Map<string, { protocol: string; uri: string }>();
+        for (const container of ['mutes', 'blocks']) {
+          const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+          for (const entry of entries) {
+            const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
+            if (!Number.isNaN(ends) && ends <= now) continue;
+            const protocol = typeof entry?.subjectProtocol === 'string' ? entry.subjectProtocol : '';
+            if (isAtprotoListProtocol(protocol) || isActivityPubListProtocol(protocol)) {
+              const uri = typeof entry.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
+              if (uri) lists.set(`${protocol} ${uri}`, { protocol, uri });
+              continue;
+            }
+            for (const value of [entry?.subjectCanonicalId, entry?.subjectActorUri, entry?.subjectDid]) {
+              if (typeof value !== 'string') continue;
+              const id = value.trim();
+              if (/^https?:\/\//i.test(id)) actorUris.add(id);
+              else if (id.startsWith('did:')) dids.add(id);
+            }
+            const did = isAtprotoProtocol(protocol) ? atprotoEntryDid(entry) : null;
+            if (did) dids.add(did);
+          }
+        }
+        return { actorUris: [...actorUris], dids: [...dids], lists: [...lists.values()] };
+      }
+    },
+
+    /**
      * Internal (moderation-lists, when an owner deletes one of their lists): the owner's own subscriptions to it,
      * mute or block, go with it. Others' subscriptions stay (the list then reads as gone for them).
      */

@@ -81,6 +81,28 @@ export interface ListOptions {
   minId?: string;
   types?: NotificationKind[];
   excludeTypes?: NotificationKind[];
+  /** The account's muted and blocked accounts: their notifications are left out everywhere, counts included. */
+  exclude?: Exclusions;
+}
+
+/** Accounts whose notifications an account doesn't see: actor URIs and DIDs, as its mutes and blocks name them. */
+export interface Exclusions {
+  actorUris: string[];
+  dids: string[];
+}
+
+/** SQL that leaves out the excluded actors, its parameters pushed onto `values`; '' when there are none. */
+function exclusionSql(exclude: Exclusions | undefined, values: unknown[]): string {
+  const clauses: string[] = [];
+  if (exclude && exclude.actorUris.length > 0) {
+    values.push(exclude.actorUris);
+    clauses.push(`(actor_uri IS NULL OR NOT (actor_uri = ANY($${values.length}::text[])))`);
+  }
+  if (exclude && exclude.dids.length > 0) {
+    values.push(exclude.dids);
+    clauses.push(`(actor_did IS NULL OR NOT (actor_did = ANY($${values.length}::text[])))`);
+  }
+  return clauses.join(' AND ');
 }
 
 const MAX_LIMIT = 80;
@@ -280,13 +302,16 @@ export class NotificationsStore {
   }
 
   /** Unread notifications after the marker, capped like Mastodon's unread_count. */
-  async unreadCount(account: string): Promise<number> {
+  async unreadCount(account: string, exclude?: Exclusions): Promise<number> {
     const marker = await this.getMarker(account);
+    const values: unknown[] = [account, marker];
+    const excluded = exclusionSql(exclude, values);
     const res = await this.pool.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM (
-         SELECT 1 FROM pod_notifications WHERE account = $1 AND id > $2::bigint ORDER BY id DESC LIMIT ${UNREAD_CAP}
+         SELECT 1 FROM pod_notifications WHERE account = $1 AND id > $2::bigint${excluded ? ` AND ${excluded}` : ''}
+         ORDER BY id DESC LIMIT ${UNREAD_CAP}
        ) t`,
-      [account, marker]
+      values
     );
     return Number(res.rows[0]?.n ?? 0);
   }
@@ -312,6 +337,8 @@ export class NotificationsStore {
       values.push(options.excludeTypes);
       clauses.push(`NOT (kind = ANY($${values.length}::text[]))`);
     }
+    const excluded = exclusionSql(options.exclude, values);
+    if (excluded) clauses.push(excluded);
     return clauses.join(' AND ');
   }
 
@@ -363,10 +390,13 @@ export class NotificationsStore {
     }
     if (order.length === 0) return { groups: [], nextMaxId: null, lastReadId };
 
+    const countValues: unknown[] = [account, order, lastReadId];
+    const excluded = exclusionSql(options.exclude, countValues);
     const counts = await this.pool.query<{ group_key: string; total: string; unread: string }>(
       `SELECT group_key, count(*)::text AS total, count(*) FILTER (WHERE id > $3::bigint)::text AS unread
-         FROM pod_notifications WHERE account = $1 AND group_key = ANY($2::text[]) GROUP BY group_key`,
-      [account, order, lastReadId]
+         FROM pod_notifications WHERE account = $1 AND group_key = ANY($2::text[])${excluded ? ` AND ${excluded}` : ''}
+         GROUP BY group_key`,
+      countValues
     );
     const countBy = new Map(counts.rows.map(r => [r.group_key, r]));
 

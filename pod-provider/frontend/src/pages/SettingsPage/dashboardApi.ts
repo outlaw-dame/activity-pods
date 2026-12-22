@@ -110,6 +110,36 @@ export const dashboardApi = {
       body: JSON.stringify({ public: isPublic })
     }),
 
+  // Named moderation lists (Bluesky-style mute and block lists, on both protocols) and subscriptions to lists.
+  listModerationLists: () => req('moderation-lists'),
+
+  getModerationList: (id: string) => req(`moderation-lists/${encodeURIComponent(id)}`),
+
+  createModerationList: (data: { name: string; description?: string | null; members?: string[] }) =>
+    req('moderation-lists', { method: 'POST', body: JSON.stringify(data) }),
+
+  updateModerationList: (id: string, data: { name?: string; description?: string | null }) =>
+    req(`moderation-lists/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(data) }),
+
+  removeModerationList: (id: string) => req(`moderation-lists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  addModerationListMembers: (id: string, members: string[]) =>
+    req(`moderation-lists/${encodeURIComponent(id)}/members`, { method: 'POST', body: JSON.stringify({ members }) }),
+
+  removeModerationListMembers: (id: string, members: string[]) =>
+    req(`moderation-lists/${encodeURIComponent(id)}/members/remove`, {
+      method: 'POST',
+      body: JSON.stringify({ members })
+    }),
+
+  listModerationListSubscriptions: () => req('moderation-lists/subscriptions'),
+
+  subscribeModerationList: (list: string, as: 'mute' | 'block') =>
+    req('moderation-lists/subscriptions', { method: 'POST', body: JSON.stringify({ list, as }) }),
+
+  unsubscribeModerationList: (data: { resourceUri?: string; list?: string; as: 'mute' | 'block' }) =>
+    req('moderation-lists/subscriptions/remove', { method: 'POST', body: JSON.stringify(data) }),
+
   getMutedListVisibility: () => apiReq('/api/mute-lists/muted/visibility'),
 
   setMutedListVisibility: (isPublic: boolean) =>

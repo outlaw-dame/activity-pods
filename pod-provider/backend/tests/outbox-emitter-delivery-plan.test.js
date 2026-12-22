@@ -123,11 +123,14 @@ describe('APDM Phase 6 outbox routing authority', () => {
   });
 
   test('native provider observation keeps opt-outs and unlisted posts out of global indexing', async () => {
-    for (const [actor, visibility, expected] of [
+    // The last value: the post marks itself searchable, which goes before the account's setting (FEP-268d).
+    for (const [actor, visibility, expected, marked = true] of [
       [{ id: 'https://pods.example/alice', indexable: true }, 'public', true],
       [{ id: 'https://pods.example/alice', indexable: true, summary: '#NoSearch' }, 'public', false],
-      [{ id: 'https://pods.example/alice', indexable: false }, 'public', false],
-      [{ id: 'https://pods.example/alice', indexable: true, discoverable: false }, 'public', false],
+      [{ id: 'https://pods.example/alice', indexable: false }, 'public', false, false],
+      [{ id: 'https://pods.example/alice', indexable: false }, 'public', true],
+      [{ id: 'https://pods.example/alice', indexable: false, discoverable: false }, 'public', false, false],
+      [{ id: 'https://pods.example/alice', indexable: false, discoverable: false }, 'public', true],
       [{ id: 'https://pods.example/bob', indexable: true }, 'public', false],
       [null, 'public', false],
       [{ id: 'https://pods.example/alice', indexable: true }, 'unlisted', false],
@@ -135,7 +138,7 @@ describe('APDM Phase 6 outbox routing authority', () => {
       const service = createService('native');
       service.buildSearchConsent = emitterSchema.methods.buildSearchConsent;
       const activity = createActivity();
-      activity.object.searchableBy = 'https://www.w3.org/ns/activitystreams#Public';
+      if (marked) activity.object.searchableBy = 'https://www.w3.org/ns/activitystreams#Public';
       if (visibility === 'unlisted') {
         activity.to = ['https://pods.example/alice/followers'];
         activity.cc = ['https://www.w3.org/ns/activitystreams#Public'];

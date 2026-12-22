@@ -7,6 +7,7 @@ import { validateDeliveryPlanV1 } from '../utils/activitypub-delivery-plan.mts';
 import type { DeliveryPlanV1, DeliveryVisibility } from '../utils/activitypub-delivery-plan.mts';
 import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
 import type { PublicSearchConsent } from '../utils/search-consent.mts';
+import { readSearchConsentActor } from '../utils/search-consent-actor.mts';
 import { extractHashtagsFromText } from '../utils/hashtags.mts';
 import { resolvePhase6ObservationConfig } from '../lib/activitypub-phase6-observation-config.mts';
 import { embedSelfActor } from '../utils/embed-self-actor.mts';
@@ -77,7 +78,7 @@ type WebhookError = Error & { retryable?: boolean };
 interface EmitterContext {
   params: { activity: Activity; deliveryPlan: DeliveryPlanV1 };
   meta?: { podDataset?: unknown };
-  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+  call: (action: string, params: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>;
   emit: (event: string, payload: CommittedEvent) => void;
 }
 /** The parts of the service the handlers and the methods use. */
@@ -269,19 +270,20 @@ export const OutboxEmitterService = {
     },
     async buildSearchConsent(this: EmitterServiceThis, ctx: EmitterContext, activity: Activity, actorUri: string | null) {
       const obj = activity.object && typeof activity.object === 'object' ? activity.object : activity;
-      let attributedToActor: unknown = null;
-      if (actorUri && typeof ctx.call === 'function') {
-        attributedToActor = await Promise.resolve(ctx.call('activitypub.actor.get', { actorUri, webId: 'system' })).catch(error => {
-          this.logger.warn('Failed to resolve actor search consent for outbox event', { actorUri, error: (error as Error).message });
-          return null;
-        });
+      if (!actorUri || typeof ctx.call !== 'function') {
+        return resolvePublicSearchConsent(obj, { attributedToActor: null, localActor: true });
       }
-      const actor = attributedToActor && typeof attributedToActor === 'object' && !Array.isArray(attributedToActor)
-        ? attributedToActor as Record<string, unknown> : null;
-      // Local profile consent must come from the exact provider actor, not
-      // a missing or unrelated record. Ordinary delivery is independent.
-      const exactActor = actorUri && actor && (actor.id ?? actor['@id']) === actorUri ? actor : null;
-      return resolvePublicSearchConsent(obj, { attributedToActor: exactActor, localActor: true });
+      // Local profile consent must come from the exact provider actor. Ordinary delivery is independent.
+      const { actor, unavailable } = await readSearchConsentActor(
+        (action, params, options) => ctx.call(action, params, options),
+        actorUri,
+        error =>
+          this.logger.warn('Failed to resolve actor search consent for outbox event', {
+            actorUri,
+            error: (error as Error).message
+          })
+      );
+      return resolvePublicSearchConsent(obj, { attributedToActor: actor, localActor: true, actorUnavailable: unavailable });
     },
     extractMetadataHashtags(activity: Activity) {
       const obj = (activity.object && typeof activity.object === 'object' ? activity.object : activity) as Activity;

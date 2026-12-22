@@ -27,6 +27,7 @@ const { ManagementService } = requireWithStubs(path.join(process.argv[1], 'servi
       if (process.argv[2] === 'down') throw new Error('triplestore down');
     }
   },
+  '../middlewares/shared-remote-store.mts': { fillSharedBodies: async (_call, rows) => rows },
   '@rdfjs/data-model': { namedNode: value => value, quad: () => undefined },
   '../config/config.js': {},
   'readable-stream': { Readable: undefined },

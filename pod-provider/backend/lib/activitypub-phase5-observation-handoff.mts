@@ -1,10 +1,12 @@
 import { enqueueDeliveryHandoff } from '../utils/activitypub-delivery-handoff.mts';
 import type { DeliveryPlan, HandoffService } from '../utils/activitypub-delivery-handoff.mts';
 import { getDiscoverableValue, resolvePublicSearchConsent } from '../utils/search-consent.mts';
+import { readSearchConsentActor } from '../utils/search-consent-actor.mts';
+import type { ConsentActorLookup } from '../utils/search-consent-actor.mts';
 
 /** The part of a Moleculer service the observation handoff uses, besides what the durable handoff needs. */
 export interface ObservationHandoffService extends HandoffService {
-  broker?: { call?: (action: string, params?: object) => unknown } | null;
+  broker?: { call?: (action: string, params?: object, options?: object) => unknown } | null;
   logger?: { warn?: (message: string, data?: unknown) => void } | null;
 }
 
@@ -23,22 +25,24 @@ export async function enrichDeliveryPlanObservation(
     throw new Error('Phase 5 durable observation requires Delivery Plan metadata');
   }
 
-  let attributedToActor: unknown = null;
-  if (typeof service?.broker?.call === 'function') {
-    try {
-      attributedToActor = await service.broker.call('activitypub.actor.get', {
-        actorUri: deliveryPlan.actorUri,
-        webId: 'system'
-      });
-    } catch (error) {
-      service.logger?.warn?.('Failed to resolve actor search consent for durable ActivityPub handoff', {
-        actorUri: deliveryPlan.actorUri,
-        error: error instanceof Error ? error.message : String(error)
-      });
-    }
-  }
+  const broker = service?.broker;
+  const { actor: attributedToActor, unavailable }: ConsentActorLookup =
+    typeof broker?.call === 'function' && typeof deliveryPlan.actorUri === 'string'
+      ? await readSearchConsentActor(
+          (action, params, options) => broker.call!(action, params, options),
+          deliveryPlan.actorUri,
+          error =>
+            service?.logger?.warn?.('Failed to resolve actor search consent for durable ActivityPub handoff', {
+              actorUri: deliveryPlan.actorUri,
+              error: error instanceof Error ? error.message : String(error)
+            })
+        )
+      : { actor: null, unavailable: false };
 
-  const searchConsent = resolvePublicSearchConsent(activityObject(deliveryPlan), { attributedToActor });
+  const searchConsent = resolvePublicSearchConsent(activityObject(deliveryPlan), {
+    attributedToActor,
+    actorUnavailable: unavailable
+  });
   deliveryPlan.meta = {
     ...deliveryPlan.meta,
     isPublicIndexable: deliveryPlan.meta.isPublicActivity === true && searchConsent.isPublic,

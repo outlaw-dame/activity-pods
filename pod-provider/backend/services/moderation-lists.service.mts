@@ -248,7 +248,11 @@ interface Methods {
   fetchJson(ctx: ListsContext, uri: string, asWebId: string): Promise<unknown>;
   fetchRemoteList(ctx: ListsContext, uri: string, asWebId: string): Promise<RemoteList>;
   remoteList(ctx: ListsContext, uri: string, asWebId: string, options?: { fresh?: boolean }): Promise<RemoteList>;
-  localListOrNull(ctx: ListsContext, uri: string): Promise<{ list: ModerationList; members: ListMember[] } | null>;
+  localListOrNull(
+    ctx: ListsContext,
+    uri: string,
+    asWebId: string
+  ): Promise<{ list: ModerationList; members: ListMember[] } | null>;
   activityPubListMembers(
     ctx: ListsContext,
     uri: string,
@@ -1517,11 +1521,27 @@ export const ModerationListsService = {
       }
     },
 
-    /** A moderation list of this provider at `uri`, with its members, or null when `uri` is not one. */
-    async localListOrNull(this: Self, ctx: ListsContext, uri: string) {
+    /**
+     * A moderation list of this provider at `uri`, with its members, or null when `uri` is not one or `asWebId`
+     * may not read it: anyone but its owner reads it with their own rights first, as the public route does, so a
+     * list whose owner took away public read is no one else's to read through this path either.
+     */
+    async localListOrNull(this: Self, ctx: ListsContext, uri: string, asWebId: string) {
       if (!this.isLocal(uri)) return null;
       const list = await this.readList(ctx, uri);
       if (!list) return null;
+      if (!sameIri(list.owner, asWebId)) {
+        try {
+          await ctx.call('ldp.resource.get', {
+            resourceUri: uri,
+            webId: asWebId,
+            accept: MIME_TYPES.JSON,
+            jsonContext: moderationListContext()
+          });
+        } catch {
+          return null;
+        }
+      }
       return { list, members: await this.listMembers(ctx, list) };
     },
 
@@ -1541,7 +1561,7 @@ export const ModerationListsService = {
         throw httpError('This is not the address of a list', 400, 'VALIDATION_ERROR', { field: 'subjectCanonicalId' });
       }
       if (this.isLocal(address)) {
-        const local = await this.localListOrNull(ctx, address);
+        const local = await this.localListOrNull(ctx, address, asWebId);
         if (!local) throw httpError('This address is not a moderation list', 404, 'LIST_NOT_FOUND');
         return membersAnswer({
           listUri: local.list.uri!,

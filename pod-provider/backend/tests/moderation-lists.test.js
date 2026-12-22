@@ -170,6 +170,27 @@ describe('moderation lists service', () => {
       lists.actions.membersOfList.handler.call(self, ctx({ list: AP_LIST, protocol: 'atproto-list' }))
     ).rejects.toThrow(/not a list of/);
   });
+
+  test("a list here is read with the asker's own rights unless they own it", async () => {
+    const self = bound(lists);
+    const list = { uri: `${ALICE}/data/moderation-lists/l1`, owner: ALICE, name: 'Spam' };
+    self.isLocal = () => true;
+    self.readList = async () => list;
+    self.listMembers = async () => [{ subjectCanonicalId: 'did:plc:x', subjectProtocol: 'atproto' }];
+    const refused = {
+      call: jest.fn(async () => {
+        throw Object.assign(new Error('Forbidden'), { code: 403 });
+      })
+    };
+    await expect(self.localListOrNull(refused, list.uri, `${BASE}bob`)).resolves.toBeNull();
+    expect(refused.call).toHaveBeenCalledWith(
+      'ldp.resource.get',
+      expect.objectContaining({ resourceUri: list.uri, webId: `${BASE}bob` })
+    );
+    const owner = { call: jest.fn() };
+    await expect(self.localListOrNull(owner, list.uri, ALICE)).resolves.toMatchObject({ list });
+    expect(owner.call).not.toHaveBeenCalled();
+  });
 });
 
 describe('app routes and subscriptions (user-settings-api)', () => {

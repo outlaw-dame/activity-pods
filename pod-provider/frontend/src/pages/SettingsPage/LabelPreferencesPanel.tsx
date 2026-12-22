@@ -56,7 +56,7 @@ const VISIBILITY_NAMES: Record<Visibility, string> = {
   hide: 'Hide (drop from feed)'
 };
 
-const LABEL_VALUE_RE = /^[a-z][a-z-]{0,127}$/;
+const LABEL_VALUE_RE = /^[a-z!][a-z0-9-]{0,127}$/;
 
 const VisibilitySelect = ({
   value,
@@ -124,7 +124,9 @@ const LabelPreferencesPanel = ({ refreshKey }: { refreshKey?: unknown }) => {
   const addLabel = (labeler: string) => {
     const label = (newLabel[labeler] || '').trim();
     if (!LABEL_VALUE_RE.test(label)) {
-      setError('A label value uses lower-case letters and hyphens only (for example "spam" or "rude").');
+      setError(
+        'A label value starts with a lower-case letter (or ! for a system label), then lower-case letters, digits and hyphens (for example "spam" or "rude").'
+      );
       return;
     }
     save({ labels: [{ labeler, label, visibility: newVisibility[labeler] || 'warn' }] }).then(saved => {

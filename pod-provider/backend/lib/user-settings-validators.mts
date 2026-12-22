@@ -294,7 +294,7 @@ function validateLabelPreferencesValue(raw: unknown): string | null {
       !pref ||
       typeof pref !== 'object' ||
       typeof pref.label !== 'string' ||
-      !/^[a-z][a-z-]{0,127}$/u.test(pref.label) ||
+      !/^[a-z!][a-z0-9-]{0,127}$/u.test(pref.label) ||
       !['ignore', 'warn', 'hide'].includes(pref.visibility as string) ||
       !(
         pref.labeler === null ||

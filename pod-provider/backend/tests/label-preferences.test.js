@@ -10,8 +10,11 @@ const {
   describeGlobalLabels,
   effectiveLabelVisibility,
   fromAtprotoPreferences,
+  isLabelValue,
   mergeAtprotoLabelPreferences,
   readLabelPreferences,
+  readLabelPreferencesSync,
+  reconcileAtprotoLabelPreferences,
   serializeLabelPreferences,
   toAtprotoModerationPreferences
 } = require('../lib/label-preferences.mts');
@@ -120,7 +123,8 @@ describe('label preferences: validation of changes', () => {
   test.each([
     [[{ labeler: 'not-a-did', label: 'porn', visibility: 'hide' }], /labeler must be a DID/],
     [[{ labeler: null, label: 'Porn', visibility: 'hide' }], /label must be a label value/],
-    [[{ labeler: null, label: '!hide', visibility: 'ignore' }], /label must be a label value/],
+    [[{ labeler: null, label: '2fast', visibility: 'ignore' }], /label must be a label value/],
+    [[{ labeler: null, label: 'under_score', visibility: 'ignore' }], /label must be a label value/],
     [[{ labeler: null, label: 'porn', visibility: 'show' }], /visibility must be ignore, warn or hide/],
     [['porn'], /must be an object/],
     ['porn', /labels must be an array/]
@@ -128,6 +132,24 @@ describe('label preferences: validation of changes', () => {
     const result = applyLabelChanges(EMPTY, changes);
     expect(result.error).toMatch(message);
     expect(result.state).toBe(EMPTY);
+  });
+
+  test('label values are checked as the sidecar and Memory check them (digits, ! system labels)', () => {
+    for (const value of ['test2', 'rude', 'graphic-media', '!hide', '!no-unauthenticated', 'a'.repeat(128)]) {
+      expect(isLabelValue(value)).toBe(true);
+    }
+    for (const value of ['', '2fast', '-x', 'Test2', 'under_score', 'a b', 'a'.repeat(129)]) {
+      expect(isLabelValue(value)).toBe(false);
+    }
+    const result = applyLabelChanges(EMPTY, [{ labeler: LABELER, label: 'test2', visibility: 'warn' }]);
+    expect(result.error).toBeNull();
+    expect(result.state.labels).toEqual([{ labeler: LABELER, label: 'test2', visibility: 'warn' }]);
+    const value = serializeLabelPreferences(result.state, '2026-12-22T00:00:00.000Z');
+    expect(validatePreference({ category: LABEL_PREFERENCES_CATEGORY, value })).toBeNull();
+    expect(readLabelPreferences(value).labels).toEqual(result.state.labels);
+    // A system label still keeps its fixed visibility, whatever is stored for it.
+    const state = { adultContentEnabled: true, labels: [{ labeler: null, label: '!hide', visibility: 'ignore' }] };
+    expect(effectiveLabelVisibility({ label: '!hide' }, state)).toBe('hide');
   });
 
   test('limits the number of preferences', () => {
@@ -213,6 +235,53 @@ describe('label preferences: ATProto preferences, both ways', () => {
     expect(refused.refusedAdultEnable).toBe(true);
     expect(refused.state.adultContentEnabled).toBe(false);
     expect(refused.state.labels).toEqual([{ labeler: null, label: 'sexual', visibility: 'ignore' }]);
+  });
+
+  test('against a baseline, only values changed on the ATProto side since the last sync count as edits there', () => {
+    const baseline = { labels: [{ labeler: null, label: 'sexual', visibility: 'ignore' }], adultContentEnabled: false };
+    const local = {
+      adultContentEnabled: true,
+      labels: [{ labeler: null, label: 'sexual', visibility: 'hide' }]
+    };
+    const upstream = [
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'sexual', visibility: 'ignore' },
+      { $type: 'app.bsky.actor.defs#contentLabelPref', label: 'graphic-media', visibility: 'hide' },
+      { $type: 'app.bsky.actor.defs#adultContentPref', enabled: false }
+    ];
+    const merged = mergeAtprotoLabelPreferences(local, upstream, baseline);
+    // sexual and adult are as they were at the last sync: the Pod's values stand. graphic-media is new there.
+    expect(merged.state.adultContentEnabled).toBe(true);
+    expect(merged.state.labels).toEqual(
+      expect.arrayContaining([
+        { labeler: null, label: 'sexual', visibility: 'hide' },
+        { labeler: null, label: 'graphic-media', visibility: 'hide' }
+      ])
+    );
+    expect(merged.state.labels).toHaveLength(2);
+    // Without a baseline the ATProto value wins, as before.
+    expect(mergeAtprotoLabelPreferences(local, upstream).state).toMatchObject({ adultContentEnabled: false });
+    // A change pending with no baseline: the Pod's state stands untouched.
+    const sync = { pending: true, localUpdatedAt: '2026-12-22T00:00:00.000Z', pushedAt: null, baseline: null };
+    expect(reconcileAtprotoLabelPreferences(local, upstream, sync)).toMatchObject({ state: local, changed: false });
+  });
+
+  test('the sync state is kept in the stored value', () => {
+    const sync = {
+      pending: true,
+      localUpdatedAt: '2026-12-22T01:00:00.000Z',
+      pushedAt: '2026-12-21T01:00:00.000Z',
+      baseline: { labels: [{ labeler: LABELER, label: 'rude', visibility: 'warn' }], adultContentEnabled: null }
+    };
+    const value = serializeLabelPreferences(EMPTY, '2026-12-22T01:00:00.000Z', sync);
+    expect(readLabelPreferencesSync(value)).toEqual(sync);
+    expect(readLabelPreferences(value)).toEqual(EMPTY);
+    expect(validatePreference({ category: LABEL_PREFERENCES_CATEGORY, value })).toBeNull();
+    expect(readLabelPreferencesSync(serializeLabelPreferences(EMPTY, '2026-12-22T01:00:00.000Z'))).toEqual({
+      pending: false,
+      localUpdatedAt: null,
+      pushedAt: null,
+      baseline: null
+    });
   });
 
   test('atprotoDiffersFrom compares labels and the adult setting', () => {
@@ -474,6 +543,141 @@ describe('label preferences: the routes', () => {
     expect(result).toEqual({ changed: false, refusedAdultEnable: false });
     expect(service.createSettingsResource).not.toHaveBeenCalled();
     expect(ctx.call).not.toHaveBeenCalled();
+  });
+
+  // A ctx whose ldp.resource.put writes the stored entry, and whose sidecar push can be made to fail.
+  function createSyncCtx(service, { pushFails = () => false } = {}) {
+    const ctx = createCtx({ app: false });
+    ctx.call = jest.fn(async (action, params) => {
+      if (action === 'ldp.resource.put') {
+        const index = service.stored.preferences.findIndex(item => item.id === params.resourceUri);
+        service.stored.preferences[index] = { ...params.resource };
+        return { ok: true };
+      }
+      if (action === 'atproto.block-enforcement.setModerationPreferences' && pushFails()) {
+        throw new Error('sidecar unavailable');
+      }
+      return { ok: true };
+    });
+    return ctx;
+  }
+  const pushes = ctx =>
+    ctx.call.mock.calls.filter(([action]) => action === 'atproto.block-enforcement.setModerationPreferences');
+  const storedValue = service => service.stored.preferences.find(item => item.category === LABEL_PREFERENCES_CATEGORY);
+  const contentLabel = (label, visibility) => ({ $type: 'app.bsky.actor.defs#contentLabelPref', label, visibility });
+  const adultPref = enabled => ({ $type: 'app.bsky.actor.defs#adultContentPref', enabled });
+
+  // The account as last synced: sexual ignore, adult off, on both sides.
+  function syncedService() {
+    const service = createService();
+    const state = { labels: [{ labeler: null, label: 'sexual', visibility: 'ignore' }], adultContentEnabled: false };
+    service.stored.preferences.push({
+      id: PREFS_URI,
+      category: LABEL_PREFERENCES_CATEGORY,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      value: serializeLabelPreferences(state, '2026-12-20T00:00:00.000Z', {
+        pending: false,
+        localUpdatedAt: '2026-12-20T00:00:00.000Z',
+        pushedAt: '2026-12-20T00:00:00.000Z',
+        baseline: { labels: state.labels, adultContentEnabled: false }
+      })
+    });
+    return service;
+  }
+  const UNCHANGED_UPSTREAM = [contentLabel('sexual', 'ignore'), contentLabel('suggestive', 'ignore'), adultPref(false)];
+
+  test('a Settings change that reached the ATProto side is recorded as synced', async () => {
+    const service = syncedService();
+    const ctx = createSyncCtx(service);
+    ctx.params = { data: { labels: [{ labeler: null, label: 'sexual', visibility: 'hide' }] } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    const value = storedValue(service).value;
+    expect(readLabelPreferences(value).labels).toEqual([{ labeler: null, label: 'sexual', visibility: 'hide' }]);
+    expect(readLabelPreferencesSync(value)).toMatchObject({
+      pending: false,
+      baseline: { labels: [{ labeler: null, label: 'sexual', visibility: 'hide' }], adultContentEnabled: false }
+    });
+  });
+
+  test('a Settings change whose push failed is pushed again by the next mirror, not reverted', async () => {
+    const service = syncedService();
+    let failing = true;
+    const ctx = createSyncCtx(service, { pushFails: () => failing });
+    ctx.params = { data: { labels: [{ labeler: null, label: 'sexual', visibility: 'hide' }] } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    expect(pushes(ctx)).toHaveLength(1);
+    expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(true);
+
+    // The mirror reads the unchanged ATProto side while the sidecar is still down: nothing is reverted.
+    await service.syncAtprotoLabelPreferencesIntoSettings(ctx, OWNER, UNCHANGED_UPSTREAM);
+    expect(pushes(ctx)).toHaveLength(2);
+    let value = storedValue(service).value;
+    expect(readLabelPreferences(value).labels).toEqual([{ labeler: null, label: 'sexual', visibility: 'hide' }]);
+    expect(readLabelPreferencesSync(value).pending).toBe(true);
+
+    // The sidecar is back: the next mirror pushes the Pod's value, and it is synced.
+    failing = false;
+    await service.syncAtprotoLabelPreferencesIntoSettings(ctx, OWNER, UNCHANGED_UPSTREAM);
+    expect(pushes(ctx)).toHaveLength(3);
+    expect(pushes(ctx)[2][1].contentLabelPrefs).toEqual([
+      contentLabel('sexual', 'hide'),
+      contentLabel('suggestive', 'hide')
+    ]);
+    value = storedValue(service).value;
+    expect(readLabelPreferences(value).labels).toEqual([{ labeler: null, label: 'sexual', visibility: 'hide' }]);
+    expect(readLabelPreferencesSync(value)).toMatchObject({ pending: false, baseline: { adultContentEnabled: false } });
+  });
+
+  test('adult content turned on in Settings stays on when its push failed', async () => {
+    const service = syncedService();
+    let failing = true;
+    const ctx = createSyncCtx(service, { pushFails: () => failing });
+    ctx.params = { data: { adultContentEnabled: true } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    await service.syncAtprotoLabelPreferencesIntoSettings(ctx, OWNER, UNCHANGED_UPSTREAM);
+    expect(readLabelPreferences(storedValue(service).value).adultContentEnabled).toBe(true);
+    failing = false;
+    await service.syncAtprotoLabelPreferencesIntoSettings(ctx, OWNER, UNCHANGED_UPSTREAM);
+    expect(pushes(ctx).pop()[1].adultContentEnabled).toBe(true);
+    expect(readLabelPreferences(storedValue(service).value).adultContentEnabled).toBe(true);
+    expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(false);
+  });
+
+  test('while a Settings change is pending, a newer edit made in an ATProto app is still taken', async () => {
+    const service = syncedService();
+    const ctx = createSyncCtx(service, { pushFails: () => true });
+    ctx.params = { data: { labels: [{ labeler: null, label: 'sexual', visibility: 'hide' }] } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    // Set in a Bluesky app since the last sync: graphic-media hide. sexual and adult are as they were then.
+    const result = await service.syncAtprotoLabelPreferencesIntoSettings(ctx, OWNER, [
+      ...UNCHANGED_UPSTREAM,
+      contentLabel('graphic-media', 'hide')
+    ]);
+    expect(result.changed).toBe(true);
+    const value = storedValue(service).value;
+    expect(readLabelPreferences(value).labels).toEqual(
+      expect.arrayContaining([
+        { labeler: null, label: 'sexual', visibility: 'hide' },
+        { labeler: null, label: 'graphic-media', visibility: 'hide' }
+      ])
+    );
+    expect(readLabelPreferencesSync(value)).toMatchObject({ pending: true });
+  });
+
+  test('a first Settings change whose push failed (no baseline yet) is kept and pushed again', async () => {
+    const service = createService();
+    let failing = true;
+    const ctx = createSyncCtx(service, { pushFails: () => failing });
+    ctx.params = { data: { labels: [{ labeler: null, label: 'nudity', visibility: 'warn' }] } };
+    await actions.updateOwnerLabelPreferences.call(service, ctx);
+    expect(readLabelPreferencesSync(storedValue(service).value)).toMatchObject({ pending: true, baseline: null });
+    failing = false;
+    await service.syncAtprotoLabelPreferencesIntoSettings(ctx, OWNER, [contentLabel('nudity', 'ignore')]);
+    expect(readLabelPreferences(storedValue(service).value).labels).toEqual([
+      { labeler: null, label: 'nudity', visibility: 'warn' }
+    ]);
+    expect(pushes(ctx).pop()[1].contentLabelPrefs).toEqual([contentLabel('nudity', 'warn')]);
+    expect(readLabelPreferencesSync(storedValue(service).value).pending).toBe(false);
   });
 
   test('POD_LABEL_PREFERENCES_ATPROTO_SYNC=false keeps the settings on the Pod only', async () => {

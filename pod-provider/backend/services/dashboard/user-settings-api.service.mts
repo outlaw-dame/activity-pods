@@ -49,12 +49,15 @@ import {
   atprotoDiffersFrom,
   describeGlobalLabels,
   isLabelerDid,
-  mergeAtprotoLabelPreferences,
   readLabelPreferences,
+  readLabelPreferencesSync,
+  reconcileAtprotoLabelPreferences,
+  sameLabelSnapshot,
   serializeLabelPreferences,
+  snapshotOfState,
   toAtprotoModerationPreferences
 } from '../../lib/label-preferences.mts';
-import type { LabelPreferencesState } from '../../lib/label-preferences.mts';
+import type { LabelPreferencesState, LabelPreferencesSync } from '../../lib/label-preferences.mts';
 import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
@@ -4794,6 +4797,7 @@ export const UserSettingsApiService = {
       const expandValue = expand.pref?.value;
       return {
         state: readLabelPreferences(labels.pref?.value),
+        sync: readLabelPreferencesSync(labels.pref?.value),
         entry: labels.pref,
         resourceUri: labels.resourceUri,
         duplicateUris: labels.duplicateUris,
@@ -4913,8 +4917,24 @@ export const UserSettingsApiService = {
           changed = true;
         }
         if (changed) {
-          await this.saveLabelPreferences(ctx, webId, state, settings);
-          await this.pushLabelPreferencesToAtproto(ctx, webId, state);
+          // Kept as pending until the ATProto preferences have it, so a failed push is retried by the next mirror
+          // instead of the unchanged ATProto side being read back over it.
+          const localUpdatedAt = new Date().toISOString();
+          const pending: LabelPreferencesSync = {
+            ...settings.sync,
+            pending: labelPreferencesAtprotoSync(),
+            localUpdatedAt
+          };
+          const resourceUri = await this.saveLabelPreferences(ctx, webId, state, settings, pending);
+          if (pending.pending && (await this.pushLabelPreferencesToAtproto(ctx, webId, state)) === 'pushed') {
+            await this.saveLabelPreferences(
+              ctx,
+              webId,
+              state,
+              { entry: { createdAt: settings.entry?.createdAt || localUpdatedAt }, resourceUri, duplicateUris: [] },
+              { pending: false, localUpdatedAt, pushedAt: new Date().toISOString(), baseline: snapshotOfState(state) }
+            );
+          }
         }
         if (body.sensitiveMedia !== undefined && body.sensitiveMedia !== settings.sensitiveMedia.value) {
           await this.saveSimplePreference(
@@ -4947,10 +4967,11 @@ export const UserSettingsApiService = {
       ctx: UserSettingsCaller,
       webId: string,
       state: LabelPreferencesState,
-      settings: { entry: SettingsEntry | null; resourceUri: string | null; duplicateUris: string[] }
+      settings: { entry: Partial<SettingsEntry> | null; resourceUri: string | null; duplicateUris: string[] },
+      sync: LabelPreferencesSync | null = null
     ) {
       const updatedAt = new Date().toISOString();
-      const value = serializeLabelPreferences(state, updatedAt);
+      const value = serializeLabelPreferences(state, updatedAt, sync);
       if (settings.resourceUri) {
         await ctx.call('ldp.resource.put', {
           resourceUri: settings.resourceUri,
@@ -5069,36 +5090,42 @@ export const UserSettingsApiService = {
     /**
      * Settings -> ATProto preferences: the label preferences become the contentLabelPref items and the
      * adultContentPref the sidecar keeps for an account hosted there (other preferences are kept). Logged, never
-     * fatal; POD_LABEL_PREFERENCES_ATPROTO_SYNC=false turns it off.
+     * fatal: 'pushed' when the sidecar took them, 'failed' when it did not (the caller keeps the change pending),
+     * 'skipped' when there is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto account
+     * hosted here).
      */
     async pushLabelPreferencesToAtproto(
       this: UserSettingsApiServiceThis,
       ctx: UserSettingsCaller,
       webId: string,
       state: LabelPreferencesState
-    ) {
-      if (!labelPreferencesAtprotoSync()) return null;
+    ): Promise<'pushed' | 'failed' | 'skipped'> {
+      if (!labelPreferencesAtprotoSync()) return 'skipped';
       try {
-        const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
-        if (!binding || this.isExternalAtprotoBinding(binding)) return null;
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return 'skipped';
         const { contentLabelPrefs, adultContentPref } = toAtprotoModerationPreferences(state);
-        return await ctx.call('atproto.block-enforcement.setModerationPreferences', {
+        await ctx.call('atproto.block-enforcement.setModerationPreferences', {
           ownerUri: webId,
           contentLabelPrefs,
           adultContentEnabled: adultContentPref.enabled
         });
+        return 'pushed';
       } catch (error) {
         this.logger.warn(
           '[user-settings] could not set the ATProto label preferences from Settings: %s',
           (error as Error).message
         );
-        return null;
+        return 'failed';
       }
     },
 
     /**
      * ATProto preferences -> Settings: label preferences set in an ATProto app are kept; adult content may be turned
      * off there but never on (the Pod's value is put back). The Pod's own state is written back when the two differ.
+     * Only what changed on the ATProto side since the last sync (the stored baseline) counts as an edit made there,
+     * so a Settings change whose push failed is pushed again here, not overwritten by the old ATProto value; it
+     * stays pending until a push goes through. POD_LABEL_PREFERENCES_ATPROTO_SYNC=false stops both directions.
      */
     async syncAtprotoLabelPreferencesIntoSettings(
       this: UserSettingsApiServiceThis,
@@ -5106,13 +5133,22 @@ export const UserSettingsApiService = {
       webId: string,
       preferences: unknown
     ) {
-      if (!Array.isArray(preferences)) return { changed: false, refusedAdultEnable: false };
+      if (!Array.isArray(preferences) || !labelPreferencesAtprotoSync()) {
+        return { changed: false, refusedAdultEnable: false };
+      }
       return this.withLabelPreferenceLock(webId, async () => {
         const settings = await this.readLabelPreferenceSettings(ctx, webId);
-        const merged = mergeAtprotoLabelPreferences(settings.state, preferences);
-        if (merged.changed) await this.saveLabelPreferences(ctx, webId, merged.state, settings);
-        if (merged.refusedAdultEnable || atprotoDiffersFrom(merged.state, preferences)) {
-          await this.pushLabelPreferencesToAtproto(ctx, webId, merged.state);
+        const { sync } = settings;
+        const merged = reconcileAtprotoLabelPreferences(settings.state, preferences, sync);
+        const needsPush = merged.refusedAdultEnable || atprotoDiffersFrom(merged.state, preferences);
+        const pushed = needsPush && (await this.pushLabelPreferencesToAtproto(ctx, webId, merged.state)) === 'pushed';
+        const next: LabelPreferencesSync = pushed
+          ? { ...sync, pending: false, pushedAt: new Date().toISOString(), baseline: snapshotOfState(merged.state) }
+          : { ...sync, pending: needsPush, baseline: merged.upstream };
+        // Written only when something changed: the labels, pending, or a baseline kept before (or set by a push).
+        const baselineMoved = (sync.baseline !== null || needsPush) && !sameLabelSnapshot(sync.baseline, next.baseline);
+        if (merged.changed || next.pending !== sync.pending || baselineMoved) {
+          await this.saveLabelPreferences(ctx, webId, merged.state, settings, next);
         }
         return { changed: merged.changed, refusedAdultEnable: merged.refusedAdultEnable };
       });

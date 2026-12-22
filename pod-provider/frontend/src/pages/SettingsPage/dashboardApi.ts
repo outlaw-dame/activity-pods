@@ -420,7 +420,7 @@ export const dashboardApi = {
   getLabelPreferences: () => req('moderation/labels'),
 
   updateLabelPreferences: (data: {
-    labels?: Array<{ labeler: string | null; label: string; visibility: 'ignore' | 'warn' | 'hide' | null }>;
+    labels?: { labeler: string | null; label: string; visibility: 'ignore' | 'warn' | 'hide' | null }[];
     adultContentEnabled?: boolean;
   }) =>
     req('moderation/labels', {

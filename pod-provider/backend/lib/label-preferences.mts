@@ -25,6 +25,34 @@ export interface LabelPreferencesState {
   adultContentEnabled: boolean;
 }
 
+/** What the account's ATProto preferences held, read with fromAtprotoPreferences (adult null: no adultContentPref). */
+export interface LabelPreferencesSnapshot {
+  labels: LabelPreference[];
+  adultContentEnabled: boolean | null;
+}
+
+/**
+ * Where the Pod's copy stands against the account's ATProto preferences, kept in the same entry:
+ *  - pending: a change made on the Pod has not reached the ATProto preferences yet (the push failed or did not run);
+ *    the next mirror pushes it again instead of reading the unchanged ATProto side as a new edit;
+ *  - localUpdatedAt: when that change was made on the Pod; pushedAt: the last push that went through;
+ *  - baseline: what the ATProto side held at the last push that went through, or at the last mirror. A value there
+ *    that still equals the baseline is not an edit made in an ATProto app, so it never overwrites the Pod's value.
+ */
+export interface LabelPreferencesSync {
+  pending: boolean;
+  localUpdatedAt: string | null;
+  pushedAt: string | null;
+  baseline: LabelPreferencesSnapshot | null;
+}
+
+export const EMPTY_LABEL_PREFERENCES_SYNC: Readonly<LabelPreferencesSync> = Object.freeze({
+  pending: false,
+  localUpdatedAt: null,
+  pushedAt: null,
+  baseline: null
+});
+
 /** A label value definition, as a labeler declares it (com.atproto.label.defs#labelValueDefinition) or built in. */
 export interface LabelDefinition {
   identifier: string;
@@ -83,8 +111,9 @@ const GLOBAL_TO_LEGACY: Readonly<Record<string, string>> = Object.freeze({
   sexual: 'suggestive'
 });
 
-// A label value: lower-case letters and hyphens (Bluesky's custom label values), at most 128 characters.
-const LABEL_VALUE_RE = /^[a-z][a-z-]{0,127}$/u;
+// A label value, as the sidecar and Memory check it: a lower-case letter or ! (system labels such as !hide), then
+// lower-case letters, digits and hyphens, at most 128 characters.
+export const LABEL_VALUE_RE = /^[a-z!][a-z0-9-]{0,127}$/u;
 const DID_RE = /^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$/u;
 
 export function isLabelerDid(value: unknown): value is string {
@@ -127,7 +156,11 @@ export function parseLabelPreference(input: unknown): { pref: LabelPreference | 
     return { pref: null, error: 'labeler must be a DID, or null for every labeler' };
   }
   if (!isLabelValue(raw.label)) {
-    return { pref: null, error: 'label must be a label value (lower-case letters and hyphens, at most 128)' };
+    return {
+      pref: null,
+      error:
+        'label must be a label value (a lower-case letter or !, then lower-case letters, digits and hyphens, at most 128)'
+    };
   }
   if (!isLabelVisibility(raw.visibility)) {
     return { pref: null, error: 'visibility must be ignore, warn or hide' };
@@ -136,8 +169,7 @@ export function parseLabelPreference(input: unknown): { pref: LabelPreference | 
   return { pref: { labeler, label: canonicalLabel(raw.label), visibility: raw.visibility }, error: null };
 }
 
-/** The stored state, read from a preferences entry's value (a JSON string or object); defaults where unset. */
-export function readLabelPreferences(raw: unknown): LabelPreferencesState {
+function parseStoredObject(raw: unknown): Record<string, unknown> {
   let value = raw;
   if (typeof value === 'string') {
     try {
@@ -146,27 +178,89 @@ export function readLabelPreferences(raw: unknown): LabelPreferencesState {
       value = null;
     }
   }
-  const object = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function readLabelList(raw: unknown): LabelPreference[] {
   const byKey = new Map<string, LabelPreference>();
-  for (const item of Array.isArray(object.labels) ? object.labels : []) {
+  for (const item of Array.isArray(raw) ? raw : []) {
     const { pref } = parseLabelPreference(item);
     if (pref) byKey.set(keyOf(pref), pref);
   }
+  return [...byKey.values()].slice(0, MAX_LABEL_PREFERENCES);
+}
+
+function plainLabels(labels: LabelPreference[]) {
+  return labels.map(pref => ({ labeler: pref.labeler, label: pref.label, visibility: pref.visibility }));
+}
+
+/** The stored state, read from a preferences entry's value (a JSON string or object); defaults where unset. */
+export function readLabelPreferences(raw: unknown): LabelPreferencesState {
+  const object = parseStoredObject(raw);
   return {
-    labels: [...byKey.values()].slice(0, MAX_LABEL_PREFERENCES),
+    labels: readLabelList(object.labels),
     // Only an explicit true turns adult content on.
     adultContentEnabled: object.adultContentEnabled === true
   };
 }
 
-/** The value a preferences entry stores. */
-export function serializeLabelPreferences(state: LabelPreferencesState, updatedAt: string): string {
-  return JSON.stringify({
+/** The ATProto sync state kept in a preferences entry's value; nothing pending and no baseline where unset. */
+export function readLabelPreferencesSync(raw: unknown): LabelPreferencesSync {
+  const sync = parseStoredObject(parseStoredObject(raw).atprotoSync);
+  const stamp = (value: unknown) => (typeof value === 'string' && value.length <= 64 ? value : null);
+  const baselineRaw = sync.baseline;
+  let baseline: LabelPreferencesSnapshot | null = null;
+  if (baselineRaw && typeof baselineRaw === 'object' && !Array.isArray(baselineRaw)) {
+    const object = baselineRaw as Record<string, unknown>;
+    baseline = {
+      labels: readLabelList(object.labels),
+      adultContentEnabled: typeof object.adultContentEnabled === 'boolean' ? object.adultContentEnabled : null
+    };
+  }
+  return {
+    pending: sync.pending === true,
+    localUpdatedAt: stamp(sync.localUpdatedAt),
+    pushedAt: stamp(sync.pushedAt),
+    baseline
+  };
+}
+
+/** The value a preferences entry stores (with the ATProto sync state, when there is one). */
+export function serializeLabelPreferences(
+  state: LabelPreferencesState,
+  updatedAt: string,
+  sync: LabelPreferencesSync | null = null
+): string {
+  const value: Record<string, unknown> = {
     version: LABEL_PREFERENCES_VERSION,
-    labels: state.labels.map(pref => ({ labeler: pref.labeler, label: pref.label, visibility: pref.visibility })),
+    labels: plainLabels(state.labels),
     adultContentEnabled: state.adultContentEnabled === true,
     updatedAt
-  });
+  };
+  if (sync && (sync.pending || sync.baseline || sync.pushedAt || sync.localUpdatedAt)) {
+    value.atprotoSync = {
+      pending: sync.pending === true,
+      localUpdatedAt: sync.localUpdatedAt,
+      pushedAt: sync.pushedAt,
+      baseline: sync.baseline
+        ? { labels: plainLabels(sync.baseline.labels), adultContentEnabled: sync.baseline.adultContentEnabled }
+        : null
+    };
+  }
+  return JSON.stringify(value);
+}
+
+/** The ATProto side as it is once the state has been pushed there. */
+export function snapshotOfState(state: LabelPreferencesState): LabelPreferencesSnapshot {
+  return { labels: plainLabels(state.labels), adultContentEnabled: state.adultContentEnabled === true };
+}
+
+/** Do two snapshots hold the same preferences (order aside)? null equals only null. */
+export function sameLabelSnapshot(a: LabelPreferencesSnapshot | null, b: LabelPreferencesSnapshot | null): boolean {
+  if (!a || !b) return a === b;
+  if (a.adultContentEnabled !== b.adultContentEnabled || a.labels.length !== b.labels.length) return false;
+  const byKey = new Map(a.labels.map(pref => [keyOf(pref), pref.visibility]));
+  return b.labels.every(pref => byKey.get(keyOf(pref)) === pref.visibility);
 }
 
 /**
@@ -300,17 +394,21 @@ export function fromAtprotoPreferences(preferences: unknown): {
  * Fold what an ATProto app set into the stored state. Label preferences it sets replace the stored ones (none is
  * removed: Bluesky's apps never remove one either). Adult content may be turned off from there, never on: it is
  * turned on only on the Pod's own Settings page, so an attempt to turn it on is reported (refusedAdultEnable) for
- * the caller to put the Pod's value back.
+ * the caller to put the Pod's value back. With a baseline (what the ATProto side held at the last sync), only what
+ * changed there since counts as set in an ATProto app; a value still equal to the baseline leaves the Pod's alone.
  */
 export function mergeAtprotoLabelPreferences(
   state: LabelPreferencesState,
-  preferences: unknown
+  preferences: unknown,
+  baseline: LabelPreferencesSnapshot | null = null
 ): { state: LabelPreferencesState; changed: boolean; refusedAdultEnable: boolean } {
   const incoming = fromAtprotoPreferences(preferences);
   const byKey = new Map(state.labels.map(pref => [keyOf(pref), pref]));
+  const before = baseline ? new Map(baseline.labels.map(pref => [keyOf(pref), pref.visibility])) : null;
   let changed = false;
   for (const pref of incoming.labels) {
     const key = keyOf(pref);
+    if (before && before.get(key) === pref.visibility) continue;
     if (byKey.get(key)?.visibility === pref.visibility) continue;
     if (!byKey.has(key) && byKey.size >= MAX_LABEL_PREFERENCES) continue;
     byKey.set(key, pref);
@@ -318,13 +416,31 @@ export function mergeAtprotoLabelPreferences(
   }
   let adultContentEnabled = state.adultContentEnabled === true;
   let refusedAdultEnable = false;
-  if (incoming.adultContentEnabled === false && adultContentEnabled) {
+  // A value equal to the baseline is not an edit made in an ATProto app: the Pod's value stands (and is pushed back
+  // if the two differ).
+  const adultEdited = baseline === null || incoming.adultContentEnabled !== baseline.adultContentEnabled;
+  if (adultEdited && incoming.adultContentEnabled === false && adultContentEnabled) {
     adultContentEnabled = false;
     changed = true;
-  } else if (incoming.adultContentEnabled === true && !adultContentEnabled) {
+  } else if (adultEdited && incoming.adultContentEnabled === true && !adultContentEnabled) {
     refusedAdultEnable = true;
   }
   return { state: { labels: [...byKey.values()], adultContentEnabled }, changed, refusedAdultEnable };
+}
+
+/**
+ * ATProto -> Settings with the sync state: while a change made on the Pod is pending and there is no baseline to
+ * tell an edit made in an ATProto app from the unchanged old value, the Pod's state stands (the caller pushes it
+ * again); otherwise mergeAtprotoLabelPreferences against the baseline. `upstream` is what the ATProto side holds.
+ */
+export function reconcileAtprotoLabelPreferences(
+  state: LabelPreferencesState,
+  preferences: unknown,
+  sync: LabelPreferencesSync
+): { state: LabelPreferencesState; changed: boolean; refusedAdultEnable: boolean; upstream: LabelPreferencesSnapshot } {
+  const upstream = fromAtprotoPreferences(preferences);
+  if (sync.pending && !sync.baseline) return { state, changed: false, refusedAdultEnable: false, upstream };
+  return { ...mergeAtprotoLabelPreferences(state, preferences, sync.baseline), upstream };
 }
 
 /** Does the ATProto side differ from the state (so the Pod should write its state there)? */

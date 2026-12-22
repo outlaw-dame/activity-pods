@@ -795,14 +795,15 @@ const CONTEXT = {
   type: '@type',
   id: '@id',
   pattern: 'apods:pattern',
-  terms: 'apods:terms',
+  // Lists stay lists when read back: JSON-LD compaction would turn a list with one value into that value alone.
+  terms: { '@id': 'apods:terms', '@container': '@set' },
   action: 'apods:action',
   matchType: 'apods:matchType',
   includeHashtagVariants: 'apods:includeHashtagVariants',
   duration: 'apods:duration',
   expiresAt: 'apods:expiresAt',
   // Filters: where one applies, how a warned post is shown, what it reads, how widely its terms were widened, a title.
-  contexts: 'apods:contexts',
+  contexts: { '@id': 'apods:contexts', '@container': '@set' },
   presentation: 'apods:presentation',
   scope: 'apods:scope',
   reach: 'apods:reach',

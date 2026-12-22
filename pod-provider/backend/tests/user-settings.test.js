@@ -111,6 +111,14 @@ describe('validateFilter', () => {
     expect(data.duration).toBe('indefinite');
   });
 
+  test('a duration named like a built-in property is rejected, not turned into an end date', () => {
+    for (const duration of ['constructor', 'toString', '__proto__']) {
+      const { data, error } = prepareForContainer('filters', { pattern: 'x', duration });
+      expect(error).toMatch(/duration must be one of/);
+      expect(data.expiresAt).toBeUndefined();
+    }
+  });
+
   test('a single context is kept as a list', () => {
     const { data } = prepareForContainer('filters', { pattern: 'x', contexts: ['home'] });
     expect(data.contexts).toEqual(['home']);

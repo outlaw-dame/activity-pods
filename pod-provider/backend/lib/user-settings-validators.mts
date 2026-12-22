@@ -173,7 +173,12 @@ function prepareFilter(data: SettingsData | null | undefined): PrepareResult {
   }
 
   // A duration with no end date gets one, counted from now, so a filter an app sends with only a duration ends.
-  const durationMs = typeof prepared.duration === 'string' ? FILTER_DURATION_MS[prepared.duration] : undefined;
+  // Only a known duration counts: a name such as `constructor` must fall through to validation, not to an
+  // inherited property.
+  const durationMs =
+    typeof prepared.duration === 'string' && Object.hasOwn(FILTER_DURATION_MS, prepared.duration)
+      ? FILTER_DURATION_MS[prepared.duration]
+      : undefined;
   if (!prepared.expiresAt && durationMs !== undefined) {
     prepared.expiresAt = new Date(Date.now() + durationMs).toISOString();
   }

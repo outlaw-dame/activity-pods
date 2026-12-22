@@ -65,6 +65,7 @@ const PUSH_FILTERS_TTL_MS = 60_000;
 interface ExclusionsAnswer {
   actorUris?: unknown;
   dids?: unknown;
+  complete?: unknown;
   lists?: { protocol?: unknown; uri?: unknown }[];
 }
 interface ListMembers {
@@ -117,6 +118,8 @@ interface NotificationsServiceThis {
   pushSender: typeof sendPush;
   pushCreated: (rows: CreatedNotification[]) => Promise<void>;
   pushFiltersFor: (account: string) => Promise<PushFilter[] | null>;
+  appMayRead: (client: string, account: string) => Promise<boolean | null>;
+  appReadCache: Map<string, { at: number; value: boolean }>;
   enqueuePush: (job: () => Promise<void>) => void;
   requirePush: (ctx: ApiContext) => { store: PushStore; keys: VapidKeys };
   subscriptionView: (row: PushSubscriptionRow) => Record<string, unknown>;
@@ -169,6 +172,7 @@ const NotificationsService = {
     this.pushQueue = [];
     this.pushFiltersCache = new Map();
     this.pushSender = sendPush;
+    this.appReadCache = new Map();
     this.pruneTimer = null;
     this.exclusionsCache = new Map();
     this.listMembersCache = new Map();
@@ -528,6 +532,15 @@ const NotificationsService = {
             const payload = pushPayload(row, { hideText: filters === null || match === 'warn', unread });
             for (const sub of subs) {
               if (!sub.alerts[row.kind]) continue;
+              if (sub.client) {
+                // An app's device gets pushes only while the app may still read the account's notifications.
+                const allowed = await this.appMayRead(sub.client, account);
+                if (allowed === false) {
+                  await pushStore.failed(sub.id, true);
+                  continue;
+                }
+                if (allowed === null) continue;
+              }
               this.enqueuePush(async () => {
                 const outcome = await this.pushSender(
                   {
@@ -549,6 +562,36 @@ const NotificationsService = {
         } catch (error) {
           this.logger.warn('[notifications] Push not sent', { account, error: (error as Error)?.message });
         }
+      }
+    },
+
+    /**
+     * Whether an app that subscribed a device may still read the account's notifications (registered by the
+     * account and holding apods:ReadInbox, as the routes require): kept a minute; null when it couldn't be told.
+     */
+    async appMayRead(this: NotificationsServiceThis, client: string, account: string): Promise<boolean | null> {
+      const key = `${client} ${account}`;
+      const cached = this.appReadCache.get(key);
+      if (cached && Date.now() - cached.at < PUSH_FILTERS_TTL_MS) return cached.value;
+      try {
+        const registered = (await this.broker.call('app-registrations.isRegistered', {
+          appUri: client,
+          podOwner: account
+        })) as boolean;
+        const rights = registered
+          ? ((await this.broker.call('access-authorizations.getSpecialRights', {
+              appUri: client,
+              podOwner: account
+            })) as string[])
+          : [];
+        return remember(
+          this.appReadCache,
+          key,
+          !!registered && Array.isArray(rights) && rights.includes('apods:ReadInbox')
+        );
+      } catch (error) {
+        this.logger.warn('[notifications] App rights unavailable, no push to its devices', (error as Error).message);
+        return null;
       }
     },
 
@@ -634,6 +677,8 @@ const NotificationsService = {
         if (report) report.complete = false;
         return { actorUris: [], dids: [] };
       }
+      // An entry Settings couldn't read: the list shows notifications anyway; push waits.
+      if (report && answer?.complete === false) report.complete = false;
       const actorUris = new Set(strings(answer?.actorUris));
       const dids = new Set(strings(answer?.dids));
       const lists = (Array.isArray(answer?.lists) ? answer.lists : [])
@@ -666,7 +711,7 @@ const NotificationsService = {
       // A list that failed is left out (as feeds do) and the answer is kept: the next read tries it after 30 s.
       if (report && (!complete || failed)) report.complete = false;
       // With a list still unanswered the answer isn't kept: the next read has its members (kept by listMembers).
-      return complete ? remember(this.exclusionsCache, account, value) : value;
+      return complete && answer?.complete !== false ? remember(this.exclusionsCache, account, value) : value;
     },
 
     async listMembers(this: NotificationsServiceThis, ctx: ApiContext, account: string, protocol: string, uri: string) {

@@ -2823,7 +2823,15 @@ export const UserSettingsApiService = {
       params: { webId: { type: 'string', min: 1 } },
       async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
         const now = Date.now();
-        const entries = await this.listByContainer(ctx, ctx.params.webId, 'filters', { skipAtprotoMirror: true });
+        const unread = { count: 0 };
+        const entries = await this.listByContainer(ctx, ctx.params.webId, 'filters', {
+          skipAtprotoMirror: true,
+          unread
+        });
+        // A filter that couldn't be read might be one that covers this text: push then shows no text at all.
+        if (unread.count > 0) {
+          throw new MoleculerError('Some keyword filters could not be read', 503, 'FILTERS_INCOMPLETE');
+        }
         const filters: { action: string; terms: string[] }[] = [];
         for (const entry of entries) {
           if (!entry || entry.enabled === false) continue;
@@ -2853,14 +2861,15 @@ export const UserSettingsApiService = {
         const dids = new Set<string>();
         const lists = new Map<string, { protocol: string; uri: string }>();
         const handles = new Set<string>();
+        const unread = { count: 0 };
         for (const container of ['mutes', 'blocks']) {
           // Entries that have ended count for nothing, and take no lookup.
-          const entries = (await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true })).filter(
-            entry => {
-              const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
-              return Number.isNaN(ends) || ends > now;
-            }
-          );
+          const entries = (
+            await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true, unread })
+          ).filter(entry => {
+            const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
+            return Number.isNaN(ends) || ends > now;
+          });
           // Bluesky mutes that name a handle only: resolved (a few per call, least recently tried first) and kept
           // on the entry.
           const toResolve =
@@ -2908,7 +2917,13 @@ export const UserSettingsApiService = {
           }
         }
         for (const uri of await this.fediverseHandleActors(ctx, [...handles])) actorUris.add(uri);
-        return { actorUris: [...actorUris], dids: [...dids], lists: [...lists.values()] };
+        // complete: false when an entry couldn't be read; the list shows notifications anyway, push waits.
+        return {
+          actorUris: [...actorUris],
+          dids: [...dids],
+          lists: [...lists.values()],
+          complete: unread.count === 0
+        };
       }
     },
 
@@ -9076,7 +9091,12 @@ export const UserSettingsApiService = {
       ctx: UserSettingsCaller,
       webId: string,
       container: string,
-      options: { skipAtprotoMirror?: boolean; seedProviderDefaults?: boolean } = {}
+      options: {
+        skipAtprotoMirror?: boolean;
+        seedProviderDefaults?: boolean;
+        /** Counts the entries that couldn't be read (they are left out of the answer). */
+        unread?: { count: number };
+      } = {}
     ): Promise<SettingsEntry[]> {
       if (options.skipAtprotoMirror !== true) {
         await this.maybeSyncAtprotoModerationMirror(ctx, webId, container);
@@ -9120,6 +9140,7 @@ export const UserSettingsApiService = {
               jsonContext: CONTEXT
             });
           } catch {
+            if (options.unread) options.unread.count += 1;
             return null;
           }
         })

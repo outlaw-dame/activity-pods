@@ -282,6 +282,9 @@ describe('who gets pushed', () => {
         return exclusions;
       }),
       pushFiltersFor: jest.fn(async () => filters),
+      appMayRead: jest.fn(async client =>
+        client === 'https://app.example/revoked' ? false : client === 'https://app.example/unknown' ? null : true
+      ),
       backgroundCtx: () => ({})
     };
     self.enqueuePush = NotificationsService.methods.enqueuePush.bind(self);
@@ -292,8 +295,9 @@ describe('who gets pushed', () => {
     };
     return { self, sent, run, pushStore };
   }
-  const sub = (endpoint, alerts) => ({
+  const sub = (endpoint, alerts, client = '') => ({
     id: endpoint,
+    client,
     endpoint: `https://93.184.216.34/${endpoint}`,
     p256dh: device().p256dh,
     auth: 'x',
@@ -326,6 +330,18 @@ describe('who gets pushed', () => {
     const partial = service([sub('phone', { reply: true })], { exclusions: 'partial' });
     await partial.run([row()]);
     expect(partial.sent).toHaveLength(0);
+  });
+
+  test("an app's device is pushed only while the app may still read notifications; a revoked one is dropped", async () => {
+    const { run, sent, pushStore } = service([
+      sub('ok', { reply: true }, 'https://app.example/ok'),
+      sub('revoked', { reply: true }, 'https://app.example/revoked'),
+      sub('unknown', { reply: true }, 'https://app.example/unknown')
+    ]);
+    await run([row()]);
+    expect(sent.map(m => m.endpoint.split('/').pop())).toEqual(['ok']);
+    expect(pushStore.failed).toHaveBeenCalledWith('revoked', true);
+    expect(pushStore.failed).not.toHaveBeenCalledWith('unknown', expect.anything());
   });
 
   test('a gone device is dropped, a delivered one is marked; no devices means no settings read', async () => {

@@ -294,15 +294,20 @@ export const AuthService = {
         // stolen session added may outlive the reset. They are removed first, so a failure leaves the password
         // unchanged (the person asks for a new link) rather than a reset that kept them. The new password then
         // ends every session (middlewares/session-lifetime.mts).
+        // Signing out ATProto apps needs the sidecar, the likeliest step to fail, so it is tried before anything
+        // changes: during an outage the account keeps its passkeys, app passwords and sign-ins.
         setNewPassword: async params => {
           // Always called (no hasService check), so a passkeys service that is down or not yet started stops
           // the reset instead of letting it finish with the passkeys still there.
           try {
-            // Fence first: a passkey or app password that a session from before this reset adds while it runs
+            await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: params.webId });
+            // Fence next: a passkey or app password that a session from before this reset adds while it runs
             // is refused, even if it lands after the lists below were read (utils/credential-fence.mts).
             await raiseCredentialFence((action, input) => ctx.call(action, input as Record<string, unknown>), params.webId, Date.now());
-            await ctx.call('passkeys-api.removeAllForWebId', { webId: params.webId });
+            // App passwords before passkeys: this signs ATProto apps out again (one may have signed in since), so
+            // it can still fail on the sidecar.
             await ctx.call('app-passwords-api.removeAllForWebId', { webId: params.webId });
+            await ctx.call('passkeys-api.removeAllForWebId', { webId: params.webId });
           } catch (_error) {
             throw new MoleculerError('Password reset is unavailable right now; ask for a new link in a few minutes',
               503, 'PASSWORD_RESET_UNAVAILABLE', { retryable: true });

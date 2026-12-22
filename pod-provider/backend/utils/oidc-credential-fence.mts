@@ -1,12 +1,12 @@
 /**
- * An emailed password reset also ends the owner's Solid-OIDC sign-ins.
+ * A password reset or change also ends the owner's Solid-OIDC sign-ins.
  *
- * A reset changes the password hash, which ends every session token (middlewares/session-lifetime.mts), and it
- * removes passkeys, app passwords and ATProto sessions. The OIDC provider keeps its own state, which none of
+ * Both change the password hash, which ends every session token (middlewares/session-lifetime.mts), and sign out
+ * ATProto apps; a reset also removes passkeys and app passwords. The OIDC provider keeps its own state, which none of
  * that touched: a browser session (a year), refresh tokens, and ID tokens (a year). Someone who had signed in
- * to any app with a stolen password kept that access after the owner reset it.
+ * to any app with a stolen password kept that access after the owner reset or changed it.
  *
- * All of them are now compared with the credential fence the reset raises (utils/credential-fence.mts):
+ * All of them are now compared with the fence each of the two raises (utils/credential-fence.mts):
  * - a browser session signed in at or before the fence has to log in again (the login prompt);
  * - an authorization code or refresh token from such a session no longer finds its account (invalid_grant);
  * - an ID token issued at or before the fence is refused (middlewares/oidc-token-fence.mts).
@@ -30,7 +30,7 @@ export function installOidcCredentialFence(
   const login = policy.get('login');
   if (!login || typeof config.findAccount !== 'function') throw new TypeError('Invalid OIDC credential fence integration');
 
-  login.checks.add(new Check('credentials_reset', 'The password was reset; End-User authentication is required',
+  login.checks.add(new Check('credentials_reset', 'The password was changed; End-User authentication is required',
     'login_required', async (ctx: OidcContext) => {
       const { accountId, loginTs } = ctx.oidc.session ?? {};
       // Without an account the no_session check already asks for a login.

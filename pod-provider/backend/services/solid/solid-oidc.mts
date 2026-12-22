@@ -8,7 +8,7 @@ import moleculerWeb from 'moleculer-web';
 import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
-import { credentialFenceAt, credentialsResetError, predatesFence } from '../../utils/credential-fence.mts';
+import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
 import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
@@ -141,10 +141,10 @@ export const SolidOidcService = {
       broker: this.broker, issuer: this.settings.baseUrl, AccessDenied: errors.AccessDenied
     });
 
-    // An emailed password reset ends the owner's OIDC sign-ins too.
+    // A password reset or change ends the owner's OIDC sign-ins too.
     installOidcCredentialFence(config, {
       interactionPolicy,
-      fenceAt: webId => credentialFenceAt((action, params) => this.broker.call(action, params), webId)
+      fenceAt: webId => signInFenceAt((action, params) => this.broker.call(action, params), webId)
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -366,9 +366,9 @@ export const SolidOidcService = {
             !await paperAppAccess(this.broker, webId, interaction.params.client_id, this.settings.baseUrl)) {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
-        // A session from before an emailed reset starts no OIDC sign-in, even while that reset is still running.
-        const fencedAt = await credentialFenceAt((action, params) => this.broker.call(action, params), user.webId);
-        if (predatesFence(user.iat, fencedAt)) throw credentialsResetError();
+        // A session from before a password reset or change starts no OIDC sign-in, even while a reset is running.
+        const fencedAt = await signInFenceAt((action, params) => this.broker.call(action, params), user.webId);
+        if (predatesFence(user.iat, fencedAt)) throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         // Serialize concurrent submissions across replicas. If the write has
         // an unknown outcome, the browser can start a new authorization.
         const ttl = interaction.exp - Math.floor(Date.now() / 1000);

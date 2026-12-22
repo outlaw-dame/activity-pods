@@ -1,7 +1,7 @@
 /**
- * An emailed password reset ends the owner's Solid-OIDC sign-ins. Before: the provider's browser session, refresh
+ * A password reset or change ends the owner's Solid-OIDC sign-ins. Before: the provider's browser session, refresh
  * tokens and year-long ID tokens all kept working, so whoever signed in to an app with a stolen password kept
- * access after the owner reset it.
+ * access after the owner reset or changed it.
  */
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
@@ -50,8 +50,8 @@ describe('OidcTokenFenceMiddleware', () => {
       }
     };
     const verify = middleware.localAction(async () => payload, { name: 'jwk.verifyToken' });
-    const setNewPassword = middleware.localAction(async () => ({}), { name: 'auth.account.setNewPassword' });
-    return { state, verify: () => verify({ broker }), reset: () => setNewPassword({ broker }) };
+    const change = name => middleware.localAction(async () => ({}), { name })({ broker });
+    return { state, verify: () => verify({ broker }), change };
   }
 
   test('refuses a token issued at or before the reset, and one with no issue time', async () => {
@@ -72,14 +72,17 @@ describe('OidcTokenFenceMiddleware', () => {
     await expect(setup({ fence, payload: { webid: WEBID, iat: FENCE / 1000 + 1 } }).verify()).resolves.toBeUndefined();
   });
 
-  test('reads the fence once per few seconds, and again after a reset here', async () => {
+  test.each([
+    ['reset', 'auth.account.setNewPassword'],
+    ['change', 'auth.account.updateAccountSettings']
+  ])('reads the fence once per few seconds, and again after a password %s here', async (_what, action) => {
     const payload = { webid: WEBID, iat: FENCE / 1000 - 60 };
     const s = setup({ fence: 0, payload });
     await s.verify();
     await s.verify();
     expect(s.state.queries).toBe(1);
     s.state.fence = FENCE;
-    await s.reset();
+    await s.change(action);
     await expect(s.verify()).resolves.toBeUndefined();
     expect(s.state.queries).toBe(2);
     s.state.now += 15_000;

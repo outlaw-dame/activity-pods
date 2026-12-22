@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { raiseSignInFence } from '../utils/credential-fence.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 const { Errors: { MoleculerError } } = moleculer;
@@ -195,9 +196,15 @@ export function AccountRouteGuardsMiddleware({
           }
           ctx.params = params;
           const result = await next(ctx);
-          // A new password signs out ATProto apps too (their sessions live in the sidecar). The change has
-          // already happened, so a failure is logged rather than undoing it.
-          if (params.newPassword && ctx.meta?.webId) {
+          // A new password signs out Solid-OIDC apps and ATProto apps too (their sessions live in the OIDC
+          // provider and the sidecar). The change has already happened, so a failure is logged rather than
+          // undoing it.
+          if (params.newPassword && typeof ctx.meta?.webId === 'string' && ctx.meta.webId) {
+            try {
+              await raiseSignInFence((action, input) => ctx.call(action, input), ctx.meta.webId, Date.now());
+            } catch (error) {
+              logger?.warn?.(`[AccountRouteGuards] could not sign out OIDC apps after a password change: ${(error as Error)?.message}`);
+            }
             try {
               await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: ctx.meta.webId });
             } catch (error) {

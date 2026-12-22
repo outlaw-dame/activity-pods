@@ -4,6 +4,8 @@
  * mixed-case email (and comparing `undefined` when it was left out), and email lookups that missed
  * addresses typed with capitals.
  */
+process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
+process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 const { AccountRouteGuardsMiddleware, isOwnRedirect } = require('../middlewares/account-route-guards.mts');
 
 const OWN = ['https://app.example.org', 'https://pods.example.org'];
@@ -96,6 +98,25 @@ describe('auth.account.updateAccountSettings', () => {
     });
     await handler(ctx({ currentPassword: 'old', newPassword: 'long enough password' }));
     expect(seen[0]).toEqual({ currentPassword: 'old', newPassword: 'long enough password', email: 'alice@example.org' });
+  });
+
+  test('a new password signs out Solid-OIDC and ATProto apps, and keeps app passwords', async () => {
+    const { handler, calls, ctx } = wrap('auth.account.updateAccountSettings');
+    await handler(ctx({ currentPassword: 'old', newPassword: 'long enough password', email: 'a@example.org' }));
+    expect(calls.map(call => call.action)).toEqual(['triplestore.update', 'app-passwords-api.revokeAtprotoSessions']);
+    expect(calls[0].p.query).toContain('/_sign-in-fence/');
+    expect(calls[0].p.query).not.toContain('/_credential-fence/');
+  });
+
+  test('signs nothing out when only the email changes, or the change is refused', async () => {
+    const { handler, calls, ctx } = wrap('auth.account.updateAccountSettings');
+    await handler(ctx({ currentPassword: 'old', email: 'a@example.org' }));
+    const refused = AccountRouteGuardsMiddleware({ ownUrls: OWN }).localAction(async () => {
+      throw new Error('auth.account.invalid_password');
+    }, { name: 'auth.account.updateAccountSettings' });
+    await expect(refused(ctx({ currentPassword: 'no', newPassword: 'long enough password', email: 'a@example.org' })))
+      .rejects.toThrow('auth.account.invalid_password');
+    expect(calls).toHaveLength(0);
   });
 });
 

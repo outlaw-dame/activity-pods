@@ -23,7 +23,7 @@
  */
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
-import { classifyReceived, NOTIFICATION_KINDS } from '../utils/notifications-classifier.mts';
+import { classifyReceived, excerptIsCut, NOTIFICATION_KINDS } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 import { NotificationsStore, parseId } from '../utils/notifications-store.mts';
 import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
@@ -536,7 +536,12 @@ const NotificationsService = {
             if ((row.actorUri && actorUris.has(row.actorUri)) || (row.actorDid && dids.has(row.actorDid))) continue;
             const match = filters ? pushFilterMatch(row.excerpt, filters) : null;
             if (match === 'hide') continue;
-            const payload = pushPayload(row, { hideText: filters === null || match === 'warn', unread });
+            // A long post is kept only in part, so a filter could match the rest: with a hide filter it isn't
+            // pushed, and with any other filter it's pushed without its text.
+            const cut = excerptIsCut(row.excerpt);
+            if (cut && filters?.some(filter => filter.action === 'hide')) continue;
+            const hideText = filters === null || match === 'warn' || (cut && filters.length > 0);
+            const payload = pushPayload(row, { hideText, unread });
             for (const sub of subs) {
               if (!sub.alerts[row.kind]) continue;
               if (sub.client) {

@@ -326,6 +326,19 @@ describe('who gets pushed', () => {
     expect(JSON.parse(unknown.sent[0].payload).body).toBe('');
   });
 
+  test('a post kept only in part: no push with a hide filter, no text with any other filter', async () => {
+    const long = row({ excerpt: `${'a'.repeat(499)}…` });
+    const hidden = service([sub('phone', { reply: true })], { filters: [{ action: 'hide', terms: ['tide'] }] });
+    await hidden.run([long]);
+    expect(hidden.sent).toHaveLength(0);
+    const warned = service([sub('phone', { reply: true })], { filters: [{ action: 'warn', terms: ['tide'] }] });
+    await warned.run([long]);
+    expect(JSON.parse(warned.sent[0].payload).body).toBe('');
+    const none = service([sub('phone', { reply: true })], { filters: [] });
+    await none.run([long]);
+    expect(JSON.parse(none.sent[0].payload).body).not.toBe('');
+  });
+
   test('no push while mutes and blocks could not be read in full: a push cannot be taken back', async () => {
     const partial = service([sub('phone', { reply: true })], { exclusions: 'partial' });
     await partial.run([row()]);

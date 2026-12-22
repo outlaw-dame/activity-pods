@@ -5,15 +5,11 @@
  * subscription entries (one per list and use, canonical address) and the sidecar's mute-list routes. No store and
  * no network: every call is a double.
  */
-jest.mock(
-  '@semapps/ldp',
-  () => ({
-    ControlledContainerMixin: {},
-    getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
-  }),
-  { virtual: true }
-);
-jest.mock('@semapps/mime-types', () => ({ MIME_TYPES: { JSON: 'application/ld+json' } }), { virtual: true });
+jest.mock('@semapps/ldp', () => ({
+  ControlledContainerMixin: {},
+  getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
+}));
+jest.mock('@semapps/mime-types', () => ({ MIME_TYPES: { JSON: 'application/ld+json' } }));
 jest.mock('../config/config.js', () => ({ BASE_URL: 'https://pods.example.org/' }));
 jest.mock('../utils/provider-invitations.mts', () => ({
   providerInvitationRedis: jest.fn(async () => {

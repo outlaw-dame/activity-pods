@@ -25,6 +25,7 @@
 import { createHash } from 'node:crypto';
 import moleculer from 'moleculer';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { quotedIrisOf } from '../lib/quote-authorization.mts';
 
 const {
   Errors: { MoleculerError }
@@ -815,9 +816,11 @@ export function interactedWith(activity: JsonRecord): string[] {
           if (id) uris.push(id);
         }
       }
+      // And every quote form the quote code accepts (FEP-044f, Fedibird, Misskey).
+      for (const id of quotedIrisOf(object)) uris.push(id);
     }
   }
-  return uris;
+  return [...new Set(uris)];
 }
 
 const WRITE_ONE = new Set(['ldp.remote.store', 'apdm.local-write.storeAndLink']);

@@ -381,6 +381,10 @@ describe('what keeps a thread from being pruned', () => {
       'https://remote.example/notes/2'
     ]);
     expect(shared.interactedWith({ type: 'Follow', actor, object: AUTHOR })).toEqual([]);
+    // Every quote form the quote code accepts.
+    for (const key of ['https://w3id.org/fep/044f#quote', 'http://fedibird.com/ns#quoteUri', '_misskey_quote', 'quoteUrl']) {
+      expect(shared.interactedWith({ type: 'Create', actor, object: { type: 'Note', [key]: POST } })).toEqual([POST]);
+    }
     // A bare object posted by a client counts as its own Create.
     expect(shared.interactedWith({ type: 'Note', attributedTo: actor, inReplyTo: POST })).toEqual([POST]);
     expect(shared.interactedWith({ type: 'Note', attributedTo: actor, content: 'hi' })).toEqual([]);

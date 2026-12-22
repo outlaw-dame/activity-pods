@@ -12,6 +12,7 @@ const {
   fromAtprotoPreferences,
   isAdultOnlyLabel,
   isLabelValue,
+  labelerDefaultSetting,
   markPendingLabelChanges,
   mergeAtprotoLabelPreferences,
   readLabelPreferences,
@@ -90,6 +91,35 @@ describe('label preferences: defaults and the effective rule', () => {
     expect(effectiveLabelVisibility({ label: 'spam', labeler: LABELER, definition: fixed }, owned)).toBe('hide');
   });
 
+  test("a labeler's label with no default of its own warns, as @atproto/api's interpretLabelValueDefinition reads it", () => {
+    const adultOn = { adultContentEnabled: true, labels: [] };
+    const missing = { identifier: 'rude' };
+    expect(labelerDefaultSetting(missing)).toBe('warn');
+    expect(effectiveLabelVisibility({ label: 'rude', labeler: LABELER, definition: missing }, EMPTY)).toBe('warn');
+    // A defaultSetting that is not a visibility counts as none.
+    for (const defaultSetting of ['show', 'blur', '', null, 1]) {
+      const definition = { identifier: 'rude', defaultSetting };
+      expect(effectiveLabelVisibility({ label: 'rude', labeler: LABELER, definition }, EMPTY)).toBe('warn');
+    }
+    // hide and ignore are kept as the labeler gives them.
+    for (const defaultSetting of ['hide', 'ignore', 'warn']) {
+      const definition = { identifier: 'rude', defaultSetting };
+      expect(effectiveLabelVisibility({ label: 'rude', labeler: LABELER, definition }, EMPTY)).toBe(defaultSetting);
+    }
+    // Named like a global label, the labeler's own label still warns with no default (not the global ignore).
+    const nudity = { identifier: 'nudity' };
+    expect(effectiveLabelVisibility({ label: 'nudity', labeler: LABELER, definition: nudity }, adultOn)).toBe('warn');
+    // Adult-only with adult content off still hides; on, it warns with no default.
+    const adult = { identifier: 'nsfl', adultOnly: true };
+    expect(effectiveLabelVisibility({ label: 'nsfl', labeler: LABELER, definition: adult }, EMPTY)).toBe('hide');
+    expect(effectiveLabelVisibility({ label: 'nsfl', labeler: LABELER, definition: adult }, adultOn)).toBe('warn');
+    // The owner's preference still comes first.
+    const owned = { adultContentEnabled: false, labels: [{ labeler: LABELER, label: 'rude', visibility: 'ignore' }] };
+    expect(effectiveLabelVisibility({ label: 'rude', labeler: LABELER, definition: missing }, owned)).toBe('ignore');
+    // A label nothing defines is still ignored.
+    expect(effectiveLabelVisibility({ label: 'rude', labeler: LABELER }, EMPTY)).toBe('ignore');
+  });
+
   test('describeGlobalLabels gives the default, the setting and the effective result', () => {
     const rows = describeGlobalLabels({
       adultContentEnabled: false,
@@ -164,9 +194,10 @@ describe('label preferences: labels named like Object members and labelers own d
       // With no definition the old name still counts as the global adult label.
       expect(effectiveLabelVisibility({ label, labeler: OTHER_LABELER }, EMPTY)).toBe('hide');
     }
-    // The same for a labeler's own label named like a current global label.
+    // The same for a labeler's own label named like a current global label: not adult-only, and with no default of
+    // its own it warns (Bluesky's default for a labeler's label), not the global label's hide.
     const porn = { identifier: 'porn' };
-    expect(effectiveLabelVisibility({ label: 'porn', labeler: LABELER, definition: porn }, EMPTY)).toBe('ignore');
+    expect(effectiveLabelVisibility({ label: 'porn', labeler: LABELER, definition: porn }, EMPTY)).toBe('warn');
     expect(effectiveLabelVisibility({ label: 'porn' }, EMPTY)).toBe('hide');
   });
 });

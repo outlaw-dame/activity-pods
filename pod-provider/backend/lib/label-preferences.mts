@@ -402,10 +402,20 @@ export function applyLabelChanges(
 }
 
 /**
+ * The default of a label a labeler defines, as @atproto/api's interpretLabelValueDefinition reads it: hide or ignore
+ * when the definition says so, warn otherwise (no defaultSetting, or one that is not a visibility).
+ */
+export function labelerDefaultSetting(definition: LabelDefinition): LabelVisibility {
+  const setting: unknown = definition.defaultSetting;
+  return setting === 'hide' || setting === 'ignore' ? setting : 'warn';
+}
+
+/**
  * What to do with content carrying `label` from `labeler`, for this owner: Bluesky's rule
  * (moderation/decision.ts). System labels (!hide, !warn) are fixed; while adult content is off an adult-only label
  * hides whatever its setting; otherwise the preference for that labeler, then the one for every labeler, then the
- * label's default. A label nothing defines and the owner set nothing for is ignored, as Bluesky ignores it.
+ * label's default (warn for a labeler's label whose definition gives none, as Bluesky reads it). A label nothing
+ * defines and the owner set nothing for is ignored, as Bluesky ignores it.
  */
 export function effectiveLabelVisibility(
   {
@@ -430,7 +440,7 @@ export function effectiveLabelVisibility(
   if (own) return own.visibility;
   const global = state.labels.find(pref => pref.labeler === null && pref.label === identifier);
   if (global) return global.visibility;
-  if (definition) return definition.defaultSetting || 'ignore';
+  if (definition) return labelerDefaultSetting(definition);
   if (def) return def.defaultSetting || ownValue(DEFAULT_LABEL_SETTINGS, identifier) || 'ignore';
   return 'ignore';
 }

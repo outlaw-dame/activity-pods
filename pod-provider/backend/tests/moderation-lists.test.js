@@ -126,6 +126,18 @@ describe('moderation list shapes', () => {
     expect(page.next).toBe('https://a.example/p2');
     expect(lib.parseListCollection({ type: 'Person' }).isCollection).toBe(false);
   });
+
+  test('a first page given as a link is read next, not taken as an empty page', () => {
+    const link = lib.parseListCollection({
+      type: 'OrderedCollection',
+      first: { type: 'Link', href: 'https://a.example/list?page=1' }
+    });
+    expect(link.actors).toEqual([]);
+    expect(link.next).toBe('https://a.example/list?page=1');
+    expect(lib.parseListCollection({ type: 'Collection', first: { id: 'https://a.example/p1' } }).next).toBe(
+      'https://a.example/p1'
+    );
+  });
 });
 
 describe('moderation lists service', () => {

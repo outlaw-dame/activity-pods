@@ -632,8 +632,18 @@ export function parseListCollection(body: unknown): ParsedListPage {
   let next: string | null = null;
   const first = property(doc, 'first', AS, 'as')[0];
   if (first && typeof first === 'object' && !Array.isArray(first)) {
-    addItems(first as JsonObject);
-    next = stringOf(property(first as JsonObject, 'next', AS, 'as')[0]);
+    const page = first as JsonObject;
+    const hasContents =
+      property(page, 'items', AS, 'as').length > 0 ||
+      property(page, 'orderedItems', AS, 'as').length > 0 ||
+      property(page, 'next', AS, 'as').length > 0;
+    if (hasContents || shortTypes(page).some(type => PAGE_TYPES.has(type))) {
+      addItems(page);
+      next = stringOf(property(page, 'next', AS, 'as')[0]);
+    } else if (!isPage) {
+      // A reference to the first page (a Link, or an object with only an address): that page is read next.
+      next = stringOf(property(page, 'href', AS, 'as')[0]) || stringOf(page.href) || stringOf(page.id) || stringOf(page['@id']);
+    }
   } else if (!isPage) {
     next = stringOf(first);
   }

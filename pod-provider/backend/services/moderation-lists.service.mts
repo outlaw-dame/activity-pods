@@ -1489,27 +1489,30 @@ export const ModerationListsService = {
      * a time per list). When a read fails, a copy read within the last day is served, marked incomplete.
      */
     async remoteList(this: Self, ctx: ListsContext, uri: string, asWebId: string, { fresh = false } = {}) {
-      const cached = this.remoteLists.get(uri);
+      // Reads are signed as the account asking, and a server may answer each account differently, so a copy
+      // serves only the account it was read for.
+      const key = `${asWebId}\n${uri}`;
+      const cached = this.remoteLists.get(key);
       if (!fresh && cached && Date.now() - cached.at < this.settings.remoteListTtlMs) return cached.value;
-      let pending = this.remoteInFlight.get(uri);
+      let pending = this.remoteInFlight.get(key);
       if (!pending) {
         await enforceUserRateLimit(ctx, READ_RATE_LIMIT_BUCKET, asWebId, this.logger);
         pending = this.fetchRemoteList(ctx, uri, asWebId);
-        this.remoteInFlight.set(uri, pending);
-        pending.finally(() => this.remoteInFlight.delete(uri)).catch(() => undefined);
+        this.remoteInFlight.set(key, pending);
+        pending.finally(() => this.remoteInFlight.delete(key)).catch(() => undefined);
       }
       try {
         const value = await pending;
-        this.remoteLists.delete(uri);
+        this.remoteLists.delete(key);
         if (this.remoteLists.size >= REMOTE_CACHE_MAX) this.remoteLists.delete(this.remoteLists.keys().next().value!);
-        this.remoteLists.set(uri, { value, at: Date.now() });
+        this.remoteLists.set(key, { value, at: Date.now() });
         return value;
       } catch (error) {
         const status = Number((error as { code?: unknown })?.code);
         if (cached && status !== 404 && status !== 400 && Date.now() - cached.at < REMOTE_STALE_MS) {
           return { ...cached.value, complete: false };
         }
-        if (status === 404) this.remoteLists.delete(uri);
+        if (status === 404) this.remoteLists.delete(key);
         throw error;
       }
     },

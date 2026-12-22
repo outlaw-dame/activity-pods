@@ -53,6 +53,7 @@ export function OidcTokenFenceMiddleware({
     if (predatesFence(signedInAt, await cached(`fence\0${webId}`, () => signInFenceAt(call, webId)))) return true;
     const cid = passkeyOfAmr(amr);
     if (cid === null) return false;
+    if (cid === undefined) return true;
     return !(await cached(`passkey\0${webId}\0${cid}`,
       async () => (await call('passkeys-api.isCredentialActive', { webId, cid })) === true));
   };

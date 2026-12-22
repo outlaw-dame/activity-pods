@@ -179,7 +179,12 @@ try {
   const passkeyTokens = await redeem(await byPasskey.authorize({}, { cid: PASSKEY }));
   await redeem(await byPassword.authorize());
   const { amr } = decodeJwt(passkeyTokens.idToken);
-  out.passkeyAmr = amr;
+  const { amr: secondAmr } = decodeJwt((await redeem(await new Browser().authorize({}, { cid: PASSKEY }))).idToken);
+  // What the app learns: that a passkey was used, not which one, nor that both sign-ins used the same one.
+  out.passkeyAmr = {
+    count: amr.length, method: amr[0].split(':')[0], differs: amr[0] !== secondAmr[0],
+    namesPasskey: JSON.stringify(decodeJwt(passkeyTokens.idToken)).includes(PASSKEY)
+  };
   const passkeyOffline = await refresh((await offlineTokens(Math.floor(Date.now() / 1000), amr)).refreshToken);
   const passkeyCode = await byPasskey.authorize();
   out.passkeyRemembered = !passkeyCode.prompted;

@@ -5,9 +5,11 @@
  */
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
+process.env.SEMAPPS_COOKIE_SECRET = 'test-only-oidc-passkey-method-secret';
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { OidcTokenFenceMiddleware } = require('../middlewares/oidc-token-fence.mts');
+const { amrForPasskey, passkeyOfAmr } = require('../utils/oidc-credential-fence.mts');
 
 jest.setTimeout(60000);
 
@@ -35,7 +37,7 @@ test('a reset ends browser sessions, codes and refresh tokens, and a new login w
     refreshAgain: 200,
     rememberedAgainPrompted: false,
     // A passkey sign-in, then that passkey removed.
-    passkeyAmr: [`passkey:${'a'.repeat(64)}`],
+    passkeyAmr: { count: 1, method: 'passkey', differs: true, namesPasskey: false },
     passkeyRemembered: true,
     passkeyRemoved: {
       prompted: 'login_required', code: 'invalid_grant', refresh: 'invalid_grant', passwordBrowserPrompted: false
@@ -92,11 +94,28 @@ describe('OidcTokenFenceMiddleware', () => {
     };
     const verify = amr => middleware
       .localAction(async () => ({ webid: WEBID, auth_time: 1, ...(amr ? { amr } : {}) }), { name: 'jwk.verifyToken' })({ broker });
-    const amr = [`passkey:${'c'.repeat(64)}`];
+    const amr = amrForPasskey('c'.repeat(64));
     await expect(verify(amr)).resolves.toBeDefined();
     await middleware.localAction(async () => { stored.active = false; }, { name: 'passkeys-api.deleteCredential' })({ broker });
     await expect(verify(amr)).resolves.toBeUndefined();
     await expect(verify()).resolves.toBeDefined();
+  });
+
+  test('refuses a passkey token whose passkey cannot be read', async () => {
+    const [sealed] = amrForPasskey('c'.repeat(64));
+    const tampered = `${sealed.slice(0, -4)}${sealed.endsWith('AAAA') ? 'BBBB' : 'AAAA'}`;
+    for (const method of [tampered, `passkey:${'c'.repeat(64)}`, 'passkey:']) {
+      expect(passkeyOfAmr([method])).toBeUndefined();
+      await expect(setup({ fence: 0, payload: { webid: WEBID, auth_time: 1, amr: [method] } }).verify()).resolves.toBeUndefined();
+    }
+    const secret = process.env.SEMAPPS_COOKIE_SECRET;
+    process.env.SEMAPPS_COOKIE_SECRET = `${secret}-changed`;
+    try {
+      expect(passkeyOfAmr([sealed])).toBeUndefined();
+    } finally {
+      process.env.SEMAPPS_COOKIE_SECRET = secret;
+    }
+    expect(passkeyOfAmr([sealed])).toBe('c'.repeat(64));
   });
 
   test('does not keep an answer that a password change overtook', async () => {

@@ -13,8 +13,12 @@
  *
  * A sign-in made with a passkey also ends when that passkey is removed, as provider sessions do. Its amr
  * ("authentication methods") names the passkey by the digest a session token carries as cid; the provider keeps amr
- * in the browser session, the codes, the refresh tokens and the ID tokens that come from the sign-in.
+ * in the browser session, the codes, the refresh tokens and the ID tokens that come from the sign-in. Apps read ID
+ * tokens, so the digest is encrypted, differently for each sign-in: an app cannot tell which passkey was used, or
+ * whether two sign-ins used the same one. The key comes from SEMAPPS_COOKIE_SECRET. Changing that secret ends passkey
+ * sign-ins, because what they name can no longer be read.
  */
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { predatesFence, signInFenceAt } from './credential-fence.mts';
 import type { TriplestoreCall } from './credential-fence.mts';
 
@@ -23,21 +27,49 @@ const PASSKEY_METHOD = 'passkey:';
 /** When and how someone signed in, as the provider's sessions and tokens record it. */
 export interface OidcSignIn { signedInAt?: unknown; amr?: unknown }
 
-/** The amr of a sign-in completed with this session token cid; undefined for a password sign-in. */
-export const amrForPasskey = (cid: unknown): string[] | undefined =>
-  cid === undefined ? undefined : [`${PASSKEY_METHOD}${String(cid)}`];
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
 
-/** The digest of the passkey a sign-in was made with, or null when it was made with the password. */
-export function passkeyOfAmr(amr: unknown): string | null {
-  const method = Array.isArray(amr) ? amr.find(item => typeof item === 'string' && item.startsWith(PASSKEY_METHOD)) : null;
-  return method ? (method as string).slice(PASSKEY_METHOD.length) : null;
+function passkeyMethodKey(): Buffer {
+  const secret = process.env.SEMAPPS_COOKIE_SECRET;
+  if (!secret || secret.trim().length < 32) throw new Error('SEMAPPS_COOKIE_SECRET is required for passkey sign-ins');
+  return Buffer.from(hkdfSync('sha256', secret, '', 'oidc-passkey-method-v1', 32));
+}
+
+/** The amr of a sign-in completed with this session token cid; undefined for a password sign-in. */
+export function amrForPasskey(cid: unknown): string[] | undefined {
+  if (cid === undefined) return undefined;
+  const nonce = randomBytes(NONCE_BYTES);
+  const cipher = createCipheriv('aes-256-gcm', passkeyMethodKey(), nonce, { authTagLength: TAG_BYTES });
+  const sealed = Buffer.concat([nonce, cipher.update(String(cid), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+  return [`${PASSKEY_METHOD}${sealed.toString('base64url')}`];
+}
+
+/**
+ * The digest of the passkey a sign-in was made with; null when it was made with the password, and undefined when it
+ * names a passkey that cannot be read, which callers treat as removed.
+ */
+export function passkeyOfAmr(amr: unknown): string | null | undefined {
+  const method: unknown = Array.isArray(amr)
+    ? amr.find(item => typeof item === 'string' && item.startsWith(PASSKEY_METHOD)) : undefined;
+  if (typeof method !== 'string') return null;
+  try {
+    const sealed = Buffer.from(method.slice(PASSKEY_METHOD.length), 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', passkeyMethodKey(), sealed.subarray(0, NONCE_BYTES),
+      { authTagLength: TAG_BYTES });
+    decipher.setAuthTag(sealed.subarray(-TAG_BYTES));
+    return Buffer.concat([decipher.update(sealed.subarray(NONCE_BYTES, -TAG_BYTES)), decipher.final()]).toString('utf8');
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether a sign-in has ended. Errors are thrown, so what depends on it is refused. */
 export async function oidcSignInEnded(call: TriplestoreCall, webId: string, { signedInAt, amr }: OidcSignIn): Promise<boolean> {
   if (predatesFence(signedInAt, await signInFenceAt(call, webId))) return true;
   const cid = passkeyOfAmr(amr);
-  return cid !== null && (await call('passkeys-api.isCredentialActive', { webId, cid })) !== true;
+  if (cid === null) return false;
+  return cid === undefined || (await call('passkeys-api.isCredentialActive', { webId, cid })) !== true;
 }
 
 interface OidcSession { accountId?: string; loginTs?: number; amr?: unknown }

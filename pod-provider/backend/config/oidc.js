@@ -39,6 +39,7 @@ function unexpectedErrorKind(error) {
 module.exports = (settings, privateJwk) => ({
   claims: {
     // auth_time and amr let middlewares/oidc-token-fence.mts refuse a token by when and how the person signed in.
+    // amr does not tell the app which passkey was used (utils/oidc-credential-fence.mts).
     openid: ['azp', 'auth_time', 'amr'],
     webid: ['webid']
   },

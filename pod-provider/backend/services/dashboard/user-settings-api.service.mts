@@ -773,6 +773,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
+  _fediverseHandleActors?: Map<string, { at: number; uri: string | null }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 
@@ -824,6 +825,19 @@ export function isBridgeBotOptOutEnabled(): boolean {
 
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
+// A notification read looks up at most this many handles on each protocol, so it stays quick; the rest come in
+// on the next reads (resolved Bluesky handles keep their DID, fediverse ones are kept in memory).
+const NOTIFICATION_HANDLE_LOOKUPS = 3;
+const FEDIVERSE_HANDLE_TTL_MS = 6 * 60 * 60 * 1000;
+const FEDIVERSE_HANDLE_MISS_TTL_MS = 10 * 60 * 1000;
+const FEDIVERSE_HANDLE_WAIT_MS = 2000;
+const FEDIVERSE_HANDLE_CACHE_MAX = 10000;
+
+/** user@host from "@user@host", "user@host" or "acct:user@host" (lower case), or null. */
+function fediverseHandleOf(value: string): string | null {
+  const match = /^(?:acct:)?@?([^@\s/]+)@([a-z0-9.-]+\.[a-z]{2,})$/i.exec(value.trim());
+  return match ? `${match[1]}@${match[2]}`.toLowerCase() : null;
+}
 
 // Block (and block-list) records this Pod writes or deletes for Settings entries (see noteOwnRepoBlockWrite): the
 // sidecar's notice of such a change is its echo, never a change made in an ATProto app, and a repo sync that reads
@@ -2793,9 +2807,10 @@ export const UserSettingsApiService = {
 
     /**
      * Internal (notifications): whom the owner doesn't hear from, on both protocols. Every mute and block in
-     * Settings, past its end date or not yet: the accounts by actor URI and DID, and the moderation lists muted or
-     * blocked, by protocol and address, for the caller to read their members. Handles are left to the DID the entry
-     * keeps (no lookups here: this runs on every notification read).
+     * Settings that hasn't ended: the accounts by actor URI and DID, and the moderation lists muted or blocked, by
+     * protocol and address, for the caller to read their members. An entry that names a fediverse handle
+     * (user@host, as the mute form and the Mastodon import take it) is looked up by WebFinger, a few per call and
+     * kept 6 h (a miss 10 min); a Bluesky handle is resolved to its DID as listAtprotoMuteDids does, and keeps it.
      */
     notificationExclusions: {
       visibility: 'public',
@@ -2806,8 +2821,21 @@ export const UserSettingsApiService = {
         const actorUris = new Set<string>();
         const dids = new Set<string>();
         const lists = new Map<string, { protocol: string; uri: string }>();
+        const handles = new Set<string>();
         for (const container of ['mutes', 'blocks']) {
           const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+          // Bluesky mutes that name a handle only: resolved (a few per call) and kept on the entry.
+          const toResolve =
+            container === 'mutes'
+              ? new Set(
+                  [
+                    ...this.muteEntriesToResolve(
+                      webId,
+                      entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
+                    )
+                  ].slice(0, NOTIFICATION_HANDLE_LOOKUPS)
+                )
+              : new Set<SettingsEntry>();
           for (const entry of entries) {
             const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
             if (!Number.isNaN(ends) && ends <= now) continue;
@@ -2817,16 +2845,33 @@ export const UserSettingsApiService = {
               if (uri) lists.set(`${protocol} ${uri}`, { protocol, uri });
               continue;
             }
+            let named = false;
             for (const value of [entry?.subjectCanonicalId, entry?.subjectActorUri, entry?.subjectDid]) {
               if (typeof value !== 'string') continue;
               const id = value.trim();
-              if (/^https?:\/\//i.test(id)) actorUris.add(id);
-              else if (id.startsWith('did:')) dids.add(id);
+              if (/^https?:\/\//i.test(id)) {
+                actorUris.add(id);
+                named = true;
+              } else if (id.startsWith('did:')) {
+                dids.add(id);
+                named = true;
+              }
             }
-            const did = isAtprotoProtocol(protocol) ? atprotoEntryDid(entry) : null;
-            if (did) dids.add(did);
+            if (isAtprotoProtocol(protocol)) {
+              let did = atprotoEntryDid(entry);
+              if (!did && toResolve.has(entry)) {
+                const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+                this.noteMuteResolution(webId, entry, resolution.status);
+                did = resolution.did;
+              }
+              if (did) dids.add(did);
+            } else if (!named && typeof entry?.subjectCanonicalId === 'string') {
+              const handle = fediverseHandleOf(entry.subjectCanonicalId);
+              if (handle) handles.add(handle);
+            }
           }
         }
+        for (const uri of await this.fediverseHandleActors(ctx, [...handles])) actorUris.add(uri);
         return { actorUris: [...actorUris], dids: [...dids], lists: [...lists.values()] };
       }
     },
@@ -5432,6 +5477,49 @@ export const UserSettingsApiService = {
      * then the ones tried longest ago. Without this, the same unresolvable handles (gone, or failing lookups) would
      * take the whole budget on every call and a later handle would never be looked up. Kept per process.
      */
+    /**
+     * The actor URIs of these fediverse handles, by WebFinger: kept 6 h (a miss 10 min), at most a few looked up
+     * per call, each within 2 s. Handles not answered yet are left out this time.
+     */
+    async fediverseHandleActors(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, handles: string[]) {
+      if (!this._fediverseHandleActors) this._fediverseHandleActors = new Map();
+      const cache = this._fediverseHandleActors;
+      const now = Date.now();
+      const uris: string[] = [];
+      const lookups: string[] = [];
+      for (const handle of handles) {
+        const known = cache.get(handle);
+        const ttl = known?.uri ? FEDIVERSE_HANDLE_TTL_MS : FEDIVERSE_HANDLE_MISS_TTL_MS;
+        if (known && now - known.at < ttl) {
+          if (known.uri) uris.push(known.uri);
+        } else if (lookups.length < NOTIFICATION_HANDLE_LOOKUPS) {
+          lookups.push(handle);
+        }
+      }
+      const found = await Promise.all(
+        lookups.map(async handle => {
+          let timer: NodeJS.Timeout | undefined;
+          const late = Symbol('late');
+          const wait = new Promise<typeof late>(resolve => {
+            timer = setTimeout(() => resolve(late), FEDIVERSE_HANDLE_WAIT_MS);
+          });
+          const uri = await Promise.race([
+            ctx.call<string | null>('webfinger.getRemoteUri', { account: handle }).catch(() => null),
+            wait
+          ]);
+          clearTimeout(timer);
+          // Not answered in time: not kept, so the next read asks again.
+          if (uri === late) return null;
+          const actor = typeof uri === 'string' && /^https?:\/\//i.test(uri) ? uri : null;
+          if (cache.size >= FEDIVERSE_HANDLE_CACHE_MAX) cache.delete(cache.keys().next().value as string);
+          cache.set(handle, { at: Date.now(), uri: actor });
+          return actor;
+        })
+      );
+      for (const uri of found) if (uri) uris.push(uri);
+      return uris;
+    },
+
     muteEntriesToResolve(this: UserSettingsApiServiceThis, webId: string, entries: SettingsEntry[]) {
       const attempts = this.muteResolveAttempts();
       const pending = entries

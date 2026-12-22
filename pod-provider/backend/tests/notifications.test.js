@@ -548,6 +548,38 @@ describe('whom an account doesn’t hear from', () => {
     expect(calls).toHaveLength(2);
   });
 
+  test('a slow list doesn’t drop the members of lists that answered, and the answer isn’t kept', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      const service = make();
+      const SLOW = 'https://pod.example/alice/lists/slow';
+      const calls = [];
+      const ctx = ctxWith(
+        {
+          'user-settings-api.notificationExclusions': {
+            actorUris: [],
+            dids: [],
+            lists: [
+              { protocol: 'activitypub-list', uri: LIST },
+              { protocol: 'activitypub-list', uri: SLOW }
+            ]
+          },
+          'moderation-lists.membersOf': params =>
+            params.uri === SLOW
+              ? new Promise(() => undefined)
+              : { members: [{ subjectCanonicalId: `${BOB}2`, subjectProtocol: 'activitypub' }] }
+        },
+        calls
+      );
+      const pending = service.exclusionsFor(ctx, ALICE);
+      await jest.advanceTimersByTimeAsync(2600);
+      await expect(pending).resolves.toEqual({ actorUris: [`${BOB}2`], dids: [] });
+      expect(service.exclusionsCache.has(ALICE)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test('a list that can’t be read leaves out the rest', async () => {
     const service = make();
     const ctx = ctxWith({

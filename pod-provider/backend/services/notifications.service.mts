@@ -333,22 +333,30 @@ const NotificationsService = {
       const lists = (Array.isArray(answer?.lists) ? answer.lists : [])
         .filter(list => typeof list?.protocol === 'string' && typeof list?.uri === 'string')
         .slice(0, MAX_LISTS) as { protocol: string; uri: string }[];
+      let complete = true;
       if (lists.length > 0) {
+        // Each list counts as soon as it answers; one slow list doesn't drop the others.
+        const answered: string[][] = [];
+        const reads = lists.map(list =>
+          this.listMembers(ctx, account, list.protocol, list.uri).then(ids => {
+            answered.push(ids);
+          })
+        );
         let timer: NodeJS.Timeout | undefined;
-        const wait = new Promise<null>(resolve => {
-          timer = setTimeout(() => resolve(null), LISTS_WAIT_MS);
+        const late = Symbol('late');
+        const wait = new Promise<typeof late>(resolve => {
+          timer = setTimeout(() => resolve(late), LISTS_WAIT_MS);
         });
-        const read = Promise.all(lists.map(list => this.listMembers(ctx, account, list.protocol, list.uri)));
-        const members = await Promise.race([read, wait]);
+        complete = (await Promise.race([Promise.all(reads), wait])) !== late;
         clearTimeout(timer);
-        for (const id of (members ?? []).flat()) {
+        for (const id of answered.flat()) {
           if (/^https?:\/\//i.test(id)) actorUris.add(id);
           else if (id.startsWith('did:')) dids.add(id);
         }
-        // Lists that didn't answer in time are read again on the next request, not cached as empty.
-        if (!members) return { actorUris: [...actorUris], dids: [...dids] };
       }
-      return remember(this.exclusionsCache, account, { actorUris: [...actorUris], dids: [...dids] });
+      const value = { actorUris: [...actorUris], dids: [...dids] };
+      // With a list still unanswered the answer isn't kept: the next read has its members (kept by listMembers).
+      return complete ? remember(this.exclusionsCache, account, value) : value;
     },
 
     async listMembers(this: NotificationsServiceThis, ctx: ApiContext, account: string, protocol: string, uri: string) {

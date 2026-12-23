@@ -13,6 +13,9 @@ export const STARTER_PACK_FEATURES_CATEGORY = 'starter-pack-features';
 export const LABEL_PREFERENCES_CATEGORY = 'content-label-preferences';
 export const SENSITIVE_MEDIA_CATEGORY = 'sensitive-media-display';
 export const EXPAND_CW_CATEGORY = 'sensitive-expand-cw';
+// "Share keyword filters with other apps" (off unless true): while on, the readable filters in Settings go to
+// Bluesky apps as muted words (services/dashboard/user-settings-api.service.mts, pushMutedWordsToPreferences).
+export const FILTER_SHARING_CATEGORY = 'keyword-filter-sharing';
 
 // write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
@@ -26,7 +29,11 @@ export const KNOWN_CONSENT_SCOPES: ReadonlySet<string> = new Set([
   'write:mutes',
   // The owner's saved and pinned feeds (GET and POST /api/dashboard/feeds/saved).
   'read:feeds',
-  'write:feeds'
+  'write:feeds',
+  // Encrypted Chat (GET and POST /api/chat): the owner's MLS messages, sending them, and the history vault. The
+  // Pod holds only ciphertext, so read:chat shows who wrote to whom and when, never what was said.
+  'read:chat',
+  'write:chat'
 ]);
 export const TRUST_SOURCE_TYPES: ReadonlySet<string> = new Set([
   'relay',
@@ -341,6 +348,9 @@ export function validatePreference(data: SettingsData | null | undefined): strin
   if (data.category === EXPAND_CW_CATEGORY && typeof data.value !== 'boolean') {
     return `${EXPAND_CW_CATEGORY} value must be true or false`;
   }
+  if (data.category === FILTER_SHARING_CATEGORY && typeof data.value !== 'boolean') {
+    return `${FILTER_SHARING_CATEGORY} value must be true or false`;
+  }
   if (data.category === LABEL_PREFERENCES_CATEGORY) return validateLabelPreferencesValue(data.value);
   return null;
 }
@@ -414,6 +424,9 @@ export function validateAppConsent(data: SettingsData | null | undefined): strin
   }
   if (scopeList.includes('write:feeds') && !scopeList.includes('read:feeds')) {
     return 'write:feeds requires read:feeds';
+  }
+  if (scopeList.includes('write:chat') && !scopeList.includes('read:chat')) {
+    return 'write:chat requires read:chat';
   }
   return null;
 }

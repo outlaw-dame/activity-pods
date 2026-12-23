@@ -71,6 +71,7 @@ interface MlsServiceThis {
   };
   knownCollections: Set<string>;
   logger: { warn: (message: string, detail?: Record<string, unknown>) => void };
+  noteConversation: (ctx: Caller, ownerUri: string, activity: ApObject) => Promise<void>;
   systemOpts: (actorUri: string) => CallOpts;
   collectionUri: (actorUri: string, kind: 'messages' | 'keyPackages') => string;
   ensureCollection: (ctx: Caller, actorUri: string, kind: 'messages' | 'keyPackages') => Promise<string>;
@@ -248,6 +249,7 @@ const ActivityPubMlsService = {
       async onEmit(this: MlsServiceThis, ctx: Caller, activity: ApObject, emitterUri: string) {
         const activityUri = idOf(activity);
         if (activityUri) await this.addItem(ctx, emitterUri, 'messages', activityUri);
+        await this.noteConversation(ctx, emitterUri, activity);
       },
       async onReceive(this: MlsServiceThis, ctx: Caller, activity: ApObject, recipientUri: string) {
         const activityUri = idOf(activity);
@@ -257,6 +259,7 @@ const ActivityPubMlsService = {
         if (!isAddressedTo(activity, recipientUri)) return;
         if (!checkMlsObject(activity.object).ok) return;
         await this.addItem(ctx, recipientUri, 'messages', activityUri);
+        await this.noteConversation(ctx, recipientUri, activity);
       }
     },
     createKeyPackage: {
@@ -312,6 +315,23 @@ const ActivityPubMlsService = {
     }
   },
   methods: {
+    /**
+     * When the message names a conversation that `ownerUri`'s Pod keeps (services/chat-api.service.mts), give it
+     * the conversation's next number. A failure is logged and leaves the message delivered: members then read it
+     * in the actor's messages collection, as before conversations had an order.
+     */
+    async noteConversation(this: MlsServiceThis, ctx: Caller, ownerUri: string, activity: ApObject) {
+      const object = activity.object;
+      if (!object || typeof object !== 'object' || !(object as ApObject).conversation) return;
+      try {
+        await ctx.call('chat-api.noteConversationMessage', { ownerUri, activity }, this.systemOpts(ownerUri));
+      } catch (error) {
+        this.logger.warn('[activitypub.mls] could not number a conversation message', {
+          activity: idOf(activity),
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+    },
     systemOpts(actorUri: string): CallOpts {
       return { meta: { webId: 'system', dataset: getDatasetFromUri(actorUri) } };
     },

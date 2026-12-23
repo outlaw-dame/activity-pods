@@ -503,6 +503,25 @@ describe('Bluesky chat through the sidecar', () => {
     expect(JSON.parse(global.fetch.mock.calls[0][1].body).body).toEqual({ convoId: 'c1', message: { text: 'hi' } });
   });
 
+  it('passes on Bluesky group chat calls with write:chat', async () => {
+    const service = bskyService();
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ convo: { id: 'g1' } }), { status: 200 }));
+    const ctx = createCtx({ nsid: 'chat.bsky.group.createGroup', name: 'Pottery', members: ['did:plc:b'] }, () => null);
+    await expect(run(service, 'bskyWrite', ctx)).resolves.toEqual({ convo: { id: 'g1' } });
+    expect(ctx.call).toHaveBeenCalledWith('user-settings-api.delegatedAccess', { permissions: ['write:chat'] });
+    expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toMatchObject({
+      nsid: 'chat.bsky.group.createGroup',
+      body: { name: 'Pottery', members: ['did:plc:b'] }
+    });
+    await expect(
+      run(
+        service,
+        'bskyRead',
+        createCtx({ nsid: 'chat.bsky.group.listMutualGroups' }, () => null)
+      )
+    ).rejects.toMatchObject({ code: 400 });
+  });
+
   it('refuses methods outside the list, and a write method by GET', async () => {
     const service = bskyService();
     global.fetch = jest.fn();

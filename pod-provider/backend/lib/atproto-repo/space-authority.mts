@@ -668,3 +668,152 @@ export function claimNotifyTargets(db: Database, did: string, input: { space: un
   }
   return { active, lapsed };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Moving a space between hosts with its authority's account (reference PDS space-policy/manager.ts exportSpaceMeta,
+// importSpaceMeta and space-policy/archive.ts). The archive carries the policy, the member list (memberspace only,
+// one entry per member keyed as its published record would be) and the writer set, removals left out.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** At most this many members or writers in one imported space. */
+export const MAX_SPACE_META_ENTRIES = 100_000;
+const MEMBER_KEY_PREFIX = `${MEMBER_COLLECTION}/`;
+
+function recordKeyToDid(rkey: string): string {
+  return rkey.replace(/^(did:web:[^:]+):(\d+)$/, '$1%3A$2');
+}
+
+export interface SpaceMetaArchiveJson {
+  space: string;
+  policy: Record<string, unknown>;
+  policyState: { key: string; value: Record<string, unknown> }[];
+  writers: { did: string; repoRev: string; data: Uint8Array; spaceRev: string }[];
+}
+
+/** com.atproto.space.exportSpaceMeta: the space's settings, members and writer set, as its authority holds them. */
+export function exportSpaceMeta(db: Database, did: string, space: unknown): SpaceMetaArchiveJson {
+  const ref = ownSpace(did, space);
+  const uri = ref.toString();
+  const policy = activePolicy(db, uri);
+  const members = policy.$type === 'com.atproto.memberspace.policy' ? listAllMembers(db, uri) : [];
+  const writers = db
+    .prepare('SELECT did, repo_rev, data, space_rev FROM space_writer WHERE space = ? AND removed_at IS NULL')
+    .all(uri) as { did: string; repo_rev: string; data: Uint8Array; space_rev: string }[];
+  return {
+    space: uri,
+    policy: { ...policy },
+    policyState: members.map(member => ({
+      key: `${MEMBER_KEY_PREFIX}${didToRecordKey(member.did)}`,
+      value: { $type: MEMBER_COLLECTION, read: member.read, write: member.write }
+    })),
+    writers: writers.map(row => ({
+      did: row.did,
+      repoRev: row.repo_rev,
+      data: new Uint8Array(row.data),
+      spaceRev: row.space_rev
+    }))
+  };
+}
+
+export interface CheckedSpaceMeta {
+  ref: SpaceRef;
+  policy: Policy;
+  members: Member[];
+  writers: { did: string; repoRev: string; data: Buffer; spaceRev: string }[];
+}
+
+/**
+ * Check an archive read by @atproto/space readSpaceMetaStar. Only the space's authority imports it, and a key or a
+ * value the policy does not define is refused rather than dropped, since dropping it would quietly change who has
+ * access to the space.
+ */
+export function checkSpaceMeta(did: string, archive: SpaceMetaArchiveJson): CheckedSpaceMeta {
+  const ref = ownSpace(did, archive.space);
+  let policy: Policy;
+  try {
+    policy = normalizePolicy(archive.policy);
+  } catch (error) {
+    throw repoError(`Invalid policy: ${(error as Error).message}`, 400, 'InvalidSpaceMeta');
+  }
+  if (archive.policyState.length > MAX_SPACE_META_ENTRIES || archive.writers.length > MAX_SPACE_META_ENTRIES) {
+    throw repoError(`A space may carry at most ${MAX_SPACE_META_ENTRIES} members and writers`, 413, 'InvalidSpaceMeta');
+  }
+  const members = archive.policyState.map(({ key, value }) => {
+    const did = key.startsWith(MEMBER_KEY_PREFIX) ? recordKeyToDid(key.slice(MEMBER_KEY_PREFIX.length)) : '';
+    if (policy.$type !== 'com.atproto.memberspace.policy' || !isValidDid(did)) {
+      throw repoError(`Unrecognized policy state: ${key.slice(0, 300)}`, 400, 'InvalidSpaceMeta');
+    }
+    const { read, write } = (value ?? {}) as Record<string, unknown>;
+    if ((read !== undefined && typeof read !== 'boolean') || (write !== undefined && typeof write !== 'boolean')) {
+      throw repoError(`Invalid member at ${key.slice(0, 300)}`, 400, 'InvalidSpaceMeta');
+    }
+    return { did, read: read === true, write: write === true };
+  });
+  const writers = archive.writers.map(writer => {
+    if (!isValidDid(writer.did)) throw repoError('Invalid writer: did is not a DID', 400, 'InvalidSpaceMeta');
+    if (!isValidTid(writer.repoRev) || !isValidTid(writer.spaceRev)) {
+      throw repoError(`Invalid writer ${writer.did}: revs must be TIDs`, 400, 'InvalidSpaceMeta');
+    }
+    if (!(writer.data instanceof Uint8Array) || writer.data.length !== 32) {
+      throw repoError(`Invalid writer ${writer.did}: data must be a SHA-256 digest`, 400, 'InvalidSpaceMeta');
+    }
+    return { did: writer.did, repoRev: writer.repoRev, data: Buffer.from(writer.data), spaceRev: writer.spaceRev };
+  });
+  return { ref, policy, members, writers };
+}
+
+/**
+ * com.atproto.space.importSpaceMeta: govern the space here as its previous host did, replacing whatever this host
+ * held for it. Nothing is published: the authority's own repo in the space arrives afterwards with importRepo, which
+ * republishes the policy and member records from what is set here.
+ */
+export function importSpaceMeta(db: Database, meta: CheckedSpaceMeta, now: () => number = Date.now): void {
+  const space = meta.ref.toString();
+  db.prepare(
+    'INSERT INTO space (uri, type, created_at, deleted_at) VALUES (?, ?, ?, NULL) ON CONFLICT (uri) DO UPDATE SET deleted_at = NULL'
+  ).run(space, meta.ref.spaceType, new Date(now()).toISOString());
+  db.prepare(
+    'INSERT INTO space_policy (uri, policy_json) VALUES (?, ?) ON CONFLICT (uri) DO UPDATE SET policy_json = excluded.policy_json'
+  ).run(space, JSON.stringify(meta.policy));
+  db.prepare('DELETE FROM memberspace_member WHERE space = ?').run(space);
+  const member = db.prepare('INSERT INTO memberspace_member (space, did, read, write) VALUES (?, ?, ?, ?)');
+  for (const { did, read, write } of meta.members) member.run(space, did, read ? 1 : 0, write ? 1 : 0);
+  db.prepare('DELETE FROM space_writer WHERE space = ?').run(space);
+  const writer = db.prepare(
+    'INSERT INTO space_writer (space, did, space_rev, repo_rev, data, removed_at) VALUES (?, ?, ?, ?, ?, NULL)'
+  );
+  for (const { did, repoRev, data, spaceRev } of meta.writers) writer.run(space, did, spaceRev, repoRev, data);
+}
+
+/**
+ * Plan the writes that bring the published policy and member records of a space this account governs back in line
+ * with its settings (after importRepo): each published record is created, updated or withdrawn as the policy says,
+ * and a member record for someone no longer a member is withdrawn.
+ */
+export function planRepublish(db: Database, ref: SpaceRef): SpaceWriteInput[] {
+  const space = ref.toString();
+  const policy = activePolicy(db, space);
+  const members = listAllMembers(db, space);
+  const listed = new Set(members.map(member => didToRecordKey(member.did)));
+  const stale = (
+    db.prepare('SELECT rkey FROM space_record WHERE space = ? AND collection = ?').all(space, MEMBER_COLLECTION) as {
+      rkey: string;
+    }[]
+  )
+    .filter(row => !listed.has(row.rkey))
+    .map(row => ({ action: 'delete' as const, collection: MEMBER_COLLECTION, rkey: row.rkey }));
+  return [
+    ...policyWrites(db, ref, policy),
+    ...members.flatMap(member => memberWrites(db, ref, policy, member.did, member)),
+    ...stale
+  ];
+}
+
+/** Commit planRepublish's prepared writes, leaving out updates that would not change a record. */
+export function republish(db: Database, ref: SpaceRef, prepared: PreparedWrites, now: () => number = Date.now) {
+  const cidOf = db.prepare('SELECT cid FROM space_record WHERE uri = ?');
+  const changes = prepared.filter(
+    write => write.action !== 'update' || (cidOf.get(write.uri) as { cid: string } | undefined)?.cid !== write.cid
+  );
+  return commitWrites(db, ref, changes, now);
+}

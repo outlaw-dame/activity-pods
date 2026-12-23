@@ -29,7 +29,7 @@ import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
 import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
 import { def, getRecords, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
-import { writeRepoStar } from '@atproto/space';
+import { readRepoStar, readSpaceMetaStar, writeRepoStar, writeSpaceMetaStar } from '@atproto/space';
 import type { RecordWriteOp } from '@atproto/repo';
 import { isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
 import { assertRepoDid, repoError } from './repo-paths.mts';
@@ -41,10 +41,12 @@ import {
   applySpaceWrites,
   clearSpaceRecords,
   getSpaceRecord,
+  importSpaceRepo,
   listSpaceRecords,
   listSpaceRepoOps,
   listSpaces,
   parseSpace,
+  prepareSpaceImport,
   prepareSpaceWrites,
   spaceCommit
 } from './space-repo.mts';
@@ -55,6 +57,8 @@ export const MAX_WRITES_PER_COMMIT = 200;
 export const MAX_RECORD_BYTES = 1_000_000;
 export const MAX_COMMIT_BLOCKS_BYTES = 2_000_000;
 export const MAX_SPACE_STAR_BYTES = 32 * 1024 * 1024;
+/** A space meta archive (settings, members and writer set) above this is refused, either way. */
+export const MAX_SPACE_META_BYTES = 16 * 1024 * 1024;
 const MAX_INTERNAL_BYTES = 16 * 1024;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1059,6 +1063,121 @@ export class RepoWriter {
   async spaceSyncState(input: { did: string; space: string; endpoint?: string; token?: string }) {
     const did = this.checkDid(input?.did);
     return this.store.use(did, handle => authority.syncState(handle.db, did, input));
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Permissioned spaces, moving between hosts with the account (com.atproto.space.exportSpaceMeta, importSpaceMeta,
+  // importRepo). A Pod that moves as a whole takes its repository file along; these serve the ATProto way of moving
+  // an account, so a space moves with its authority to or from any PDS.
+  // -------------------------------------------------------------------------------------------------------------
+
+  /** com.atproto.space.exportSpaceMeta: a space this account governs, as a STAR archive (atproto-space-meta). */
+  async spaceExportMeta(input: { did: string; space: string }): Promise<Buffer> {
+    const did = this.checkDid(input?.did);
+    const archive = await this.store.use(did, handle => authority.exportSpaceMeta(handle.db, did, input.space));
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of writeSpaceMetaStar(archive as never)) {
+      size += chunk.length;
+      if (size > MAX_SPACE_META_BYTES) {
+        throw repoError(`Space settings are larger than ${MAX_SPACE_META_BYTES} bytes`, 413, 'ArchiveTooLarge');
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /** com.atproto.space.importSpaceMeta: govern a space of this account's own here, from its previous host's archive. */
+  async spaceImportMeta(input: { did: string; star: Uint8Array }) {
+    const did = this.checkDid(input?.did);
+    if (!(input.star instanceof Uint8Array) || input.star.length > MAX_SPACE_META_BYTES) {
+      throw repoError(
+        `Space settings must be a STAR archive of at most ${MAX_SPACE_META_BYTES} bytes`,
+        413,
+        'ArchiveTooLarge'
+      );
+    }
+    let archive: authority.SpaceMetaArchiveJson;
+    try {
+      archive = (await readSpaceMetaStar([input.star])) as never;
+    } catch (error) {
+      throw repoError(`Invalid space settings archive: ${(error as Error).message}`, 400, 'InvalidSpaceMeta');
+    }
+    const meta = authority.checkSpaceMeta(did, archive);
+    await this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        handle.db.transaction(() => authority.importSpaceMeta(handle.db, meta, this.now)).immediate();
+      })
+    );
+    return { space: meta.ref.toString() };
+  }
+
+  /**
+   * com.atproto.space.importRepo: this account's repo in a space, from its previous host's STAR archive. In a space
+   * this account governs, its settings come first (importSpaceMeta), and the policy and member records are published
+   * again from them rather than taken from the archive. The commit answers the writer set and the space's syncers.
+   */
+  async spaceImportRepo(input: { did: string; star: Uint8Array }) {
+    const did = this.checkDid(input?.did);
+    if (!(input.star instanceof Uint8Array) || input.star.length > MAX_SPACE_STAR_BYTES) {
+      throw repoError(
+        `A space repo must be a STAR archive of at most ${MAX_SPACE_STAR_BYTES} bytes`,
+        413,
+        'RepoTooLarge'
+      );
+    }
+    let repo: Awaited<ReturnType<typeof readRepoStar>>;
+    try {
+      repo = await readRepoStar([input.star]);
+    } catch (error) {
+      throw repoError(`Invalid space repo archive: ${(error as Error).message}`, 400, 'InvalidRepoFile');
+    }
+    let ref: ReturnType<typeof parseSpace>;
+    let records: Awaited<ReturnType<typeof prepareSpaceImport>>;
+    try {
+      if (repo.commit.repo !== did) {
+        throw repoError('Repo does not match the authenticated account', 400, 'RepoMismatch');
+      }
+      ref = parseSpace(repo.commit.space);
+      // Consuming every record lets readRepoStar check them against the commit's data when the archive ends.
+      records = await prepareSpaceImport(did, ref, repo.records as never, authority.PUBLISHED_COLLECTIONS);
+    } catch (error) {
+      if (typeof (error as { code?: unknown }).code === 'number') throw error; // already answered (repoError)
+      throw repoError(`Invalid space repo archive: ${(error as Error).message}`, 400, 'InvalidRepoFile');
+    } finally {
+      await Promise.resolve(repo[Symbol.asyncDispose]?.()).catch(() => undefined);
+    }
+    const own = ref.spaceDid === did;
+    return this.mutex.run(did, () =>
+      this.store.use(did, async handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        let commit: SpaceCommitJson | null = null;
+        handle.db
+          .transaction(() => {
+            commit = importSpaceRepo(
+              handle.db,
+              did,
+              ref,
+              records,
+              own ? authority.PUBLISHED_COLLECTIONS : [],
+              this.now
+            );
+          })
+          .immediate();
+        if (own) {
+          // Their CIDs are computed outside the transaction; a failure here leaves the import done and the published
+          // records as they were, and importing again republishes them.
+          const prepared = await authority.preparePublished(ref, authority.planRepublish(handle.db, ref));
+          handle.db
+            .transaction(() => {
+              commit = authority.republish(handle.db, ref, prepared, this.now) ?? commit;
+            })
+            .immediate();
+        }
+        return { space: ref.toString(), commit: commit as unknown as SpaceCommitJson };
+      })
+    );
   }
 
   async spaceListSpaces(input: {

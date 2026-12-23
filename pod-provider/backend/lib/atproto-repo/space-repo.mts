@@ -471,3 +471,134 @@ export function listSpaces(
   const last = rows[rows.length - 1];
   return rows.length === limit && last ? { spaces, cursor: last.uri } : { spaces };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Moving a repo in: com.atproto.space.importRepo (reference PDS api/com/atproto/space/importRepo.ts).
+// ---------------------------------------------------------------------------------------------------------------
+
+/** At most this many records in one imported space repo. */
+export const MAX_SPACE_IMPORT_RECORDS = 100_000;
+
+export interface ImportedSpaceRecord {
+  collection: string;
+  rkey: string;
+  uri: string;
+  cid: string;
+  bytes: Uint8Array;
+}
+
+/**
+ * Check the records of an imported repo STAR (already checked against its commit by @atproto/space readRepoStar)
+ * before taking the write lock. Each is stored re-encoded, as any write is, so a record that was not canonical
+ * DAG-CBOR in the archive, and so would no longer match its cid, refuses the import. The `skip` collections (the
+ * records this host publishes from a space's settings) are left out.
+ */
+export async function prepareSpaceImport(
+  did: string,
+  ref: SpaceRef,
+  records: AsyncIterable<{ collection: string; rkey: string; cid: { toString(): string }; record: unknown }>,
+  skip: readonly string[] = []
+): Promise<ImportedSpaceRecord[]> {
+  const imported: ImportedSpaceRecord[] = [];
+  const seen = new Set<string>();
+  for await (const { collection, rkey, cid, record } of records) {
+    if (!isValidNsid(collection)) invalid(`Invalid STAR: ${collection} is not an NSID`, 'InvalidRepoFile');
+    if (!isValidRecordKey(rkey)) invalid(`Invalid STAR: ${rkey} is not a record key`, 'InvalidRepoFile');
+    if (skip.includes(collection)) continue;
+    if (imported.length >= MAX_SPACE_IMPORT_RECORDS) {
+      throw repoError(`A space repo may hold at most ${MAX_SPACE_IMPORT_RECORDS} records`, 413, 'RepoTooLarge');
+    }
+    const path = `${collection}/${rkey}`;
+    if (seen.has(path)) invalid(`Invalid STAR: ${path} appears twice`, 'InvalidRepoFile');
+    seen.add(path);
+    if (!isLexMap(record as LexValue) || (record as { $type?: unknown }).$type !== collection) {
+      invalid(`Invalid STAR: the record at ${path} does not name its collection as $type`, 'InvalidRepoFile');
+    }
+    const bytes = encode(record as LexValue);
+    if (bytes.length > MAX_RECORD_SIZE) {
+      throw repoError(`The record at ${path} is larger than ${MAX_RECORD_SIZE} bytes`, 400, 'RecordTooLarge');
+    }
+    if (hasBlob(record as LexValue)) {
+      throw repoError('Records with blobs are not supported in spaces on this host yet', 400, 'SpaceBlobsNotSupported');
+    }
+    const computed = (await cidForCbor(bytes)).toString();
+    if (computed !== cid.toString()) {
+      invalid(`Invalid STAR: record is not canonical DRISL at ${path}`, 'InvalidRepoFile');
+    }
+    const uri = ref.recordUri(did as never, collection as never, rkey as never).toString();
+    imported.push({ collection, rkey, uri, cid: computed, bytes });
+  }
+  return imported;
+}
+
+/**
+ * com.atproto.space.importRepo: replace this account's repo in the space with the imported records. Must run in a
+ * transaction. As the reference PDS does, the op log is cleared and the repo moves to a new rev, so a reader finds its
+ * state no longer matches and syncs from the full repo. Records in the `keep` collections are not touched (the
+ * records this host publishes from its own space's settings; the caller republishes them). Returns the new commit.
+ */
+export function importSpaceRepo(
+  db: Database,
+  did: string,
+  ref: SpaceRef,
+  records: ImportedSpaceRecord[],
+  keep: readonly string[] = [],
+  now: () => number = Date.now
+): SpaceCommitJson {
+  if (!db.inTransaction) throw repoError('A space write must run in a transaction', 500, 'RepoStorageError');
+  const space = ref.toString();
+  const time = new Date(now()).toISOString();
+  if (ref.spaceDid === did) {
+    // A space of this account's own must be governed here first (importSpaceMeta), as a write requires.
+    const own = db.prepare('SELECT deleted_at FROM space WHERE uri = ?').get(space) as
+      | { deleted_at: string | null }
+      | undefined;
+    const policy = db.prepare('SELECT 1 FROM space_policy WHERE uri = ?').get(space);
+    if (!own || own.deleted_at || !policy) throw repoError('Space not found', 400, 'SpaceNotFound');
+  } else {
+    db.prepare(
+      'INSERT INTO space (uri, type, created_at, deleted_at) VALUES (?, ?, ?, NULL) ON CONFLICT (uri) DO UPDATE SET deleted_at = NULL'
+    ).run(space, ref.spaceType, time);
+  }
+  db.prepare('INSERT INTO space_repo (space, set_hash, rev) VALUES (?, NULL, NULL) ON CONFLICT (space) DO NOTHING').run(
+    space
+  );
+  const state = repoState(db, space);
+  const rev = TID.nextStr(state?.rev ?? undefined);
+
+  const existing = db.prepare('SELECT uri, collection, cid FROM space_record WHERE space = ?').all(space) as {
+    uri: string;
+    collection: string;
+    cid: string;
+  }[];
+  const current = new Map(existing.filter(row => !keep.includes(row.collection)).map(row => [row.uri, row.cid]));
+  const upsert = db.prepare(
+    `INSERT INTO space_record (uri, space, collection, rkey, cid, value, repo_rev, indexed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (uri) DO UPDATE SET cid = excluded.cid, value = excluded.value, repo_rev = excluded.repo_rev,
+       indexed_at = excluded.indexed_at`
+  );
+  for (const record of records) {
+    const prev = current.get(record.uri);
+    current.delete(record.uri);
+    if (prev === record.cid) continue;
+    upsert.run(record.uri, space, record.collection, record.rkey, record.cid, record.bytes, rev, time);
+  }
+  const remove = db.prepare('DELETE FROM space_record WHERE uri = ?');
+  for (const uri of current.keys()) remove.run(uri);
+
+  db.prepare('DELETE FROM space_record_oplog WHERE space = ?').run(space);
+  const all = db.prepare('SELECT collection, rkey, cid FROM space_record WHERE space = ?').all(space) as {
+    collection: string;
+    rkey: string;
+    cid: string;
+  }[];
+  const repo = new RepoCommit();
+  for (const row of all) repo.add(row.collection as never, row.rkey as never, parseCid(row.cid));
+  db.prepare('UPDATE space_repo SET set_hash = ?, rev = ? WHERE space = ?').run(
+    Buffer.from(repo.setHash.state()),
+    rev,
+    space
+  );
+  return spaceCommit(db, did, space) as SpaceCommitJson;
+}

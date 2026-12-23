@@ -26,7 +26,11 @@ export const KNOWN_CONSENT_SCOPES: ReadonlySet<string> = new Set([
   'write:mutes',
   // The owner's saved and pinned feeds (GET and POST /api/dashboard/feeds/saved).
   'read:feeds',
-  'write:feeds'
+  'write:feeds',
+  // Encrypted Chat (GET and POST /api/chat): the owner's MLS messages, sending them, and the history vault. The
+  // Pod holds only ciphertext, so read:chat shows who wrote to whom and when, never what was said.
+  'read:chat',
+  'write:chat'
 ]);
 export const TRUST_SOURCE_TYPES: ReadonlySet<string> = new Set([
   'relay',
@@ -414,6 +418,9 @@ export function validateAppConsent(data: SettingsData | null | undefined): strin
   }
   if (scopeList.includes('write:feeds') && !scopeList.includes('read:feeds')) {
     return 'write:feeds requires read:feeds';
+  }
+  if (scopeList.includes('write:chat') && !scopeList.includes('read:chat')) {
+    return 'write:chat requires read:chat';
   }
   return null;
 }

@@ -2850,6 +2850,22 @@ export const UserSettingsApiService = {
       }
     },
 
+    /**
+     * Internal: who a call that reached another service of the Pod acts for, by the same rule the moderation API
+     * uses (requireDelegatedModerationAccess): the owner's own session, or an app that holds one of `permissions`
+     * for the owner (its token or its app consent). The caller's meta (webId, impersonatedUser, tokenPayload) is
+     * what is checked, so it must be called from the handler of the request it guards. 403 APP_CONSENT_REQUIRED
+     * otherwise.
+     */
+    delegatedAccess: {
+      visibility: 'public',
+      params: { permissions: { type: 'array', items: { type: 'string', min: 1 }, min: 1, max: 4 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ permissions: string[] }>) {
+        const delegated = await this.requireDelegatedModerationAccess(ctx, ctx.params.permissions);
+        return { ownerWebId: delegated.ownerWebId, clientId: delegated.clientId ?? null };
+      }
+    },
+
     notificationExclusions: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 } },

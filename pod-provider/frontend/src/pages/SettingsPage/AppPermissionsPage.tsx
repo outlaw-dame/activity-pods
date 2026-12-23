@@ -34,6 +34,8 @@ type ConsentScope =
   | 'write:mutes'
   | 'read:feeds'
   | 'write:feeds'
+  | 'read:chat'
+  | 'write:chat'
   | string;
 
 type AppConsent = LdpResource & {
@@ -89,6 +91,17 @@ const SCOPE_META: Record<string, { label: string; description: string; color: Sc
     label: 'Pin feeds',
     description: 'Can save, pin, unpin and remove feeds for you. Bluesky apps on your account show the same pins',
     color: 'primary'
+  },
+  'read:chat': {
+    label: 'Read encrypted chats',
+    description:
+      'Can fetch your encrypted chats and their history to decrypt on your device. Your Pod holds only locked copies, so it sees who wrote to whom and when, never what was said',
+    color: 'default'
+  },
+  'write:chat': {
+    label: 'Chat for you',
+    description: 'Can send encrypted chats for you, set up your devices for them, and save your locked chat history',
+    color: 'warning'
   }
 };
 
@@ -96,7 +109,8 @@ const SCOPE_META: Record<string, { label: string; description: string; color: Sc
 const READ_FOR_WRITE: Record<string, ConsentScope> = {
   'write:moderation': 'read:moderation',
   'write:trust': 'read:trust',
-  'write:feeds': 'read:feeds'
+  'write:feeds': 'read:feeds',
+  'write:chat': 'read:chat'
 };
 
 const KNOWN_SCOPES: ConsentScope[] = [
@@ -107,7 +121,9 @@ const KNOWN_SCOPES: ConsentScope[] = [
   'app:overrides',
   'read:trust',
   'read:feeds',
-  'write:feeds'
+  'write:feeds',
+  'read:chat',
+  'write:chat'
 ];
 
 function normalizePermissions(p: string | string[] | undefined): ConsentScope[] {

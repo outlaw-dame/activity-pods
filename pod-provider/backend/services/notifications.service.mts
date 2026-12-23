@@ -17,17 +17,28 @@
  *    The Pod's VAPID keys are made once and kept in Postgres (POD_PUSH_VAPID_PUBLIC_KEY and
  *    POD_PUSH_VAPID_PRIVATE_KEY take their place). POD_PUSH=false turns push off.
  *
+ *  - Account alerts: the people an account asked to hear about when they post (Mastodon's bell, Bluesky's
+ *    activity subscriptions), at /api/notifications/alerts. A new post from one of them is a `status`
+ *    notification, from either network, only while the account follows them and the poster allows it
+ *    (utils/alert-permission.mts). Posts go to the list and push, or only to Paper's Stories when the
+ *    account chose Stories. POD_ALERTS=false turns alerts off.
+ *
  * Needs Postgres: NOTIFICATIONS_PG_URL, or DATABASE_URL. Without one the service says so in the
  * log, the routes answer 503 and nothing else changes. POD_NOTIFICATIONS=false turns it off.
  * Rows older than NOTIFICATIONS_RETENTION_DAYS (90) are deleted hourly.
  */
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { getDatasetFromUri } from '@semapps/ldp';
 import { classifyReceived, excerptIsCut, NOTIFICATION_KINDS } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 import { NotificationsStore, parseId } from '../utils/notifications-store.mts';
 import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
 import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.mts';
+import { alertDid, alertUri, ALERT_DELIVERIES, AlertsStore } from '../utils/alerts-store.mts';
+import type { AlertDelivery, AlertRow } from '../utils/alerts-store.mts';
+import { DECLARATION_COLLECTION, mayAlert, parseAllow, remoteAllow } from '../utils/alert-permission.mts';
+import type { AlertAllow } from '../utils/alert-permission.mts';
 import type { PushPolicy, PushSubscriptionRow } from '../utils/push-store.mts';
 import {
   assertPushEndpoint,
@@ -62,6 +73,14 @@ const PUSH_CONCURRENCY = 8;
 const PUSH_QUEUE_MAX = 2000;
 /** How long an account's notification keyword filters are reused for push. */
 const PUSH_FILTERS_TTL_MS = 60_000;
+/** How long an account's alert settings, and a poster's choice and follows, are reused. */
+const ALERT_SETTINGS_TTL_MS = 60_000;
+const ALERT_PERMISSION_TTL_MS = 10 * 60_000;
+const ALERT_UNKNOWN_TTL_MS = 2 * 60_000;
+/** Accounts one post alerts at most (a person very many follow with the bell on); the rest get no alert. */
+const MAX_ALERT_FANOUT = 5000;
+/** Follow records read to learn whom an account follows on Bluesky (100 a page). */
+const MAX_FOLLOW_PAGES = 50;
 
 interface ExclusionsAnswer {
   actorUris?: unknown;
@@ -114,12 +133,34 @@ interface NotificationsServiceThis {
     baseUrl: string;
     pushEnabled: boolean;
     liveEnabled: boolean;
+    alertsEnabled: boolean;
     vapidPublicKey: string;
     vapidPrivateKey: string;
     vapidSubject: string;
   };
   store: NotificationsStore | null;
   pushStore: PushStore | null;
+  alertsStore: AlertsStore | null;
+  alertSettingsCache: Map<string, { at: number; value: { delivery: AlertDelivery; allow: AlertAllow } }>;
+  alertCache: Map<string, { at: number; value: unknown }>;
+  requireAlerts: (ctx: ApiContext) => AlertsStore;
+  alertSettings: (account: string) => Promise<{ delivery: AlertDelivery; allow: AlertAllow }>;
+  hiddenKinds: (account: string, asked?: NotificationKind[]) => Promise<NotificationKind[] | undefined>;
+  cached: <T>(key: string, read: () => Promise<T>, ttl?: (value: T) => number) => Promise<T>;
+  localAccountFor: (ctx: ApiContext, uri: string | null, did: string | null) => Promise<string | null>;
+  didOf: (ctx: ApiContext, account: string) => Promise<string | null>;
+  followsOnAp: (ctx: ApiContext, follower: string, following: string) => Promise<boolean>;
+  followedDids: (ctx: ApiContext, did: string) => Promise<Set<string> | null>;
+  posterAllow: (ctx: ApiContext, subject: { uri: string | null; did: string | null }) => Promise<AlertAllow | null>;
+  alertAllowed: (
+    ctx: ApiContext,
+    account: string,
+    subject: { uri: string | null; did: string | null },
+    network: 'activitypub' | 'atproto'
+  ) => Promise<boolean>;
+  alertsForActivity: (activity: unknown, recipients: string[]) => Promise<Map<string, AlertRow>>;
+  publishDeclaration: (ctx: ApiContext, account: string, allow: AlertAllow) => Promise<void>;
+  alertView: (row: AlertRow) => Record<string, unknown>;
   vapidKeys: VapidKeys | null;
   pushActive: number;
   pushQueue: (() => Promise<void>)[];
@@ -140,7 +181,7 @@ interface NotificationsServiceThis {
   listMembersCache: Map<string, { at: number; value: ListMemberIds }>;
   exclusionsFor: (ctx: ApiContext, account: string, report?: { complete: boolean }) => Promise<Exclusions>;
   listMembers: (ctx: ApiContext, account: string, protocol: string, uri: string) => Promise<ListMemberIds | null>;
-  broker: { call: (action: string, params?: object) => Promise<unknown> };
+  broker: { call: (action: string, params?: object, opts?: object) => Promise<unknown> };
   logger: { info: (...a: unknown[]) => void; warn: (...a: unknown[]) => void; error: (...a: unknown[]) => void };
   requireWebId: (ctx: ApiContext) => Promise<string>;
   requireStore: (ctx: ApiContext) => NotificationsStore;
@@ -169,6 +210,8 @@ const NotificationsService = {
     pushEnabled: process.env.POD_PUSH !== 'false',
     // Live word to open screens through the sidecar's private stream; POD_NOTIFICATIONS_LIVE=false turns it off.
     liveEnabled: process.env.POD_NOTIFICATIONS_LIVE !== 'false',
+    // Account alerts (the bell); POD_ALERTS=false turns them off.
+    alertsEnabled: process.env.POD_ALERTS !== 'false',
     vapidPublicKey: (process.env.POD_PUSH_VAPID_PUBLIC_KEY || '').trim(),
     vapidPrivateKey: (process.env.POD_PUSH_VAPID_PRIVATE_KEY || '').trim(),
     // RFC 8292: a contact for the push services, a mailto: or an https URL; the Pod's own address by default.
@@ -189,6 +232,9 @@ const NotificationsService = {
     this.pruneTimer = null;
     this.exclusionsCache = new Map();
     this.listMembersCache = new Map();
+    this.alertsStore = null;
+    this.alertSettingsCache = new Map();
+    this.alertCache = new Map();
   },
 
   async started(this: NotificationsServiceThis) {
@@ -244,6 +290,17 @@ const NotificationsService = {
           this.logger.error('[notifications] Web Push unavailable', (error as Error).message);
         }
       }
+      if (this.store && !this.settings.alertsEnabled)
+        this.logger.info('[notifications] Account alerts off (POD_ALERTS=false)');
+      if (this.store && this.settings.alertsEnabled) {
+        const alertsStore = new AlertsStore(pool);
+        try {
+          await alertsStore.ensureSchema();
+          this.alertsStore = alertsStore;
+        } catch (error) {
+          this.logger.error('[notifications] Account alerts unavailable', (error as Error).message);
+        }
+      }
       if (this.store) {
         const prune = () =>
           this.store!.prune(this.settings.retentionDays).catch(error =>
@@ -274,6 +331,14 @@ const NotificationsService = {
           'POST /push': 'notifications.pushSubscribe',
           'PUT /push': 'notifications.pushUpdate',
           'DELETE /push': 'notifications.pushUnsubscribe',
+          'GET /alerts': 'notifications.alertsList',
+          'GET /alerts/subject': 'notifications.alertsGet',
+          'PUT /alerts': 'notifications.alertsPut',
+          'POST /alerts': 'notifications.alertsPut',
+          'GET /alerts/settings': 'notifications.alertsSettings',
+          'PUT /alerts/settings': 'notifications.alertsSetSettings',
+          'GET /alerts/stories': 'notifications.alertsStories',
+          'POST /alerts/stories/seen': 'notifications.alertsSeen',
           'POST /groups/dismiss': 'notifications.dismissGroup',
           'POST /:id/dismiss': 'notifications.dismiss'
         }
@@ -293,14 +358,19 @@ const NotificationsService = {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
         const store = this.requireStore(ctx);
         const account = await this.requireWebId(ctx);
+        const types = this.kindsParam(ctx.params.types ?? ctx.params['types[]']);
+        const hidden = await this.hiddenKinds(account, types);
         const { items } = await store.list(account, {
           exclude: await this.exclusionsFor(ctx, account),
           limit: ctx.params.limit as number | undefined,
           maxId: ctx.params.max_id as string | undefined,
           sinceId: ctx.params.since_id as string | undefined,
           minId: ctx.params.min_id as string | undefined,
-          types: this.kindsParam(ctx.params.types ?? ctx.params['types[]']),
-          excludeTypes: this.kindsParam(ctx.params.exclude_types ?? ctx.params['exclude_types[]'])
+          types,
+          excludeTypes: [
+            ...(this.kindsParam(ctx.params.exclude_types ?? ctx.params['exclude_types[]']) ?? []),
+            ...(hidden ?? [])
+          ]
         });
         return items;
       }
@@ -309,13 +379,18 @@ const NotificationsService = {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
         const store = this.requireStore(ctx);
         const account = await this.requireWebId(ctx);
+        const types = this.kindsParam(ctx.params.types ?? ctx.params['types[]']);
+        const hidden = await this.hiddenKinds(account, types);
         const { groups, nextMaxId } = await store.grouped(account, {
           exclude: await this.exclusionsFor(ctx, account),
           limit: ctx.params.limit as number | undefined,
           maxId: ctx.params.max_id as string | undefined,
           sinceId: ctx.params.since_id as string | undefined,
-          types: this.kindsParam(ctx.params.types ?? ctx.params['types[]']),
-          excludeTypes: this.kindsParam(ctx.params.exclude_types ?? ctx.params['exclude_types[]'])
+          types,
+          excludeTypes: [
+            ...(this.kindsParam(ctx.params.exclude_types ?? ctx.params['exclude_types[]']) ?? []),
+            ...(hidden ?? [])
+          ]
         });
         return { notification_groups: groups, next_max_id: nextMaxId };
       }
@@ -324,7 +399,13 @@ const NotificationsService = {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
         const store = this.requireStore(ctx);
         const account = await this.requireWebId(ctx);
-        return { count: await store.unreadCount(account, await this.exclusionsFor(ctx, account)) };
+        return {
+          count: await store.unreadCount(
+            account,
+            await this.exclusionsFor(ctx, account),
+            await this.hiddenKinds(account)
+          )
+        };
       }
     },
     getMarker: {
@@ -476,6 +557,189 @@ const NotificationsService = {
       }
     },
     /** For the canonical endpoint: one transaction for the intent and its rows. */
+    /** The people the account gets alerts from, newest first: { items: [{ uri, did, posts, replies }], next }. */
+    alertsList: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const alerts = this.requireAlerts(ctx);
+        const account = await this.requireWebId(ctx);
+        const cursor = typeof ctx.params.cursor === 'string' ? ctx.params.cursor : null;
+        const { items, cursor: next } = await alerts.list(account, Number(ctx.params.limit) || 50, cursor);
+        return { items: items.map(row => this.alertView(row)), next };
+      }
+    },
+    /** The account's alerts for one person (?uri= and/or ?did=): { posts, replies }, both false when none. */
+    alertsGet: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const alerts = this.requireAlerts(ctx);
+        const account = await this.requireWebId(ctx);
+        const uri = alertUri(ctx.params.uri);
+        const did = alertDid(ctx.params.did);
+        if (!uri && !did) throw new MoleculerError('uri or did is required', 400, 'INVALID_INPUT');
+        const row = await alerts.get(account, uri, did);
+        return row ? this.alertView(row) : { uri, did, posts: false, replies: false };
+      }
+    },
+    /**
+     * Sets the account's alerts for one person: { uri?, did?, posts, replies }. Both false removes them. Turning
+     * them on needs the account to follow the person, and the person to allow it (403 ALERTS_NOT_ALLOWED).
+     */
+    alertsPut: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const alerts = this.requireAlerts(ctx);
+        const account = await this.requireWebId(ctx);
+        const uri = ctx.params.uri === undefined || ctx.params.uri === null ? null : alertUri(ctx.params.uri);
+        const did = ctx.params.did === undefined || ctx.params.did === null ? null : alertDid(ctx.params.did);
+        if ((ctx.params.uri && !uri) || (ctx.params.did && !did) || (!uri && !did)) {
+          throw new MoleculerError('uri (https) or did (did:plc, did:web) is required', 400, 'INVALID_INPUT');
+        }
+        if (uri && uri.replace(/\/$/, '') === account.replace(/\/$/, '')) {
+          throw new MoleculerError('Alerts about your own posts are not needed', 400, 'INVALID_INPUT');
+        }
+        const flag = (value: unknown, fallback: boolean) =>
+          value === undefined ? fallback : value === true || value === 'true' || value === '1' || value === 1;
+        const posts = flag(ctx.params.posts, true);
+        const replies = flag(ctx.params.replies, false);
+        if (posts || replies) {
+          const subject = { uri, did };
+          const allowed =
+            (uri ? await this.alertAllowed(ctx, account, subject, 'activitypub') : false) ||
+            (did ? await this.alertAllowed(ctx, account, subject, 'atproto') : false);
+          if (!allowed) {
+            throw new MoleculerError(
+              'Follow this account first, or this account does not allow alerts',
+              403,
+              'ALERTS_NOT_ALLOWED'
+            );
+          }
+        }
+        const row = await alerts.put(account, { uri, did }, { posts, replies });
+        if (row === 'removed') return { uri, did, posts: false, replies: false };
+        if (!row) throw new MoleculerError('Too many accounts with alerts on', 422, 'TOO_MANY_ALERTS');
+        return this.alertView(row);
+      }
+    },
+    /** { delivery: notifications | stories, allow: followers | mutuals | none } */
+    alertsSettings: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        this.requireAlerts(ctx);
+        return this.alertSettings(await this.requireWebId(ctx));
+      }
+    },
+    /**
+     * Changes where the account's alerts go (delivery) and who may get alerts about its own posts (allow). The
+     * choice is also published as the account's Bluesky declaration, so Bluesky apps and other servers honour it.
+     */
+    alertsSetSettings: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const alerts = this.requireAlerts(ctx);
+        const account = await this.requireWebId(ctx);
+        const delivery =
+          ctx.params.delivery === undefined
+            ? undefined
+            : (ALERT_DELIVERIES as readonly string[]).includes(String(ctx.params.delivery))
+              ? (ctx.params.delivery as AlertDelivery)
+              : null;
+        const allow = ctx.params.allow === undefined ? undefined : parseAllow(ctx.params.allow);
+        if (delivery === null || allow === null || (delivery === undefined && allow === undefined)) {
+          throw new MoleculerError(
+            'delivery (notifications, stories) or allow (followers, mutuals, none)',
+            400,
+            'INVALID_INPUT'
+          );
+        }
+        const before = await this.alertSettings(account);
+        const settings = await alerts.setSettings(account, { delivery, allow });
+        this.alertSettingsCache.delete(account);
+        // Others' Pods read this account's choice through the cache; a change shows within its lifetime.
+        for (const key of [...this.alertCache.keys()]) if (key.includes(account)) this.alertCache.delete(key);
+        if (allow && allow !== before.allow) await this.publishDeclaration(ctx, account, allow);
+        return settings;
+      }
+    },
+    /**
+     * Stories: new posts from the people the account gets alerts from, from the last day, newest person first:
+     * { people: [{ account: { uri, did, handle }, unseen, items: [{ id, status, created_at }] }] }.
+     */
+    alertsStories: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const store = this.requireStore(ctx);
+        const alerts = this.requireAlerts(ctx);
+        const account = await this.requireWebId(ctx);
+        const rows = await store.recentStatuses(account, {
+          sinceHours: 24,
+          people: Math.min(50, Math.max(1, Number(ctx.params.limit) || 20)),
+          perSubject: 10,
+          exclude: await this.exclusionsFor(ctx, account)
+        });
+        const order: string[] = [];
+        const byPerson = new Map<string, typeof rows>();
+        for (const row of rows) {
+          const who = row.actor_uri ?? row.actor_did ?? '';
+          if (!byPerson.has(who)) {
+            order.push(who);
+            byPerson.set(who, []);
+          }
+          byPerson.get(who)!.push(row);
+        }
+        const seen = await alerts.seen(account, order);
+        return {
+          people: order.map(who => {
+            const own = byPerson.get(who)!;
+            const newest = own[0]!;
+            const lastSeen = BigInt(seen.get(who) ?? '0');
+            return {
+              subject: who,
+              account: { uri: newest.actor_uri, did: newest.actor_did, handle: newest.actor_handle },
+              unseen: own.some(row => BigInt(row.id) > lastSeen),
+              items: own.map(row => ({
+                id: row.id,
+                protocol: row.protocol,
+                status: { uri: row.status_uri, excerpt: row.excerpt },
+                created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+                unseen: BigInt(row.id) > lastSeen
+              }))
+            };
+          })
+        };
+      }
+    },
+    /** Marks a person's Stories opened up to a post: { subject, id }. */
+    alertsSeen: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const alerts = this.requireAlerts(ctx);
+        const account = await this.requireWebId(ctx);
+        const subject = alertUri(ctx.params.subject) ?? alertDid(ctx.params.subject);
+        const id = parseId(ctx.params.id);
+        if (!subject || !id) throw new MoleculerError('subject and id are required', 400, 'INVALID_INPUT');
+        await alerts.markSeen(account, subject, id);
+        return {};
+      }
+    },
+    /**
+     * For the canonical endpoint: the local accounts a Bluesky post alerts, those that get alerts from its author,
+     * follow them on Bluesky and are allowed by them. Accounts that follow the author on the fediverse too get the
+     * post from there, so a person on both networks alerts once.
+     */
+    alertRecipients: {
+      visibility: 'protected',
+      async handler(
+        this: NotificationsServiceThis,
+        ctx: { params: { did?: unknown; actorUri?: unknown; isReply?: unknown } } & ApiContext
+      ) {
+        const alerts = this.alertsStore;
+        const did = alertDid(ctx.params.did);
+        if (!alerts || !did) return [];
+        const actorUri = alertUri(ctx.params.actorUri);
+        const rows = await alerts.subscribersOf(actorUri ? [actorUri] : [], [did]);
+        const out: string[] = [];
+        for (const row of rows.slice(0, MAX_ALERT_FANOUT)) {
+          if (!(ctx.params.isReply === true ? row.replies : row.posts)) continue;
+          if (row.subjectUri && (await this.followsOnAp(ctx, row.account, row.subjectUri))) continue;
+          if (await this.alertAllowed(ctx, row.account, { uri: row.subjectUri, did }, 'atproto')) out.push(row.account);
+        }
+        return out;
+      }
+    },
     recordIntent: {
       visibility: 'protected',
       async handler(
@@ -505,10 +769,21 @@ const NotificationsService = {
         const recipients = ctx.params?.recipients;
         if (!activity || !Array.isArray(recipients)) return;
         const created: CreatedNotification[] = [];
+        // A new post from someone a recipient gets alerts from: one read for every recipient of the activity.
+        const alerts = await this.alertsForActivity(
+          activity,
+          recipients.filter((r): r is string => typeof r === 'string')
+        ).catch(error => {
+          this.logger.warn('[notifications] Account alerts not read', (error as Error | null | undefined)?.message);
+          return new Map<string, AlertRow>();
+        });
         for (const recipient of recipients) {
           if (typeof recipient !== 'string') continue;
           try {
-            const { add, remove } = classifyReceived(activity, recipient, { bridgePrefix: this.settings.bridgePrefix });
+            const { add, remove } = classifyReceived(activity, recipient, {
+              bridgePrefix: this.settings.bridgePrefix,
+              alerts: alerts.get(recipient) ?? null
+            });
             if (add.length > 0) await store.insert(recipient, add, store.pool, created);
             if (remove.length > 0) await store.remove(recipient, remove);
           } catch (error) {
@@ -601,8 +876,11 @@ const NotificationsService = {
           const actorUris = new Set(exclusions.actorUris);
           const dids = new Set(exclusions.dids);
           const filters = await this.pushFiltersFor(account);
-          const unread = await store.unreadCount(account, exclusions).catch(() => null);
+          // Posts the account wants in Stories only are not pushed (and not counted).
+          const hidden = new Set(await this.hiddenKinds(account).catch(() => ['status' as NotificationKind]));
+          const unread = await store.unreadCount(account, exclusions, [...hidden]).catch(() => null);
           for (const row of own) {
+            if (hidden.has(row.kind)) continue;
             if ((row.actorUri && actorUris.has(row.actorUri)) || (row.actorDid && dids.has(row.actorDid))) continue;
             const match = filters ? pushFilterMatch(row.excerpt, filters) : null;
             if (match === 'hide') continue;
@@ -742,6 +1020,244 @@ const NotificationsService = {
     },
 
     /** A context for work after a request or event: the broker's calls, no caller's identity. */
+    requireAlerts(this: NotificationsServiceThis, ctx: ApiContext) {
+      if (!this.alertsStore) {
+        ctx.meta.$statusCode = 503;
+        throw new MoleculerError('Account alerts are not available on this provider', 503, 'UNAVAILABLE');
+      }
+      return this.alertsStore;
+    },
+
+    alertView(row: AlertRow) {
+      return {
+        uri: row.subjectUri,
+        did: row.subjectDid,
+        posts: row.posts,
+        replies: row.replies,
+        created_at: row.createdAt
+      };
+    },
+
+    async alertSettings(this: NotificationsServiceThis, account: string) {
+      const cached = this.alertSettingsCache.get(account);
+      if (cached && Date.now() - cached.at < ALERT_SETTINGS_TTL_MS) return cached.value;
+      if (!this.alertsStore) return { delivery: 'notifications' as AlertDelivery, allow: 'followers' as AlertAllow };
+      return remember(this.alertSettingsCache, account, await this.alertsStore.settings(account));
+    },
+
+    /** Kinds left out of the list, the count and push: `status` while the account keeps those for Stories. */
+    async hiddenKinds(this: NotificationsServiceThis, account: string, asked?: NotificationKind[]) {
+      if (asked?.includes('status')) return undefined;
+      const { delivery } = await this.alertSettings(account);
+      return delivery === 'stories' ? (['status'] as NotificationKind[]) : undefined;
+    },
+
+    /** A read kept for a while: ten minutes, or two when it couldn't be told (null). */
+    async cached<T>(this: NotificationsServiceThis, key: string, read: () => Promise<T>, ttl?: (value: T) => number) {
+      const hit = this.alertCache.get(key);
+      const value = hit?.value as T | undefined;
+      if (hit && Date.now() - hit.at < (ttl ? ttl(value as T) : ALERT_PERMISSION_TTL_MS)) return value as T;
+      const fresh = await read();
+      if (this.alertCache.size >= CACHE_MAX) this.alertCache.delete(this.alertCache.keys().next().value as string);
+      this.alertCache.set(key, { at: Date.now(), value: fresh });
+      return fresh;
+    },
+
+    /** The local account a person is, by fediverse address or Bluesky identity; null when not on this provider. */
+    async localAccountFor(this: NotificationsServiceThis, ctx: ApiContext, uri: string | null, did: string | null) {
+      const base = this.settings.baseUrl;
+      if (uri && base && uri.startsWith(`${base}/`)) {
+        const isLocal = await this.cached(`islocal ${uri}`, () =>
+          ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: uri }).catch(() => false)
+        );
+        if (isLocal) return uri;
+      }
+      if (did) {
+        const webId = await this.cached(`local ${did}`, async () => {
+          const projection = await ctx
+            .call<{ webId?: string } | null>('internal-identity-projection.getByDid', { atprotoDid: did })
+            .catch(() => null);
+          return projection?.webId && base && projection.webId.startsWith(`${base}/`) ? projection.webId : null;
+        });
+        if (webId) return webId;
+      }
+      return null;
+    },
+
+    async didOf(this: NotificationsServiceThis, ctx: ApiContext, account: string) {
+      return this.cached(`did ${account}`, async () => {
+        const binding = await ctx
+          .call<{ atprotoDid?: string } | null>('identitybindings.getByCanonicalAccountId', {
+            canonicalAccountId: account
+          })
+          .catch(() => null);
+        return alertDid(binding?.atprotoDid);
+      });
+    },
+
+    /** Whether a local account's following collection has `following` (or, for a remote follower, the local one's followers). */
+    async followsOnAp(this: NotificationsServiceThis, ctx: ApiContext, follower: string, following: string) {
+      const base = this.settings.baseUrl;
+      const owner = follower.startsWith(`${base}/`) ? follower : following;
+      const collection = owner === follower ? `${follower}/following` : `${following}/followers`;
+      const item = owner === follower ? following : follower;
+      return this.cached(`apfollow ${follower} ${following}`, async () =>
+        Boolean(
+          await this.broker
+            .call(
+              'activitypub.collection.includes',
+              { collectionUri: collection, itemUri: item },
+              { meta: { webId: 'system', dataset: getDatasetFromUri(owner) } }
+            )
+            .catch(() => false)
+        )
+      );
+    },
+
+    /** The DIDs a local Bluesky account follows, from its own repository; null when it can't be read now. */
+    async followedDids(this: NotificationsServiceThis, ctx: ApiContext, did: string) {
+      return this.cached(
+        `atfollows ${did}`,
+        async () => {
+          const out = new Set<string>();
+          let cursor: string | undefined;
+          try {
+            for (let page = 0; page < MAX_FOLLOW_PAGES; page += 1) {
+              const answer = await ctx.call<{ records?: { value?: { subject?: unknown } }[]; cursor?: string }>(
+                'atproto-repo.listRecords',
+                { did, collection: 'app.bsky.graph.follow', limit: 100, ...(cursor ? { cursor } : {}) }
+              );
+              for (const record of answer?.records ?? []) {
+                const subject = alertDid(record?.value?.subject);
+                if (subject) out.add(subject);
+              }
+              if (!answer?.cursor || (answer.records?.length ?? 0) < 100) break;
+              cursor = answer.cursor;
+            }
+          } catch {
+            return null;
+          }
+          return out;
+        },
+        value => (value === null ? ALERT_UNKNOWN_TTL_MS : ALERT_PERMISSION_TTL_MS)
+      );
+    },
+
+    /** The person's own choice: from this provider for its accounts, else their Bluesky record (null: unread). */
+    async posterAllow(
+      this: NotificationsServiceThis,
+      ctx: ApiContext,
+      subject: { uri: string | null; did: string | null }
+    ) {
+      const local = await this.localAccountFor(ctx, subject.uri, subject.did);
+      if (local) return (await this.alertSettings(local)).allow;
+      if (!subject.did) return 'followers' as AlertAllow;
+      const did = subject.did;
+      return this.cached(
+        `allow ${did}`,
+        () => remoteAllow(did),
+        value => (value === null ? ALERT_UNKNOWN_TTL_MS : ALERT_PERMISSION_TTL_MS)
+      );
+    },
+
+    /**
+     * Whether `account` may get alerts about `subject`'s posts on one network: it follows them there, and they
+     * allow it (their followers, or only those they follow back, or nobody). A fediverse account elsewhere has no
+     * setting unless it is also on Bluesky, as with Mastodon. What can't be read now gives no alert.
+     */
+    async alertAllowed(
+      this: NotificationsServiceThis,
+      ctx: ApiContext,
+      account: string,
+      subject: { uri: string | null; did: string | null },
+      network: 'activitypub' | 'atproto'
+    ) {
+      try {
+        if (network === 'activitypub' && !subject.uri) return false;
+        if (network === 'atproto' && !subject.did) return false;
+        const accountDid = network === 'atproto' ? await this.didOf(ctx, account) : null;
+        if (network === 'atproto' && !accountDid) return false;
+        const follows =
+          network === 'activitypub'
+            ? await this.followsOnAp(ctx, account, subject.uri!)
+            : !!(await this.followedDids(ctx, accountDid!))?.has(subject.did!);
+        if (!follows) return false;
+        const allow = await this.posterAllow(ctx, subject);
+        let followedBack: boolean | null = null;
+        if (allow === 'mutuals') {
+          const local = await this.localAccountFor(ctx, subject.uri, subject.did);
+          if (network === 'activitypub') {
+            followedBack = await this.followsOnAp(ctx, local ?? subject.uri!, account);
+          } else if (local) {
+            const theirs = await this.followedDids(ctx, subject.did!);
+            followedBack = theirs ? theirs.has(accountDid!) : null;
+          }
+        }
+        return mayAlert({ allow, follows, followedBack });
+      } catch (error) {
+        this.logger.warn('[notifications] Alert permission not read', (error as Error | null | undefined)?.message);
+        return false;
+      }
+    },
+
+    /** Recipients of a new fediverse post who get alerts from its author and may (checked per recipient). */
+    async alertsForActivity(this: NotificationsServiceThis, activity: unknown, recipients: string[]) {
+      const out = new Map<string, AlertRow>();
+      const alerts = this.alertsStore;
+      const a = activity && typeof activity === 'object' ? (activity as Record<string, unknown>) : null;
+      if (!alerts || !a || recipients.length === 0) return out;
+      const types = Array.isArray(a.type) ? a.type : [a.type];
+      if (!types.some(t => t === 'Create' || t === 'as:Create')) return out;
+      const actor = alertUri(typeof a.actor === 'string' ? a.actor : (a.actor as Record<string, unknown> | null)?.id);
+      if (!actor) return out;
+      const rows = await alerts.subscribersOf([actor], []);
+      if (rows.length === 0) return out;
+      const wanted = new Set(recipients);
+      const ctx = this.backgroundCtx();
+      for (const row of rows) {
+        if (!wanted.has(row.account)) continue;
+        if (await this.alertAllowed(ctx, row.account, { uri: actor, did: row.subjectDid }, 'activitypub')) {
+          out.set(row.account, row);
+        }
+      }
+      return out;
+    },
+
+    /** Writes the account's choice as its Bluesky declaration record (rkey self), where it has a repository. */
+    async publishDeclaration(this: NotificationsServiceThis, ctx: ApiContext, account: string, allow: AlertAllow) {
+      const did = await this.didOf(ctx, account);
+      if (!did) return;
+      const write = (action: 'create' | 'update') =>
+        ctx.call('atproto-repo.applyWrites', {
+          did,
+          writes: [
+            {
+              action,
+              collection: DECLARATION_COLLECTION,
+              rkey: 'self',
+              value: { $type: DECLARATION_COLLECTION, allowSubscriptions: allow }
+            }
+          ]
+        });
+      try {
+        await write('update').catch(async (error: { type?: string; data?: { type?: string } } | null) => {
+          // No record yet: the first choice makes it.
+          if (
+            /RecordNotFound/.test(JSON.stringify(error ?? {})) ||
+            /not found/i.test(String((error as Error)?.message))
+          ) {
+            return write('create');
+          }
+          throw error;
+        });
+      } catch (error) {
+        this.logger.warn('[notifications] Bluesky alert choice not published', {
+          account,
+          error: (error as Error | null | undefined)?.message
+        });
+      }
+    },
+
     backgroundCtx(this: NotificationsServiceThis): ApiContext {
       return {
         params: {},

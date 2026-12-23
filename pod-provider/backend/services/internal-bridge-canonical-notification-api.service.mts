@@ -127,8 +127,16 @@ interface NotificationServiceThis {
     payload: CanonicalPayload,
     recipients: string[],
     actorUri: string | null,
-    owners: { replyOwner: string | null; quoteOwner: string | null }
+    owners: { replyOwner: string | null; quoteOwner: string | null; alertAccounts?: Set<string> }
   ) => { account: string; drafts: NotificationDraft[] }[];
+  recordAlerts: (
+    ctx: NotificationContext,
+    params: CanonicalPayload,
+    canonicalIntentId: string,
+    actorUri: string | null,
+    actorDid: string,
+    already: Set<string>
+  ) => Promise<void>;
   ingestDurable: (
     ctx: NotificationContext,
     params: CanonicalPayload,
@@ -738,6 +746,16 @@ export const InternalBridgeCanonicalNotificationApiService = {
         'notifications.recordIntent',
         { intentId: canonicalIntentId, perAccount }
       );
+      // A new post from someone local accounts get alerts from (Bluesky's activity subscriptions): kept apart
+      // from the receipt, which counts mentions only; a redelivery writes nothing twice.
+      if (kind === 'PostCreate' && actorDid) {
+        await this.recordAlerts(ctx, params, canonicalIntentId, actorUri, actorDid, new Set(recipients)).catch(err =>
+          this.logger.warn('[CanonicalNotificationApi] Account alerts not recorded', {
+            canonicalIntentId,
+            error: (err as ErrorLike | null | undefined)?.message
+          })
+        );
+      }
       if (duplicate) return receipt(true, recorded);
 
       // Apps subscribed to the inbox through Solid webhooks still get the stand-in activity, as before.
@@ -757,12 +775,37 @@ export const InternalBridgeCanonicalNotificationApiService = {
       return receipt(false, perAccount.length);
     },
 
+    /** Writes `status` rows for the local accounts that get alerts from this post's author and may. */
+    async recordAlerts(
+      this: NotificationServiceThis,
+      ctx: NotificationContext,
+      params: CanonicalPayload,
+      canonicalIntentId: string,
+      actorUri: string | null,
+      actorDid: string,
+      already: Set<string>
+    ) {
+      const isReply = !!params.inReplyTo && typeof params.inReplyTo === 'object';
+      const accounts = await ctx.call<string[]>('notifications.alertRecipients', { did: actorDid, actorUri, isReply });
+      let extra = (Array.isArray(accounts) ? accounts : []).filter(a => !already.has(a) && a !== actorUri);
+      if (extra.length === 0) return;
+      const { allowed } = await splitAtprotoRecipients(this.broker, this.logger, { did: actorDid, recipients: extra });
+      extra = allowed;
+      if (extra.length === 0) return;
+      const perAccount = this.buildDrafts(params, extra, actorUri, {
+        replyOwner: null,
+        quoteOwner: null,
+        alertAccounts: new Set(extra)
+      });
+      await ctx.call('notifications.recordIntent', { intentId: `${canonicalIntentId}:alerts`, perAccount });
+    },
+
     buildDrafts(
       this: NotificationServiceThis,
       payload: CanonicalPayload,
       recipients: string[],
       actorUri: string | null,
-      owners: { replyOwner: string | null; quoteOwner: string | null }
+      owners: { replyOwner: string | null; quoteOwner: string | null; alertAccounts?: Set<string> }
     ) {
       const kind = String(payload.kind);
       const createdAt = new Date(String(payload.createdAt)).toISOString();
@@ -817,7 +860,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
             subjectUri = this.extractObjectId(ref) ?? null;
             subjectAtUri = typeof ref?.atUri === 'string' ? ref.atUri : null;
           } else {
-            draftKind = 'mention';
+            draftKind = owners.alertAccounts?.has(account) ? 'status' : 'mention';
           }
         }
         const draft: NotificationDraft = {

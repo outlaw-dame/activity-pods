@@ -255,7 +255,7 @@ describe('sending to a push service', () => {
 });
 
 describe('who gets pushed', () => {
-  function service(subs, { exclusions = { actorUris: [], dids: [] }, filters = [] } = {}) {
+  function service(subs, { exclusions = { actorUris: [], dids: [] }, filters = [], stories = false } = {}) {
     const sent = [];
     const pushStore = {
       forAccount: jest.fn(async () => subs),
@@ -284,6 +284,7 @@ describe('who gets pushed', () => {
         return exclusions;
       }),
       pushFiltersFor: jest.fn(async () => filters),
+      hiddenKinds: jest.fn(async () => (stories ? ['status'] : undefined)),
       appMayRead: jest.fn(async client =>
         client === 'https://app.example/revoked' ? false : client === 'https://app.example/unknown' ? null : true
       ),
@@ -311,6 +312,15 @@ describe('who gets pushed', () => {
     await run([row(), row({ id: '43', kind: 'favourite' })]);
     expect(sent.map(m => m.endpoint.split('/').pop()).sort()).toEqual(['laptop', 'phone']);
     expect(JSON.parse(sent.find(m => m.endpoint.endsWith('phone')).payload).kind).toBe('reply');
+  });
+
+  test('a new post from an account with alerts is pushed, unless the account keeps those for Stories', async () => {
+    const notified = service([sub('phone', { status: true })]);
+    await notified.run([row({ kind: 'status', subjectUri: null })]);
+    expect(JSON.parse(notified.sent[0].payload).notification_type).toBe('status');
+    const stories = service([sub('phone', { status: true })], { stories: true });
+    await stories.run([row({ kind: 'status', subjectUri: null })]);
+    expect(stories.sent).toHaveLength(0);
   });
 
   test('nothing from muted or blocked accounts, nothing a hide filter covers, no text a warn filter covers', async () => {

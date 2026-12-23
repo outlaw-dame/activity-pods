@@ -343,10 +343,15 @@ export class NotificationsStore {
   }
 
   /** Unread notifications after the marker, capped like Mastodon's unread_count. */
-  async unreadCount(account: string, exclude?: Exclusions): Promise<number> {
+  async unreadCount(account: string, exclude?: Exclusions, excludeKinds?: NotificationKind[]): Promise<number> {
     const marker = await this.getMarker(account);
     const values: unknown[] = [account, marker];
-    const excluded = exclusionSql(exclude, values);
+    const clauses = [exclusionSql(exclude, values)].filter(Boolean);
+    if (excludeKinds && excludeKinds.length > 0) {
+      values.push(excludeKinds);
+      clauses.push(`NOT (kind = ANY($${values.length}::text[]))`);
+    }
+    const excluded = clauses.join(' AND ');
     const res = await this.pool.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM (
          SELECT 1 FROM pod_notifications WHERE account = $1 AND id > $2::bigint${excluded ? ` AND ${excluded}` : ''}
@@ -472,6 +477,39 @@ export class NotificationsStore {
     });
     const exhausted = res.rows.length < scan && consumedMin === res.rows[res.rows.length - 1]?.id;
     return { groups, nextMaxId: exhausted ? null : consumedMin, lastReadId };
+  }
+
+  /**
+   * New posts from accounts the account gets alerts from, for Stories: the newest `perSubject` of each person
+   * within `sinceHours`, people with the newest post first, at most `people`.
+   */
+  async recentStatuses(
+    account: string,
+    options: { sinceHours: number; people: number; perSubject: number; exclude?: Exclusions }
+  ): Promise<NotificationRow[]> {
+    const values: unknown[] = [account, Math.max(1, Math.min(168, options.sinceHours))];
+    const excluded = exclusionSql(options.exclude, values);
+    const res = await this.pool.query<NotificationRow>(
+      `SELECT ${COLUMNS} FROM (
+         SELECT *, row_number() OVER (PARTITION BY COALESCE(actor_uri, actor_did) ORDER BY id DESC) AS n
+           FROM pod_notifications
+          WHERE account = $1 AND kind = 'status' AND created_at > now() - make_interval(hours => $2::int)
+                ${excluded ? `AND ${excluded}` : ''}
+          ORDER BY id DESC LIMIT 2000
+       ) t WHERE n <= ${Math.max(1, Math.min(20, options.perSubject))} ORDER BY id DESC`,
+      values
+    );
+    const people: string[] = [];
+    const out: NotificationRow[] = [];
+    for (const row of res.rows) {
+      const who = row.actor_uri ?? row.actor_did ?? '';
+      if (!people.includes(who)) {
+        if (people.length >= options.people) continue;
+        people.push(who);
+      }
+      out.push(row);
+    }
+    return out;
   }
 
   async dismiss(account: string, id: string): Promise<boolean> {

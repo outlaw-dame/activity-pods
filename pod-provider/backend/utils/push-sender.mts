@@ -87,7 +87,8 @@ const ACTIONS: Record<NotificationKind, string> = {
   mention: 'mentioned you',
   reply: 'replied to you',
   quote: 'quoted your post',
-  direct: 'sent you a message'
+  direct: 'sent you a message',
+  status: 'posted'
 };
 
 /** Mastodon's notification_type names, so Mastodon apps read the payload too. */
@@ -100,10 +101,11 @@ const MASTODON_TYPES: Record<NotificationKind, string> = {
   mention: 'mention',
   reply: 'mention',
   quote: 'quote',
-  direct: 'mention'
+  direct: 'mention',
+  status: 'status'
 };
 
-const TEXT_KINDS = new Set<NotificationKind>(['mention', 'reply', 'quote']);
+const TEXT_KINDS = new Set<NotificationKind>(['mention', 'reply', 'quote', 'status']);
 
 function nameOf(row: CreatedNotification): string {
   const handle = (row.actorHandle || '').trim();

@@ -135,6 +135,24 @@ describe('signing.signAtprotoServiceAuth', () => {
     expect(keyReads).toEqual([]);
   });
 
+  test('signs com.atproto.managedspace.checkAccess for a did#serviceId service only', async () => {
+    const { token } = await sign({
+      aud: 'did:web:forum.example.com#atproto_forum',
+      lxm: 'com.atproto.managedspace.checkAccess'
+    });
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+    expect(payload).toMatchObject({
+      iss: DID,
+      aud: 'did:web:forum.example.com#atproto_forum',
+      lxm: 'com.atproto.managedspace.checkAccess'
+    });
+    await expect(
+      sign({ aud: 'https://forum.example.com', lxm: 'com.atproto.managedspace.checkAccess' })
+    ).rejects.toMatchObject({
+      code: 403
+    });
+  });
+
   test('refuses a binding that is not active', async () => {
     await expect(sign({}, { ...activeBinding, status: 'pending-plc' })).rejects.toBeTruthy();
   });

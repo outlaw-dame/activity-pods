@@ -1065,6 +1065,13 @@ const SERVICE_AUTH_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|di
  */
 export const SPACE_NOTIFY_LXM = 'com.atproto.space.notifyRepoUpdate';
 const SPACE_HOST_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})#atproto_pds$/;
+/**
+ * com.atproto.managedspace.checkAccess: a space authority asks the managing app of one of its managed spaces whether
+ * an account may read or write. Signed for a `did#serviceId` reference, the space's managingApp.
+ */
+export const MANAGEDSPACE_CHECK_LXM = 'com.atproto.managedspace.checkAccess';
+const SERVICE_REF_AUD_RE =
+  /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})#[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
@@ -1104,6 +1111,10 @@ export function buildServiceAuthSigningInput({
   if (spaceNotify) {
     if (typeof aud !== 'string' || !SPACE_HOST_AUD_RE.test(aud) || aud.length > 300) {
       fail('A space notification token is signed only for a space host', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else if (lxm === MANAGEDSPACE_CHECK_LXM) {
+    if (typeof aud !== 'string' || !SERVICE_REF_AUD_RE.test(aud) || aud.length > 400) {
+      fail('A managed space access check is signed only for a did#serviceId service', 'SERVICE_NOT_ALLOWED', 403);
     }
   } else {
     if (typeof aud !== 'string' || !audiences.includes(aud)) {

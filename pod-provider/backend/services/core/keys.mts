@@ -184,6 +184,10 @@ export const ProviderKeysService = {
         keyRef: { type: 'string' }
       },
       async handler(this: KeysServiceThis, ctx: KeysContext) {
+        // Only the signing service may hold the private half, even inside the broker.
+        if ((ctx as { caller?: string | null }).caller !== 'signing') {
+          throw new Error('KEY_FORBIDDEN: only the signing service may load a KEM private key');
+        }
         const { keyRef } = ctx.params;
         const keyObject = await ctx.call<KeyResource>('keys.container.get', {
           resourceUri: keyRef,

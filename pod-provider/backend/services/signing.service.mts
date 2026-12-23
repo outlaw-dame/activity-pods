@@ -1404,6 +1404,12 @@ export const SigningService = {
         this._auth(ctx);
         const { canonicalAccountId, acceptSignature, profile, commit, record } = ctx.params;
         const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        // The MAC vouches for this account's repo, so its subject must name this account's DID.
+        const subjectDid =
+          commit?.repo ?? (record ? /^at:space\/[^/]+\/[^/]+\/[^/]+\/([^/]+)\//.exec(record.uri)?.[1] : null);
+        if (!binding.atprotoDid || subjectDid !== binding.atprotoDid) {
+          throw new MoleculerError("The MAC subject is not this account's repo", 403, 'DID_MISMATCH');
+        }
         if (!binding.atKemKeyRef) {
           throw new MoleculerError('This account has no KEM key yet', 503, 'KEY_UNAVAILABLE', { canonicalAccountId });
         }

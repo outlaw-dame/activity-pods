@@ -235,6 +235,11 @@ function makeProvider({ handle = HANDLE } = {}) {
         keys.set(keyRef, key);
         return { keyRef, publicKeyMultibase: key.didKey.slice('did:key:'.length) };
       }
+      case 'keys.getAtprotoKemKeyPair': {
+        const key = keys.get(params.keyRef);
+        if (!key?.kem) throw new Error('KEY_INVALID');
+        return { keyRef: params.keyRef, privateKeyPem: key.privateKeyPem };
+      }
       case 'keys.getAtprotoKemPublicKey': {
         const key = keys.get(params.keyRef);
         if (!key?.kem) throw new Error('KEY_INVALID');
@@ -1421,6 +1426,48 @@ describe('the KEM key', () => {
     expect(again).toMatchObject({ created: false, publicKeyMultibase: made.publicKeyMultibase });
     expect(made).not.toHaveProperty('privateKeyPem');
     await expect(provider.call('signing.ensureAtprotoKemKey', { canonicalAccountId: ACCOUNT })).rejects.toBeTruthy();
+  });
+
+  test('space MACs: keyed by the account’s KEM key, only for its own repo', async () => {
+    const { COMMIT_MAC_PROFILE, encapsulate, formatMacRequest, verifyCommit } = require('@atproto/space');
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const space = 'at:space/did:plc:zyxwvutsrqponmlkjihgfedc/com.example.group/self';
+    const commit = { ver: 1, repo: did, space, rev: '3l3qo2vutsw2b', data: Buffer.alloc(32, 7).toString('base64') };
+    const mac = share => ({
+      canonicalAccountId: ACCOUNT,
+      acceptSignature: formatMacRequest(COMMIT_MAC_PROFILE, share.keyShare),
+      profile: COMMIT_MAC_PROFILE
+    });
+    // No KEM key yet.
+    const before = await encapsulate(makeKemKey().didKey);
+    await expect(
+      provider.call('signing.atprotoSpaceMac', { ...mac(before), commit }, { meta: AUTH_META })
+    ).rejects.toMatchObject({
+      type: 'KEY_UNAVAILABLE'
+    });
+    const made = await provider.call(
+      'signing.ensureAtprotoKemKey',
+      { canonicalAccountId: ACCOUNT },
+      { meta: AUTH_META }
+    );
+    const share = await encapsulate(`did:key:${made.publicKeyMultibase}`);
+    const result = await provider.call('signing.atprotoSpaceMac', { ...mac(share), commit }, { meta: AUTH_META });
+    expect(() =>
+      verifyCommit(
+        { ...commit, data: new Uint8Array(Buffer.from(commit.data, 'base64')) },
+        { ...share, headers: new Headers(result.headers), space, repo: did }
+      )
+    ).not.toThrow();
+    // Another account's repo, and an unauthenticated caller, are refused.
+    await expect(
+      provider.call(
+        'signing.atprotoSpaceMac',
+        { ...mac(share), commit: { ...commit, repo: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' } },
+        { meta: AUTH_META }
+      )
+    ).rejects.toMatchObject({ type: 'DID_MISMATCH' });
+    await expect(provider.call('signing.atprotoSpaceMac', { ...mac(share), commit })).rejects.toBeTruthy();
   });
 
   test('a DID that names another KEM key, or a key that is not the account’s, is refused', async () => {

@@ -29,7 +29,8 @@ import {
   buildServiceAuthSigningInput,
   decodeCanonicalBase64,
   PLC_UPDATE_TRANSITIONS,
-  serviceAuthAudiences
+  serviceAuthAudiences,
+  buildSpaceDelegationSigningInput
 } from '../lib/atproto-signing-policy.mts';
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
 import { SPACE_MAC_PROFILES, SpaceMacRequestError, spaceMacHeaders } from '../lib/atproto-space-mac.mts';
@@ -543,6 +544,8 @@ export const SigningService = {
           'POST /atproto/provision': 'signing.provisionAtprotoIdentity',
           'POST /atproto/commit-sign': 'signing.signAtprotoCommit',
           'POST /atproto/plc-sign': 'signing.signAtprotoPlcOp',
+          'POST /atproto/service-auth-sign': 'signing.signAtprotoServiceAuth',
+          'POST /atproto/space-delegation-sign': 'signing.signAtprotoSpaceDelegation',
           'GET  /atproto/public-key': 'signing.getAtprotoPublicKey'
         }
       },
@@ -1032,6 +1035,71 @@ export const SigningService = {
           });
         }
 
+        return { token: `${signingInput}.${signature}`, exp };
+      }
+    },
+
+    signAtprotoSpaceDelegation: {
+      rest: {
+        method: 'POST',
+        path: '/api/internal/atproto/space-delegation-sign'
+      },
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', min: 1 },
+        space: { type: 'string', min: 1, max: 2048 }
+      },
+
+      /**
+       * A 60-second delegation token for one space (com.atproto.space.getDelegationToken), signed with the account's
+       * ATProto key. The signer builds the token itself from the space.
+       */
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; space: string }>
+      ) {
+        this._auth(ctx);
+        const { canonicalAccountId, did, space } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || did !== binding.atprotoDid) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atSigningKeyRef) {
+          throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
+            canonicalAccountId
+          });
+        }
+        const { signingInput, exp } = buildSpaceDelegationSigningInput({
+          iss: binding.atprotoDid,
+          space,
+          nowSeconds: Math.floor(Date.now() / 1000),
+          jti: crypto.randomBytes(16).toString('hex')
+        });
+        let keyPair: AtprotoKeyPair | null | undefined;
+        try {
+          keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT private key not available', 500, 'KEY_UNAVAILABLE', {
+            keyRef: binding.atSigningKeyRef
+          });
+        }
+        let signature: string;
+        try {
+          signature = signSecp256k1(privateKeyPem, Buffer.from(signingInput, 'utf8'));
+        } catch (e) {
+          throw new MoleculerError('Delegation token signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
         return { token: `${signingInput}.${signature}`, exp };
       }
     },

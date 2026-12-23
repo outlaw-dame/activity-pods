@@ -417,7 +417,9 @@ export interface PlcCurrentState {
  *    which appends to the list);
  *  - replace-recovery-key: one key of the user's replaced by another in the same place (replacedKey; when omitted, the
  *    single key above ours);
- *  - rotate-provider-key, move-pds (optionally with the new host's handle), update-handle.
+ *  - rotate-provider-key, move-pds (optionally with the new host's handle), update-handle;
+ *  - publish-kem-key: the provider's own KEM key (P-256) as the #atproto_kem method, for permissioned spaces, added
+ *    where the DID names none. A move away drops it, or takes the new host's.
  */
 export type PlcUpdateTransition =
   | { kind: 'add-recovery-key'; recoveryKey: string }
@@ -430,10 +432,13 @@ export type PlcUpdateTransition =
       signingKey: string;
       rotationKey?: string;
       handle?: string;
+      /** The new host's KEM key; null drops ours. Left out, a KEM key of ours is dropped too. */
+      kemKey?: string | null;
       userRequested: boolean;
       userReauthenticatedAt: string;
     }
-  | { kind: 'update-handle'; handle: string; userRequested: boolean };
+  | { kind: 'update-handle'; handle: string; userRequested: boolean }
+  | { kind: 'publish-kem-key'; kemKey: string };
 
 export const PLC_UPDATE_TRANSITIONS = [
   'add-recovery-key',
@@ -441,13 +446,30 @@ export const PLC_UPDATE_TRANSITIONS = [
   'replace-recovery-key',
   'rotate-provider-key',
   'move-pds',
-  'update-handle'
+  'update-handle',
+  'publish-kem-key'
 ] as const;
+
+/** The DID document's verification method id of an account's KEM key (com.atproto.space). */
+export const KEM_VERIFICATION_METHOD = 'atproto_kem';
+
+/** The canonical did:key of a P-256 key, or null: KEM keys are P-256 only. */
+export function canonicalKemDidKey(value: unknown): string | null {
+  const key = canonicalDidKey(value, { rotation: false });
+  if (!key) return null;
+  try {
+    return parseDidKey(key).jwtAlg === 'ES256' ? key : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The provider's own keys for the DID, as did:key strings. */
 export interface PlcProviderKeys {
   rotationKey: string;
   commitKey: string;
+  /** The account's KEM key, when it has one. */
+  kemKey?: string;
 }
 
 /**
@@ -666,6 +688,35 @@ export function buildPlcUpdateOperation({
       }
       // A move usually comes with the new host's handle (its getRecommendedDidCredentials).
       if (transition.handle !== undefined) setHandle(base, transition.handle);
+      // Our KEM key stays here: the DID takes the new host's, or none. Another host's key already named stays only
+      // when the move names it again.
+      if (typeof transition.kemKey === 'string') {
+        const kemKey = canonicalKemDidKey(transition.kemKey);
+        if (!kemKey || (provider.kemKey && kemKey === provider.kemKey)) {
+          notAuthorized("The new host's KEM key must be a new P-256 did:key", 400);
+        }
+        base.verificationMethods[KEM_VERIFICATION_METHOD] = kemKey;
+      } else if (
+        transition.kemKey === null ||
+        (provider.kemKey !== undefined && base.verificationMethods[KEM_VERIFICATION_METHOD] === provider.kemKey)
+      ) {
+        delete base.verificationMethods[KEM_VERIFICATION_METHOD];
+      }
+      break;
+    }
+    case 'publish-kem-key': {
+      const kemKey = canonicalKemDidKey(transition.kemKey);
+      if (!kemKey || !provider.kemKey || kemKey !== provider.kemKey) {
+        notAuthorized("Only this account's own KEM key can be published", 400);
+      }
+      if (cur.verificationMethods.atproto !== provider.commitKey) {
+        notAuthorized('The DID does not name the provider commit key; it is not hosted here', 409);
+      }
+      const existing = cur.verificationMethods[KEM_VERIFICATION_METHOD];
+      if (existing !== undefined && existing !== kemKey) {
+        notAuthorized('The DID already names another KEM key; refusing to replace it', 409);
+      }
+      base.verificationMethods[KEM_VERIFICATION_METHOD] = kemKey;
       break;
     }
     case 'update-handle': {
@@ -918,12 +969,19 @@ export function plcTransitionForRequest({
   let transition: PlcUpdateTransition | null = null;
   if (servicesChanged) {
     const added = target.rotationKeys.filter(key => !cur.rotationKeys.includes(key));
+    const targetKem = target.verificationMethods[KEM_VERIFICATION_METHOD];
+    const currentKem = cur.verificationMethods[KEM_VERIFICATION_METHOD];
     transition = {
       kind: 'move-pds',
       endpoint: target.services.atproto_pds?.endpoint ?? '',
       signingKey: target.verificationMethods.atproto ?? '',
       ...(rotationChanged && added.length === 1 ? { rotationKey: added[0] } : {}),
       ...(handleChanged ? { handle: handleOf(target.alsoKnownAs) ?? '' } : {}),
+      ...(targetKem !== undefined && targetKem !== currentKem
+        ? { kemKey: targetKem }
+        : targetKem === undefined && currentKem !== undefined
+          ? { kemKey: null }
+          : {}),
       userRequested: true,
       userReauthenticatedAt: reauthenticatedAt
     };

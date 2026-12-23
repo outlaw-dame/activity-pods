@@ -189,12 +189,12 @@ export async function readScopedRegistrySelection(store:Pick<ScopedStore,'select
  * must obtain the grant inputs and predecessor from the admitted Pod dataset,
  * not deserialize a caller-supplied proof. No broker/HTTP route here.
  */
-export async function discoverCurrentScopedRegistryGrant(
+async function readCurrentScopedRegistryGrant(
   authenticate:()=>Promise<{principal:string;dataset:string;owner:string}|null>,
   resolve:(admission:Readonly<{principal:string;dataset:string;owner:string}>)=>Promise<{
     store:Pick<ScopedStore,'select'>;items:Parameters<typeof compileScopedRegistryDiscovery>[0];
     grantedAt:string;registration:ScopedRegistryIdentity;previous:ScopedRegistryPrevious;
-  }|null>){
+  }|null>,readEpoch?:string){
   const admitted=await authenticate();
   if(!admitted||typeof admitted.principal!=='string'||typeof admitted.owner!=='string'||
     typeof admitted.dataset!=='string'||!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(admitted.dataset)||
@@ -204,7 +204,18 @@ export async function discoverCurrentScopedRegistryGrant(
   if(!resolved||resolved.registration.owner!==scope.owner||
     ![resolved.registration.owner,resolved.registration.grantee].includes(scope.principal))
     throw new Error('Scoped grant discovery refused');
+  if(readEpoch!==undefined&&(scope.principal!==resolved.registration.grantee||
+    scope.principal===scope.owner||typeof readEpoch!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(readEpoch)||resolved.items.some(item=>
+      !item.input.admissionEpochs?.some(epoch=>epoch.grantee===scope.principal&&epoch.token===readEpoch))))
+    throw new Error('Scoped grant discovery refused');
   const plan=compileScopedRegistryDiscovery(resolved.items,resolved.grantedAt,resolved.registration,resolved.previous);
+  // Copy only exact direct Read members before asynchronous evaluation; the
+  // final current receipt covers these same compiled items. Never enumerate.
+  const resources=readEpoch===undefined?undefined:Object.freeze(resolved.items
+    .filter(item=>item.input.accessModes instanceof Array&&item.input.accessModes.includes('acl:Read'))
+    .map(item=>Object.freeze({resourceUri:item.evidence.resourceUri,
+      dataRegistrationUri:item.evidence.dataRegistrationUri,shapeTreeUri:item.evidence.shapeTreeUri,
+      revision:item.input.revision})).sort((a,b)=>a.resourceUri<b.resourceUri?-1:a.resourceUri>b.resourceUri?1:0));
   // Use a single boolean snapshot of receipt, pointer, current membership,
   // grant and WebACL, rather than returning the result of a pointer lookup.
   const rows=await resolved.store.select(plan.outcomeQuery);
@@ -214,8 +225,28 @@ export async function discoverCurrentScopedRegistryGrant(
   const after=await authenticate();
   if(!after||after.principal!==scope.principal||after.dataset!==scope.dataset||after.owner!==scope.owner)
     throw new Error('Scoped grant discovery refused');
-  return Object.freeze({evidenceOnly:true,permissionsChanged:false,owner:plan.owner,grantee:plan.grantee,
-    groupUri:plan.groupUri,revision:plan.revision,accessGrantUri:plan.accessGrantUri,dataGrantUris:plan.dataGrantUris});
+  return {grant:Object.freeze({evidenceOnly:true,permissionsChanged:false,owner:plan.owner,grantee:plan.grantee,
+    groupUri:plan.groupUri,revision:plan.revision,accessGrantUri:plan.accessGrantUri,dataGrantUris:plan.dataGrantUris}),resources};
+}
+
+/** Preserve the existing public evidence shape. The selected read list is
+ * a separate internal capability, not an addition to the discovery response. */
+export async function discoverCurrentScopedRegistryGrant(
+  authenticate:Parameters<typeof readCurrentScopedRegistryGrant>[0],
+  resolve:Parameters<typeof readCurrentScopedRegistryGrant>[1]){
+  return (await readCurrentScopedRegistryGrant(authenticate,resolve)).grant;
+}
+
+/** Candidate internal search scope, bound to an authenticated direct app
+ * and its current lifecycle epoch. The resolver must be provider-owned.
+ * No raw resource list or grant URI can be supplied by an HTTP request.
+ * A result is not a lease; repeat the complete proof before disclosure. */
+export async function discoverCurrentScopedRegistryReadSelection(
+  authenticate:Parameters<typeof readCurrentScopedRegistryGrant>[0],
+  resolve:Parameters<typeof readCurrentScopedRegistryGrant>[1],requiredEpoch:string){
+  if(typeof requiredEpoch!=='string'||!requiredEpoch.length)throw new Error('Scoped grant discovery refused');
+  const result=await readCurrentScopedRegistryGrant(authenticate,resolve,requiredEpoch);
+  return Object.freeze({...result.grant,resources:result.resources!,epoch:requiredEpoch});
 }
 
 /** Exact bounded authoritative slot read. The subsequent resource revision
@@ -543,4 +574,20 @@ export async function discoverDurableScopedRegistryGrant(
       throw new Error('Scoped grant discovery refused');
     return reconstructScopedRegistryGrant(resolved.store,resolved.registration,resolved.requiredEpoch);
   });
+}
+
+/** Reconstruct the exact current native selection, without using caller
+ * grant records. Still gated: no HTTP route or search activation. */
+export async function discoverDurableScopedRegistryReadSelection(
+  authenticate:Parameters<typeof discoverCurrentScopedRegistryGrant>[0],
+  resolveRegistration:(admission:Readonly<{principal:string;dataset:string;owner:string}>)=>Promise<{
+    store:Pick<ScopedStore,'select'>;registration:ScopedRegistryIdentity;requiredEpoch:string
+  }|null>,requiredEpoch:string){
+  return discoverCurrentScopedRegistryReadSelection(authenticate,async scope=>{
+    const resolved=await resolveRegistration(scope);
+    if(!resolved||scope.principal!==resolved.registration.grantee||scope.owner!==resolved.registration.owner||
+      scope.principal===scope.owner||resolved.requiredEpoch!==requiredEpoch)
+      throw new Error('Scoped grant discovery refused');
+    return reconstructScopedRegistryGrant(resolved.store,resolved.registration,requiredEpoch);
+  },requiredEpoch);
 }

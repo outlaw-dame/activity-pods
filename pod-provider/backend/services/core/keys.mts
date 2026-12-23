@@ -175,6 +175,36 @@ export const ProviderKeysService = {
       }
     },
 
+    /**
+     * A KEM key with its private half, for the signing service alone (it derives the per-request MAC secret of a space
+     * read from it). Never answered to any other caller; keys.container.get is a system read.
+     */
+    getAtprotoKemKeyPair: {
+      params: {
+        keyRef: { type: 'string' }
+      },
+      async handler(this: KeysServiceThis, ctx: KeysContext) {
+        const { keyRef } = ctx.params;
+        const keyObject = await ctx.call<KeyResource>('keys.container.get', {
+          resourceUri: keyRef,
+          accept: MIME_TYPES.JSON,
+          webId: 'system'
+        });
+        const keyTypes = asArray(keyObject['@type'] || keyObject.type);
+        if (!keyTypes.includes(ATPROTO_KEM_KEY_TYPE)) {
+          throw new Error('KEY_INVALID: keyRef must be a P-256 KEM key resource URI');
+        }
+        if (!keyObject.privateKeyPem || !keyObject.publicKeyPem) {
+          throw new Error('KEY_UNAVAILABLE: KEM key material missing on key resource');
+        }
+        return {
+          keyRef,
+          privateKeyPem: keyObject.privateKeyPem,
+          publicKeyMultibase: p256PublicPemToMultibase(keyObject.publicKeyPem)
+        };
+      }
+    },
+
     generateSecp256k1Key: {
       params: {
         webId: { type: 'string' },

@@ -17,7 +17,10 @@ export interface RepoMigration {
   sql: string;
 }
 
-/** Schema version 1 (plan v2 §2.2). Table shapes follow the reference PDS's actor store, plus outbox and receipts. */
+/**
+ * Schema version 1 (plan v2 §2.2). Table shapes follow the reference PDS's actor store, plus outbox and receipts.
+ * Version 2: permissioned spaces (member side).
+ */
 export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
   {
     version: 1,
@@ -73,6 +76,46 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+    `
+  },
+  {
+    // Permissioned spaces, member side (space-repo.mts): the account's repos in spaces, as the reference PDS's actor
+    // store keeps them (space, space_repo, space_record, space_record_oplog).
+    version: 2,
+    sql: `
+      CREATE TABLE IF NOT EXISTS space (
+        uri TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS space_type_idx ON space (type, uri);
+      CREATE TABLE IF NOT EXISTS space_repo (
+        space TEXT PRIMARY KEY REFERENCES space (uri),
+        set_hash BLOB,
+        rev TEXT
+      );
+      CREATE TABLE IF NOT EXISTS space_record (
+        uri TEXT PRIMARY KEY,
+        space TEXT NOT NULL REFERENCES space (uri),
+        collection TEXT NOT NULL,
+        rkey TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        value BLOB NOT NULL,
+        repo_rev TEXT NOT NULL,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS space_record_path_idx ON space_record (space, collection, rkey);
+      CREATE TABLE IF NOT EXISTS space_record_oplog (
+        space TEXT NOT NULL REFERENCES space (uri),
+        rev TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        collection TEXT NOT NULL,
+        rkey TEXT NOT NULL,
+        cid TEXT,
+        prev TEXT,
+        PRIMARY KEY (space, rev, idx)
       );
     `
   }

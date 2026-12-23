@@ -12,8 +12,11 @@
  *  - the account itself (its own Pod session), or
  *  - an app the account registered that holds `apods:PostOutbox`: an ATProto post, like or repost is as public as
  *    an outbox post, so it takes the same right. The account is the token's `webid`, never one the app names.
- * What may be written: app.bsky.feed.post, app.bsky.feed.like and app.bsky.feed.repost records, in the account's
- * own repo (the DID the mint returns), with a `$type` that matches the collection.
+ * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost and app.bsky.graph.follow
+ * records, in the account's own repo (the DID the mint returns), with a `$type` that matches the collection. A follow
+ * is the same right as an ActivityPub Follow through /api/followable (the same acting-account check): it is how an
+ * app follows an account that has only a Bluesky identity. The sidecar turns it into one canonical follow, so an
+ * account on both networks is followed once, not twice. A follow's subject must be a DID, never the account's own.
  *
  * Off switch: APP_ATPROTO_RECORDS=false.
  */
@@ -22,7 +25,8 @@ import { resolveActingAccount, type ActingAccountContext } from '../utils/app-ac
 
 const { MoleculerError } = moleculer.Errors;
 
-export const WRITABLE_COLLECTIONS = new Set(['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost']);
+export const WRITABLE_COLLECTIONS = new Set(['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost', 'app.bsky.graph.follow']);
+const FOLLOW_SUBJECT = /^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253}(%3A[0-9]{1,5})?)$/u;
 const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
 const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
 const TIMEOUT_MS = 15_000;
@@ -72,6 +76,16 @@ export function validateRecord(collection: string, record: unknown): Record<stri
   }
   if ((record as Record<string, unknown>).$type !== collection) {
     throw new MoleculerError('record.$type must match the collection', 400, 'InvalidRequest');
+  }
+  if (collection === 'app.bsky.graph.follow') {
+    const subject = (record as Record<string, unknown>).subject;
+    if (typeof subject !== 'string' || !FOLLOW_SUBJECT.test(subject)) {
+      throw new MoleculerError('A follow needs a did:plc or did:web subject', 400, 'InvalidRequest');
+    }
+    const createdAt = (record as Record<string, unknown>).createdAt;
+    if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
+      throw new MoleculerError('A follow needs a createdAt date', 400, 'InvalidRequest');
+    }
   }
   return record as Record<string, unknown>;
 }
@@ -133,6 +147,9 @@ const AppAtprotoRecordsApiService = {
         const record = validateRecord(collection, ctx.params.record);
         const account = await this.resolveWriter(ctx);
         const session = await this.mintSession(account);
+        if (collection === 'app.bsky.graph.follow' && record.subject === session.did) {
+          throw new MoleculerError('An account cannot follow itself', 400, 'InvalidRequest');
+        }
         return relay(
           ctx,
           await this.xrpc('com.atproto.repo.createRecord', session.accessJwt, { repo: session.did, collection, rkey, record })

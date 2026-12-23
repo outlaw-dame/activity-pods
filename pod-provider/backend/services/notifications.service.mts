@@ -30,12 +30,13 @@
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import { getDatasetFromUri } from '@semapps/ldp';
-import { classifyReceived, excerptIsCut, NOTIFICATION_KINDS } from '../utils/notifications-classifier.mts';
+import { classifyReceived, excerptIsCut, idOf, NOTIFICATION_KINDS, typeNames as typeList } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 import { NotificationsStore, parseId } from '../utils/notifications-store.mts';
 import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
 import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.mts';
 import { alertDid, alertUri, ALERT_DELIVERIES, AlertsStore } from '../utils/alerts-store.mts';
+import { FollowRequestsStore, requestUri } from '../utils/follow-requests-store.mts';
 import type { AlertDelivery, AlertRow } from '../utils/alerts-store.mts';
 import { DECLARATION_COLLECTION, mayAlert, parseAllow, remoteAllow } from '../utils/alert-permission.mts';
 import type { AlertAllow } from '../utils/alert-permission.mts';
@@ -141,6 +142,9 @@ interface NotificationsServiceThis {
   store: NotificationsStore | null;
   pushStore: PushStore | null;
   alertsStore: AlertsStore | null;
+  followRequestsStore: FollowRequestsStore | null;
+  isLocalActor: (uri: unknown) => boolean;
+  followRequestAnswered: (activity: Record<string, unknown>, recipients: unknown[]) => Promise<void>;
   alertSettingsCache: Map<string, { at: number; value: { delivery: AlertDelivery; allow: AlertAllow } }>;
   alertCache: Map<string, { at: number; value: unknown }>;
   requireAlerts: (ctx: ApiContext) => AlertsStore;
@@ -233,6 +237,7 @@ const NotificationsService = {
     this.exclusionsCache = new Map();
     this.listMembersCache = new Map();
     this.alertsStore = null;
+    this.followRequestsStore = null;
     this.alertSettingsCache = new Map();
     this.alertCache = new Map();
   },
@@ -302,6 +307,16 @@ const NotificationsService = {
         }
       }
       if (this.store) {
+        // Sent follow requests not answered yet, so an app can show Requested after it is reopened.
+        const followRequestsStore = new FollowRequestsStore(pool);
+        try {
+          await followRequestsStore.ensureSchema();
+          this.followRequestsStore = followRequestsStore;
+        } catch (error) {
+          this.logger.error('[notifications] Sent follow requests unavailable', (error as Error).message);
+        }
+      }
+      if (this.store) {
         const prune = () =>
           this.store!.prune(this.settings.retentionDays).catch(error =>
             this.logger.warn('[notifications] Retention cleanup failed', (error as Error).message)
@@ -331,6 +346,7 @@ const NotificationsService = {
           'POST /push': 'notifications.pushSubscribe',
           'PUT /push': 'notifications.pushUpdate',
           'DELETE /push': 'notifications.pushUnsubscribe',
+          'GET /follow-requests/sent': 'notifications.sentFollowRequest',
           'GET /alerts': 'notifications.alertsList',
           'GET /alerts/subject': 'notifications.alertsGet',
           'PUT /alerts': 'notifications.alertsPut',
@@ -568,6 +584,16 @@ const NotificationsService = {
       }
     },
     /** The account's alerts for one person (?uri= and/or ?did=): { posts, replies }, both false when none. */
+    /** The account's unanswered follow request to one actor: { pending, since }. */
+    sentFollowRequest: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const account = await this.requireWebId(ctx);
+        const target = requestUri(ctx.params.target);
+        if (!target) throw new MoleculerError('target (https) is required', 400, 'INVALID_INPUT');
+        const row = this.followRequestsStore ? await this.followRequestsStore.get(account, target) : null;
+        return { target, pending: !!row, since: row?.createdAt ?? null };
+      }
+    },
     alertsGet: {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
         const alerts = this.requireAlerts(ctx);
@@ -761,6 +787,42 @@ const NotificationsService = {
   },
 
   events: {
+    // A Follow the account sent: kept until it is accepted, rejected or undone. An Undo of a Follow forgets it.
+    'activitypub.outbox.posted': {
+      async handler(this: NotificationsServiceThis, ctx: { params: { activity?: Record<string, unknown> } }) {
+        const requests = this.followRequestsStore;
+        const activity = ctx.params?.activity;
+        if (!requests || !activity) return;
+        const actor = idOf(activity.actor);
+        if (!actor || !this.isLocalActor(actor)) return;
+        const types = typeList(activity.type);
+        const object = activity.object;
+        try {
+          if (types.includes('Follow')) {
+            const target = requestUri(idOf(object));
+            if (target && target !== actor) await requests.put(actor, target, requestUri(idOf(activity.id)));
+          } else if (types.includes('Undo')) {
+            const undone = object && typeof object === 'object' ? (object as Record<string, unknown>) : null;
+            const target = undone && typeList(undone.type).includes('Follow') ? requestUri(idOf(undone.object)) : null;
+            if (target) await requests.remove(actor, target);
+            else if (typeof object === 'string' && requestUri(object)) await requests.removeByFollowId(actor, object);
+          }
+        } catch (error) {
+          this.logger.warn('[notifications] Sent follow request not recorded', (error as Error).message);
+        }
+      }
+    },
+    // The follow is recorded (an Accept came, or the target needs no approval): the request is answered.
+    'activitypub.follow.added': {
+      async handler(this: NotificationsServiceThis, ctx: { params: { follower?: string; following?: string } }) {
+        const requests = this.followRequestsStore;
+        const { follower, following } = ctx.params || {};
+        if (!requests || !follower || !following || !this.isLocalActor(follower)) return;
+        await requests.remove(follower, following).catch(error =>
+          this.logger.warn('[notifications] Answered follow request not cleared', (error as Error).message)
+        );
+      }
+    },
     'activitypub.inbox.received': {
       async handler(this: NotificationsServiceThis, ctx: InboxReceivedContext) {
         const store = this.store;
@@ -768,6 +830,7 @@ const NotificationsService = {
         const activity = ctx.params?.activity;
         const recipients = ctx.params?.recipients;
         if (!activity || !Array.isArray(recipients)) return;
+        void this.followRequestAnswered(activity as Record<string, unknown>, recipients);
         const created: CreatedNotification[] = [];
         // A new post from someone a recipient gets alerts from: one read for every recipient of the activity.
         const alerts = await this.alertsForActivity(
@@ -802,6 +865,28 @@ const NotificationsService = {
   },
 
   methods: {
+    isLocalActor(this: NotificationsServiceThis, uri: unknown) {
+      const base = this.settings.baseUrl;
+      return typeof uri === 'string' && !!base && uri.startsWith(`${base}/`);
+    },
+    /** A Reject of a Follow, from the actor that was followed, answers that request for its recipients. */
+    async followRequestAnswered(this: NotificationsServiceThis, activity: Record<string, unknown>, recipients: unknown[]) {
+      const requests = this.followRequestsStore;
+      if (!requests || !typeList(activity.type).includes('Reject')) return;
+      const from = requestUri(idOf(activity.actor));
+      const object = activity.object;
+      const follow = object && typeof object === 'object' ? (object as Record<string, unknown>) : null;
+      if (follow && !typeList(follow.type).includes('Follow')) return;
+      if (follow && idOf(follow.object) !== from) return;
+      const followId = requestUri(idOf(object));
+      for (const recipient of recipients) {
+        if (typeof recipient !== 'string' || !from || !this.isLocalActor(recipient)) continue;
+        if (follow && idOf(follow.actor) && idOf(follow.actor) !== recipient) continue;
+        await requests.removeAnswered(recipient, from, followId).catch(error =>
+          this.logger.warn('[notifications] Rejected follow request not cleared', (error as Error).message)
+        );
+      }
+    },
     /**
      * Sends what was just written to each recipient's devices: only kinds a device asked for, nothing from a
      * muted or blocked account, nothing a notifications keyword filter hides, and no text one covers. Runs

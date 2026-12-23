@@ -30,6 +30,7 @@ import {
   decodeCanonicalBase64,
   PLC_UPDATE_TRANSITIONS,
   serviceAuthAudiences,
+  buildSpaceCredentialSigningInput,
   buildSpaceDelegationSigningInput
 } from '../lib/atproto-signing-policy.mts';
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
@@ -546,6 +547,7 @@ export const SigningService = {
           'POST /atproto/plc-sign': 'signing.signAtprotoPlcOp',
           'POST /atproto/service-auth-sign': 'signing.signAtprotoServiceAuth',
           'POST /atproto/space-delegation-sign': 'signing.signAtprotoSpaceDelegation',
+          'POST /atproto/space-credential-sign': 'signing.signAtprotoSpaceCredential',
           'GET  /atproto/public-key': 'signing.getAtprotoPublicKey'
         }
       },
@@ -1097,6 +1099,74 @@ export const SigningService = {
           signature = signSecp256k1(privateKeyPem, Buffer.from(signingInput, 'utf8'));
         } catch (e) {
           throw new MoleculerError('Delegation token signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        return { token: `${signingInput}.${signature}`, exp };
+      }
+    },
+
+    signAtprotoSpaceCredential: {
+      rest: {
+        method: 'POST',
+        path: '/api/internal/atproto/space-credential-sign'
+      },
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', min: 1 },
+        space: { type: 'string', min: 1, max: 2048 },
+        keyId: { type: 'string', min: 1, max: 128 }
+      },
+
+      /**
+       * A 10-minute space credential (com.atproto.space.authorizeSpaceSync) for one of the account's own spaces,
+       * bound to the holder's P-256 key, signed with the account's ATProto key. The caller has decided the holder may
+       * read the space; the signer builds the token itself and signs only for a space the account is the authority of.
+       */
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; space: string; keyId: string }>
+      ) {
+        this._auth(ctx);
+        const { canonicalAccountId, did, space, keyId } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || did !== binding.atprotoDid) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atSigningKeyRef) {
+          throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
+            canonicalAccountId
+          });
+        }
+        const { signingInput, exp } = buildSpaceCredentialSigningInput({
+          iss: binding.atprotoDid,
+          space,
+          keyId,
+          nowSeconds: Math.floor(Date.now() / 1000),
+          jti: crypto.randomBytes(16).toString('hex')
+        });
+        let keyPair: AtprotoKeyPair | null | undefined;
+        try {
+          keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT private key not available', 500, 'KEY_UNAVAILABLE', {
+            keyRef: binding.atSigningKeyRef
+          });
+        }
+        let signature: string;
+        try {
+          signature = signSecp256k1(privateKeyPem, Buffer.from(signingInput, 'utf8'));
+        } catch (e) {
+          throw new MoleculerError('Space credential signing failed', 500, 'SIGNING_FAILED', {
             message: (e as Error | null | undefined)?.message
           });
         }

@@ -1162,3 +1162,43 @@ export function buildSpaceDelegationSigningInput({
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
 }
+
+export const SPACE_CREDENTIAL_TYP = 'atproto-space-credential+jwt';
+export const SPACE_CREDENTIAL_TTL_SECONDS = 600;
+// A P-256 did:key (multicodec 0x1200 under base58btc: zDn…), the only kind a space credential is bound to.
+const P256_DID_KEY_RE = /^did:key:zDn[1-9A-HJ-NP-Za-km-z]{44,46}$/;
+
+/**
+ * The exact bytes to sign for a space credential (com.atproto.space.authorizeSpaceSync): the space authority's grant
+ * to read one of its own spaces, bound to the holder's P-256 key. Built as @atproto/space createSpaceCredential builds
+ * it: header { alg: ES256K, typ, kid: #atproto }, claims iss (the authority), sub (the space), cnf.kid (the holder's
+ * did:key), iat, exp (600 s) and jti. Refused for a space the signing account is not the authority of.
+ */
+export function buildSpaceCredentialSigningInput({
+  iss,
+  space,
+  keyId,
+  nowSeconds,
+  jti
+}: {
+  iss: string;
+  space: unknown;
+  keyId: unknown;
+  nowSeconds: number;
+  jti: string;
+}): { signingInput: string; exp: number } {
+  if (typeof space !== 'string' || space.length > 2048 || !SPACE_REF_RE.test(space)) {
+    fail('A space credential is signed only for a space', 'INVALID_INPUT', 400);
+  }
+  if (space.split('/')[1] !== iss) fail('A space credential is signed only by its authority', 'INVALID_INPUT', 400);
+  if (typeof keyId !== 'string' || !P256_DID_KEY_RE.test(keyId)) {
+    fail('credentialKey must be a P-256 did:key', 'INVALID_INPUT', 400);
+  }
+  if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
+  const exp = nowSeconds + SPACE_CREDENTIAL_TTL_SECONDS;
+  const header = { alg: 'ES256K', typ: SPACE_CREDENTIAL_TYP, kid: '#atproto' };
+  const payload = { iss, sub: space, cnf: { kid: keyId }, iat: nowSeconds, exp, jti };
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
+}

@@ -225,6 +225,42 @@ describe('signing.signAtprotoSpaceDelegation', () => {
   });
 });
 
+describe('signing.signAtprotoSpaceCredential', () => {
+  const OWN_SPACE = `at:space/${DID}/com.example.group/self`;
+
+  function credential(params, binding = activeBinding) {
+    const handler = signingSchema.actions.signAtprotoSpaceCredential.handler;
+    const service = { settings: { ...signingSchema.settings, auth: { bearerToken: TOKEN } }, ...signingSchema.methods };
+    return handler.call(service, {
+      params: { canonicalAccountId: ACCOUNT, did: DID, space: OWN_SPACE, ...params },
+      meta: AUTH_META,
+      async call(action) {
+        if (action === 'identitybindings.getByCanonicalAccountId') return binding;
+        if (action === 'keys.getAtprotoKeyPair') return signingKey;
+        throw new Error(`unexpected call ${action}`);
+      }
+    });
+  }
+
+  test('signs a credential that @atproto/space verifies, bound to the holder key, for its own space only', async () => {
+    const { verifySpaceToken } = require('@atproto/space');
+    const { P256Keypair, formatDidKey } = require('@atproto/crypto');
+    const jwk = pair.publicKey.export({ format: 'jwk' });
+    const y = Buffer.from(jwk.y, 'base64url');
+    const compressed = Buffer.concat([Buffer.from([y[y.length - 1] % 2 ? 3 : 2]), Buffer.from(jwk.x, 'base64url')]);
+    const didKey = formatDidKey('ES256K', compressed);
+    const holder = await P256Keypair.create();
+    const { token } = await credential({ keyId: holder.did() });
+    const verified = await verifySpaceToken('credential', token, { getSigningKey: async () => didKey });
+    expect(verified.payload).toMatchObject({ iss: DID, sub: OWN_SPACE, cnf: { kid: holder.did() } });
+    expect(verified.payload.exp - verified.payload.iat).toBe(600);
+    await expect(
+      credential({ keyId: holder.did(), space: 'at:space/did:plc:zyxwvutsrqponmlkjihgfedc/com.example.group/self' })
+    ).rejects.toMatchObject({ code: 400 });
+    await expect(credential({ keyId: didKey })).rejects.toMatchObject({ code: 400 });
+  });
+});
+
 describe('signing internal routes', () => {
   test('the sidecar reaches the service-token and delegation signers at their internal paths', async () => {
     const routes = [];
@@ -236,5 +272,6 @@ describe('signing internal routes', () => {
     const internal = routes.find(route => route.name === 'signing-internal');
     expect(internal.aliases['POST /atproto/service-auth-sign']).toBe('signing.signAtprotoServiceAuth');
     expect(internal.aliases['POST /atproto/space-delegation-sign']).toBe('signing.signAtprotoSpaceDelegation');
+    expect(internal.aliases['POST /atproto/space-credential-sign']).toBe('signing.signAtprotoSpaceCredential');
   });
 });

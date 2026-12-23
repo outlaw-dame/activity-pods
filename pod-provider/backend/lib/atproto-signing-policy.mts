@@ -1056,6 +1056,16 @@ const SERVICE_AUTH_LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-
 /** A bare did:web (host only) or did:plc. A fragment, path or port is refused. */
 const SERVICE_AUTH_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
 
+/**
+ * Permissioned spaces: after a member writes to its repo in a space, its PDS tells the space host with
+ * com.atproto.space.notifyRepoUpdate, under a service token whose audience is the space authority's PDS
+ * (`<authority DID>#atproto_pds`, @atproto/space spaceHostAud), as the reference PDS does. The authority can be any
+ * account, so this one method is signed for any such audience; the token only says "my repo in your space changed",
+ * which the space host checks against the repo itself.
+ */
+export const SPACE_NOTIFY_LXM = 'com.atproto.space.notifyRepoUpdate';
+const SPACE_HOST_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})#atproto_pds$/;
+
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
   if (raw === undefined || raw.trim() === '') return [...SERVICE_AUTH_DEFAULT_AUDIENCES];
@@ -1090,11 +1100,18 @@ export function buildServiceAuthSigningInput({
   jti: string;
   audiences: readonly string[];
 }): { signingInput: string; exp: number } {
-  if (typeof aud !== 'string' || !audiences.includes(aud)) {
-    fail('This host signs service tokens only for its allowlisted services', 'SERVICE_NOT_ALLOWED', 403);
-  }
-  if (typeof lxm !== 'string' || !SERVICE_AUTH_LXM_RE.test(lxm)) {
-    fail('A service token is signed only for one chat.bsky method', 'METHOD_NOT_ALLOWED', 403);
+  const spaceNotify = lxm === SPACE_NOTIFY_LXM;
+  if (spaceNotify) {
+    if (typeof aud !== 'string' || !SPACE_HOST_AUD_RE.test(aud) || aud.length > 300) {
+      fail('A space notification token is signed only for a space host', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else {
+    if (typeof aud !== 'string' || !audiences.includes(aud)) {
+      fail('This host signs service tokens only for its allowlisted services', 'SERVICE_NOT_ALLOWED', 403);
+    }
+    if (typeof lxm !== 'string' || !SERVICE_AUTH_LXM_RE.test(lxm)) {
+      fail('A service token is signed only for one chat.bsky method', 'METHOD_NOT_ALLOWED', 403);
+    }
   }
   if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');

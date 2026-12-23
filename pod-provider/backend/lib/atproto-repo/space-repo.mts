@@ -30,6 +30,8 @@ import type { Database } from './repo-schema.mts';
 /** At most this many writes per space commit, as com.atproto.space.applyWrites and com.atproto.repo.applyWrites. */
 export const MAX_SPACE_WRITES = 200;
 export const MAX_SPACE_LIST_LIMIT = 100;
+export const MAX_SPACE_RECORDS_LIMIT = 1000;
+const SPACE_DID_RE = /^did:[a-z]+:[a-zA-Z0-9._:%-]{1,2000}$/;
 export const MAX_SPACE_OPS_LIMIT = 1000;
 
 /** One write, as com.atproto.space.applyWrites (and createRecord, putRecord, deleteRecord) carry it, in JSON. */
@@ -306,29 +308,53 @@ export function getSpaceRecord(
   return recordJson(row);
 }
 
-/** A page of one collection of this account's repo in the space, newest record key first unless `reverse`. */
+/**
+ * A page of this account's records in the space (com.atproto.space.listRecords): one collection or all of them,
+ * newest record URI first, as the reference PDS lists them. The cursor is the last record URI of the page.
+ */
 export function listSpaceRecords(
   db: Database,
   did: string,
-  input: { space: unknown; collection: unknown; limit?: unknown; cursor?: unknown; reverse?: unknown }
+  input: { space: unknown; collection?: unknown; limit?: unknown; cursor?: unknown; excludeValues?: unknown }
 ) {
   const ref = parseSpace(input.space);
-  if (typeof input.collection !== 'string' || !isValidNsid(input.collection)) invalid('Invalid collection');
-  const limit = Math.min(MAX_SPACE_LIST_LIMIT, Math.max(1, Math.floor(Number(input.limit ?? 50)) || 50));
-  if (input.cursor !== undefined && (typeof input.cursor !== 'string' || !isValidRecordKey(input.cursor))) {
-    invalid('Invalid cursor', 'InvalidCursor');
+  const space = ref.toString();
+  if (input.collection !== undefined && (typeof input.collection !== 'string' || !isValidNsid(input.collection))) {
+    invalid('Invalid collection');
   }
-  const ascending = input.reverse === true || input.reverse === 'true';
-  const sql = `SELECT uri, cid, value, rkey FROM space_record WHERE space = ? AND collection = ?${
-    input.cursor ? (ascending ? ' AND rkey > ?' : ' AND rkey < ?') : ''
-  } ORDER BY rkey ${ascending ? 'ASC' : 'DESC'} LIMIT ?`;
-  const params: unknown[] = [ref.toString(), input.collection];
-  if (input.cursor) params.push(input.cursor);
+  const limit = Math.min(MAX_SPACE_RECORDS_LIMIT, Math.max(1, Math.floor(Number(input.limit ?? 50)) || 50));
+  const prefix = `${space}/${did}/${input.collection ? `${input.collection}/` : ''}`;
+  if (
+    input.cursor !== undefined &&
+    (typeof input.cursor !== 'string' || input.cursor.length > 4096 || !input.cursor.startsWith(prefix))
+  ) {
+    invalid('Malformed cursor', 'InvalidCursor');
+  }
+  const excludeValues = input.excludeValues === true || input.excludeValues === 'true';
+  const params: unknown[] = [space];
+  let where = 'space = ?';
+  if (input.collection) {
+    where += ' AND collection = ?';
+    params.push(input.collection);
+  }
+  if (input.cursor) {
+    where += ' AND uri < ?';
+    params.push(input.cursor);
+  }
   params.push(limit);
-  const rows = db.prepare(sql).all(...params) as { uri: string; cid: string; value: Uint8Array; rkey: string }[];
+  const rows = db
+    .prepare(
+      `SELECT uri, collection, rkey, cid${excludeValues ? '' : ', value'} FROM space_record WHERE ${where} ORDER BY uri DESC LIMIT ?`
+    )
+    .all(...params) as { uri: string; collection: string; rkey: string; cid: string; value?: Uint8Array }[];
+  const records = rows.map(row => ({
+    collection: row.collection,
+    rkey: row.rkey,
+    cid: row.cid,
+    ...(row.value ? { value: lexToJson(decode(row.value) as LexMap) } : {})
+  }));
   const last = rows[rows.length - 1];
-  const records = rows.map(recordJson);
-  return rows.length === limit && last ? { records, cursor: last.rkey } : { records };
+  return rows.length === limit && last ? { records, cursor: last.uri } : { records };
 }
 
 /**
@@ -394,28 +420,53 @@ export function listSpaceRepoOps(
   return { ops, commit, ...(last && rows.length === limit ? { cursor: `${last.rev}/${last.idx}` } : {}) };
 }
 
-/** The spaces this account holds a repo in, by space URI, with the state of its repo in each. */
-export function listSpaces(db: Database, did: string, input: { limit?: unknown; cursor?: unknown; type?: unknown }) {
+/**
+ * The spaces this account holds a repo in, or is the authority of (com.atproto.space.listSpaces), by space URI, with
+ * the rev and state digest of its repo in each. `spaceDid` keeps one authority's spaces, `spaceType` one type.
+ */
+export function listSpaces(
+  db: Database,
+  _did: string,
+  input: { limit?: unknown; cursor?: unknown; spaceType?: unknown; spaceDid?: unknown }
+) {
   const limit = Math.min(MAX_SPACE_LIST_LIMIT, Math.max(1, Math.floor(Number(input.limit ?? 50)) || 50));
-  if (input.cursor !== undefined) parseSpace(input.cursor);
-  if (input.type !== undefined && (typeof input.type !== 'string' || !isValidNsid(input.type))) invalid('Invalid type');
+  if (input.cursor !== undefined) {
+    try {
+      parseSpace(input.cursor);
+    } catch {
+      invalid('Malformed cursor', 'InvalidCursor');
+    }
+  }
+  if (input.spaceType !== undefined && (typeof input.spaceType !== 'string' || !isValidNsid(input.spaceType))) {
+    invalid('Invalid spaceType');
+  }
+  if (input.spaceDid !== undefined && (typeof input.spaceDid !== 'string' || !SPACE_DID_RE.test(input.spaceDid))) {
+    invalid('Invalid spaceDid');
+  }
   let sql =
     'SELECT s.uri, r.rev, r.set_hash FROM space s LEFT JOIN space_repo r ON r.space = s.uri WHERE s.deleted_at IS NULL';
   const params: unknown[] = [];
+  if (input.spaceDid !== undefined) {
+    // URIs of one authority's spaces share the prefix at:space/<did>/ ('/' + 1 is '0').
+    sql += ' AND s.uri > ? AND s.uri < ?';
+    params.push(`at:space/${input.spaceDid}/`, `at:space/${input.spaceDid}0`);
+  }
   if (input.cursor !== undefined) {
     sql += ' AND s.uri > ?';
     params.push(input.cursor);
   }
-  if (input.type !== undefined) {
+  if (input.spaceType !== undefined) {
     sql += ' AND s.type = ?';
-    params.push(input.type);
+    params.push(input.spaceType);
   }
   sql += ' ORDER BY s.uri ASC LIMIT ?';
   params.push(limit);
   const rows = db.prepare(sql).all(...params) as { uri: string; rev: string | null; set_hash: Uint8Array | null }[];
   const spaces = rows.map(row => ({
-    uri: row.uri,
-    ...(row.rev && row.set_hash ? { repo: spaceCommit(db, did, row.uri) } : {})
+    space: row.uri,
+    ...(row.rev && row.set_hash
+      ? { repoRev: row.rev, data: Buffer.from(RepoCommit.fromState(row.set_hash).setHash.digest()).toString('base64') }
+      : {})
   }));
   const last = rows[rows.length - 1];
   return rows.length === limit && last ? { spaces, cursor: last.uri } : { spaces };

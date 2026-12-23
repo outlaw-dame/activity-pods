@@ -19,7 +19,7 @@ export interface RepoMigration {
 
 /**
  * Schema version 1 (plan v2 §2.2). Table shapes follow the reference PDS's actor store, plus outbox and receipts.
- * Version 2: permissioned spaces (member side).
+ * Version 2: permissioned spaces (member side). Version 3: permissioned spaces (authority side).
  */
 export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
   {
@@ -116,6 +116,42 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
         cid TEXT,
         prev TEXT,
         PRIMARY KEY (space, rev, idx)
+      );
+    `
+  },
+  {
+    // Permissioned spaces, authority side (space-authority.mts): the spaces this account governs, as the reference
+    // PDS's actor store keeps them (space_policy, memberspace_member, space_writer, space_notify_registration).
+    version: 3,
+    sql: `
+      CREATE TABLE IF NOT EXISTS space_policy (
+        uri TEXT PRIMARY KEY REFERENCES space (uri),
+        policy_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS memberspace_member (
+        space TEXT NOT NULL REFERENCES space (uri),
+        did TEXT NOT NULL,
+        read INTEGER NOT NULL,
+        write INTEGER NOT NULL,
+        PRIMARY KEY (space, did)
+      );
+      CREATE TABLE IF NOT EXISTS space_writer (
+        space TEXT NOT NULL REFERENCES space (uri),
+        did TEXT NOT NULL,
+        space_rev TEXT NOT NULL,
+        repo_rev TEXT NOT NULL,
+        data BLOB NOT NULL,
+        removed_at TEXT,
+        PRIMARY KEY (space, did)
+      );
+      CREATE INDEX IF NOT EXISTS space_writer_space_rev_idx ON space_writer (space, space_rev);
+      CREATE TABLE IF NOT EXISTS space_notify_registration (
+        space TEXT NOT NULL REFERENCES space (uri),
+        endpoint TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        expiry_notified INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (space, endpoint, token)
       );
     `
   }

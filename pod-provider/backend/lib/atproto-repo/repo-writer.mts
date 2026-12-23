@@ -49,6 +49,7 @@ import {
   spaceCommit
 } from './space-repo.mts';
 import type { SpaceCommitJson, SpaceWriteInput } from './space-repo.mts';
+import * as authority from './space-authority.mts';
 
 export const MAX_WRITES_PER_COMMIT = 200;
 export const MAX_RECORD_BYTES = 1_000_000;
@@ -889,6 +890,175 @@ export class RepoWriter {
         }
       }
     });
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Permissioned spaces, authority side (space-authority.mts): the spaces this account governs.
+  // -------------------------------------------------------------------------------------------------------------
+
+  /** Run a planned authority change: plan, prepare its published records' writes, apply, all under the DID's lock. */
+  private async spaceAuthorityChange<T>(
+    did: string,
+    ref: import('@atproto/syntax').SpaceRef,
+    plan: (db: Database) => SpaceWriteInput[],
+    apply: (db: Database, prepared: authority.PreparedWrites) => T
+  ): Promise<T> {
+    return this.mutex.run(did, () =>
+      this.store.use(did, async handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        const prepared = await authority.preparePublished(ref, plan(handle.db));
+        let result: T | undefined;
+        handle.db
+          .transaction(() => {
+            result = apply(handle.db, prepared);
+          })
+          .immediate();
+        return result as T;
+      })
+    );
+  }
+
+  /** com.atproto.space.createSpace. */
+  async spaceCreate(input: { did: string; spaceType: string; skey?: string; policy: unknown }) {
+    const did = this.checkDid(input?.did);
+    const { ref, policy } = authority.checkCreateInput(did, input);
+    const commit = await this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planCreateSpace(db, ref, policy),
+      (db, prepared) => authority.createSpace(db, ref, policy, prepared, this.now)
+    );
+    return { space: ref.toString(), commit };
+  }
+
+  /** com.atproto.space.updateSpace. */
+  async spaceUpdate(input: { did: string; space: string; policy: unknown }) {
+    const did = this.checkDid(input?.did);
+    const ref = authority.ownSpace(did, input.space);
+    const policy = authority.normalizePolicy(input.policy);
+    const commit = await this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planUpdateSpace(db, ref, policy),
+      (db, prepared) => authority.updateSpace(db, ref, policy, prepared, this.now)
+    );
+    return { commit };
+  }
+
+  /** com.atproto.space.deleteSpace: the syncers owed a deletion notice (deleted false: already deleted). */
+  async spaceDelete(input: { did: string; space: string }) {
+    const did = this.checkDid(input?.did);
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: ReturnType<typeof authority.deleteSpace> = null;
+        handle.db
+          .transaction(() => {
+            result = authority.deleteSpace(handle.db, did, input.space, this.now);
+          })
+          .immediate();
+        const deleted = result as ReturnType<typeof authority.deleteSpace>;
+        return deleted
+          ? { deleted: true, registrations: deleted.registrations }
+          : { deleted: false, registrations: [] };
+      })
+    );
+  }
+
+  /** com.atproto.memberspace.putMembers. */
+  async spacePutMembers(input: { did: string; space: string; members: unknown }) {
+    const did = this.checkDid(input?.did);
+    const ref = authority.ownSpace(did, input.space);
+    const members = authority.checkMembers(input.members);
+    return this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planPutMembers(db, ref, members),
+      (db, prepared) => authority.putMembers(db, ref, members, prepared, this.now)
+    );
+  }
+
+  /** com.atproto.memberspace.removeMembers. */
+  async spaceRemoveMembers(input: { did: string; space: string; dids: unknown }) {
+    const did = this.checkDid(input?.did);
+    const ref = authority.ownSpace(did, input.space);
+    const dids = authority.checkDids(input.dids);
+    return this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planRemoveMembers(db, ref, dids),
+      (db, prepared) => authority.removeMembers(db, ref, dids, prepared, this.now)
+    );
+  }
+
+  /** A synchronous authority write (writer set, registrations) in one transaction under the DID's lock. */
+  private async spaceAuthorityWrite<T>(did: string, write: (db: Database) => T): Promise<T> {
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: T | undefined;
+        handle.db
+          .transaction(() => {
+            result = write(handle.db);
+          })
+          .immediate();
+        return result as T;
+      })
+    );
+  }
+
+  /** Record a member's newer repo state (notifyRepoUpdate, already authorized): the sequenced entry, or null. */
+  async spaceRecordWriter(input: { did: string; space: string; repo: string; repoRev: string; data: string }) {
+    const did = this.checkDid(input?.did);
+    return { entry: await this.spaceAuthorityWrite(did, db => authority.recordWriter(db, did, input, this.now)) };
+  }
+
+  /** com.atproto.space.removeWriter: the sequenced removal, or null when the repo was not a writer. */
+  async spaceRemoveWriter(input: { did: string; space: string; repo: string }) {
+    const did = this.checkDid(input?.did);
+    return { entry: await this.spaceAuthorityWrite(did, db => authority.removeWriter(db, did, input, this.now)) };
+  }
+
+  /** Register, renew or withdraw a syncer's endpoint for a space's notices. */
+  async spacePutNotifyRegistration(input: {
+    did: string;
+    space: string;
+    endpoint: string;
+    token: string;
+    expiresAt?: string;
+    remove?: boolean;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.spaceAuthorityWrite(did, db => authority.putNotifyRegistration(db, did, input));
+  }
+
+  /** The registrations a writer-set update goes to; lapsed ones are claimed for their one expiry notice. */
+  async spaceClaimNotifyTargets(input: { did: string; space: string }) {
+    const did = this.checkDid(input?.did);
+    return this.spaceAuthorityWrite(did, db => authority.claimNotifyTargets(db, did, input, this.now));
+  }
+
+  async spaceGet(input: { did: string; space: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.getSpace(handle.db, did, input.space));
+  }
+
+  async spaceListMembers(input: { did: string; space: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.listMembers(handle.db, did, input));
+  }
+
+  async spaceGetMember(input: { did: string; space: string; member: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.getMember(handle.db, did, input));
+  }
+
+  async spaceListWriters(input: { did: string; space: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.listWriters(handle.db, did, input));
+  }
+
+  async spaceSyncState(input: { did: string; space: string; endpoint?: string; token?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.syncState(handle.db, did, input));
   }
 
   async spaceListSpaces(input: {

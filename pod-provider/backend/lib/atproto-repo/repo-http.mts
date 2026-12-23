@@ -21,6 +21,21 @@
  *   GET  /internal/atproto/repo/spaceListRepoOps     ?did&space[&since&cursor&limit&excludeValues=true]
  *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&spaceType&spaceDid]
  *   GET  /internal/atproto/repo/spaceGetRepo         ?did&space   application/vnd.dasl.star, MAC in X-Space-Mac-Headers
+ *   Permissioned spaces, authority side (space-authority.mts):
+ *   POST /internal/atproto/repo/spaceCreate              JSON {did, spaceType, skey?, policy}   {space, commit}
+ *   POST /internal/atproto/repo/spaceUpdate              JSON {did, space, policy}               {commit}
+ *   POST /internal/atproto/repo/spaceDelete              JSON {did, space}                       {deleted, registrations}
+ *   POST /internal/atproto/repo/spacePutMembers          JSON {did, space, members}              {commit, removedWriters}
+ *   POST /internal/atproto/repo/spaceRemoveMembers       JSON {did, space, dids}                 {commit, removedWriters}
+ *   POST /internal/atproto/repo/spaceRecordWriter        JSON {did, space, repo, repoRev, data}  {entry}
+ *   POST /internal/atproto/repo/spaceRemoveWriter        JSON {did, space, repo}                 {entry}
+ *   POST /internal/atproto/repo/spacePutNotifyRegistration JSON {did, space, endpoint, token, expiresAt?, remove?}
+ *   POST /internal/atproto/repo/spaceClaimNotifyTargets  JSON {did, space}                       {active, lapsed}
+ *   GET  /internal/atproto/repo/spaceGet           ?did&space
+ *   GET  /internal/atproto/repo/spaceListMembers   ?did&space[&limit&cursor]
+ *   GET  /internal/atproto/repo/spaceGetMember     ?did&space&member
+ *   GET  /internal/atproto/repo/spaceListWriters   ?did&space[&limit&cursor]
+ *   GET  /internal/atproto/repo/spaceSyncState     ?did&space[&endpoint&token]
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed application/vnd.ipld.car, header Atproto-Repo-Rev
  *   GET  /internal/atproto/repo/listRepos     [?limit<=1000&cursor=<did>]  {repos: [{did, head, rev, active, status?}], cursor?}
  *   GET  /internal/atproto/repo/getRepoStatus ?did   {did, active, status?, rev?}; 404 RepoNotFound
@@ -44,6 +59,28 @@ import type { RepoWriter } from './repo-writer.mts';
 import type { SqliteEventSequencer } from './sequencer.mts';
 
 const PREFIX = '/internal/atproto/repo/';
+
+type SpaceAuthorityPost =
+  | 'spaceCreate'
+  | 'spaceUpdate'
+  | 'spaceDelete'
+  | 'spacePutMembers'
+  | 'spaceRemoveMembers'
+  | 'spaceRecordWriter'
+  | 'spaceRemoveWriter'
+  | 'spacePutNotifyRegistration'
+  | 'spaceClaimNotifyTargets';
+const SPACE_AUTHORITY_POSTS: ReadonlySet<string> = new Set<SpaceAuthorityPost>([
+  'spaceCreate',
+  'spaceUpdate',
+  'spaceDelete',
+  'spacePutMembers',
+  'spaceRemoveMembers',
+  'spaceRecordWriter',
+  'spaceRemoveWriter',
+  'spacePutNotifyRegistration',
+  'spaceClaimNotifyTargets'
+]);
 export const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 
 export const FRAMES_CONTENT_TYPE = 'application/vnd.atproto.frames';
@@ -223,6 +260,12 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         sendJson(res, 200, await writer.spaceApplyWrites(body as never));
         return;
       }
+      if (req.method === 'POST' && SPACE_AUTHORITY_POSTS.has(method)) {
+        const body = await readJsonBody(req, maxBodyBytes);
+        const handler = writer[method as SpaceAuthorityPost] as (input: never) => Promise<unknown>;
+        sendJson(res, 200, await handler.call(writer, body as never));
+        return;
+      }
       if (req.method === 'POST' && method === 'spaceClearRecords') {
         const body = await readJsonBody(req, maxBodyBytes);
         sendJson(res, 200, (await writer.spaceClearRecords(body as never)) ?? { commit: null });
@@ -366,6 +409,51 @@ export function repoHttpHandler(options: RepoHttpOptions) {
           );
           return;
         }
+        case 'spaceGet':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGet({ did: query(url, 'did') as string, space: query(url, 'space') as string })
+          );
+          return;
+        case 'spaceListMembers':
+        case 'spaceListWriters': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer[method]({
+              did: query(url, 'did') as string,
+              space: query(url, 'space') as string,
+              ...(limit !== undefined ? { limit: Number(limit) } : {}),
+              ...(query(url, 'cursor', false) !== undefined ? { cursor: query(url, 'cursor', false) } : {})
+            })
+          );
+          return;
+        }
+        case 'spaceGetMember':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGetMember({
+              did: query(url, 'did') as string,
+              space: query(url, 'space') as string,
+              member: query(url, 'member') as string
+            })
+          );
+          return;
+        case 'spaceSyncState':
+          sendJson(
+            res,
+            200,
+            await writer.spaceSyncState({
+              did: query(url, 'did') as string,
+              space: query(url, 'space') as string,
+              endpoint: query(url, 'endpoint', false),
+              token: query(url, 'token', false)
+            })
+          );
+          return;
         case 'spaceGetRepo': {
           const exported = await writer.spaceGetRepo({
             did,

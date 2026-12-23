@@ -862,6 +862,49 @@ const ATPROTO_MUTE_RESOLVE_MEMORY = 10000;
 // Set by the server on create, never taken from the request data.
 const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
 
+// Where a Settings filter counts as one a Bluesky app applies: none listed (everywhere), or any place posts show.
+const MUTED_WORD_CONTEXTS = new Set(['home', 'public', 'feeds', 'thread', 'account', 'search', 'notifications']);
+const MAX_MUTED_WORDS = 1000;
+
+/**
+ * Settings keyword filters as app.bsky.actor.defs#mutedWord items: one per term of each filter that is on, hasn't
+ * ended and applies where posts show. A tags-only filter targets tags; any other, the text and tags. Each item's id
+ * is a hash of the filter and term, so Bluesky apps see the same word from one push to the next.
+ */
+export function mutedWordsFromFilters(filters: SettingsEntry[], now: number) {
+  const items: { id: string; value: string; targets: string[]; expiresAt?: string }[] = [];
+  const seen = new Set<string>();
+  for (const filter of filters) {
+    if (!filter || filter.enabled === false) continue;
+    const ends = Date.parse(typeof filter.expiresAt === 'string' ? filter.expiresAt : '');
+    if (Number.isFinite(ends) && ends <= now) continue;
+    const contexts = Array.isArray(filter.contexts) ? filter.contexts : [];
+    if (contexts.length > 0 && !contexts.some((place: unknown) => MUTED_WORD_CONTEXTS.has(place as string))) continue;
+    const targets = filter.scope === 'tags' ? ['tag'] : ['content', 'tag'];
+    const terms = Array.isArray(filter.terms) ? filter.terms : [filter.pattern];
+    for (const raw of terms) {
+      if (typeof raw !== 'string') continue;
+      const value = raw.trim().slice(0, 100);
+      const key = `${targets.join(',')}\n${value.toLowerCase()}`;
+      if (!value || seen.has(key)) continue;
+      seen.add(key);
+      const id = crypto
+        .createHash('sha256')
+        .update(`${String(filter.id ?? '')}\n${value}`)
+        .digest('hex')
+        .slice(0, 24);
+      items.push({
+        id: `apods-${id}`,
+        value,
+        targets,
+        ...(Number.isFinite(ends) ? { expiresAt: new Date(ends).toISOString() } : {})
+      });
+      if (items.length >= MAX_MUTED_WORDS) return items;
+    }
+  }
+  return items;
+}
+
 const CONTEXT = {
   apods: 'https://activitypods.org/ns/core#',
   dc: 'http://purl.org/dc/terms/',
@@ -3216,6 +3259,7 @@ export const UserSettingsApiService = {
       }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
       if (c === 'trust-sources') this.announceDomainBlocks(webId, [data]);
+      if (c === 'filters') await this.pushMutedWordsToPreferences(ctx, webId);
 
       return { data: created };
     },
@@ -3278,6 +3322,7 @@ export const UserSettingsApiService = {
         await this.pushLabelersToPreferences(ctx, webId);
       }
       if (container === 'trust-sources') this.announceDomainBlocks(webId, [existing, next]);
+      if (container === 'filters') await this.pushMutedWordsToPreferences(ctx, webId);
 
       return { data: next };
     },
@@ -4043,6 +4088,7 @@ export const UserSettingsApiService = {
       if (container === 'trust-sources' && this.isAtprotoLabelerSource(existing)) {
         await this.pushLabelersToPreferences(ctx, webId);
       }
+      if (container === 'filters') await this.pushMutedWordsToPreferences(ctx, webId);
 
       return { deleted: true };
     },
@@ -4910,6 +4956,31 @@ export const UserSettingsApiService = {
       } catch (error) {
         this.logger.warn(
           '[user-settings] could not set the ATProto labelers from Settings: %s',
+          (error as Error).message
+        );
+        return null;
+      }
+    },
+
+    /**
+     * The keyword filters kept readable in Settings, as Bluesky muted words, so that Bluesky apps on the account
+     * apply them too. Filters are private by default: Paper keeps them encrypted in the chat vault and writes a
+     * readable copy here only while the owner shares them with other apps ("Share keyword filters with other
+     * apps"), and deletes that copy when sharing is turned off. So the readable filters are exactly what the owner
+     * chose to share, and an empty list takes the muted words away again. Best effort: a failure is logged.
+     */
+    async pushMutedWordsToPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return null;
+        const filters = await this.listByContainer(ctx, webId, 'filters', { skipAtprotoMirror: true });
+        return await ctx.call('atproto.block-enforcement.setMutedWords', {
+          ownerUri: webId,
+          items: mutedWordsFromFilters(filters, Date.now())
+        });
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not share the keyword filters as muted words: %s',
           (error as Error).message
         );
         return null;

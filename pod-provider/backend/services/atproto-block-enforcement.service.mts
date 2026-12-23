@@ -17,7 +17,7 @@
 //    (app.bsky.graph.listblock records in the owner's repo). A subscription blocks every member of the moderation
 //    list, mutually, like a block; the sidecar reads the members from the list owner's repo and folds them into
 //    its relationships answer, so the checks here cover list blocks unchanged.
-//  - getPreferences / setLabelers / setModerationPreferences: the owner's ATProto preferences, kept by the sidecar
+//  - getPreferences / setLabelers / setModerationPreferences / setMutedWords: the owner's ATProto preferences, kept by the sidecar
 //    for accounts hosted there (app.bsky.actor.getPreferences), the labelers chosen in Settings, and the label
 //    preferences (contentLabelPref, adultContentPref) set in Settings.
 //  - POST /api/internal/atproto-blocks/notify: the sidecar's notice of a block record change, a block-list
@@ -489,6 +489,23 @@ export const AtprotoBlockEnforcementService = {
         return this.sidecarRequest('POST', '/api/internal/atproto/preferences/labelers', {
           canonicalAccountId: ctx.params.ownerUri,
           labelers: ctx.params.labelers
+        });
+      }
+    },
+    /**
+     * The keyword filters the owner shares with other apps, as Bluesky muted words: the sidecar replaces the
+     * account's mutedWordsPref with these ([] removes it), keeping every other preference (not announced back).
+     */
+    setMutedWords: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        items: { type: 'array', items: 'object', max: 1000 }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/muted-words', {
+          canonicalAccountId: ctx.params.ownerUri,
+          items: ctx.params.items
         });
       }
     },

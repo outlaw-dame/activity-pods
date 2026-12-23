@@ -391,3 +391,53 @@ describe('conversation order', () => {
     expect(results.map(r => r.sequence)).toEqual([1, 2, 3]);
   });
 });
+
+describe('keyword filters shared as Bluesky muted words', () => {
+  const {
+    mutedWordsFromFilters,
+    UserSettingsApiService
+  } = require('../services/dashboard/user-settings-api.service.mts');
+  const NOW = Date.parse('2026-12-23T12:00:00Z');
+
+  it('turns the filters that are on into muted words, one per term', () => {
+    const items = mutedWordsFromFilters(
+      [
+        { id: 'f1', terms: ['Spoiler', ' finale '], contexts: [] },
+        { id: 'f2', terms: ['#nsfw'], scope: 'tags', expiresAt: '2027-01-01T00:00:00Z' },
+        { id: 'f3', terms: ['off'], enabled: false },
+        { id: 'f4', terms: ['ended'], expiresAt: '2026-12-01T00:00:00Z' },
+        { id: 'f5', terms: ['dm only'], contexts: ['messages'] },
+        { id: 'f6', pattern: 'spoiler' }
+      ],
+      NOW
+    );
+    expect(items.map(({ value, targets }) => ({ value, targets }))).toEqual([
+      { value: 'Spoiler', targets: ['content', 'tag'] },
+      { value: 'finale', targets: ['content', 'tag'] },
+      { value: '#nsfw', targets: ['tag'] }
+    ]);
+    expect(items[2].expiresAt).toBe('2027-01-01T00:00:00.000Z');
+    expect(items[0].id).toMatch(/^apods-[0-9a-f]{24}$/);
+    expect(mutedWordsFromFilters([{ id: 'f1', terms: ['Spoiler'] }], NOW)[0].id).toBe(items[0].id);
+  });
+
+  it('sends the whole list, and nothing for an account hosted elsewhere', async () => {
+    const service = {
+      logger: { warn: jest.fn() },
+      ...UserSettingsApiService.methods,
+      getAtprotoBindingForWebId: jest.fn(async () => ({ atprotoDid: 'did:plc:alice' })),
+      isExternalAtprotoBinding: () => false,
+      listByContainer: jest.fn(async () => [{ id: 'f1', terms: ['spoiler'] }])
+    };
+    const ctx = { meta: { webId: ALICE }, call: jest.fn(async () => ({ changed: true })) };
+    await service.pushMutedWordsToPreferences(ctx, ALICE);
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.setMutedWords', {
+      ownerUri: ALICE,
+      items: [expect.objectContaining({ value: 'spoiler', targets: ['content', 'tag'] })]
+    });
+    service.isExternalAtprotoBinding = () => true;
+    ctx.call.mockClear();
+    await service.pushMutedWordsToPreferences(ctx, ALICE);
+    expect(ctx.call).not.toHaveBeenCalled();
+  });
+});

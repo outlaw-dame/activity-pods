@@ -52,6 +52,7 @@ ADD backend/scripts/patch-semapps-middlewares-content-type-params.js /app/backen
 ADD backend/scripts/patch-node-fetch-user-agent.js /app/backend/scripts/patch-node-fetch-user-agent.js
 ADD backend/scripts/patch-semapps-solid-webhook-keep-channel.js /app/backend/scripts/patch-semapps-solid-webhook-keep-channel.js
 ADD backend/scripts/patch-oidc-provider-solid-token.js /app/backend/scripts/patch-oidc-provider-solid-token.js
+ADD backend/scripts/patch-domutils-v3-names.js /app/backend/scripts/patch-domutils-v3-names.js
 RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean
 
 ADD backend /app/backend

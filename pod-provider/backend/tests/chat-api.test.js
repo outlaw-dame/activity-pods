@@ -457,3 +457,101 @@ describe('keyword filters shared as Bluesky muted words', () => {
     expect(ctx.call).not.toHaveBeenCalled();
   });
 });
+
+describe('Bluesky chat through the sidecar', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  function bskyService() {
+    const service = createService();
+    service.settings = {
+      ...service.settings,
+      sidecarUrl: 'http://sidecar:8080',
+      sidecarToken: 'tok',
+      bskyTimeoutMs: 1000
+    };
+    return service;
+  }
+
+  it('passes a read on as the owner, with the sidecar token', async () => {
+    const service = bskyService();
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ convos: [] }), { status: 200 }));
+    const ctx = createCtx({ nsid: 'chat.bsky.convo.listConvos', limit: '20' }, () => null);
+    await expect(run(service, 'bskyRead', ctx)).resolves.toEqual({ convos: [] });
+    const [url, init] = global.fetch.mock.calls[0];
+    expect(url).toBe('http://sidecar:8080/internal/atproto/chat');
+    expect(init.headers.authorization).toBe('Bearer tok');
+    expect(JSON.parse(init.body)).toEqual({
+      webId: ALICE,
+      method: 'GET',
+      nsid: 'chat.bsky.convo.listConvos',
+      query: { limit: '20' }
+    });
+    expect(ctx.call).toHaveBeenCalledWith('user-settings-api.delegatedAccess', {
+      permissions: ['read:chat', 'write:chat']
+    });
+  });
+
+  it('needs write:chat to send, and sends the body', async () => {
+    const service = bskyService();
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ id: 'm1' }), { status: 200 }));
+    const ctx = createCtx({ nsid: 'chat.bsky.convo.sendMessage', convoId: 'c1', message: { text: 'hi' } }, () => null);
+    await expect(run(service, 'bskyWrite', ctx)).resolves.toEqual({ id: 'm1' });
+    expect(ctx.call).toHaveBeenCalledWith('user-settings-api.delegatedAccess', { permissions: ['write:chat'] });
+    expect(JSON.parse(global.fetch.mock.calls[0][1].body).body).toEqual({ convoId: 'c1', message: { text: 'hi' } });
+  });
+
+  it('refuses methods outside the list, and a write method by GET', async () => {
+    const service = bskyService();
+    global.fetch = jest.fn();
+    for (const [action, nsid] of [
+      ['bskyRead', 'chat.bsky.moderation.getActorMetadata'],
+      ['bskyRead', 'chat.bsky.convo.sendMessage'],
+      ['bskyWrite', 'chat.bsky.convo.listConvos'],
+      ['bskyRead', 'app.bsky.feed.getTimeline']
+    ]) {
+      await expect(
+        run(
+          service,
+          action,
+          createCtx({ nsid }, () => null)
+        )
+      ).rejects.toMatchObject({ code: 400 });
+    }
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('says so when the account has no Bluesky identity, and hides the sidecar token refusal', async () => {
+    const service = bskyService();
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ error: 'NoBlueskyAccount' }), { status: 404 }));
+    await expect(
+      run(
+        service,
+        'bskyRead',
+        createCtx({ nsid: 'chat.bsky.convo.listConvos' }, () => null)
+      )
+    ).rejects.toMatchObject({ code: 404, type: 'NO_BLUESKY_ACCOUNT' });
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
+    await expect(
+      run(
+        service,
+        'bskyRead',
+        createCtx({ nsid: 'chat.bsky.convo.listConvos' }, () => null)
+      )
+    ).rejects.toMatchObject({ code: 503 });
+  });
+
+  it('is unavailable without a sidecar token', async () => {
+    const service = createService();
+    service.settings = { ...service.settings, sidecarUrl: 'http://sidecar:8080', sidecarToken: '' };
+    await expect(
+      run(
+        service,
+        'bskyRead',
+        createCtx({ nsid: 'chat.bsky.convo.listConvos' }, () => null)
+      )
+    ).rejects.toMatchObject({ code: 503 });
+  });
+});

@@ -17,6 +17,12 @@
  *   GET    /api/chat/vault/item?itemKey=                  one item, with its ciphertext               (read:chat)
  *   PUT    /api/chat/vault          { item }              store or replace one item                   (write:chat)
  *   DELETE /api/chat/vault?itemKey=[&ifVersion]           remove one item                             (write:chat)
+ *   GET    /api/chat/bsky/:method[?...]                   a Bluesky chat read, for a Bluesky-only contact (read:chat)
+ *   POST   /api/chat/bsky/:method        { ... }          a Bluesky chat write, for a Bluesky-only contact (write:chat)
+ *
+ * Bluesky chat (chat.bsky.*) isn't encrypted and is kept by Bluesky's chat service, as for any Bluesky account; it is
+ * for people who are on Bluesky only. The call goes through the sidecar, which passes it on as the owner's own
+ * account (a service-auth token for their DID), the same way a Bluesky app signed in to this server reaches chat.
  *
  * Vault lists leave the ciphertext out unless ?withCiphertext=true, and then return 20 items at most, so a page
  * stays a few MB at worst.
@@ -48,6 +54,7 @@ import {
   vaultSlug
 } from '../lib/chat-vault.mts';
 import { idOf, isKeyPackage, isMlsMessage, mlsTypeOf, typesOf } from '../lib/mls-activitypub.mts';
+import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 
 const { MoleculerError } = moleculer.Errors;
 const require = createRequire(import.meta.url);
@@ -66,7 +73,14 @@ interface ChatContext {
 }
 type Row = Record<string, { value: string } | undefined>;
 interface ChatThis {
-  settings: { routePath: string; baseUrl: string; enabled: boolean };
+  settings: {
+    routePath: string;
+    baseUrl: string;
+    enabled: boolean;
+    sidecarUrl: string;
+    sidecarToken: string;
+    bskyTimeoutMs: number;
+  };
   broker: { call: (action: string, params: object) => Promise<unknown> };
   logger: { info: (...a: unknown[]) => void; warn: (...a: unknown[]) => void };
   locks: Map<string, Promise<unknown>>;
@@ -81,7 +95,32 @@ interface ChatThis {
   isConversationOf: (ctx: ChatContext, ownerUri: string, conversationUri: string) => Promise<boolean>;
   limitOf: (value: unknown, fallback: number, max: number) => number;
   noStore: (ctx: ChatContext) => void;
+  bsky: (ctx: ChatContext, method: 'GET' | 'POST') => Promise<unknown>;
 }
+
+/** The Bluesky chat methods Paper and other apps with Chat may use: conversations, messages, reactions, read state. */
+export const BSKY_CHAT_READS: ReadonlySet<string> = new Set([
+  'chat.bsky.convo.listConvos',
+  'chat.bsky.convo.getConvo',
+  'chat.bsky.convo.getConvoForMembers',
+  'chat.bsky.convo.getConvoAvailability',
+  'chat.bsky.convo.getMessages',
+  'chat.bsky.convo.getLog'
+]);
+export const BSKY_CHAT_WRITES: ReadonlySet<string> = new Set([
+  'chat.bsky.convo.sendMessage',
+  'chat.bsky.convo.sendMessageBatch',
+  'chat.bsky.convo.updateRead',
+  'chat.bsky.convo.updateAllRead',
+  'chat.bsky.convo.acceptConvo',
+  'chat.bsky.convo.leaveConvo',
+  'chat.bsky.convo.muteConvo',
+  'chat.bsky.convo.unmuteConvo',
+  'chat.bsky.convo.deleteMessageForSelf',
+  'chat.bsky.convo.addReaction',
+  'chat.bsky.convo.removeReaction'
+]);
+const MAX_BSKY_BODY = 64 * 1024;
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const DC_MODIFIED = 'http://purl.org/dc/terms/modified';
@@ -121,7 +160,14 @@ const ChatApiService = {
     enabled:
       String(process.env.CHAT_API ?? '')
         .trim()
-        .toLowerCase() !== 'false'
+        .toLowerCase() !== 'false',
+    sidecarUrl: sidecarBaseUrl(process.env, [
+      'CHAT_SIDECAR_URL',
+      'MODERATION_LISTS_SIDECAR_URL',
+      'STARTER_PACKS_SIDECAR_URL'
+    ]),
+    sidecarToken: process.env.SIDECAR_TOKEN || '',
+    bskyTimeoutMs: 15_000
   },
   dependencies: ['api', 'activitypub.mls', 'user-settings-api'],
   created(this: ChatThis) {
@@ -151,13 +197,27 @@ const ChatApiService = {
           'GET /vault': 'chat-api.vaultList',
           'GET /vault/item': 'chat-api.vaultGet',
           'PUT /vault': 'chat-api.vaultPut',
-          'DELETE /vault': 'chat-api.vaultDelete'
+          'DELETE /vault': 'chat-api.vaultDelete',
+          'GET /bsky/:nsid': 'chat-api.bskyRead',
+          'POST /bsky/:nsid': 'chat-api.bskyWrite'
         }
       },
       toBottom: false
     });
   },
   actions: {
+    bskyRead: {
+      async handler(this: ChatThis, ctx: ChatContext) {
+        return this.bsky(ctx, 'GET');
+      }
+    },
+
+    bskyWrite: {
+      async handler(this: ChatThis, ctx: ChatContext) {
+        return this.bsky(ctx, 'POST');
+      }
+    },
+
     messages: {
       async handler(this: ChatThis, ctx: ChatContext) {
         const owner = await this.access(ctx, 'read:chat');
@@ -523,6 +583,61 @@ const ChatApiService = {
     }
   },
   methods: {
+    /**
+     * One Bluesky chat call for the owner, through the sidecar: a read needs read:chat and a write needs write:chat,
+     * and only the methods listed above go. The chat service's answer (and its status) comes back as it is.
+     */
+    async bsky(this: ChatThis, ctx: ChatContext, method: 'GET' | 'POST') {
+      const nsid = String(ctx.params.nsid ?? '');
+      const allowed = method === 'GET' ? BSKY_CHAT_READS : BSKY_CHAT_WRITES;
+      if (!allowed.has(nsid)) throw httpError('Not a Bluesky chat method Paper may use', 400, 'CHAT_INVALID');
+      const owner = await this.access(ctx, method === 'GET' ? 'read:chat' : 'write:chat');
+      const { sidecarUrl, sidecarToken, bskyTimeoutMs } = this.settings;
+      if (!sidecarUrl || !sidecarToken) throw httpError('Bluesky chat is not available here', 503, 'CHAT_UNAVAILABLE');
+      const { nsid: _nsid, ...rest } = ctx.params;
+      void _nsid;
+      const query: Record<string, string | string[]> = {};
+      let body: Json | undefined;
+      if (method === 'GET') {
+        for (const [key, value] of Object.entries(rest)) {
+          if (typeof value === 'string') query[key] = value;
+          else if (Array.isArray(value) && value.every(item => typeof item === 'string'))
+            query[key] = value as string[];
+        }
+      } else {
+        body = rest as Json;
+        if (JSON.stringify(body).length > MAX_BSKY_BODY) throw httpError('Too large', 413, 'CHAT_INVALID');
+      }
+      let response: Response;
+      try {
+        response = await fetch(`${sidecarUrl}/internal/atproto/chat`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${sidecarToken}` },
+          body: JSON.stringify({ webId: owner, method, nsid, query, ...(method === 'POST' ? { body } : {}) }),
+          signal: AbortSignal.timeout(bskyTimeoutMs)
+        });
+      } catch {
+        throw httpError('Bluesky chat did not answer', 502, 'CHAT_UPSTREAM');
+      }
+      const answer = (await response.json().catch(() => null)) as Json | null;
+      if (response.status === 401) {
+        this.logger.warn('[chat-api] the sidecar refused the token for Bluesky chat');
+        throw httpError('Bluesky chat is not available here', 503, 'CHAT_UNAVAILABLE');
+      }
+      if (response.status === 404 && answer?.error === 'NoBlueskyAccount') {
+        throw httpError('This account has no Bluesky identity here', 404, 'NO_BLUESKY_ACCOUNT');
+      }
+      if (!response.ok) {
+        const status =
+          response.status === 400 || response.status === 403 || response.status === 404 ? response.status : 502;
+        const message =
+          typeof answer?.message === 'string' ? answer.message.slice(0, 300) : 'Bluesky chat refused the request';
+        const error = typeof answer?.error === 'string' ? answer.error.slice(0, 60) : 'UpstreamFailure';
+        throw new MoleculerError(message, status, 'BSKY_CHAT_ERROR', { error });
+      }
+      return answer ?? {};
+    },
+
     /**
      * The owner a request acts for: their own session, or an app holding `permission` for them (the moderation API's
      * rule, user-settings-api.delegatedAccess). Only accounts of this provider have Chat here.

@@ -452,3 +452,63 @@ describePg('push subscription store (Postgres)', () => {
     expect(await store.remove(ALICE, 'https://push.example/none')).toBe(false);
   });
 });
+
+describe('live word to open screens', () => {
+  const ALICE_ = 'https://pod.example/alice';
+  const make = ({ exclusions = { actorUris: [], dids: [] }, live = true } = {}) => {
+    const published = [];
+    const self = {
+      settings: { liveEnabled: live },
+      logger: { warn: jest.fn() },
+      broker: { call: jest.fn(async (action, params) => published.push({ action, params })) },
+      exclusionsFor: jest.fn(async () => exclusions),
+      backgroundCtx: () => ({})
+    };
+    self.announce = NotificationsService.methods.announce.bind(self);
+    self.announceCreated = NotificationsService.methods.announceCreated.bind(self);
+    return { self, published };
+  };
+  const created = over => ({
+    id: '41',
+    account: ALICE_,
+    kind: 'reply',
+    actorUri: 'https://remote.example/bob',
+    actorDid: null,
+    ...over
+  });
+
+  test('one word per account per write, naming the newest id and the kinds, no text and no actor', async () => {
+    const { self, published } = make();
+    await self.announceCreated([created(), created({ id: '43', kind: 'favourite' }), created({ id: '42' })]);
+    expect(published).toEqual([
+      {
+        action: 'realtime-private-emitter.publish',
+        params: {
+          topic: 'notifications',
+          event: 'notification',
+          principal: ALICE_,
+          id: 'notification:43',
+          payload: { type: 'notification', id: '43', kinds: ['reply', 'favourite'] }
+        }
+      }
+    ]);
+  });
+
+  test('nothing when every row is from a muted or blocked account, and nothing when switched off', async () => {
+    const muted = make({ exclusions: { actorUris: ['https://remote.example/bob'], dids: [] } });
+    await muted.self.announceCreated([created()]);
+    expect(muted.published).toHaveLength(0);
+    const off = make({ live: false });
+    await off.self.announceCreated([created()]);
+    expect(off.published).toHaveLength(0);
+  });
+
+  test('a stream that is down loses only the word', async () => {
+    const { self } = make();
+    self.broker.call = jest.fn(async () => {
+      throw new Error('redis down');
+    });
+    await expect(self.announceCreated([created()])).resolves.toBeUndefined();
+    expect(self.logger.warn).toHaveBeenCalled();
+  });
+});

@@ -113,6 +113,7 @@ interface NotificationsServiceThis {
     bridgePrefix: string;
     baseUrl: string;
     pushEnabled: boolean;
+    liveEnabled: boolean;
     vapidPublicKey: string;
     vapidPrivateKey: string;
     vapidSubject: string;
@@ -125,6 +126,8 @@ interface NotificationsServiceThis {
   pushFiltersCache: Map<string, { at: number; value: PushFilter[] }>;
   pushSender: typeof sendPush;
   pushCreated: (rows: CreatedNotification[]) => Promise<void>;
+  announceCreated: (rows: CreatedNotification[]) => Promise<void>;
+  announce: (account: string, payload: Record<string, unknown>, id: string) => Promise<void>;
   pushFiltersFor: (account: string) => Promise<PushFilter[] | null>;
   appMayRead: (client: string, account: string) => Promise<boolean | null>;
   appReadCache: Map<string, { at: number; value: boolean }>;
@@ -164,6 +167,8 @@ const NotificationsService = {
     baseUrl: (CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, ''),
     bridgePrefix: `${(CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, '')}/_bridge/canonical/`,
     pushEnabled: process.env.POD_PUSH !== 'false',
+    // Live word to open screens through the sidecar's private stream; POD_NOTIFICATIONS_LIVE=false turns it off.
+    liveEnabled: process.env.POD_NOTIFICATIONS_LIVE !== 'false',
     vapidPublicKey: (process.env.POD_PUSH_VAPID_PUBLIC_KEY || '').trim(),
     vapidPrivateKey: (process.env.POD_PUSH_VAPID_PRIVATE_KEY || '').trim(),
     // RFC 8292: a contact for the push services, a mailto: or an https URL; the Pod's own address by default.
@@ -332,7 +337,11 @@ const NotificationsService = {
         const store = this.requireStore(ctx);
         const id = parseId(ctx.params.last_read_id);
         if (!id) throw new MoleculerError('last_read_id must be a notification id', 400, 'INVALID_INPUT');
-        return { last_read_id: await store.setMarker(await this.requireWebId(ctx), id) };
+        const account = await this.requireWebId(ctx);
+        const lastReadId = await store.setMarker(account, id);
+        // Other screens and devices of the account clear their badge.
+        void this.announce(account, { type: 'marker', last_read_id: lastReadId }, `marker:${lastReadId}`);
+        return { last_read_id: lastReadId };
       }
     },
     dismiss: {
@@ -340,9 +349,11 @@ const NotificationsService = {
         const store = this.requireStore(ctx);
         const id = parseId(ctx.params.id);
         if (!id) throw new MoleculerError('Unknown notification', 404, 'NOT_FOUND');
-        if (!(await store.dismiss(await this.requireWebId(ctx), id))) {
+        const account = await this.requireWebId(ctx);
+        if (!(await store.dismiss(account, id))) {
           throw new MoleculerError('Unknown notification', 404, 'NOT_FOUND');
         }
+        void this.announce(account, { type: 'dismissed' }, `dismissed:${id}`);
         return {};
       }
     },
@@ -351,12 +362,18 @@ const NotificationsService = {
         const store = this.requireStore(ctx);
         const key = typeof ctx.params.group_key === 'string' ? ctx.params.group_key : '';
         if (!key || key.length > 2600) throw new MoleculerError('group_key is required', 400, 'INVALID_INPUT');
-        return { dismissed: await store.dismissGroup(await this.requireWebId(ctx), key) };
+        const account = await this.requireWebId(ctx);
+        const dismissed = await store.dismissGroup(account, key);
+        if (dismissed > 0) void this.announce(account, { type: 'dismissed' }, `dismissed:${Date.now()}`);
+        return { dismissed };
       }
     },
     clear: {
       async handler(this: NotificationsServiceThis, ctx: ApiContext) {
-        return { dismissed: await this.requireStore(ctx).clear(await this.requireWebId(ctx)) };
+        const account = await this.requireWebId(ctx);
+        const dismissed = await this.requireStore(ctx).clear(account);
+        if (dismissed > 0) void this.announce(account, { type: 'dismissed' }, `cleared:${Date.now()}`);
+        return { dismissed };
       }
     },
     /** For the canonical endpoint: true when rows can be recorded durably. */
@@ -470,7 +487,10 @@ const NotificationsService = {
         const created: CreatedNotification[] = [];
         const result = await this.store.recordIntent(ctx.params.intentId, ctx.params.perAccount, created);
         // After the receipt is safe, and without holding it up.
-        if (created.length > 0) void this.pushCreated(created);
+        if (created.length > 0) {
+          void this.pushCreated(created);
+          void this.announceCreated(created);
+        }
         return result;
       }
     }
@@ -498,7 +518,10 @@ const NotificationsService = {
             });
           }
         }
-        if (created.length > 0) void this.pushCreated(created);
+        if (created.length > 0) {
+          void this.pushCreated(created);
+          void this.announceCreated(created);
+        }
       }
     }
   },
@@ -509,6 +532,52 @@ const NotificationsService = {
      * muted or blocked account, nothing a notifications keyword filter hides, and no text one covers. Runs
      * after the write, never holding up an inbox or a receipt; a failure only loses the push.
      */
+    /**
+     * Tells the account's open screens that its list changed, through the private realtime stream the sidecar
+     * serves (FEP-3ab2, topic notifications): one event per account per write, naming only the newest id and the
+     * kinds, never text or who. A screen then reads the list, where mutes, blocks and filters apply; a write whose
+     * every row comes from a muted or blocked account says nothing. A failure only loses the word: screens still
+     * read on a timer.
+     */
+    async announceCreated(this: NotificationsServiceThis, rows: CreatedNotification[]) {
+      const byAccount = new Map<string, CreatedNotification[]>();
+      for (const row of rows) byAccount.set(row.account, [...(byAccount.get(row.account) ?? []), row]);
+      for (const [account, own] of byAccount) {
+        try {
+          const exclusions = await this.exclusionsFor(this.backgroundCtx(), account);
+          const actorUris = new Set(exclusions.actorUris);
+          const dids = new Set(exclusions.dids);
+          const shown = own.filter(
+            row => !(row.actorUri && actorUris.has(row.actorUri)) && !(row.actorDid && dids.has(row.actorDid))
+          );
+          if (shown.length === 0) continue;
+          const newest = shown.reduce((a, b) => (BigInt(b.id) > BigInt(a.id) ? b : a));
+          await this.announce(
+            account,
+            { type: 'notification', id: newest.id, kinds: [...new Set(shown.map(row => row.kind))] },
+            `notification:${newest.id}`
+          );
+        } catch (error) {
+          this.logger.warn('[notifications] Live word not sent', { account, error: (error as Error)?.message });
+        }
+      }
+    },
+
+    async announce(this: NotificationsServiceThis, account: string, payload: Record<string, unknown>, id: string) {
+      if (!this.settings.liveEnabled) return;
+      try {
+        await this.broker.call('realtime-private-emitter.publish', {
+          topic: 'notifications',
+          event: 'notification',
+          principal: account,
+          id,
+          payload
+        });
+      } catch (error) {
+        this.logger.warn('[notifications] Live word not sent', { account, error: (error as Error)?.message });
+      }
+    },
+
     async pushCreated(this: NotificationsServiceThis, rows: CreatedNotification[]) {
       const pushStore = this.pushStore;
       const keys = this.vapidKeys;

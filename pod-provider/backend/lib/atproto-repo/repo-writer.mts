@@ -842,7 +842,7 @@ export class RepoWriter {
         const page = snapshot.prepare(
           'SELECT uri, collection, rkey, value FROM space_record WHERE space = ? AND uri > ? ORDER BY uri ASC LIMIT 500'
         );
-        async function* records() {
+        const records = async function* () {
           let after = '';
           for (;;) {
             const rows = page.all(space, after) as {
@@ -857,7 +857,7 @@ export class RepoWriter {
             if (!last) return;
             after = last.uri;
           }
-        }
+        };
         const chunks: Uint8Array[] = [];
         let size = 0;
         for await (const chunk of writeRepoStar(

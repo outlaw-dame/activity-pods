@@ -21,6 +21,8 @@
  *   GET  /internal/atproto/repo/spaceListRepoOps     ?did&space[&since&cursor&limit&excludeValues=true]
  *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&spaceType&spaceDid]
  *   GET  /internal/atproto/repo/spaceGetRepo         ?did&space   application/vnd.dasl.star, MAC in X-Space-Mac-Headers
+ *   POST /internal/atproto/repo/spaceImportRepo      ?did   body application/vnd.dasl.star (the account's repo in a space)
+ *                                                    {space, commit}
  *   Permissioned spaces, authority side (space-authority.mts):
  *   POST /internal/atproto/repo/spaceCreate              JSON {did, spaceType, skey?, policy}   {space, commit}
  *   POST /internal/atproto/repo/spaceUpdate              JSON {did, space, policy}               {commit}
@@ -36,6 +38,8 @@
  *   GET  /internal/atproto/repo/spaceGetMember     ?did&space&member
  *   GET  /internal/atproto/repo/spaceListWriters   ?did&space[&limit&cursor]
  *   GET  /internal/atproto/repo/spaceSyncState     ?did&space[&endpoint&token]
+ *   GET  /internal/atproto/repo/spaceExportMeta    ?did&space   application/vnd.dasl.star (atproto-space-meta)
+ *   POST /internal/atproto/repo/spaceImportMeta    ?did   body application/vnd.dasl.star (atproto-space-meta)   {space}
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed application/vnd.ipld.car, header Atproto-Repo-Rev
  *   GET  /internal/atproto/repo/listRepos     [?limit<=1000&cursor=<did>]  {repos: [{did, head, rev, active, status?}], cursor?}
  *   GET  /internal/atproto/repo/getRepoStatus ?did   {did, active, status?, rev?}; 404 RepoNotFound
@@ -56,6 +60,7 @@ import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { internalTokenMatches } from '../internal-bearer-token.mts';
 import type { RepoWriter } from './repo-writer.mts';
+import { MAX_SPACE_META_BYTES, MAX_SPACE_STAR_BYTES } from './repo-writer.mts';
 import type { SqliteEventSequencer } from './sequencer.mts';
 
 const PREFIX = '/internal/atproto/repo/';
@@ -128,6 +133,24 @@ function sendError(res: ServerResponse, error: unknown) {
     return;
   }
   sendJson(res, status, { error: type, message });
+}
+
+/** A STAR archive body (application/vnd.dasl.star), read whole up to maxBytes. */
+async function readStarBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const type = String(req.headers['content-type'] || '');
+  if (!type.toLowerCase().startsWith('application/vnd.dasl.star')) {
+    throw new HttpError(415, 'InvalidRequest', 'Content-Type must be application/vnd.dasl.star');
+  }
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) throw new HttpError(413, 'PayloadTooLarge', 'Body too large');
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > maxBytes) throw new HttpError(413, 'PayloadTooLarge', 'Body too large');
+    parts.push(chunk as Buffer);
+  }
+  return Buffer.concat(parts);
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
@@ -264,6 +287,19 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         const body = await readJsonBody(req, maxBodyBytes);
         const handler = writer[method as SpaceAuthorityPost] as (input: never) => Promise<unknown>;
         sendJson(res, 200, await handler.call(writer, body as never));
+        return;
+      }
+      if (req.method === 'POST' && (method === 'spaceImportMeta' || method === 'spaceImportRepo')) {
+        const did = query(url, 'did') as string;
+        const limit = method === 'spaceImportMeta' ? MAX_SPACE_META_BYTES : MAX_SPACE_STAR_BYTES;
+        const star = await readStarBody(req, limit);
+        sendJson(
+          res,
+          200,
+          method === 'spaceImportMeta'
+            ? await writer.spaceImportMeta({ did, star })
+            : await writer.spaceImportRepo({ did, star })
+        );
         return;
       }
       if (req.method === 'POST' && method === 'spaceClearRecords') {
@@ -454,6 +490,16 @@ export function repoHttpHandler(options: RepoHttpOptions) {
             })
           );
           return;
+        case 'spaceExportMeta': {
+          const star = await writer.spaceExportMeta({ did, space: query(url, 'space') as string });
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.dasl.star',
+            'Content-Length': star.length,
+            'Cache-Control': 'no-store'
+          });
+          res.end(star);
+          return;
+        }
         case 'spaceGetRepo': {
           const exported = await writer.spaceGetRepo({
             did,

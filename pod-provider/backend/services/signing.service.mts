@@ -1195,8 +1195,14 @@ export const SigningService = {
         }
         // The KEM key, when the account has one: the DID may name only this one (publish-kem-key, and a move away
         // drops it).
+        // An unreadable KEM key only blocks its own publication: every other update (a move away above all) goes on
+        // without it.
         if (binding.atKemKeyRef) {
-          provider.kemKey = `did:key:${(await this._kemPublicKey(ctx, binding, binding.atKemKeyRef)).publicKeyMultibase}`;
+          try {
+            provider.kemKey = `did:key:${(await this._kemPublicKey(ctx, binding, binding.atKemKeyRef)).publicKeyMultibase}`;
+          } catch (e) {
+            if (transition.kind === 'publish-kem-key') throw e;
+          }
         }
 
         // A provider key rotation: the new key is one of this account's key resources, never a caller-supplied key.

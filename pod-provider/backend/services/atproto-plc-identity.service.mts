@@ -839,11 +839,15 @@ export const AtprotoPlcIdentityService = {
         throw new MoleculerError('Provider keys are unavailable', 500, 'KEY_UNAVAILABLE');
       }
       // The KEM key is optional (an account made before spaces support has none until it is published).
-      const kem = await ctx.call<{ publicKeyMultibase?: string } | null>(
-        'signing.getAtprotoPublicKey',
-        { canonicalAccountId, purpose: 'kem' },
-        meta
-      );
+      // An unreadable KEM key leaves it out (and the drift check reports it), so it never blocks another update.
+      const kem = await ctx
+        .call<{
+          publicKeyMultibase?: string;
+        } | null>('signing.getAtprotoPublicKey', { canonicalAccountId, purpose: 'kem' }, meta)
+        .catch((error: Error) => {
+          this.logger.warn(`[atproto-plc-identity] KEM key of ${canonicalAccountId} unreadable: ${error.message}`);
+          return null;
+        });
       return {
         rotationKey: `did:key:${rotation.publicKeyMultibase}`,
         commitKey: `did:key:${commit.publicKeyMultibase}`,

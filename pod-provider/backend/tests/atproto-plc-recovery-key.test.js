@@ -1475,12 +1475,18 @@ describe('the KEM key', () => {
     ).toContain('kem-key-mismatch');
   });
 
-  test('a move away drops this host’s KEM key, or takes the new host’s', async () => {
-    for (const newHostKem of [undefined, makeKemKey().didKey]) {
+  test('a move away drops this host’s KEM key, or takes the new host’s, even when the key is unreadable', async () => {
+    for (const [newHostKem, lose] of [
+      [undefined, false],
+      [makeKemKey().didKey, false],
+      [undefined, true]
+    ]) {
       const provider = makeProvider();
       const did = await provider.createIdentity();
       await provider.publishKemKeys();
       expect((await audit(did))[1].operation.verificationMethods.atproto_kem).toBe(provider.kemDidKey());
+      // A KEM key the key store can no longer read must not keep the account from moving.
+      if (lose) provider.keys.delete(provider.binding.atKemKeyRef);
       const newHost = await Secp256k1Keypair.create();
       const newSigning = await Secp256k1Keypair.create();
       const recommended = {

@@ -147,11 +147,15 @@ interface IdentityServiceThis {
     driftCheckEnabled: boolean;
     driftCheckIntervalMs: number;
     driftCheckMaxDids: number;
+    kemPublishEnabled: boolean;
+    kemPublishIntervalMs: number;
+    kemPublishMaxPerRun: number;
   };
   logger: { info: (m: string) => void; warn: (m: string) => void; error: (m: string) => void };
   broker: { call: IdentityContext['call'] };
   redis: Redis | null;
   driftTimer: NodeJS.Timeout | null;
+  kemTimer: NodeJS.Timeout | null;
   requireWebId(ctx: IdentityContext): string;
   signingMeta(): CallOptions;
   getHostedBinding(
@@ -187,6 +191,9 @@ interface IdentityServiceThis {
   announceIdentity(event: PlcOperationEvent): Promise<void>;
   runDriftCheck(): Promise<Record<string, number>>;
   scheduleDriftCheck(): void;
+  kemKey(did: string): string;
+  publishKemKeys(): Promise<Record<string, number>>;
+  scheduleKemPublish(): void;
 }
 
 function hashAccount(canonicalAccountId: string): string {
@@ -255,6 +262,10 @@ export function describePlcOperation(event: PlcOperationEvent, status: NoticeSta
         title = 'Your handle changed';
         message = `The handle of ${did} is now ${plain(transition.handle)}.`;
         break;
+      case 'publish-kem-key':
+        title = 'Your identity has a key for private spaces';
+        message = `This host added its encryption key for private spaces (atproto_kem) to ${did}. It signs nothing and changes nothing else.`;
+        break;
       case 'tombstone':
         title = 'Your staging identity was retired';
         message = `This staging provider retired ${did} in the PLC directory before its data was wiped. The DID no longer resolves.`;
@@ -310,12 +321,22 @@ export const AtprotoPlcIdentityService = {
     keyPrefix: process.env.APODS_ATPROTO_PLC_IDENTITY_REDIS_KEY_PREFIX || 'plc-identity:',
     driftCheckEnabled: process.env.APODS_ATPROTO_PLC_DRIFT_CHECK !== 'false',
     driftCheckIntervalMs: Math.max(60_000, Number(process.env.APODS_ATPROTO_PLC_DRIFT_CHECK_INTERVAL_MS) || DAY_MS),
-    driftCheckMaxDids: Math.max(1, Number(process.env.APODS_ATPROTO_PLC_DRIFT_CHECK_MAX_DIDS) || 100_000)
+    driftCheckMaxDids: Math.max(1, Number(process.env.APODS_ATPROTO_PLC_DRIFT_CHECK_MAX_DIDS) || 100_000),
+    // Publishes each hosted account's KEM key (#atproto_kem, for permissioned spaces) in its DID document. On by
+    // default; APODS_ATPROTO_KEM_PUBLISH=false stops it. At most kemPublishMaxPerRun PLC updates per run, so a large
+    // provider spreads them over several runs and stays well inside the directory's rate limits.
+    kemPublishEnabled: process.env.APODS_ATPROTO_KEM_PUBLISH !== 'false',
+    kemPublishIntervalMs: Math.max(
+      5 * 60_000,
+      Number(process.env.APODS_ATPROTO_KEM_PUBLISH_INTERVAL_MS) || 60 * 60_000
+    ),
+    kemPublishMaxPerRun: Math.max(1, Number(process.env.APODS_ATPROTO_KEM_PUBLISH_MAX_PER_RUN) || 50)
   },
 
   created(this: IdentityServiceThis) {
     this.redis = null;
     this.driftTimer = null;
+    this.kemTimer = null;
   },
 
   async started(this: IdentityServiceThis & { broker: { call: IdentityContext['call'] } }) {
@@ -368,11 +389,14 @@ export const AtprotoPlcIdentityService = {
       toBottom: false
     });
     if (this.settings.driftCheckEnabled && plcSubmissionEnabled()) this.scheduleDriftCheck();
+    if (this.settings.kemPublishEnabled && plcSubmissionEnabled()) this.scheduleKemPublish();
   },
 
   async stopped(this: IdentityServiceThis) {
     if (this.driftTimer) clearInterval(this.driftTimer);
     this.driftTimer = null;
+    if (this.kemTimer) clearTimeout(this.kemTimer);
+    this.kemTimer = null;
     if (this.redis) await this.redis.quit().catch(() => this.redis?.disconnect());
     this.redis = null;
   },
@@ -670,7 +694,10 @@ export const AtprotoPlcIdentityService = {
           // For did:web the rotation keys mean nothing: left out.
           ...(did.startsWith('did:plc:') ? { rotationKeys: [provider.rotationKey] } : {}),
           ...(binding.atprotoHandle ? { alsoKnownAs: [`at://${binding.atprotoHandle}`] } : {}),
-          verificationMethods: { atproto: provider.commitKey },
+          verificationMethods: {
+            atproto: provider.commitKey,
+            ...(provider.kemKey ? { atproto_kem: provider.kemKey } : {})
+          },
           services: endpoint ? { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint } } : {}
         };
       }
@@ -738,6 +765,13 @@ export const AtprotoPlcIdentityService = {
       async handler(this: IdentityServiceThis) {
         return this.runDriftCheck();
       }
+    },
+
+    /** Run the KEM key publication now (operators; it also runs on its own every interval). */
+    publishKemKeys: {
+      async handler(this: IdentityServiceThis) {
+        return this.publishKemKeys();
+      }
     }
   },
 
@@ -804,9 +838,20 @@ export const AtprotoPlcIdentityService = {
       if (!rotation?.publicKeyMultibase || !commit?.publicKeyMultibase) {
         throw new MoleculerError('Provider keys are unavailable', 500, 'KEY_UNAVAILABLE');
       }
+      // The KEM key is optional (an account made before spaces support has none until it is published).
+      // An unreadable KEM key leaves it out (and the drift check reports it), so it never blocks another update.
+      const kem = await ctx
+        .call<{
+          publicKeyMultibase?: string;
+        } | null>('signing.getAtprotoPublicKey', { canonicalAccountId, purpose: 'kem' }, meta)
+        .catch((error: Error) => {
+          this.logger.warn(`[atproto-plc-identity] KEM key of ${canonicalAccountId} unreadable: ${error.message}`);
+          return null;
+        });
       return {
         rotationKey: `did:key:${rotation.publicKeyMultibase}`,
-        commitKey: `did:key:${commit.publicKeyMultibase}`
+        commitKey: `did:key:${commit.publicKeyMultibase}`,
+        ...(kem?.publicKeyMultibase ? { kemKey: `did:key:${kem.publicKeyMultibase}` } : {})
       };
     },
 
@@ -980,6 +1025,9 @@ export const AtprotoPlcIdentityService = {
           `[atproto-plc-identity] could not record a notice for ${event.did}: ${(error as Error).message}`
         );
       }
+      // The KEM key publication is this host's own routine set-up, the same for every account: kept in the notices,
+      // not mailed.
+      if (event.kind === 'publish-kem-key') return notice;
       try {
         await this.broker.call('mail-notifications.notify', {
           template: { title: notice.title, content: notice.message },
@@ -1060,6 +1108,123 @@ export const AtprotoPlcIdentityService = {
       // Every replica schedules it; a Redis lock lets one run per interval.
       this.driftTimer = setInterval(run, Math.max(60_000, Math.floor(this.settings.driftCheckIntervalMs / 24)));
       this.driftTimer.unref?.();
+    },
+
+    kemKey(this: IdentityServiceThis, did: string) {
+      return `${this.settings.keyPrefix}kem-published:${did}`;
+    },
+
+    scheduleKemPublish(this: IdentityServiceThis) {
+      // The first run soon after start (new accounts, and every account the first time), then every interval. Every
+      // replica schedules it; a Redis lock lets one run at a time.
+      const run = (delay: number) => {
+        this.kemTimer = setTimeout(() => {
+          this.publishKemKeys()
+            .catch(error =>
+              this.logger.warn(`[atproto-plc-identity] KEM key publication failed: ${(error as Error).message}`)
+            )
+            .finally(() => {
+              if (this.kemTimer) run(this.settings.kemPublishIntervalMs);
+            });
+        }, delay);
+        this.kemTimer.unref?.();
+      };
+      run(2 * 60_000);
+    },
+
+    /**
+     * Publish the KEM key of each hosted, active did:plc account whose DID document names none, as the reference PDS
+     * does for permissioned spaces: make the key if the account has none, read the DID's current state from the
+     * directory, and submit a publish-kem-key update signed with this provider's rotation key. A DID that already names
+     * the key is marked done; one that names another KEM key, or no longer names our commit key, is left alone and
+     * logged. The confirmed operation queues the account's #identity event, like every other identity change.
+     */
+    async publishKemKeys(this: IdentityServiceThis) {
+      const summary = { ran: 0, checked: 0, published: 0, alreadyPublished: 0, unpublishable: 0, errors: 0 };
+      if (!this.redis || !plcSubmissionEnabled()) return summary;
+      const lockKey = `${this.settings.keyPrefix}kem-publish-lock`;
+      const lockToken = ulid();
+      const lock = await this.redis.set(lockKey, lockToken, 'PX', 30 * 60_000, 'NX');
+      if (lock !== 'OK') return summary;
+      summary.ran = 1;
+      try {
+        let since: string | null = null;
+        do {
+          const page: { items: Binding[]; nextCursor: string | null } = await this.broker.call(
+            'identitybindings.list',
+            {
+              limit: 100,
+              ...(since ? { since } : {})
+            }
+          );
+          for (const binding of page.items || []) {
+            // A run that keeps failing (the key store or the directory down) stops early and tries again later.
+            if (summary.published >= this.settings.kemPublishMaxPerRun || summary.errors >= 20) break;
+            const did = binding.atprotoDid;
+            if (
+              !did ||
+              !DID_PLC.test(did) ||
+              binding.atprotoSource === 'external' ||
+              binding.atprotoManaged === false ||
+              (binding.status && binding.status !== 'active') ||
+              !binding.canonicalAccountId
+            ) {
+              continue;
+            }
+            if (await this.redis.exists(this.kemKey(did))) continue;
+            summary.checked += 1;
+            try {
+              await this.broker.call(
+                'signing.ensureAtprotoKemKey',
+                { canonicalAccountId: binding.canonicalAccountId },
+                this.signingMeta()
+              );
+              const provider = await this.providerKeys(this.broker, binding.canonicalAccountId);
+              if (!provider.kemKey) throw new MoleculerError('The KEM key is unavailable', 500, 'KEY_UNAVAILABLE');
+              const state = await this.readState(did);
+              const named = state.operation.verificationMethods.atproto_kem;
+              if (named === provider.kemKey) {
+                summary.alreadyPublished += 1;
+                await this.redis.set(this.kemKey(did), 'published', 'PX', 30 * DAY_MS);
+                continue;
+              }
+              if (named !== undefined || state.operation.verificationMethods.atproto !== provider.commitKey) {
+                summary.unpublishable += 1;
+                this.logger.warn(
+                  `[atproto-plc-identity] KEM key not published on ${did}: ${
+                    named !== undefined ? 'it names another KEM key' : "it does not name this host's commit key"
+                  }`
+                );
+                await this.redis.set(this.kemKey(did), 'unpublishable', 'PX', DAY_MS);
+                continue;
+              }
+              await this.submitTransition(this.broker, {
+                canonicalAccountId: binding.canonicalAccountId,
+                did,
+                state,
+                provider,
+                transition: { kind: 'publish-kem-key', kemKey: provider.kemKey }
+              });
+              summary.published += 1;
+              // Until the directory confirms it; the next run after that marks it done for good.
+              await this.redis.set(this.kemKey(did), 'submitted', 'PX', 6 * 60 * 60_000);
+            } catch (error) {
+              summary.errors += 1;
+              const code = (error as { type?: string }).type || 'KEM_PUBLISH_FAILED';
+              this.logger.warn(`[atproto-plc-identity] KEM key publication failed on ${did}: ${code}`);
+            }
+          }
+          since = page.nextCursor;
+        } while (since && summary.published < this.settings.kemPublishMaxPerRun && summary.errors < 20);
+      } finally {
+        if ((await this.redis.get(lockKey)) === lockToken) await this.redis.del(lockKey);
+      }
+      if (summary.checked > 0) {
+        this.logger.info(
+          `[atproto-plc-identity] KEM keys: ${summary.checked} checked, ${summary.published} submitted, ${summary.alreadyPublished} already published, ${summary.unpublishable} left alone, ${summary.errors} failed`
+        );
+      }
+      return summary;
     },
 
     async runDriftCheck(this: IdentityServiceThis) {

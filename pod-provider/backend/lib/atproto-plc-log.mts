@@ -192,6 +192,7 @@ export interface PlcDrift {
     | 'provider-rotation-key-missing'
     | 'unexpected-rotation-keys'
     | 'commit-key-mismatch'
+    | 'kem-key-mismatch'
     | 'extra-verification-methods'
     | 'pds-endpoint-mismatch'
     | 'handle-mismatch'
@@ -215,7 +216,7 @@ export function comparePlcStateWithBinding({
 }: {
   state: PlcLogState;
   binding: { atprotoHandle?: string | null; atprotoPdsUrl?: string | null };
-  provider: { rotationKey: string; commitKey: string };
+  provider: { rotationKey: string; commitKey: string; kemKey?: string };
 }): PlcDrift[] {
   const drift: PlcDrift[] = [];
   const op = state.operation;
@@ -232,7 +233,12 @@ export function comparePlcStateWithBinding({
       actual: op.verificationMethods.atproto ?? null
     });
   }
-  const extraMethods = Object.keys(op.verificationMethods).filter(id => id !== 'atproto');
+  // The KEM key (#atproto_kem, for permissioned spaces) may be named, and then only as the account's own key.
+  const kem = op.verificationMethods.atproto_kem;
+  if (kem !== undefined && kem !== provider.kemKey) {
+    drift.push({ code: 'kem-key-mismatch', expected: provider.kemKey ?? null, actual: kem });
+  }
+  const extraMethods = Object.keys(op.verificationMethods).filter(id => id !== 'atproto' && id !== 'atproto_kem');
   if (extraMethods.length > 0) drift.push({ code: 'extra-verification-methods', actual: extraMethods });
   const endpoint = op.services.atproto_pds?.endpoint ?? null;
   if (binding.atprotoPdsUrl && endpoint !== binding.atprotoPdsUrl) {

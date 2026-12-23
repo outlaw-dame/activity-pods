@@ -26,6 +26,7 @@ const PREDICATES: Record<BindingField, string> = {
   atprotoPdsUrl: `${APODS}atprotoPdsUrl`,
   atSigningKeyRef: `${APODS}atSigningKeyRef`,
   atRotationKeyRef: `${APODS}atRotationKeyRef`,
+  atKemKeyRef: `${APODS}atKemKeyRef`,
   status: `${APODS}status`,
   repoInitialized: `${APODS}repoInitialized`,
   repoRootCid: `${APODS}repoRootCid`,
@@ -52,6 +53,7 @@ type BindingField =
   | 'atprotoPdsUrl'
   | 'atSigningKeyRef'
   | 'atRotationKeyRef'
+  | 'atKemKeyRef'
   | 'status'
   | 'repoInitialized'
   | 'repoRootCid'
@@ -75,6 +77,7 @@ interface BindingDto {
   atprotoPdsUrl: string | null;
   atSigningKeyRef: string | null;
   atRotationKeyRef: string | null;
+  atKemKeyRef?: string | null;
   status: string | null;
   repoInitialized: boolean;
   repoRootCid: string | null;
@@ -84,7 +87,7 @@ interface BindingDto {
   updatedAt: string | null;
 }
 /** An identity binding, as a row of the index gives it (list). */
-type IndexedBinding = Record<Exclude<keyof BindingDto, 'repoProjectionFence'>, string | boolean | null>;
+type IndexedBinding = Record<Exclude<keyof BindingDto, 'repoProjectionFence' | 'atKemKeyRef'>, string | boolean | null>;
 /** A SPARQL SELECT result row, as triplestore.query answers. */
 type QueryRow = Record<string, unknown> | null | undefined;
 /** A page of the index, as list answers. */
@@ -112,6 +115,7 @@ interface IdentityBindingsParams {
   atprotoPdsUrl?: string;
   atSigningKeyRef?: string;
   atRotationKeyRef?: string;
+  atKemKeyRef?: string;
   status?: string;
   repoInitialized?: boolean;
   repoRootCid?: string;
@@ -246,6 +250,7 @@ export const IdentityBindingsService = {
         atprotoPdsUrl: { type: 'string', optional: true },
         atSigningKeyRef: { type: 'string', optional: true },
         atRotationKeyRef: { type: 'string', optional: true },
+        atKemKeyRef: { type: 'string', optional: true },
         status: { type: 'string', optional: true },
         repoInitialized: { type: 'boolean', optional: true },
         repoRootCid: { type: 'string', optional: true },
@@ -264,6 +269,7 @@ export const IdentityBindingsService = {
           atprotoPdsUrl,
           atSigningKeyRef,
           atRotationKeyRef,
+          atKemKeyRef,
           status,
           repoInitialized,
           repoRootCid,
@@ -314,6 +320,7 @@ export const IdentityBindingsService = {
           [PREDICATES.atprotoPdsUrl]: atprotoPdsUrl || existingValue('atprotoPdsUrl') || null,
           [PREDICATES.atSigningKeyRef]: atSigningKeyRef || existingValue('atSigningKeyRef'),
           [PREDICATES.atRotationKeyRef]: atRotationKeyRef || existingValue('atRotationKeyRef'),
+          [PREDICATES.atKemKeyRef]: atKemKeyRef || existingValue('atKemKeyRef'),
           [PREDICATES.status]: status || existingValue('status') || 'pending',
           [PREDICATES.repoInitialized]: resolvedRepoInitialized,
           [PREDICATES.repoRootCid]: repoRootCid || existingValue('repoRootCid') || null,
@@ -625,6 +632,7 @@ export const IdentityBindingsService = {
         atprotoPdsUrl: get('atprotoPdsUrl') || null,
         atSigningKeyRef: get('atSigningKeyRef') || null,
         atRotationKeyRef: get('atRotationKeyRef') || null,
+        atKemKeyRef: get('atKemKeyRef') || null,
         status: get('status') || null,
         repoInitialized: this._coerceBoolean(get('repoInitialized')) ?? false,
         repoRootCid: get('repoRootCid') || null,

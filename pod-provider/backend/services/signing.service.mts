@@ -110,6 +110,7 @@ interface IdentityBinding {
   atprotoHandle?: string | null;
   atSigningKeyRef?: string | null;
   atRotationKeyRef?: string | null;
+  atKemKeyRef?: string | null;
   atprotoSource?: unknown;
   atprotoManaged?: unknown;
   repoInitialized?: unknown;
@@ -1183,7 +1184,7 @@ export const SigningService = {
         } catch (e) {
           throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
         }
-        let provider: { rotationKey: string; commitKey: string };
+        let provider: { rotationKey: string; commitKey: string; kemKey?: string };
         try {
           provider = {
             rotationKey: `did:key:${keyPairToMultibase(rotationKeyPair)}`,
@@ -1191,6 +1192,17 @@ export const SigningService = {
           };
         } catch (e) {
           throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE');
+        }
+        // The KEM key, when the account has one: the DID may name only this one (publish-kem-key, and a move away
+        // drops it).
+        // An unreadable KEM key only blocks its own publication: every other update (a move away above all) goes on
+        // without it.
+        if (binding.atKemKeyRef) {
+          try {
+            provider.kemKey = `did:key:${(await this._kemPublicKey(ctx, binding, binding.atKemKeyRef)).publicKeyMultibase}`;
+          } catch (e) {
+            if (transition.kind === 'publish-kem-key') throw e;
+          }
         }
 
         // A provider key rotation: the new key is one of this account's key resources, never a caller-supplied key.
@@ -1211,6 +1223,13 @@ export const SigningService = {
             throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
           }
           checkedTransition = { ...transition, newKey: `did:key:${keyPairToMultibase(newKeyPair)}` };
+        }
+        // Publishing a KEM key names the account's own key only, never a caller-supplied one.
+        if (transition.kind === 'publish-kem-key') {
+          if (!provider.kemKey) {
+            throw new MoleculerError('This account has no KEM key yet', 422, 'KEY_UNAVAILABLE', { canonicalAccountId });
+          }
+          checkedTransition = { kind: 'publish-kem-key', kemKey: provider.kemKey };
         }
 
         const current = await this._readPlcState(did);
@@ -1320,6 +1339,42 @@ export const SigningService = {
       }
     },
 
+    /**
+     * Make the account's ATProto KEM key (#atproto_kem) when it has none, and answer its public did:key. Only for a
+     * locally managed, active identity: an external or moved-away identity's DID document is not ours to change. Never
+     * replaces a key the account already has, so it is safe to call again.
+     */
+    ensureAtprotoKemKey: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 }
+      },
+
+      async handler(this: SigningThis, ctx: SigningContext<{ canonicalAccountId: string }>) {
+        this._auth(ctx);
+        const { canonicalAccountId } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (binding.atKemKeyRef)
+          return { ...(await this._kemPublicKey(ctx, binding, binding.atKemKeyRef)), created: false };
+
+        const webId = binding.webId || canonicalAccountId;
+        const dataset = new URL(webId).pathname.split('/').filter(Boolean)[0] || 'default';
+        let generated: { keyRef?: string } | null | undefined;
+        try {
+          generated = await ctx.call('keys.generateAtprotoKemKey', { webId }, { meta: { dataset, webId } });
+        } catch (e) {
+          throw new MoleculerError('KEM key generation failed', 500, 'KEY_UNAVAILABLE');
+        }
+        if (!generated?.keyRef) throw new MoleculerError('KEM key generation failed', 500, 'KEY_UNAVAILABLE');
+
+        // Another run may have made one meanwhile: keep the binding's key, never overwrite it.
+        const latest = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (latest.atKemKeyRef)
+          return { ...(await this._kemPublicKey(ctx, latest, latest.atKemKeyRef)), created: false };
+        await ctx.call('identitybindings.upsert', { canonicalAccountId, webId, atKemKeyRef: generated.keyRef });
+        return { ...(await this._kemPublicKey(ctx, latest, generated.keyRef)), created: true };
+      }
+    },
+
     getAtprotoPublicKey: {
       rest: {
         method: 'GET',
@@ -1327,12 +1382,12 @@ export const SigningService = {
       },
       params: {
         canonicalAccountId: { type: 'string', min: 1 },
-        purpose: { type: 'enum', values: ['commit', 'rotation'] }
+        purpose: { type: 'enum', values: ['commit', 'rotation', 'kem'] }
       },
 
       async handler(
         this: SigningThis,
-        ctx: SigningContext<{ canonicalAccountId: string; purpose: 'commit' | 'rotation' }>
+        ctx: SigningContext<{ canonicalAccountId: string; purpose: 'commit' | 'rotation' | 'kem' }>
       ) {
         this._auth(ctx);
 
@@ -1348,6 +1403,12 @@ export const SigningService = {
         }
         if (!binding) {
           throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
+        }
+
+        if (purpose === 'kem') {
+          // A missing KEM key is a normal state (an account made before spaces support): answered as null.
+          if (!binding.atKemKeyRef) return null;
+          return this._kemPublicKey(ctx, binding, binding.atKemKeyRef);
         }
 
         const keyRef = purpose === 'commit' ? binding.atSigningKeyRef : binding.atRotationKeyRef;
@@ -1523,6 +1584,23 @@ export const SigningService = {
      * The account's binding, refused unless it is this account's and locally
      * managed, and (when expectedStatus is given) in that status.
      */
+    async _kemPublicKey(this: SigningThis, ctx: SigningContext, binding: IdentityBinding, keyRef: string) {
+      let answer: { publicKeyMultibase?: string } | null | undefined;
+      try {
+        answer = await ctx.call('keys.getAtprotoKemPublicKey', { keyRef });
+      } catch (e) {
+        throw new MoleculerError('KEM key lookup failed', 500, 'KEY_UNAVAILABLE');
+      }
+      if (!answer?.publicKeyMultibase) throw new MoleculerError('KEM public key not available', 500, 'KEY_UNAVAILABLE');
+      const did = binding.atprotoDid || null;
+      return {
+        ...(did ? { did } : {}),
+        keyId: did ? `${did}#atproto_kem` : '#atproto_kem',
+        publicKeyMultibase: answer.publicKeyMultibase,
+        algorithm: 'p256'
+      };
+    },
+
     async _requireManagedBinding(
       this: SigningThis,
       ctx: SigningContext,

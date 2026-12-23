@@ -19,6 +19,7 @@ import type { OperatorCallContext } from '../../lib/atproto-staging-did-retireme
 import {
   EXPAND_CW_CATEGORY,
   SENSITIVE_MEDIA_CATEGORY,
+  FILTER_SHARING_CATEGORY,
   prepareForContainer,
   prepareAppConsent
 } from '../../lib/user-settings-validators.mts';
@@ -3259,7 +3260,9 @@ export const UserSettingsApiService = {
       }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
       if (c === 'trust-sources') this.announceDomainBlocks(webId, [data]);
-      if (c === 'filters') await this.pushMutedWordsToPreferences(ctx, webId);
+      if (c === 'filters' || (c === 'preferences' && data?.category === FILTER_SHARING_CATEGORY)) {
+        await this.pushMutedWordsToPreferences(ctx, webId);
+      }
 
       return { data: created };
     },
@@ -3322,7 +3325,13 @@ export const UserSettingsApiService = {
         await this.pushLabelersToPreferences(ctx, webId);
       }
       if (container === 'trust-sources') this.announceDomainBlocks(webId, [existing, next]);
-      if (container === 'filters') await this.pushMutedWordsToPreferences(ctx, webId);
+      if (
+        container === 'filters' ||
+        (container === 'preferences' &&
+          (existing?.category === FILTER_SHARING_CATEGORY || next?.category === FILTER_SHARING_CATEGORY))
+      ) {
+        await this.pushMutedWordsToPreferences(ctx, webId);
+      }
 
       return { data: next };
     },
@@ -4088,7 +4097,9 @@ export const UserSettingsApiService = {
       if (container === 'trust-sources' && this.isAtprotoLabelerSource(existing)) {
         await this.pushLabelersToPreferences(ctx, webId);
       }
-      if (container === 'filters') await this.pushMutedWordsToPreferences(ctx, webId);
+      if (container === 'filters' || (container === 'preferences' && existing?.category === FILTER_SHARING_CATEGORY)) {
+        await this.pushMutedWordsToPreferences(ctx, webId);
+      }
 
       return { deleted: true };
     },
@@ -4963,17 +4974,18 @@ export const UserSettingsApiService = {
     },
 
     /**
-     * The keyword filters kept readable in Settings, as Bluesky muted words, so that Bluesky apps on the account
-     * apply them too. Filters are private by default: Paper keeps them encrypted in the chat vault and writes a
-     * readable copy here only while the owner shares them with other apps ("Share keyword filters with other
-     * apps"), and deletes that copy when sharing is turned off. So the readable filters are exactly what the owner
-     * chose to share, and an empty list takes the muted words away again. Best effort: a failure is logged.
+     * The keyword filters kept readable in Settings, as Bluesky muted words, while the owner has "Share keyword
+     * filters with other apps" on (the keyword-filter-sharing preference); with it off, or unset, the muted words
+     * are taken away. Filters are private by default: Paper keeps them encrypted in the chat vault and writes a
+     * readable copy here only while sharing is on. The whole list is sent each time. Best effort: logged.
      */
     async pushMutedWordsToPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       try {
         const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
         if (!binding || this.isExternalAtprotoBinding(binding)) return null;
-        const filters = await this.listByContainer(ctx, webId, 'filters', { skipAtprotoMirror: true });
+        const preferences = await this.listByContainer(ctx, webId, 'preferences', { skipAtprotoMirror: true });
+        const sharing = pickPreference(preferences, FILTER_SHARING_CATEGORY).pref?.value === true;
+        const filters = sharing ? await this.listByContainer(ctx, webId, 'filters', { skipAtprotoMirror: true }) : [];
         return await ctx.call('atproto.block-enforcement.setMutedWords', {
           ownerUri: webId,
           items: mutedWordsFromFilters(filters, Date.now())

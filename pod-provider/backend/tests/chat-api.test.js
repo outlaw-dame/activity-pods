@@ -399,6 +399,12 @@ describe('keyword filters shared as Bluesky muted words', () => {
   } = require('../services/dashboard/user-settings-api.service.mts');
   const NOW = Date.parse('2026-12-23T12:00:00Z');
 
+  it('takes the sharing setting only as true or false', () => {
+    const { validatePreference } = require('../lib/user-settings-validators.mts');
+    expect(validatePreference({ category: 'keyword-filter-sharing', value: true })).toBeNull();
+    expect(validatePreference({ category: 'keyword-filter-sharing', value: 'yes' })).toMatch(/true or false/);
+  });
+
   it('turns the filters that are on into muted words, one per term', () => {
     const items = mutedWordsFromFilters(
       [
@@ -421,20 +427,30 @@ describe('keyword filters shared as Bluesky muted words', () => {
     expect(mutedWordsFromFilters([{ id: 'f1', terms: ['Spoiler'] }], NOW)[0].id).toBe(items[0].id);
   });
 
-  it('sends the whole list, and nothing for an account hosted elsewhere', async () => {
+  it('sends the whole list while sharing is on, none when it is off, and nothing for an account hosted elsewhere', async () => {
     const service = {
       logger: { warn: jest.fn() },
       ...UserSettingsApiService.methods,
       getAtprotoBindingForWebId: jest.fn(async () => ({ atprotoDid: 'did:plc:alice' })),
       isExternalAtprotoBinding: () => false,
-      listByContainer: jest.fn(async () => [{ id: 'f1', terms: ['spoiler'] }])
+      listByContainer: jest.fn(async (_ctx, _webId, container) =>
+        container === 'preferences'
+          ? [{ id: 'p1', category: 'keyword-filter-sharing', value: sharing }]
+          : [{ id: 'f1', terms: ['spoiler'] }]
+      )
     };
+    let sharing = true;
     const ctx = { meta: { webId: ALICE }, call: jest.fn(async () => ({ changed: true })) };
     await service.pushMutedWordsToPreferences(ctx, ALICE);
     expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.setMutedWords', {
       ownerUri: ALICE,
       items: [expect.objectContaining({ value: 'spoiler', targets: ['content', 'tag'] })]
     });
+    // Sharing off: the muted words are taken away, whatever filters are readable.
+    sharing = false;
+    ctx.call.mockClear();
+    await service.pushMutedWordsToPreferences(ctx, ALICE);
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.setMutedWords', { ownerUri: ALICE, items: [] });
     service.isExternalAtprotoBinding = () => true;
     ctx.call.mockClear();
     await service.pushMutedWordsToPreferences(ctx, ALICE);

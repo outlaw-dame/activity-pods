@@ -13,6 +13,9 @@ export const STARTER_PACK_FEATURES_CATEGORY = 'starter-pack-features';
 export const LABEL_PREFERENCES_CATEGORY = 'content-label-preferences';
 export const SENSITIVE_MEDIA_CATEGORY = 'sensitive-media-display';
 export const EXPAND_CW_CATEGORY = 'sensitive-expand-cw';
+// "Share keyword filters with other apps" (off unless true): while on, the readable filters in Settings go to
+// Bluesky apps as muted words (services/dashboard/user-settings-api.service.mts, pushMutedWordsToPreferences).
+export const FILTER_SHARING_CATEGORY = 'keyword-filter-sharing';
 
 // write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
@@ -344,6 +347,9 @@ export function validatePreference(data: SettingsData | null | undefined): strin
   }
   if (data.category === EXPAND_CW_CATEGORY && typeof data.value !== 'boolean') {
     return `${EXPAND_CW_CATEGORY} value must be true or false`;
+  }
+  if (data.category === FILTER_SHARING_CATEGORY && typeof data.value !== 'boolean') {
+    return `${FILTER_SHARING_CATEGORY} value must be true or false`;
   }
   if (data.category === LABEL_PREFERENCES_CATEGORY) return validateLabelPreferencesValue(data.value);
   return null;

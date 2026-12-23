@@ -35,7 +35,13 @@ function sign(params, binding = activeBinding, keyReads = []) {
   const handler = signingSchema.actions.signAtprotoServiceAuth.handler;
   const service = { settings: { ...signingSchema.settings, auth: { bearerToken: TOKEN } }, ...signingSchema.methods };
   return handler.call(service, {
-    params: { canonicalAccountId: ACCOUNT, did: DID, aud: 'did:web:api.bsky.chat', lxm: 'chat.bsky.convo.listConvos', ...params },
+    params: {
+      canonicalAccountId: ACCOUNT,
+      did: DID,
+      aud: 'did:web:api.bsky.chat',
+      lxm: 'chat.bsky.convo.listConvos',
+      ...params
+    },
     meta: AUTH_META,
     async call(action, input) {
       if (action === 'identitybindings.getByCanonicalAccountId') return binding;
@@ -92,9 +98,40 @@ describe('signing.signAtprotoServiceAuth', () => {
   test('refuses another audience, a non-chat method and a DID that is not bound', async () => {
     const keyReads = [];
     await expect(sign({ aud: 'did:web:evil.example' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
-    await expect(sign({ lxm: 'com.atproto.server.deleteAccount' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+    await expect(sign({ lxm: 'com.atproto.server.deleteAccount' }, activeBinding, keyReads)).rejects.toMatchObject({
+      code: 403
+    });
     await expect(sign({ lxm: 'chat.bsky.convo' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
-    await expect(sign({ did: 'did:plc:someoneelseentirelyxxxx' }, activeBinding, keyReads)).rejects.toMatchObject({ code: 400 });
+    await expect(sign({ did: 'did:plc:someoneelseentirelyxxxx' }, activeBinding, keyReads)).rejects.toMatchObject({
+      code: 400
+    });
+    expect(keyReads).toEqual([]);
+  });
+
+  test('signs com.atproto.space.notifyRepoUpdate for a space host, and nothing else for it', async () => {
+    const aud = 'did:plc:zyxwvutsrqponmlkjihgfedc#atproto_pds';
+    const { token } = await sign({ aud, lxm: 'com.atproto.space.notifyRepoUpdate' });
+    const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+    expect(claims).toMatchObject({ iss: DID, aud, lxm: 'com.atproto.space.notifyRepoUpdate' });
+    const keyReads = [];
+    // Another method for a space host, the space method for a bare DID or another service id, are refused.
+    await expect(sign({ aud, lxm: 'chat.bsky.convo.listConvos' }, activeBinding, keyReads)).rejects.toMatchObject({
+      code: 403
+    });
+    await expect(sign({ aud, lxm: 'com.atproto.space.getRecord' }, activeBinding, keyReads)).rejects.toMatchObject({
+      code: 403
+    });
+    for (const other of [
+      'did:plc:zyxwvutsrqponmlkjihgfedc',
+      'did:plc:zyxwvutsrqponmlkjihgfedc#bsky_chat',
+      'https://evil.example#atproto_pds'
+    ]) {
+      await expect(
+        sign({ aud: other, lxm: 'com.atproto.space.notifyRepoUpdate' }, activeBinding, keyReads)
+      ).rejects.toMatchObject({
+        code: 403
+      });
+    }
     expect(keyReads).toEqual([]);
   });
 
@@ -118,7 +155,12 @@ describe('signing.signAtprotoServiceAuth', () => {
     const service = { settings: { ...signingSchema.settings, auth: { bearerToken: TOKEN } }, ...signingSchema.methods };
     await expect(
       handler.call(service, {
-        params: { canonicalAccountId: ACCOUNT, did: DID, aud: 'did:web:api.bsky.chat', lxm: 'chat.bsky.convo.listConvos' },
+        params: {
+          canonicalAccountId: ACCOUNT,
+          did: DID,
+          aud: 'did:web:api.bsky.chat',
+          lxm: 'chat.bsky.convo.listConvos'
+        },
         meta: { $headers: { authorization: 'Bearer wrong' } },
         call: async () => {
           throw new Error('must not be called');

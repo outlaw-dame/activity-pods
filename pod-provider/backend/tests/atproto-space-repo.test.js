@@ -178,9 +178,27 @@ describe('space repos', () => {
       writes: [{ action: 'create', collection: NOTE, value: note('elsewhere') }]
     });
     const spaces = await writer.spaceListSpaces({ did: DID });
-    expect(spaces.spaces.map(item => item.uri)).toEqual([OTHER_SPACE, SPACE]);
-    expect(spaces.spaces[1].repo).toEqual(second.commit);
-    expect(await writer.spaceListSpaces({ did: DID, type: 'com.example.other' })).toEqual({ spaces: [] });
+    expect(spaces.spaces.map(item => item.space)).toEqual([OTHER_SPACE, SPACE]);
+    expect(spaces.spaces[1]).toEqual({ space: SPACE, repoRev: second.commit.rev, data: second.commit.data });
+    expect(await writer.spaceListSpaces({ did: DID, spaceType: 'com.example.other' })).toEqual({ spaces: [] });
+    expect((await writer.spaceListSpaces({ did: DID, spaceDid: AUTHORITY })).spaces).toHaveLength(2);
+    expect(await writer.spaceListSpaces({ did: DID, spaceDid: 'did:plc:zyxwvutsrqponmlkjihgfedd' })).toEqual({
+      spaces: []
+    });
+    expect((await writer.spaceListSpaces({ did: DID, limit: 1 })).cursor).toBe(OTHER_SPACE);
+
+    // Records across collections, newest URI first, paged by URI.
+    await writer.spaceApplyWrites({
+      did: DID,
+      space: SPACE,
+      writes: [{ action: 'create', collection: 'com.example.other', rkey: 'z', value: { $type: 'com.example.other' } }]
+    });
+    const all = await writer.spaceListRecords({ did: DID, space: SPACE, limit: 1 });
+    expect(all.records).toEqual([
+      { collection: 'com.example.other', rkey: 'z', cid: expect.any(String), value: { $type: 'com.example.other' } }
+    ]);
+    const rest = await writer.spaceListRecords({ did: DID, space: SPACE, cursor: all.cursor, excludeValues: true });
+    expect(rest.records).toEqual([{ collection: NOTE, rkey: 'a', cid: second.results[0].cid }]);
     store.close();
   });
 

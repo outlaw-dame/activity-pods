@@ -772,10 +772,10 @@ export class RepoWriter {
   async spaceListRecords(input: {
     did: string;
     space: string;
-    collection: string;
+    collection?: string;
     limit?: number;
     cursor?: string;
-    reverse?: boolean;
+    excludeValues?: boolean;
   }) {
     const did = this.checkDid(input?.did);
     return this.store.use(did, handle => listSpaceRecords(handle.db, did, input));
@@ -891,7 +891,13 @@ export class RepoWriter {
     });
   }
 
-  async spaceListSpaces(input: { did: string; limit?: number; cursor?: string; type?: string }) {
+  async spaceListSpaces(input: {
+    did: string;
+    limit?: number;
+    cursor?: string;
+    spaceType?: string;
+    spaceDid?: string;
+  }) {
     const did = this.checkDid(input?.did);
     return this.store.use(did, handle => listSpaces(handle.db, did, input));
   }

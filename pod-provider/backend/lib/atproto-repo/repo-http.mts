@@ -16,10 +16,10 @@
  *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes}   {commit, results}
  *   POST /internal/atproto/repo/spaceClearRecords  JSON {did, space, keep?}    {commit} (commit null: nothing deleted)
  *   GET  /internal/atproto/repo/spaceGetRecord       ?did&space&collection&rkey[&cid]
- *   GET  /internal/atproto/repo/spaceListRecords     ?did&space&collection[&limit&cursor&reverse=true]
+ *   GET  /internal/atproto/repo/spaceListRecords     ?did&space[&collection&limit&cursor&excludeValues=true]
  *   GET  /internal/atproto/repo/spaceGetLatestCommit ?did&space
  *   GET  /internal/atproto/repo/spaceListRepoOps     ?did&space[&since&cursor&limit&excludeValues=true]
- *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&type]
+ *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&spaceType&spaceDid]
  *   GET  /internal/atproto/repo/spaceGetRepo         ?did&space   application/vnd.dasl.star, MAC in X-Space-Mac-Headers
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed application/vnd.ipld.car, header Atproto-Repo-Rev
  *   GET  /internal/atproto/repo/listRepos     [?limit<=1000&cursor=<did>]  {repos: [{did, head, rev, active, status?}], cursor?}
@@ -315,10 +315,10 @@ export function repoHttpHandler(options: RepoHttpOptions) {
             await writer.spaceListRecords({
               did,
               space: query(url, 'space') as string,
-              collection: query(url, 'collection') as string,
+              collection: query(url, 'collection', false),
               limit: limit === undefined ? undefined : Number(limit),
               cursor: query(url, 'cursor', false),
-              reverse: url.searchParams.get('reverse') === 'true'
+              excludeValues: url.searchParams.get('excludeValues') === 'true'
             })
           );
           return;
@@ -360,7 +360,8 @@ export function repoHttpHandler(options: RepoHttpOptions) {
               did,
               limit: limit === undefined ? undefined : Number(limit),
               cursor: query(url, 'cursor', false),
-              type: query(url, 'type', false)
+              spaceType: query(url, 'spaceType', false),
+              spaceDid: query(url, 'spaceDid', false)
             })
           );
           return;

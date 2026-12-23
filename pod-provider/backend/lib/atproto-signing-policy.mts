@@ -1121,3 +1121,44 @@ export function buildServiceAuthSigningInput({
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
 }
+
+// ---------------------------------------------------------------------------
+// Permissioned spaces: delegation tokens
+// ---------------------------------------------------------------------------
+
+/** A delegation token's type and lifetime, as @atproto/space createDelegationToken sets them. */
+export const SPACE_DELEGATION_TYP = 'atproto-space-delegation+jwt';
+export const SPACE_DELEGATION_TTL_SECONDS = 60;
+const SPACE_REF_RE =
+  /^at:space\/(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})\/[a-zA-Z0-9.-]{1,317}\/[A-Za-z0-9._:~-]{1,512}$/;
+
+/**
+ * The exact bytes to sign for a space delegation token (com.atproto.space.getDelegationToken): the account's leave
+ * for an app or sync service to ask the space host for a read credential on its behalf. Built here from the space
+ * alone, as @atproto/space createDelegationToken builds it: header { alg: ES256K, typ, kid: #atproto }, claims
+ * iss (the account), sub (the space), aud (the authority's PDS, spaceHostAud), iat, exp (60 s) and jti; single use
+ * at the space host.
+ */
+export function buildSpaceDelegationSigningInput({
+  iss,
+  space,
+  nowSeconds,
+  jti
+}: {
+  iss: string;
+  space: unknown;
+  nowSeconds: number;
+  jti: string;
+}): { signingInput: string; exp: number } {
+  if (typeof space !== 'string' || space.length > 2048 || !SPACE_REF_RE.test(space)) {
+    fail('A delegation token is signed only for a space', 'INVALID_INPUT', 400);
+  }
+  if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
+  const authority = space.split('/')[1] as string;
+  const exp = nowSeconds + SPACE_DELEGATION_TTL_SECONDS;
+  const header = { alg: 'ES256K', typ: SPACE_DELEGATION_TYP, kid: '#atproto' };
+  const payload = { iss, sub: space, aud: `${authority}#atproto_pds`, iat: nowSeconds, exp, jti };
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
+}

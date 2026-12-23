@@ -7,7 +7,14 @@
 jest.mock('../config/config', () => ({ BASE_URL: 'https://pod.example/', PORT: 3000 }));
 
 const { classifyReceived } = require('../utils/notifications-classifier.mts');
-const { allowOf, didDocumentUrl, mayAlert, pdsOf, remoteAllow } = require('../utils/alert-permission.mts');
+const {
+  allowOf,
+  didDocumentUrl,
+  fetchPublicJson,
+  mayAlert,
+  pdsOf,
+  remoteAllow
+} = require('../utils/alert-permission.mts');
 const { AlertsStore, alertDid, alertUri, MAX_ALERTS } = require('../utils/alerts-store.mts');
 
 const ALICE = 'https://pod.example/alice';
@@ -111,6 +118,11 @@ describe('who may get alerts', () => {
         fetchJson(() => ({ ...doc, id: 'did:plc:zzzzzzzzzzzzzzzzzzzzzzzz' }))
       )
     ).toBeNull();
+  });
+
+  test('reads only public https addresses', async () => {
+    await expect(fetchPublicJson('https://127.0.0.1/xrpc/x')).rejects.toThrow();
+    await expect(fetchPublicJson('http://plc.example/did')).rejects.toThrow();
   });
 
   test('addresses: https actors and did:plc or did:web only', () => {

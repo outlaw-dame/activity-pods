@@ -8,7 +8,8 @@
  *
  * Pure apart from the reads it is handed, so the rules can be tested without a network.
  */
-import { fetchJsonWithRetry } from './oauth-http.mts';
+import fetch from 'node-fetch';
+import { assertSafeTarget, guardedAgent, requestDeadline } from './oauth-http.mts';
 import { resolvePlcDirectory } from './atproto-plc-directory-policy.mts';
 
 export const ALERT_ALLOWS = ['followers', 'mutuals', 'none'] as const;
@@ -16,6 +17,34 @@ export type AlertAllow = (typeof ALERT_ALLOWS)[number];
 
 const DECLARATION = 'app.bsky.notification.declaration';
 const FETCH_TIMEOUT_MS = 5000;
+/** A DID document or a declaration record is small; anything bigger is refused. */
+const MAX_BODY_BYTES = 64 * 1024;
+
+/**
+ * GET a small JSON document from a public https address: private addresses refused (checked again on connect),
+ * no redirects, 5 s, 64 KiB. DID documents come as application/did+ld+json, so any JSON type is taken.
+ */
+export async function fetchPublicJson(url: string): Promise<unknown> {
+  await assertSafeTarget(url, false);
+  const deadline = requestDeadline(FETCH_TIMEOUT_MS);
+  let response: Awaited<ReturnType<typeof fetch>> | null = null;
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      agent: guardedAgent,
+      signal: deadline.signal as never,
+      headers: { Accept: 'application/json, application/did+ld+json' },
+      size: MAX_BODY_BYTES
+    } as never);
+    if (!response.ok) throw new Error(`upstream responded ${response.status}`);
+    const type = String(response.headers.get('content-type') || '').toLowerCase();
+    if (!/\bjson\b|\+json/.test(type)) throw new Error('upstream content type must be JSON');
+    return await response.json();
+  } finally {
+    deadline.release(response as never);
+  }
+}
 
 /** A declaration record's value: unknown values read as the default, as Bluesky's own app does. */
 export function allowOf(record: unknown): AlertAllow {
@@ -62,8 +91,7 @@ export function didDocumentUrl(did: string, plcDirectory = resolvePlcDirectory()
  */
 export async function remoteAllow(
   did: string,
-  fetchJson: (url: string) => Promise<unknown> = url =>
-    fetchJsonWithRetry(url, { timeoutMs: FETCH_TIMEOUT_MS, maxAttempts: 2 })
+  fetchJson: (url: string) => Promise<unknown> = fetchPublicJson
 ): Promise<AlertAllow | null> {
   const docUrl = didDocumentUrl(did);
   if (!docUrl) return null;

@@ -32,6 +32,13 @@ interface PreferencesTransferSummary {
   count: number;
   warning: string | null;
 }
+/** What a permissioned spaces transfer left behind (atproto-space-transfer.service.mts). */
+interface SpaceTransferSummary {
+  supported: boolean;
+  spaceCount: number;
+  governedCount: number;
+  repoCount: number;
+}
 /** A migration record, as it is kept in Redis. */
 interface MigrationState {
   canonicalAccountId: string;
@@ -52,6 +59,7 @@ interface MigrationState {
   confirmedBy?: string | null;
   blobTransfer?: BlobTransferSummary | null;
   preferencesTransfer?: PreferencesTransferSummary | null;
+  spacesTransfer?: SpaceTransferSummary | null;
   secretRef?: string | null;
   createdAt?: string;
   updatedAt?: string;
@@ -160,6 +168,7 @@ const MIGRATION_STATES = [
   'managed_account_created',
   'repo_imported',
   'blobs_migrated',
+  'spaces_migrated',
   'preferences_migrated',
   'identity_updated',
   'activated',
@@ -189,6 +198,7 @@ export const AtprotoMigrationService = {
     'atproto-repo-transfer',
     'atproto-blob-transfer',
     'atproto-preferences-transfer',
+    'atproto-space-transfer',
     'atproto-identity-transfer'
   ],
 
@@ -582,6 +592,19 @@ export const AtprotoMigrationService = {
         await this.updateState(canonicalAccountId, state, 'blobs_migrated');
       }
 
+      // The account's permissioned spaces: those it governs (settings, members, writer set) and its repos in every
+      // space. Required, unlike preferences: their data lives nowhere else once the identity points here.
+      if (!this.hasReachedState(state, 'spaces_migrated')) {
+        state.spacesTransfer = await ctx.call<SpaceTransferSummary>('atproto-space-transfer.transferSpaces', {
+          oldPdsUrl,
+          newPdsUrl,
+          did: binding.atprotoDid,
+          sourceAccessToken: secrets.sourceAccessToken,
+          targetAccessToken: secrets.targetAccessToken
+        });
+        await this.updateState(canonicalAccountId, state, 'spaces_migrated');
+      }
+
       if (migratePreferences && !this.hasReachedState(state, 'preferences_migrated')) {
         try {
           const exported = await ctx.call<{ preferences: unknown }>('atproto-preferences-transfer.exportPreferences', {
@@ -771,6 +794,7 @@ export const AtprotoMigrationService = {
         confirmedAt: state.confirmedAt || null,
         blobTransfer: state.blobTransfer || null,
         preferencesTransfer: state.preferencesTransfer || null,
+        spacesTransfer: state.spacesTransfer || null,
         correlationId,
         ...extra
       };
@@ -883,6 +907,7 @@ export const AtprotoMigrationService = {
         confirmedBy: null,
         blobTransfer: null,
         preferencesTransfer: null,
+        spacesTransfer: null,
         secretRef: crypto.randomUUID(),
         createdAt: nowIso(),
         updatedAt: nowIso()

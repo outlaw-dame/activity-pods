@@ -12,6 +12,15 @@
  *   GET  /internal/atproto/repo/getRecord     ?did&collection&rkey[&cid]
  *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
  *   GET  /internal/atproto/repo/describeRepo  ?did
+ *   Permissioned spaces, member side (space-repo.mts; read methods take &acceptSignature and answer macHeaders):
+ *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes}   {commit, results}
+ *   POST /internal/atproto/repo/spaceClearRecords  JSON {did, space, keep?}    {commit} (commit null: nothing deleted)
+ *   GET  /internal/atproto/repo/spaceGetRecord       ?did&space&collection&rkey[&cid]
+ *   GET  /internal/atproto/repo/spaceListRecords     ?did&space&collection[&limit&cursor&reverse=true]
+ *   GET  /internal/atproto/repo/spaceGetLatestCommit ?did&space
+ *   GET  /internal/atproto/repo/spaceListRepoOps     ?did&space[&since&cursor&limit&excludeValues=true]
+ *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&type]
+ *   GET  /internal/atproto/repo/spaceGetRepo         ?did&space   application/vnd.dasl.star, MAC in X-Space-Mac-Headers
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed application/vnd.ipld.car, header Atproto-Repo-Rev
  *   GET  /internal/atproto/repo/listRepos     [?limit<=1000&cursor=<did>]  {repos: [{did, head, rev, active, status?}], cursor?}
  *   GET  /internal/atproto/repo/getRepoStatus ?did   {did, active, status?, rev?}; 404 RepoNotFound
@@ -209,6 +218,16 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         sendJson(res, 200, await writer.applyWrites(body as never));
         return;
       }
+      if (req.method === 'POST' && method === 'spaceApplyWrites') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        sendJson(res, 200, await writer.spaceApplyWrites(body as never));
+        return;
+      }
+      if (req.method === 'POST' && method === 'spaceClearRecords') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        sendJson(res, 200, (await writer.spaceClearRecords(body as never)) ?? { commit: null });
+        return;
+      }
       if (req.method !== 'GET') throw new HttpError(405, 'MethodNotAllowed', 'Method not allowed');
       if (method === 'events') {
         await serveEvents(options.sequencer, url, res);
@@ -272,6 +291,97 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         case 'describeRepo':
           sendJson(res, 200, await writer.describeRepo({ did }));
           return;
+        // Permissioned spaces, member side. The sidecar passes the reader's Accept-Signature on as acceptSignature;
+        // a MAC comes back as macHeaders, for the sidecar to answer as response headers.
+        case 'spaceGetRecord':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGetRecord({
+              did,
+              space: query(url, 'space') as string,
+              collection: query(url, 'collection') as string,
+              rkey: query(url, 'rkey') as string,
+              cid: query(url, 'cid', false),
+              acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        case 'spaceListRecords': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListRecords({
+              did,
+              space: query(url, 'space') as string,
+              collection: query(url, 'collection') as string,
+              limit: limit === undefined ? undefined : Number(limit),
+              cursor: query(url, 'cursor', false),
+              reverse: url.searchParams.get('reverse') === 'true'
+            })
+          );
+          return;
+        }
+        case 'spaceGetLatestCommit':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGetLatestCommit({
+              did,
+              space: query(url, 'space') as string,
+              acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        case 'spaceListRepoOps': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListRepoOps({
+              did,
+              space: query(url, 'space') as string,
+              since: query(url, 'since', false),
+              cursor: query(url, 'cursor', false),
+              limit: limit === undefined ? undefined : Number(limit),
+              excludeValues: url.searchParams.get('excludeValues') === 'true',
+              acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        }
+        case 'spaceListSpaces': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListSpaces({
+              did,
+              limit: limit === undefined ? undefined : Number(limit),
+              cursor: query(url, 'cursor', false),
+              type: query(url, 'type', false)
+            })
+          );
+          return;
+        }
+        case 'spaceGetRepo': {
+          const exported = await writer.spaceGetRepo({
+            did,
+            space: query(url, 'space') as string,
+            acceptSignature: query(url, 'acceptSignature', false)
+          });
+          // The MAC headers travel as one JSON header; the sidecar answers them as the response's own.
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.dasl.star',
+            'Content-Length': exported.star.length,
+            'Cache-Control': 'no-store',
+            'Atproto-Space-Rev': exported.commit.rev,
+            ...(exported.macHeaders ? { 'X-Space-Mac-Headers': JSON.stringify(exported.macHeaders) } : {})
+          });
+          res.end(exported.star);
+          return;
+        }
         case 'getRepo': {
           const stream = await writer.openCarStream({ did, since: query(url, 'since', false) });
           // Gone while the export was being opened: its 'close' has already fired, and no 'drain' would ever come.

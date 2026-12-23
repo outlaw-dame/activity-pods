@@ -679,10 +679,11 @@ describe('files, migrations and open handles', () => {
     let store = new SqliteRepoStore({ dir });
     await new RepoWriter({ store, signer }).createRepo({ did, canonicalAccountId: ACCOUNT });
     store.close();
-    const v2 = [...REPO_MIGRATIONS, { version: 2, sql: 'CREATE TABLE IF NOT EXISTS extra (id INTEGER PRIMARY KEY);' }];
+    const next = REPO_MIGRATIONS.length + 1;
+    const v2 = [...REPO_MIGRATIONS, { version: next, sql: 'CREATE TABLE IF NOT EXISTS extra (id INTEGER PRIMARY KEY);' }];
     store = new SqliteRepoStore({ dir, migrations: v2 });
     await store.use(did, handle => {
-      expect(handle.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value).toBe('2');
+      expect(handle.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value).toBe(String(next));
       expect(handle.db.prepare("SELECT name FROM sqlite_master WHERE name = 'extra'").get()).toBeTruthy();
       expect(handle.storage.head()).toBeTruthy();
     });
@@ -697,7 +698,7 @@ describe('files, migrations and open handles', () => {
     expect(JSON.parse(fs.readFileSync(path.join(repoDirFor(dir, did), 'pod.json'), 'utf8'))).toMatchObject({
       did,
       canonicalAccountId: ACCOUNT,
-      schemaVersion: 1
+      schemaVersion: REPO_MIGRATIONS.length
     });
   });
 

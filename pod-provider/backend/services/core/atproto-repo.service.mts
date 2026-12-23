@@ -441,6 +441,20 @@ export const AtprotoRepoService = {
             throw new MoleculerError('Commit signature unavailable', 502, 'SIGNING_FAILED');
           }
           return new Uint8Array(Buffer.from(result.signatureBase64Url, 'base64url'));
+        },
+        spaceMac: async ({ canonicalAccountId, acceptSignature, profile, commit, record }) => {
+          const result = (await this.broker.call(
+            'signing.atprotoSpaceMac',
+            {
+              canonicalAccountId,
+              acceptSignature,
+              profile,
+              ...(commit ? { commit } : {}),
+              ...(record ? { record } : {})
+            },
+            meta()
+          )) as { headers?: Record<string, string> } | null;
+          return result?.headers ?? null;
         }
       };
     }

@@ -29,6 +29,7 @@ import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
 import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
 import { def, getRecords, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
+import { writeRepoStar } from '@atproto/space';
 import type { RecordWriteOp } from '@atproto/repo';
 import { isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
 import { assertRepoDid, repoError } from './repo-paths.mts';
@@ -36,10 +37,23 @@ import { ACCOUNT_STATUSES } from './sequencer.mts';
 import { SqliteRepoStorage } from './sqlite-repo-store.mts';
 import type { RepoHead, RepoStore } from './sqlite-repo-store.mts';
 import type { Database } from './repo-schema.mts';
+import {
+  applySpaceWrites,
+  clearSpaceRecords,
+  getSpaceRecord,
+  listSpaceRecords,
+  listSpaceRepoOps,
+  listSpaces,
+  parseSpace,
+  prepareSpaceWrites,
+  spaceCommit
+} from './space-repo.mts';
+import type { SpaceCommitJson, SpaceWriteInput } from './space-repo.mts';
 
 export const MAX_WRITES_PER_COMMIT = 200;
 export const MAX_RECORD_BYTES = 1_000_000;
 export const MAX_COMMIT_BLOCKS_BYTES = 2_000_000;
+export const MAX_SPACE_STAR_BYTES = 32 * 1024 * 1024;
 const MAX_INTERNAL_BYTES = 16 * 1024;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -50,6 +64,18 @@ export interface CommitSigner {
   commitDidKey(input: { did: string; canonicalAccountId: string }): Promise<string>;
   /** A 64-byte compact signature over the unsigned commit's DAG-CBOR bytes. */
   signCommit(input: { did: string; canonicalAccountId: string; bytes: Uint8Array; rev: string }): Promise<Uint8Array>;
+  /**
+   * The MAC answer to a space read, from the account's KEM key (signing service, lib/atproto-space-mac.mts): the
+   * response headers, or null when `acceptSignature` asks for no MAC of this profile.
+   */
+  spaceMac?(input: {
+    did: string;
+    canonicalAccountId: string;
+    acceptSignature: string;
+    profile: 'atproto-space-commit' | 'atproto-space-record';
+    commit?: SpaceCommitJson;
+    record?: { uri: string; cid: string };
+  }): Promise<Record<string, string> | null>;
 }
 
 /** One write of applyWrites, as JSON (records use `$link`/`$bytes` for links and bytes). */
@@ -662,6 +688,212 @@ export class RepoWriter {
       if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
       return head;
     });
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Permissioned spaces, member side (space-repo.mts): the account's repos in spaces. Never on the firehose.
+  // -------------------------------------------------------------------------------------------------------------
+
+  /** com.atproto.space.applyWrites (and createRecord, putRecord, deleteRecord): one commit, under the DID's lock. */
+  async spaceApplyWrites(input: { did: string; space: string; writes: SpaceWriteInput[] }) {
+    const did = this.checkDid(input?.did);
+    const { ref, prepared } = await prepareSpaceWrites(did, input.space, input.writes);
+    if (prepared.length === 0) invalid('writes must be a non-empty array');
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        let result: ReturnType<typeof applySpaceWrites> = null;
+        handle.db
+          .transaction(() => {
+            result = applySpaceWrites(handle.db, did, ref, prepared, this.now);
+          })
+          .immediate();
+        return result as unknown as NonNullable<ReturnType<typeof applySpaceWrites>>;
+      })
+    );
+  }
+
+  /** com.atproto.space.clearRecords: null when there was nothing to delete. */
+  async spaceClearRecords(input: { did: string; space: string; keep?: string[] }) {
+    const did = this.checkDid(input?.did);
+    const ref = parseSpace(input.space);
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: ReturnType<typeof clearSpaceRecords> = null;
+        handle.db
+          .transaction(() => {
+            result = clearSpaceRecords(handle.db, did, ref, input.keep ?? []);
+          })
+          .immediate();
+        return result;
+      })
+    );
+  }
+
+  /** The MAC headers a space read asked for, if any (none without `acceptSignature`). */
+  private async spaceMacFor(
+    did: string,
+    canonicalAccountId: string,
+    acceptSignature: string | undefined,
+    profile: 'atproto-space-commit' | 'atproto-space-record',
+    subject: { commit?: SpaceCommitJson; record?: { uri: string; cid: string } }
+  ): Promise<Record<string, string> | null> {
+    if (acceptSignature === undefined || acceptSignature === '') return null;
+    if (typeof acceptSignature !== 'string' || acceptSignature.length > 4096) invalid('Malformed Accept-Signature');
+    if (!this.signer.spaceMac) throw repoError('Space MACs are not available here', 501, 'InvalidSpaceMac');
+    return this.signer.spaceMac({ did, canonicalAccountId, acceptSignature, profile, ...subject });
+  }
+
+  async spaceGetRecord(input: {
+    did: string;
+    space: string;
+    collection: string;
+    rkey: string;
+    cid?: string;
+    acceptSignature?: string;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, async handle => {
+      const record = getSpaceRecord(handle.db, did, input);
+      if (!record) throw repoError('Record not found', 404, 'RecordNotFound');
+      const macHeaders = await this.spaceMacFor(
+        did,
+        handle.info.canonicalAccountId,
+        input.acceptSignature,
+        'atproto-space-record',
+        {
+          record: { uri: record.uri, cid: record.cid }
+        }
+      );
+      return macHeaders ? { ...record, macHeaders } : record;
+    });
+  }
+
+  async spaceListRecords(input: {
+    did: string;
+    space: string;
+    collection: string;
+    limit?: number;
+    cursor?: string;
+    reverse?: boolean;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => listSpaceRecords(handle.db, did, input));
+  }
+
+  async spaceGetLatestCommit(input: { did: string; space: string; acceptSignature?: string }) {
+    const did = this.checkDid(input?.did);
+    const space = parseSpace(input.space).toString();
+    return this.store.use(did, async handle => {
+      const commit = spaceCommit(handle.db, did, space);
+      if (!commit) throw repoError(`Could not find repo for space: ${space}`, 404, 'RepoNotFound');
+      const macHeaders = await this.spaceMacFor(
+        did,
+        handle.info.canonicalAccountId,
+        input.acceptSignature,
+        'atproto-space-commit',
+        {
+          commit
+        }
+      );
+      return macHeaders ? { commit, macHeaders } : { commit };
+    });
+  }
+
+  async spaceListRepoOps(input: {
+    did: string;
+    space: string;
+    since?: string;
+    cursor?: string;
+    limit?: number;
+    excludeValues?: boolean;
+    acceptSignature?: string;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, async handle => {
+      const result = listSpaceRepoOps(handle.db, did, input);
+      if (!result) throw repoError(`Could not find repo for space: ${String(input.space)}`, 404, 'RepoNotFound');
+      const macHeaders = await this.spaceMacFor(
+        did,
+        handle.info.canonicalAccountId,
+        input.acceptSignature,
+        'atproto-space-commit',
+        {
+          commit: result.commit
+        }
+      );
+      return macHeaders ? { ...result, macHeaders } : result;
+    });
+  }
+
+  /**
+   * com.atproto.space.getRepo: the whole repo as a STAR archive (@atproto/space writeRepoStar), read from one
+   * snapshot so it matches its commit. Space repos are small; one above MAX_SPACE_STAR_BYTES is refused.
+   */
+  async spaceGetRepo(input: { did: string; space: string; acceptSignature?: string }) {
+    const did = this.checkDid(input?.did);
+    const space = parseSpace(input.space).toString();
+    return this.store.use(did, async handle => {
+      const snapshot = this.store.openSnapshot(did);
+      try {
+        snapshot.exec('BEGIN');
+        const commit = spaceCommit(snapshot, did, space);
+        if (!commit) throw repoError(`Could not find repo for space: ${space}`, 404, 'RepoNotFound');
+        const page = snapshot.prepare(
+          'SELECT uri, collection, rkey, value FROM space_record WHERE space = ? AND uri > ? ORDER BY uri ASC LIMIT 500'
+        );
+        const records = async function* () {
+          let after = '';
+          for (;;) {
+            const rows = page.all(space, after) as {
+              uri: string;
+              collection: string;
+              rkey: string;
+              value: Uint8Array;
+            }[];
+            for (const row of rows)
+              yield { collection: row.collection as never, rkey: row.rkey as never, bytes: row.value };
+            const last = rows[rows.length - 1];
+            if (!last) return;
+            after = last.uri;
+          }
+        };
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        for await (const chunk of writeRepoStar(
+          { ...commit, data: new Uint8Array(Buffer.from(commit.data, 'base64')) } as never,
+          records()
+        )) {
+          size += chunk.length;
+          if (size > MAX_SPACE_STAR_BYTES) {
+            throw repoError(`Space repo is larger than ${MAX_SPACE_STAR_BYTES} bytes`, 413, 'RepoTooLarge');
+          }
+          chunks.push(chunk);
+        }
+        const macHeaders = await this.spaceMacFor(
+          did,
+          handle.info.canonicalAccountId,
+          input.acceptSignature,
+          'atproto-space-commit',
+          {
+            commit
+          }
+        );
+        return { commit, star: Buffer.concat(chunks), ...(macHeaders ? { macHeaders } : {}) };
+      } finally {
+        try {
+          if (snapshot.inTransaction) snapshot.exec('COMMIT');
+          snapshot.close();
+        } catch {
+          // already closed
+        }
+      }
+    });
+  }
+
+  async spaceListSpaces(input: { did: string; limit?: number; cursor?: string; type?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => listSpaces(handle.db, did, input));
   }
 
   async getRecord(input: { did: string; collection: string; rkey: string; cid?: string }) {

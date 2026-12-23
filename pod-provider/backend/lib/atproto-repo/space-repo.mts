@@ -1,0 +1,422 @@
+/**
+ * An account's repos in permissioned spaces (com.atproto.space), member side: the records this account wrote into a
+ * space, whoever the space's authority is. They live in the Pod's own repository file, beside its public repo, so a
+ * Pod that moves takes them along.
+ *
+ * A space repo follows the reference PDS (0.6.0 and later, actor-store/space):
+ *  - not a Merkle tree and not signed: its state is a set hash (LtHash, @atproto/space) over (collection, rkey, cid),
+ *    and a commit is { ver: 1, repo, space, rev, data } where data is the SHA-256 of that hash. A reader checks it
+ *    with a MAC, keyed by a secret agreed with the account's #atproto_kem key (signing service), not a signature;
+ *  - every write batch moves the repo to one new rev (a TID, never going backwards) and appends its ops to an op log,
+ *    so a reader can catch up with listRepoOps(since);
+ *  - records are canonical DAG-CBOR, at most MAX_RECORD_SIZE bytes, `$type` equal to their collection;
+ *  - none of it is ever sequenced on the public firehose.
+ *
+ * Records that reference blobs are refused for now: a space blob must only be served to readers of that space, and
+ * this host's blobs are public (their public copies on the media pipeline). Space blobs come with their own storage.
+ *
+ * Everything here runs inside a caller's better-sqlite3 transaction, under the DID's write lock (repo-writer.mts).
+ */
+import { TID } from '@atproto/common-web';
+import { decode, encode } from '@atproto/lex-cbor';
+import type { LexMap, LexValue } from '@atproto/lex-data';
+import { cidForCbor, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
+import { jsonToLex, lexToJson } from '@atproto/lex-json';
+import { MAX_RECORD_SIZE, RepoCommit } from '@atproto/space';
+import { SpaceRef, isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
+import { repoError } from './repo-paths.mts';
+import type { Database } from './repo-schema.mts';
+
+/** At most this many writes per space commit, as com.atproto.space.applyWrites and com.atproto.repo.applyWrites. */
+export const MAX_SPACE_WRITES = 200;
+export const MAX_SPACE_LIST_LIMIT = 100;
+export const MAX_SPACE_OPS_LIMIT = 1000;
+
+/** One write, as com.atproto.space.applyWrites (and createRecord, putRecord, deleteRecord) carry it, in JSON. */
+export interface SpaceWriteInput {
+  action: 'create' | 'update' | 'delete';
+  collection: string;
+  rkey?: string;
+  value?: unknown;
+}
+
+/** A space commit, with its set hash digest base64-encoded for JSON. */
+export interface SpaceCommitJson {
+  ver: 1;
+  repo: string;
+  space: string;
+  rev: string;
+  data: string;
+}
+
+export interface SpaceWriteResult {
+  action: 'create' | 'update' | 'delete';
+  uri: string;
+  cid?: string;
+}
+
+function invalid(message: string, type = 'InvalidRequest'): never {
+  throw repoError(message, 400, type);
+}
+
+/** The space a request names, parsed and normalized; refuses anything that is not an at:space reference. */
+export function parseSpace(space: unknown): SpaceRef {
+  if (typeof space !== 'string' || space.length > 2048) invalid('space must be a space reference', 'InvalidSpaceUri');
+  let ref: SpaceRef;
+  try {
+    ref = SpaceRef.parse(space);
+  } catch {
+    invalid('space must be a space reference', 'InvalidSpaceUri');
+  }
+  if (ref.toString() !== space) invalid('space must be in its canonical form', 'InvalidSpaceUri');
+  return ref;
+}
+
+function hasBlob(value: LexValue, depth = 0): boolean {
+  if (depth > 64 || value === null || typeof value !== 'object') return false;
+  if (value instanceof Uint8Array) return false;
+  if (Array.isArray(value)) return value.some(item => hasBlob(item, depth + 1));
+  if (isBlobRef(value)) return true;
+  return isLexMap(value) && Object.values(value).some(child => hasBlob(child as LexValue, depth + 1));
+}
+
+interface PreparedSpaceWrite {
+  action: 'create' | 'update' | 'delete';
+  collection: string;
+  rkey: string;
+  uri: string;
+  bytes: Uint8Array | null;
+  cid: string | null;
+}
+
+async function prepare(did: string, ref: SpaceRef, input: SpaceWriteInput, index: number): Promise<PreparedSpaceWrite> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) invalid(`writes[${index}] must be an object`);
+  const { action, collection } = input;
+  if (action !== 'create' && action !== 'update' && action !== 'delete') {
+    invalid(`writes[${index}].action must be create, update or delete`);
+  }
+  if (typeof collection !== 'string' || !isValidNsid(collection)) invalid(`writes[${index}].collection is not an NSID`);
+  let rkey = input.rkey;
+  if (rkey === undefined && action === 'create') rkey = TID.nextStr();
+  if (typeof rkey !== 'string' || !isValidRecordKey(rkey)) invalid(`writes[${index}].rkey is not a valid record key`);
+  const uri = ref.recordUri(did as never, collection as never, rkey as never).toString();
+  if (action === 'delete') return { action, collection, rkey, uri, bytes: null, cid: null };
+
+  const value = input.value;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(`writes[${index}].value must be an object`);
+  if ((value as { $type?: unknown }).$type !== collection) {
+    invalid(`writes[${index}].value.$type must equal the collection`);
+  }
+  let record: LexValue;
+  let bytes: Uint8Array;
+  try {
+    record = jsonToLex(value as Parameters<typeof jsonToLex>[0]);
+    bytes = encode(record);
+  } catch (error) {
+    invalid(`writes[${index}].value is not a valid ATProto record: ${(error as Error).message}`);
+  }
+  if (!isLexMap(record)) invalid(`writes[${index}].value must be an object`);
+  if (bytes.length > MAX_RECORD_SIZE) {
+    throw repoError(`writes[${index}] record is larger than ${MAX_RECORD_SIZE} bytes`, 400, 'RecordTooLarge');
+  }
+  if (hasBlob(record)) {
+    throw repoError('Records with blobs are not supported in spaces on this host yet', 400, 'SpaceBlobsNotSupported');
+  }
+  const cid = (await cidForCbor(bytes)).toString();
+  return { action, collection, rkey, uri, bytes, cid };
+}
+
+/** Check a batch of writes before taking the write lock (their CIDs are computed here, outside the transaction). */
+export async function prepareSpaceWrites(
+  did: string,
+  space: unknown,
+  writes: unknown
+): Promise<{
+  ref: SpaceRef;
+  prepared: PreparedSpaceWrite[];
+}> {
+  const ref = parseSpace(space);
+  if (!Array.isArray(writes)) invalid('writes must be an array');
+  if (writes.length > MAX_SPACE_WRITES) invalid(`At most ${MAX_SPACE_WRITES} writes per commit`);
+  const prepared: PreparedSpaceWrite[] = [];
+  for (const [index, write] of writes.entries())
+    prepared.push(await prepare(did, ref, write as SpaceWriteInput, index));
+  return { ref, prepared };
+}
+
+interface RepoState {
+  set_hash: Uint8Array | null;
+  rev: string | null;
+}
+
+function repoState(db: Database, space: string): RepoState | null {
+  return (
+    (db.prepare('SELECT set_hash, rev FROM space_repo WHERE space = ?').get(space) as RepoState | undefined) ?? null
+  );
+}
+
+/** The commit over a repo's current state, or null when this account has no repo in the space. */
+export function spaceCommit(db: Database, did: string, space: string): SpaceCommitJson | null {
+  const state = repoState(db, space);
+  if (!state?.set_hash || !state.rev) return null;
+  const commit = RepoCommit.fromState(state.set_hash).toCommit({
+    space: space as never,
+    repo: did as never,
+    rev: state.rev as never
+  });
+  return { ver: 1, repo: did, space, rev: commit.rev, data: Buffer.from(commit.data).toString('base64') };
+}
+
+/**
+ * Apply a batch of writes as one commit, all with one new rev. Must run in a transaction. A create of a record that
+ * exists, or an update or delete of one that does not, refuses the whole batch. Returns null for an empty batch.
+ */
+export function applySpaceWrites(
+  db: Database,
+  did: string,
+  ref: SpaceRef,
+  prepared: PreparedSpaceWrite[],
+  now: () => number = Date.now
+): { commit: SpaceCommitJson; results: SpaceWriteResult[] } | null {
+  if (!db.inTransaction) throw repoError('A space write must run in a transaction', 500, 'RepoStorageError');
+  if (prepared.length === 0) return null;
+  const space = ref.toString();
+  const time = new Date(now()).toISOString();
+  // A write into another authority's space makes this account's repo there without checking the space exists (its
+  // host decides on notifyRepoUpdate). A space of this account's own must already exist: a write must neither make an
+  // ungoverned space nor bring back a deleted one, as the reference PDS refuses it.
+  if (ref.spaceDid === did) {
+    const own = db.prepare('SELECT deleted_at FROM space WHERE uri = ?').get(space) as
+      | { deleted_at: string | null }
+      | undefined;
+    if (!own || own.deleted_at) throw repoError('Space not found', 400, 'SpaceNotFound');
+  }
+  db.prepare(
+    'INSERT INTO space (uri, type, created_at, deleted_at) VALUES (?, ?, ?, NULL) ON CONFLICT (uri) DO UPDATE SET deleted_at = NULL'
+  ).run(space, ref.spaceType, time);
+  db.prepare('INSERT INTO space_repo (space, set_hash, rev) VALUES (?, NULL, NULL) ON CONFLICT (space) DO NOTHING').run(
+    space
+  );
+
+  const state = repoState(db, space);
+  const repo = RepoCommit.fromState(state?.set_hash);
+  const rev = TID.nextStr(state?.rev ?? undefined);
+  const getCid = db.prepare('SELECT cid FROM space_record WHERE uri = ?');
+  const remove = db.prepare('DELETE FROM space_record WHERE uri = ?');
+  const upsert = db.prepare(
+    `INSERT INTO space_record (uri, space, collection, rkey, cid, value, repo_rev, indexed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (uri) DO UPDATE SET cid = excluded.cid, value = excluded.value, repo_rev = excluded.repo_rev,
+       indexed_at = excluded.indexed_at`
+  );
+  const log = db.prepare(
+    'INSERT INTO space_record_oplog (space, rev, idx, collection, rkey, cid, prev) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  );
+  const results: SpaceWriteResult[] = [];
+  prepared.forEach((write, idx) => {
+    // Each write lands before the next is read: a batch can create a record and then update it.
+    const prev = (getCid.get(write.uri) as { cid: string } | undefined)?.cid ?? null;
+    if (write.action === 'delete') {
+      if (!prev) throw repoError(`Record not found: ${write.collection}/${write.rkey}`, 400, 'RecordNotFound');
+      remove.run(write.uri);
+    } else {
+      if (write.action === 'create' && prev) {
+        throw repoError(`Record already exists: ${write.collection}/${write.rkey}`, 400, 'RecordAlreadyExists');
+      }
+      if (write.action === 'update' && !prev) {
+        throw repoError(`Record not found: ${write.collection}/${write.rkey}`, 400, 'RecordNotFound');
+      }
+      upsert.run(write.uri, space, write.collection, write.rkey, write.cid, write.bytes, rev, time);
+    }
+    repo.applyOp({
+      collection: write.collection as never,
+      rkey: write.rkey as never,
+      cid: write.cid ? parseCid(write.cid) : null,
+      prev: prev ? parseCid(prev) : null
+    });
+    log.run(space, rev, idx, write.collection, write.rkey, write.cid, prev);
+    results.push(
+      write.action === 'delete'
+        ? { action: 'delete', uri: write.uri }
+        : { action: write.action, uri: write.uri, cid: write.cid as string }
+    );
+  });
+  db.prepare('UPDATE space_repo SET set_hash = ?, rev = ? WHERE space = ?').run(
+    Buffer.from(repo.setHash.state()),
+    rev,
+    space
+  );
+  return { commit: spaceCommit(db, did, space) as SpaceCommitJson, results };
+}
+
+/**
+ * Delete every record of the repo outside the `keep` collections and clear its op log, at a new rev (com.atproto.space
+ * .clearRecords): a reader then finds its state no longer matches and syncs from the full repo. Must run in a
+ * transaction. Returns null when there was nothing to delete.
+ */
+export function clearSpaceRecords(db: Database, did: string, ref: SpaceRef, keep: unknown = []) {
+  if (!db.inTransaction) throw repoError('A space write must run in a transaction', 500, 'RepoStorageError');
+  if (!Array.isArray(keep) || keep.length > 50 || !keep.every(item => typeof item === 'string' && isValidNsid(item))) {
+    invalid('keep must be a list of NSIDs');
+  }
+  const space = ref.toString();
+  const state = repoState(db, space);
+  if (!state) return null;
+  const placeholders = keep.map(() => '?').join(', ');
+  const deleted = db
+    .prepare(`DELETE FROM space_record WHERE space = ?${keep.length ? ` AND collection NOT IN (${placeholders})` : ''}`)
+    .run(space, ...keep);
+  if (deleted.changes === 0) return null;
+  db.prepare('DELETE FROM space_record_oplog WHERE space = ?').run(space);
+  const kept = db.prepare('SELECT collection, rkey, cid FROM space_record WHERE space = ?').all(space) as {
+    collection: string;
+    rkey: string;
+    cid: string;
+  }[];
+  const repo = new RepoCommit();
+  for (const row of kept) repo.add(row.collection as never, row.rkey as never, parseCid(row.cid));
+  const rev = TID.nextStr(state.rev ?? undefined);
+  db.prepare('UPDATE space_repo SET set_hash = ?, rev = ? WHERE space = ?').run(
+    Buffer.from(repo.setHash.state()),
+    rev,
+    space
+  );
+  return { commit: spaceCommit(db, did, space) as SpaceCommitJson };
+}
+
+function recordJson(row: { uri: string; cid: string; value: Uint8Array }) {
+  return { uri: row.uri, cid: row.cid, value: lexToJson(decode(row.value) as LexMap) };
+}
+
+/** One record of this account's repo in the space, or null. */
+export function getSpaceRecord(
+  db: Database,
+  did: string,
+  input: { space: unknown; collection: unknown; rkey: unknown; cid?: unknown }
+) {
+  const ref = parseSpace(input.space);
+  if (typeof input.collection !== 'string' || !isValidNsid(input.collection)) invalid('Invalid collection');
+  if (typeof input.rkey !== 'string' || !isValidRecordKey(input.rkey)) invalid('Invalid record key');
+  if (input.cid !== undefined && typeof input.cid !== 'string') invalid('Invalid cid');
+  const uri = ref.recordUri(did as never, input.collection as never, input.rkey as never).toString();
+  const row = db.prepare('SELECT uri, cid, value FROM space_record WHERE uri = ?').get(uri) as
+    | { uri: string; cid: string; value: Uint8Array }
+    | undefined;
+  if (!row || (input.cid && input.cid !== row.cid)) return null;
+  return recordJson(row);
+}
+
+/** A page of one collection of this account's repo in the space, newest record key first unless `reverse`. */
+export function listSpaceRecords(
+  db: Database,
+  did: string,
+  input: { space: unknown; collection: unknown; limit?: unknown; cursor?: unknown; reverse?: unknown }
+) {
+  const ref = parseSpace(input.space);
+  if (typeof input.collection !== 'string' || !isValidNsid(input.collection)) invalid('Invalid collection');
+  const limit = Math.min(MAX_SPACE_LIST_LIMIT, Math.max(1, Math.floor(Number(input.limit ?? 50)) || 50));
+  if (input.cursor !== undefined && (typeof input.cursor !== 'string' || !isValidRecordKey(input.cursor))) {
+    invalid('Invalid cursor', 'InvalidCursor');
+  }
+  const ascending = input.reverse === true || input.reverse === 'true';
+  const sql = `SELECT uri, cid, value, rkey FROM space_record WHERE space = ? AND collection = ?${
+    input.cursor ? (ascending ? ' AND rkey > ?' : ' AND rkey < ?') : ''
+  } ORDER BY rkey ${ascending ? 'ASC' : 'DESC'} LIMIT ?`;
+  const params: unknown[] = [ref.toString(), input.collection];
+  if (input.cursor) params.push(input.cursor);
+  params.push(limit);
+  const rows = db.prepare(sql).all(...params) as { uri: string; cid: string; value: Uint8Array; rkey: string }[];
+  const last = rows[rows.length - 1];
+  const records = rows.map(recordJson);
+  return rows.length === limit && last ? { records, cursor: last.rkey } : { records };
+}
+
+/**
+ * The repo's ops after `since` (a rev) or after a cursor (`rev/idx`), oldest first, with the commit over the current
+ * state. An op's value is the record's current value, left off when it has changed since or with `excludeValues`.
+ */
+export function listSpaceRepoOps(
+  db: Database,
+  did: string,
+  input: { space: unknown; since?: unknown; cursor?: unknown; limit?: unknown; excludeValues?: unknown }
+) {
+  const ref = parseSpace(input.space);
+  const space = ref.toString();
+  if (input.since !== undefined && (typeof input.since !== 'string' || !isValidTid(input.since))) {
+    invalid('since must be a TID');
+  }
+  let cursor: { rev: string; idx: number } | undefined;
+  if (input.cursor !== undefined) {
+    const match = typeof input.cursor === 'string' ? /^([a-z2-7]{13})\/(\d{1,6})$/.exec(input.cursor) : null;
+    if (!match) invalid('Malformed cursor', 'InvalidCursor');
+    cursor = { rev: match[1] as string, idx: Number(match[2]) };
+  }
+  const limit = Math.min(MAX_SPACE_OPS_LIMIT, Math.max(1, Math.floor(Number(input.limit ?? 100)) || 100));
+  const excludeValues = input.excludeValues === true || input.excludeValues === 'true';
+  const commit = spaceCommit(db, did, space);
+  if (!commit) return null;
+  const since = input.since as string | undefined;
+  let where = 'o.space = ?';
+  const params: unknown[] = [space];
+  if (cursor && (!since || cursor.rev > since)) {
+    where += ' AND (o.rev > ? OR (o.rev = ? AND o.idx > ?))';
+    params.push(cursor.rev, cursor.rev, cursor.idx);
+  } else if (since) {
+    where += ' AND o.rev > ?';
+    params.push(since);
+  }
+  params.push(limit);
+  const rows = db
+    .prepare(
+      `SELECT o.rev, o.idx, o.collection, o.rkey, o.cid, o.prev${excludeValues ? '' : ', r.value'}
+       FROM space_record_oplog o
+       LEFT JOIN space_record r ON r.space = o.space AND r.collection = o.collection AND r.rkey = o.rkey AND r.cid = o.cid
+       WHERE ${where} ORDER BY o.rev ASC, o.idx ASC LIMIT ?`
+    )
+    .all(...params) as {
+    rev: string;
+    idx: number;
+    collection: string;
+    rkey: string;
+    cid: string | null;
+    prev: string | null;
+    value?: Uint8Array | null;
+  }[];
+  const ops = rows.map(row => ({
+    rev: row.rev,
+    collection: row.collection,
+    rkey: row.rkey,
+    cid: row.cid,
+    prev: row.prev,
+    ...(row.value ? { value: lexToJson(decode(row.value) as LexMap) } : {})
+  }));
+  const last = rows[rows.length - 1];
+  return { ops, commit, ...(last && rows.length === limit ? { cursor: `${last.rev}/${last.idx}` } : {}) };
+}
+
+/** The spaces this account holds a repo in, by space URI, with the state of its repo in each. */
+export function listSpaces(db: Database, did: string, input: { limit?: unknown; cursor?: unknown; type?: unknown }) {
+  const limit = Math.min(MAX_SPACE_LIST_LIMIT, Math.max(1, Math.floor(Number(input.limit ?? 50)) || 50));
+  if (input.cursor !== undefined) parseSpace(input.cursor);
+  if (input.type !== undefined && (typeof input.type !== 'string' || !isValidNsid(input.type))) invalid('Invalid type');
+  let sql =
+    'SELECT s.uri, r.rev, r.set_hash FROM space s LEFT JOIN space_repo r ON r.space = s.uri WHERE s.deleted_at IS NULL';
+  const params: unknown[] = [];
+  if (input.cursor !== undefined) {
+    sql += ' AND s.uri > ?';
+    params.push(input.cursor);
+  }
+  if (input.type !== undefined) {
+    sql += ' AND s.type = ?';
+    params.push(input.type);
+  }
+  sql += ' ORDER BY s.uri ASC LIMIT ?';
+  params.push(limit);
+  const rows = db.prepare(sql).all(...params) as { uri: string; rev: string | null; set_hash: Uint8Array | null }[];
+  const spaces = rows.map(row => ({
+    uri: row.uri,
+    ...(row.rev && row.set_hash ? { repo: spaceCommit(db, did, row.uri) } : {})
+  }));
+  const last = rows[rows.length - 1];
+  return rows.length === limit && last ? { spaces, cursor: last.uri } : { spaces };
+}

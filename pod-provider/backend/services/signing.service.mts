@@ -32,6 +32,8 @@ import {
   serviceAuthAudiences
 } from '../lib/atproto-signing-policy.mts';
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
+import { SPACE_MAC_PROFILES, SpaceMacRequestError, spaceMacHeaders } from '../lib/atproto-space-mac.mts';
+import type { SpaceMacCommit, SpaceMacProfile } from '../lib/atproto-space-mac.mts';
 import { validatePlcAuditLog } from '../lib/atproto-plc-log.mts';
 import type { PlcLogState } from '../lib/atproto-plc-log.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
@@ -1372,6 +1374,65 @@ export const SigningService = {
           return { ...(await this._kemPublicKey(ctx, latest, latest.atKemKeyRef)), created: false };
         await ctx.call('identitybindings.upsert', { canonicalAccountId, webId, atKemKeyRef: generated.keyRef });
         return { ...(await this._kemPublicKey(ctx, latest, generated.keyRef)), created: true };
+      }
+    },
+
+    /**
+     * The MAC answer to a space read (com.atproto.space), keyed by a secret derived from the account's KEM key and the
+     * reader's key share in Accept-Signature (lib/atproto-space-mac.mts). Answers { headers } or null when the request
+     * asked for no MAC. The key and the secret never leave this service.
+     */
+    atprotoSpaceMac: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        acceptSignature: { type: 'string', min: 1, max: 4096 },
+        profile: { type: 'enum', values: SPACE_MAC_PROFILES as unknown as string[] },
+        commit: { type: 'object', optional: true },
+        record: { type: 'object', optional: true }
+      },
+
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{
+          canonicalAccountId: string;
+          acceptSignature: string;
+          profile: SpaceMacProfile;
+          commit?: SpaceMacCommit;
+          record?: { uri: string; cid: string };
+        }>
+      ) {
+        this._auth(ctx);
+        const { canonicalAccountId, acceptSignature, profile, commit, record } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        // The MAC vouches for this account's repo, so its subject must name this account's DID.
+        const subjectDid =
+          commit?.repo ?? (record ? /^at:space\/[^/]+\/[^/]+\/[^/]+\/([^/]+)\//.exec(record.uri)?.[1] : null);
+        if (!binding.atprotoDid || subjectDid !== binding.atprotoDid) {
+          throw new MoleculerError("The MAC subject is not this account's repo", 403, 'DID_MISMATCH');
+        }
+        if (!binding.atKemKeyRef) {
+          throw new MoleculerError('This account has no KEM key yet', 503, 'KEY_UNAVAILABLE', { canonicalAccountId });
+        }
+        let pair: { privateKeyPem?: string } | null | undefined;
+        try {
+          pair = await ctx.call('keys.getAtprotoKemKeyPair', { keyRef: binding.atKemKeyRef });
+        } catch (e) {
+          throw new MoleculerError('KEM key lookup failed', 500, 'KEY_UNAVAILABLE');
+        }
+        if (!pair?.privateKeyPem) throw new MoleculerError('KEM key not available', 500, 'KEY_UNAVAILABLE');
+        try {
+          const headers = await spaceMacHeaders({
+            privateKeyPem: pair.privateKeyPem,
+            acceptSignature,
+            profile,
+            commit,
+            record
+          });
+          return headers ? { headers } : null;
+        } catch (e) {
+          if (e instanceof SpaceMacRequestError) throw new MoleculerError(e.message, 400, 'InvalidSpaceMac');
+          throw new MoleculerError('Space MAC failed', 500, 'SIGNING_FAILED');
+        }
       }
     },
 

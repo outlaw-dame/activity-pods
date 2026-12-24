@@ -71,6 +71,8 @@ export interface Strike {
   snapshot: { type?: string; text?: string; published?: string } | null;
   status: 'active' | 'lifted';
   liftedAt?: string;
+  /** A part of the takedown that failed and should be tried again (the moderator sees it in the list). */
+  incomplete?: string;
   appeal?: {
     text: string;
     at: string;
@@ -302,8 +304,12 @@ async function deleteLocalPost(ctx: Ctx, owner: string, uri: string) {
     listOf(object[term])
       .map(idOf)
       .filter((v): v is string => Boolean(v));
-  const to = [...new Set([...audience('to'), ...audience('bto')])];
-  const cc = [...new Set([...audience('cc'), ...audience('bcc'), ...audience('audience')])];
+  // The post's own recipients, each where the post had them: a hidden one (bto, bcc) stays hidden.
+  const recipients: Json = {};
+  for (const term of ['to', 'cc', 'bto', 'bcc', 'audience']) {
+    const values = [...new Set(audience(term))];
+    if (values.length) recipients[term] = values;
+  }
   await ctx.call(
     'activitypub.outbox.post',
     {
@@ -311,8 +317,7 @@ async function deleteLocalPost(ctx: Ctx, owner: string, uri: string) {
       type: 'Delete',
       actor: owner,
       object: uri,
-      ...(to.length ? { to } : {}),
-      ...(cc.length ? { cc } : {})
+      ...recipients
     },
     { meta: { webId: owner, impersonatedUser: undefined, dataset } }
   );
@@ -420,6 +425,7 @@ export async function takeDownPost(svc: TakedownService, ctx: Ctx) {
   const id = ulid().toLowerCase();
   let authorWebId: string | null = null;
   let snapshot: Strike['snapshot'] = null;
+  let incomplete: string | null = null;
 
   const owner = 'apObjectId' in target ? localOwnerOf(baseOf(svc), target.apObjectId) : null;
   if ('apObjectId' in target && owner) {
@@ -433,11 +439,23 @@ export async function takeDownPost(svc: TakedownService, ctx: Ctx) {
       // Here first: once no Pod will store it, the sidecar keeps it from arriving again.
       await removeByModerator(ctx as never, defaultState, target.apObjectId, `post-takedown:${id}`);
     }
-    const upstream = await sidecar(svc, moderator.webId, 'POST', '/internal/admin/moderation/post-takedowns', {
-      target,
-      caseId,
-      ...(reason ? { reason } : {})
-    });
+    let upstream: Json = {};
+    try {
+      upstream = await sidecar(svc, moderator.webId, 'POST', '/internal/admin/moderation/post-takedowns', {
+        target,
+        caseId,
+        ...(reason ? { reason } : {})
+      });
+    } catch (error) {
+      // A post from another fediverse server is already gone from every Pod here; the sidecar's part (dropping it on
+      // arrival, search) is noted on the strike to be tried again. An ATProto record has no other part, so it fails.
+      if (!('apObjectId' in target)) throw error;
+      incomplete = `sidecar: ${(error as Error).message}`.slice(0, 300);
+      svc.logger.warn('[Takedowns] The sidecar did not take the post down', {
+        target,
+        error: (error as Error).message
+      });
+    }
     const takedown = upstream.takedown && typeof upstream.takedown === 'object' ? (upstream.takedown as Json) : {};
     authorWebId = typeof takedown.authorWebId === 'string' ? takedown.authorWebId : null;
   }
@@ -455,7 +473,8 @@ export async function takeDownPost(svc: TakedownService, ctx: Ctx) {
     clientId: moderator.clientId,
     createdAt: now,
     snapshot,
-    status: 'active'
+    status: 'active',
+    ...(incomplete ? { incomplete } : {})
   };
   await saveStrikes(svc, [...(await strikes(svc)), strike]);
   await resolveCase(svc, caseId, moderator.webId, now);

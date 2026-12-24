@@ -153,6 +153,37 @@ describe('single-post takedowns', () => {
     );
   });
 
+  test('if the sidecar fails, a fediverse post still leaves our Pods and the strike says what is left; an ATProto record fails', async () => {
+    const t = setup({
+      upstream: { '/internal/admin/moderation/post-takedowns': { status: 503, error: { message: 'down' } } }
+    });
+    const { strike } = await takedowns.takeDownPost(t.svc, t.ctx({ target: { apObjectId: REMOTE_POST } }));
+    expect(strike.incomplete).toMatch(/^sidecar: /);
+    expect(t.removed.join('\n')).toContain(shared.REMOVED_BY_MODERATOR);
+    await expect(takedowns.takeDownPost(t.svc, t.ctx({ target: { atUri: AT_LOCAL } }))).rejects.toMatchObject({
+      code: 502
+    });
+  });
+
+  test('a hidden recipient of the post stays hidden in the Delete', async () => {
+    const t = setup();
+    const original = t.call.getMockImplementation();
+    t.call.mockImplementation(async (action, params, opts) =>
+      action === 'ldp.resource.get'
+        ? {
+            id: LOCAL_POST,
+            type: 'Note',
+            attributedTo: ALICE,
+            to: ['https://x.example/u/a'],
+            bto: ['https://x.example/u/secret']
+          }
+        : original(action, params, opts)
+    );
+    await takedowns.takeDownPost(t.svc, t.ctx({ target: { apObjectId: LOCAL_POST } }));
+    expect(t.outbox[0].params).toMatchObject({ to: ['https://x.example/u/a'], bto: ['https://x.example/u/secret'] });
+    expect(t.outbox[0].params).not.toHaveProperty('cc');
+  });
+
   test('an ATProto record goes to the sidecar, which names our author; they are told', async () => {
     const t = setup({
       upstream: { '/internal/admin/moderation/post-takedowns': { takedown: { authorWebId: ALICE } } }

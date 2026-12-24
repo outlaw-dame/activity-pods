@@ -98,14 +98,23 @@ interface ChatThis {
   bsky: (ctx: ChatContext, method: 'GET' | 'POST') => Promise<unknown>;
 }
 
-/** The Bluesky chat methods Paper and other apps with Chat may use: conversations, messages, reactions, read state. */
+/**
+ * The Bluesky chat methods Paper and other apps with Chat may use: conversations, messages, reactions, read state,
+ * group chats (members, name, lock, join links, join requests) and the account's chat status. The sidecar keeps the
+ * same list.
+ */
 export const BSKY_CHAT_READS: ReadonlySet<string> = new Set([
   'chat.bsky.convo.listConvos',
   'chat.bsky.convo.getConvo',
   'chat.bsky.convo.getConvoForMembers',
   'chat.bsky.convo.getConvoAvailability',
   'chat.bsky.convo.getMessages',
-  'chat.bsky.convo.getLog'
+  'chat.bsky.convo.getLog',
+  'chat.bsky.convo.getConvoMembers',
+  'chat.bsky.convo.listConvoRequests',
+  'chat.bsky.actor.getStatus',
+  'chat.bsky.group.listJoinRequests',
+  'chat.bsky.group.getJoinLinkPreviews'
 ]);
 export const BSKY_CHAT_WRITES: ReadonlySet<string> = new Set([
   'chat.bsky.convo.sendMessage',
@@ -118,7 +127,22 @@ export const BSKY_CHAT_WRITES: ReadonlySet<string> = new Set([
   'chat.bsky.convo.unmuteConvo',
   'chat.bsky.convo.deleteMessageForSelf',
   'chat.bsky.convo.addReaction',
-  'chat.bsky.convo.removeReaction'
+  'chat.bsky.convo.removeReaction',
+  'chat.bsky.convo.lockConvo',
+  'chat.bsky.convo.unlockConvo',
+  'chat.bsky.group.createGroup',
+  'chat.bsky.group.addMembers',
+  'chat.bsky.group.removeMembers',
+  'chat.bsky.group.editGroup',
+  'chat.bsky.group.createJoinLink',
+  'chat.bsky.group.editJoinLink',
+  'chat.bsky.group.enableJoinLink',
+  'chat.bsky.group.disableJoinLink',
+  'chat.bsky.group.approveJoinRequest',
+  'chat.bsky.group.rejectJoinRequest',
+  'chat.bsky.group.updateJoinRequestsRead',
+  'chat.bsky.group.requestJoin',
+  'chat.bsky.group.withdrawJoinRequest'
 ]);
 const MAX_BSKY_BODY = 64 * 1024;
 

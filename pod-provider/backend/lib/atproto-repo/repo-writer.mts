@@ -5,7 +5,7 @@
  *  1. Check the writes: at most 200, valid collection NSIDs and record keys, `$type` equal to the collection, the record
  *     encodable as DAG-CBOR (no floats) and at most 1,000,000 bytes, no path written twice.
  *  2. Under the DID's mutex: replay an idempotency key's stored result; check `swapCommit` and each `swapRecord`;
- *     add the deletes that keep one follow record per followed account (surplusFollows);
+ *     add the deletes that keep one follow, block, like or repost per subject (surplusRecords);
  *     `Repo.load` + `formatCommit` (rev = TID.next(previous rev), so it never goes backwards).
  *  3. The commit is signed by the signing service (the signer below): keys never enter this process or the file. The
  *     signature is verified against the DID's commit key (low-S only) before anything is written.
@@ -65,6 +65,14 @@ export const MAX_SPACE_META_BYTES = 16 * 1024 * 1024;
 const MAX_INTERNAL_BYTES = 16 * 1024;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 const FOLLOW_COLLECTION = 'app.bsky.graph.follow';
+/** An account has at most one of each of these per subject. Posts, quote posts included, are never replaced. */
+const ONE_PER_SUBJECT = new Set([
+  FOLLOW_COLLECTION,
+  'app.bsky.graph.block',
+  'app.bsky.graph.listblock',
+  'app.bsky.feed.like',
+  'app.bsky.feed.repost'
+]);
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Signs commits with the DID's commit key, which only the signing service holds. */
@@ -116,7 +124,7 @@ export interface ApplyWritesResult {
   commit: { cid: string; rev: string };
   /** One per requested write, in order. */
   results: WriteResult[];
-  /** Records the same commit deleted besides: earlier copies of a follow (see surplusFollows). */
+  /** Records the same commit deleted besides: earlier copies of what it writes (see surplusRecords). */
   removed?: string[];
 }
 
@@ -240,6 +248,13 @@ function collectBlobCids(value: LexValue, out: Set<string>, depth = 0) {
 
 function invalid(message: string, data?: unknown): never {
   throw repoError(message, 400, 'InvalidRequest', data);
+}
+
+/** What a follow, block, like or repost record points at: a DID, or the at:// URI of a list or post. */
+function subjectOf(record: unknown): string | undefined {
+  const subject = (record as { subject?: unknown } | null)?.subject;
+  const target = typeof subject === 'string' ? subject : (subject as { uri?: unknown } | null | undefined)?.uri;
+  return typeof target === 'string' && target ? target : undefined;
 }
 
 /** Check one write and turn it into an `@atproto/repo` write op (steps 1 of the write path). */
@@ -486,7 +501,7 @@ export class RepoWriter {
           throw repoError('Commit was at a different revision', 400, 'InvalidSwap', { current: head.cid });
         }
         this.checkRecords(handle.db, requested);
-        const surplus = this.surplusFollows(handle.db, did, requested);
+        const surplus = this.surplusRecords(handle.db, did, requested);
         const prepared = [...requested, ...surplus];
         const prevCids = this.checkRecords(handle.db, prepared);
 
@@ -625,39 +640,46 @@ export class RepoWriter {
   }
 
   /**
-   * Deletes that leave one follow record per followed account, for a commit that writes follows. As in the reference
-   * PDS (createRecord, getBacklinkConflicts), a new follow replaces the earlier records of the same account, whichever
-   * app wrote them. Copies left from before this check go too, except the oldest, the one Bluesky's AppView indexed.
-   * What does not fit in one commit waits for the next one.
+   * Deletes that leave one record per subject in the ONE_PER_SUBJECT collections this commit writes to. As in the
+   * reference PDS (createRecord, getBacklinkConflicts), a new record replaces the account's earlier ones of the same
+   * subject, whichever app wrote them. Follow copies left from before this check go too, except the oldest, the one
+   * Bluesky's AppView indexed. What does not fit in one commit waits for the next one.
    */
-  private surplusFollows(db: Database, did: string, requested: PreparedWrite[]): PreparedWrite[] {
-    const written = new Set(requested.map(write => write.uri));
-    const followed = new Set<unknown>();
+  private surplusRecords(db: Database, did: string, requested: PreparedWrite[]): PreparedWrite[] {
+    const uris = new Set(requested.map(write => write.uri));
+    // A delete (an unfollow, an unlike) removes only the record it names, so a client that deletes every copy itself
+    // still finds them all.
+    const subjects = new Map<string, Set<string>>();
     for (const { op } of requested) {
-      if (op.collection === FOLLOW_COLLECTION && op.action !== WriteOpAction.Delete) followed.add(op.record.subject);
+      if (op.action === WriteOpAction.Delete || !ONE_PER_SUBJECT.has(op.collection)) continue;
+      const subject = subjectOf(op.record);
+      if (subject) subjects.set(op.collection, (subjects.get(op.collection) ?? new Set()).add(subject));
     }
-    // An unfollow removes only the record it names, so a client that deletes every copy itself still finds them all.
-    if (!followed.size) return [];
-    const rows = db
-      .prepare(
-        `SELECT record.uri, record.rkey, repo_block.content FROM record JOIN repo_block ON repo_block.cid = record.cid
-         WHERE record.collection = ? ORDER BY record.repo_rev, record.rkey`
-      )
-      .iterate(FOLLOW_COLLECTION) as IterableIterator<{ uri: string; rkey: string; content: Uint8Array }>;
-    const replaced: string[] = [];
-    const leftovers: string[] = [];
-    const kept = new Set<string>();
-    for (const row of rows) {
-      if (written.has(row.uri)) continue;
-      const { subject } = decode(row.content) as { subject?: unknown };
-      if (typeof subject !== 'string') continue;
-      if (followed.has(subject)) replaced.push(row.rkey);
-      else if (kept.has(subject)) leftovers.push(row.rkey);
-      else kept.add(subject);
+    const replaced: PreparedWrite[] = [];
+    const leftovers: PreparedWrite[] = [];
+    for (const [collection, written] of subjects) {
+      const sweep = collection === FOLLOW_COLLECTION;
+      // DAG-CBOR holds a string's UTF-8 bytes as they are, so SQLite can pass over the records that do not name the
+      // one subject; an account may have very many likes.
+      const only = !sweep && written.size === 1 ? [...written][0] : '';
+      const rows = db
+        .prepare(
+          `SELECT record.uri, record.rkey, repo_block.content FROM record JOIN repo_block ON repo_block.cid = record.cid
+           WHERE record.collection = ? AND instr(repo_block.content, CAST(? AS BLOB)) > 0
+           ORDER BY record.repo_rev, record.rkey`
+        )
+        .iterate(collection, only) as IterableIterator<{ uri: string; rkey: string; content: Uint8Array }>;
+      const kept = new Set<string>();
+      for (const row of rows) {
+        const subject = uris.has(row.uri) ? undefined : subjectOf(decode(row.content));
+        if (!subject) continue;
+        const remove = () => prepareWrite(did, { action: 'delete', collection, rkey: row.rkey }, replaced.length);
+        if (written.has(subject)) replaced.push(remove());
+        else if (sweep && kept.has(subject)) leftovers.push(remove());
+        else kept.add(subject);
+      }
     }
-    return [...replaced, ...leftovers]
-      .slice(0, MAX_WRITES_PER_COMMIT - requested.length)
-      .map((rkey, index) => prepareWrite(did, { action: 'delete', collection: FOLLOW_COLLECTION, rkey }, index));
+    return [...replaced, ...leftovers].slice(0, MAX_WRITES_PER_COMMIT - requested.length);
   }
 
   private insertBlocks(db: Database, blocks: BlockMap, rev: string) {

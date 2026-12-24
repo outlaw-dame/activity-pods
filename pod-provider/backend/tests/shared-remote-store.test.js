@@ -214,7 +214,7 @@ describe('reading a stub', () => {
   test("the read takes everything in the post's own graph, and nothing outside it", async () => {
     const { call, calls } = fakeCall({ sharedBody: body });
     await getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
-    const { query } = calls.find(c => c.action === 'triplestore.query').params;
+    const { query } = calls.find(c => c.action === 'triplestore.query' && c.params.query.startsWith('CONSTRUCT')).params;
     expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${shared.META_GRAPH}> { <${GRAPH()}> <${shared.BODY_OF}> <${POST}> } GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
   });
 
@@ -230,7 +230,11 @@ describe('reading a stub', () => {
     const { call } = fakeCall();
     const full = note();
     expect(await getStored(full)({ params: { resourceUri: POST }, meta: {}, call })).toBe(full);
-    expect(call).not.toHaveBeenCalled();
+    // Only the once-per-process read of the posts moderators took down; no body is read.
+    expect(call.mock.calls.map(([action, params]) => (action === 'triplestore.query' ? params.query.split(' ')[0] : action))).toEqual([
+      'dataset-provisioning.ensureSecureDataset',
+      'SELECT'
+    ]);
   });
 
   test("a Pod deleting its copy reads the stub alone, and the flag doesn't outlive the delete", async () => {
@@ -615,5 +619,57 @@ describe('a version for a narrower audience', () => {
   test('the audience key reads the same from a received post, its stub, and its exported rows', () => {
     expect(shared.audienceKeyOf(note())).toBe(shared.audienceKeyOf(shared.stubOf(note())));
     expect(shared.audienceKeyOf(note({ to: ['as:Public'] }))).toBe(shared.audienceKeyOf(note({ to: [PUBLIC_IRI] })));
+  });
+});
+
+describe('posts the moderators took down', () => {
+  const removedCall = (removed = []) => {
+    const calls = [];
+    const call = jest.fn(async (action, params) => {
+      calls.push({ action, params });
+      if (action === 'dataset-provisioning.ensureSecureDataset') return { dataset: params.dataset };
+      if (action === 'triplestore.query') return removed.map(u => ({ u: { termType: 'NamedNode', value: u } }));
+      return undefined;
+    });
+    return { call, calls };
+  };
+
+  test('taking a post down removes its shared bodies and marks it for good, in one update', async () => {
+    const state = shared.newState();
+    const { call, calls } = removedCall();
+    await shared.removeByModerator({ params: {}, meta: {}, call }, state, POST, 'post-takedown:01');
+    const update = calls.find(c => c.action === 'triplestore.update').params.query;
+    expect(update).toContain(shared.deleteBodiesUpdate(POST));
+    expect(update).toContain(`INSERT DATA { GRAPH <${shared.META_GRAPH}> { <${POST}> <${shared.REMOVED_BY_MODERATOR}> "post-takedown:01" } }`);
+    expect((await shared.removedPosts({ params: {}, meta: {}, call }, state)).has(POST)).toBe(true);
+    await expect(shared.removeByModerator({ params: {}, meta: {}, call }, state, 'not a uri', 'x')).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('no Pod reads a stored copy of it again, a stub or its own full copy', async () => {
+    const { call } = removedCall([POST]);
+    const read = result =>
+      shared
+        .SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() })
+        .localAction(async () => result, { name: 'ldp.remote.getStored' })({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
+    await expect(read(note())).rejects.toMatchObject({ code: 404 });
+    await expect(read(shared.stubOf(note(), GRAPH()))).rejects.toMatchObject({ code: 404 });
+    const other = note({ id: 'https://remote.example/notes/2' });
+    expect(await read(other)).toBe(other);
+  });
+
+  test('no Pod stores it again, alone or in a batch', async () => {
+    const { call } = removedCall([POST]);
+    const mw = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() });
+    const next = jest.fn(async ctx => ctx.params);
+    await expect(
+      mw.localAction(next, { name: 'ldp.remote.store' })({ params: { resource: note(), dataset: 'bob' }, meta: {}, call })
+    ).rejects.toMatchObject({ code: 410, type: 'REMOVED_BY_MODERATOR' });
+    const other = note({ id: 'https://remote.example/notes/2' });
+    const kept = await mw.localAction(next, { name: 'apdm.local-write.storeAndLinkMany' })({
+      params: { items: [{ resource: note() }, { resource: other }], dataset: 'bob' },
+      meta: {},
+      call
+    });
+    expect(kept.items.map(item => item.resource.id)).toEqual(['https://remote.example/notes/2']);
   });
 });

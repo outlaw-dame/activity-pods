@@ -1021,6 +1021,22 @@ export class RepoWriter {
     return { commit };
   }
 
+  /** The provider's moderators hide a space this account governs, or show it again (space-authority.setSpaceHidden). */
+  async spaceSetHidden(input: { did: string; space: string; hidden: boolean }) {
+    const did = this.checkDid(input?.did);
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: ReturnType<typeof authority.setSpaceHidden> | undefined;
+        handle.db
+          .transaction(() => {
+            result = authority.setSpaceHidden(handle.db, did, input, this.now);
+          })
+          .immediate();
+        return result as ReturnType<typeof authority.setSpaceHidden>;
+      })
+    );
+  }
+
   /** com.atproto.space.deleteSpace: the syncers owed a deletion notice (deleted false: already deleted). */
   async spaceDelete(input: { did: string; space: string }) {
     const did = this.checkDid(input?.did);

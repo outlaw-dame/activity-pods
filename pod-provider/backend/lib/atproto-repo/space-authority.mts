@@ -156,8 +156,8 @@ export function ownSpace(did: string, space: unknown): SpaceRef {
 
 function spaceRow(db: Database, space: string) {
   return (
-    (db.prepare('SELECT uri, deleted_at FROM space WHERE uri = ?').get(space) as
-      | { uri: string; deleted_at: string | null }
+    (db.prepare('SELECT uri, deleted_at, hidden_at FROM space WHERE uri = ?').get(space) as
+      | { uri: string; deleted_at: string | null; hidden_at: string | null }
       | undefined) ?? null
   );
 }
@@ -169,12 +169,34 @@ function storedPolicy(db: Database, space: string): Policy | null {
   return row ? (JSON.parse(row.policy_json) as Policy) : null;
 }
 
-/** The policy of a space this account governs, or SpaceNotFound when it has none (or was deleted). */
-export function activePolicy(db: Database, space: string): Policy {
+/**
+ * The policy of a space this account governs, or SpaceNotFound when it has none (or was deleted). A space the
+ * provider's moderators hid answers SpaceTakendown, except where `allowHidden` (its authority reading it).
+ */
+export function activePolicy(db: Database, space: string, { allowHidden = false } = {}): Policy {
   const row = spaceRow(db, space);
   const policy = storedPolicy(db, space);
   if (!row || row.deleted_at || !policy) throw repoError('Space not found', 400, 'SpaceNotFound');
+  if (row.hidden_at && !allowHidden) throw repoError('Space has been taken down', 400, 'SpaceTakendown');
   return policy;
+}
+
+/**
+ * The provider's moderators hide (or show again) a space this account governs. Reversible: nothing is deleted, and
+ * while hidden, credentials, member writes and syncers are refused (activePolicy), as for a taken-down account.
+ */
+export function setSpaceHidden(db: Database, did: string, input: { space: unknown; hidden: unknown }, now: () => number) {
+  const ref = ownSpace(did, input.space);
+  const uri = ref.toString();
+  if (typeof input.hidden !== 'boolean') invalid('hidden must be a boolean');
+  activePolicy(db, uri, { allowHidden: true });
+  const before = spaceRow(db, uri)?.hidden_at ?? null;
+  if (input.hidden && !before) {
+    db.prepare('UPDATE space SET hidden_at = ? WHERE uri = ?').run(new Date(now()).toISOString(), uri);
+  } else if (!input.hidden && before) {
+    db.prepare('UPDATE space SET hidden_at = NULL WHERE uri = ?').run(uri);
+  }
+  return { space: uri, hidden: input.hidden, changed: input.hidden !== Boolean(before) };
 }
 
 function didToRecordKey(did: string): string {
@@ -306,7 +328,10 @@ export function createSpace(
 /** com.atproto.space.getSpace. */
 export function getSpace(db: Database, did: string, space: unknown) {
   const ref = ownSpace(did, space);
-  return { space: ref.toString(), policy: activePolicy(db, ref.toString()) };
+  const uri = ref.toString();
+  const policy = activePolicy(db, uri, { allowHidden: true });
+  const hiddenAt = spaceRow(db, uri)?.hidden_at;
+  return { space: uri, policy, ...(hiddenAt ? { hidden: true, hiddenAt } : {}) };
 }
 
 /**
@@ -696,7 +721,8 @@ export interface SpaceMetaArchiveJson {
 export function exportSpaceMeta(db: Database, did: string, space: unknown): SpaceMetaArchiveJson {
   const ref = ownSpace(did, space);
   const uri = ref.toString();
-  const policy = activePolicy(db, uri);
+  // A hidden space still moves with its authority's account: hiding is the provider's, the data is the account's.
+  const policy = activePolicy(db, uri, { allowHidden: true });
   const members = policy.$type === 'com.atproto.memberspace.policy' ? listAllMembers(db, uri) : [];
   const writers = db
     .prepare('SELECT did, repo_rev, data, space_rev FROM space_writer WHERE space = ? AND removed_at IS NULL')
@@ -794,7 +820,7 @@ export function importSpaceMeta(db: Database, meta: CheckedSpaceMeta, now: () =>
  */
 export function planRepublish(db: Database, ref: SpaceRef): SpaceWriteInput[] {
   const space = ref.toString();
-  const policy = activePolicy(db, space);
+  const policy = activePolicy(db, space, { allowHidden: true });
   const members = listAllMembers(db, space);
   const listed = new Set(members.map(member => didToRecordKey(member.did)));
   const stale = (

@@ -270,6 +270,30 @@ describe('spaces an account governs', () => {
     expect((await writer.spaceListSpaces({ did: DID })).spaces).toEqual([]);
   });
 
+  test('a space the provider hides refuses everyone but its authority until shown again, and keeps its data', async () => {
+    const { writer } = await setup();
+    const { space } = await writer.spaceCreate({ did: DID, spaceType: 'com.example.group', policy: MEMBERSPACE });
+    await writer.spacePutMembers({ did: DID, space, members: [{ did: MEMBER, read: true, write: true }] });
+    expect(await writer.spaceSetHidden({ did: DID, space, hidden: true })).toEqual({ space, hidden: true, changed: true });
+    expect(await writer.spaceSetHidden({ did: DID, space, hidden: true })).toMatchObject({ changed: false });
+    // Its authority still sees it, marked hidden.
+    expect(await writer.spaceGet({ did: DID, space })).toMatchObject({ space, hidden: true, hiddenAt: expect.any(String) });
+    // Credentials, member writes and member changes are refused.
+    await expect(writer.spaceSyncState({ did: DID, space })).rejects.toMatchObject({ type: 'SpaceTakendown' });
+    await expect(
+      writer.spaceRecordWriter({ did: DID, space, repo: MEMBER, repoRev: TID.nextStr(), data: DIGEST })
+    ).rejects.toMatchObject({ type: 'SpaceTakendown' });
+    await expect(writer.spacePutMembers({ did: DID, space, members: [{ did: OTHER, read: true, write: false }] })).rejects.toMatchObject({
+      type: 'SpaceTakendown'
+    });
+    await expect(writer.spaceSetHidden({ did: DID, space, hidden: 'yes' })).rejects.toMatchObject({ code: 400 });
+
+    expect(await writer.spaceSetHidden({ did: DID, space, hidden: false })).toEqual({ space, hidden: false, changed: true });
+    expect(await writer.spaceGet({ did: DID, space })).not.toHaveProperty('hidden');
+    expect((await writer.spaceGetMember({ did: DID, space, member: MEMBER })).member).toMatchObject({ read: true, write: true });
+    await expect(writer.spaceSyncState({ did: DID, space })).resolves.toMatchObject({ deleted: false });
+  });
+
   test('the internal HTTP endpoint serves the authority methods', async () => {
     const { writer } = await setup();
     const server = createRepoHttpServer({ writer, token: TOKEN });

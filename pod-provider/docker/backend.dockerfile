@@ -40,11 +40,18 @@ ADD backend/scripts/patch-semapps-activitypub-inbox-side-effects.js /app/backend
 ADD backend/scripts/patch-semapps-sync-create-reuse-dataset.js /app/backend/scripts/patch-semapps-sync-create-reuse-dataset.js
 ADD backend/scripts/patch-semapps-activitypub-combined-local-write.js /app/backend/scripts/patch-semapps-activitypub-combined-local-write.js
 ADD backend/scripts/patch-semapps-ldp-tag-before-created-event.js /app/backend/scripts/patch-semapps-ldp-tag-before-created-event.js
+ADD backend/scripts/patch-semapps-ldp-sparql-terms.js /app/backend/scripts/patch-semapps-ldp-sparql-terms.js
+ADD backend/scripts/patch-semapps-one-write-per-item.js /app/backend/scripts/patch-semapps-one-write-per-item.js
+ADD backend/scripts/patch-semapps-audience-rights-one-write.js /app/backend/scripts/patch-semapps-audience-rights-one-write.js
 ADD backend/scripts/patch-semapps-activitypub-inbound-combined-write.js /app/backend/scripts/patch-semapps-activitypub-inbound-combined-write.js
 ADD backend/scripts/patch-semapps-activitypub-remote-federation.js /app/backend/scripts/patch-semapps-activitypub-remote-federation.js
+ADD backend/scripts/patch-semapps-rfc9421-signatures.js /app/backend/scripts/patch-semapps-rfc9421-signatures.js
 ADD backend/scripts/patch-semapps-activitypub-embed-answered-follow.js /app/backend/scripts/patch-semapps-activitypub-embed-answered-follow.js
 ADD backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js /app/backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js
 ADD backend/scripts/patch-semapps-middlewares-content-type-params.js /app/backend/scripts/patch-semapps-middlewares-content-type-params.js
+ADD backend/scripts/patch-node-fetch-user-agent.js /app/backend/scripts/patch-node-fetch-user-agent.js
+ADD backend/scripts/patch-semapps-solid-webhook-keep-channel.js /app/backend/scripts/patch-semapps-solid-webhook-keep-channel.js
+ADD backend/scripts/patch-domutils-v3-names.js /app/backend/scripts/patch-domutils-v3-names.js
 ADD backend/scripts/patch-oidc-provider-solid-token.js /app/backend/scripts/patch-oidc-provider-solid-token.js
 RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean
 
@@ -69,6 +76,9 @@ COPY --from=builder /opt/pod-supervisor /opt/pod-supervisor
 COPY --from=builder /app/backend /app/backend
 # Keep the existing runtime UID and volume ownership contract in this proof.
 # Non-root conversion requires separate persistent-data acceptance.
+# Uploaded files live on the persistent volume, not in the image layer
+# (utils/persistent-uploads.js links ./uploads there at startup).
+ENV POD_UPLOADS_DIR=/data/uploads
 EXPOSE 3000
 
 CMD [ "pm2-runtime", "ecosystem.config.js" ]

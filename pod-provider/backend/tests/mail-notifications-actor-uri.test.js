@@ -91,3 +91,19 @@ describe('mail notification ActivityPub actor normalization', () => {
     expect(calls.some(call => call.params?.actorUri && typeof call.params.actorUri === 'object')).toBe(false);
   });
 });
+
+describe('mail to reserved test addresses', () => {
+  test('queueMail drops a mail to a reserved address before it is queued', async () => {
+    const createJob = jest.fn();
+    const instance = bindService({ createJob });
+    const result = await service.methods.queueMail.call(instance, {}, 'Hi', { to: 'oxload1@example.invalid', data: {} });
+    expect(result).toBeNull();
+    expect(createJob).not.toHaveBeenCalled();
+  });
+  test('queueMail queues a mail to a real address', async () => {
+    const createJob = jest.fn(async () => 'job');
+    const instance = bindService({ createJob });
+    await service.methods.queueMail.call(instance, {}, 'Hi', { to: 'someone@passmail.net', data: {} });
+    expect(createJob).toHaveBeenCalledTimes(1);
+  });
+});

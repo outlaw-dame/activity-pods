@@ -44,6 +44,8 @@ jobs:
         run: node pod-provider/backend/candidates/legacy-link-tempfile-compatibility.cjs
       - name: Exercise image, upload and mail inlining dependency compatibility
         run: node pod-provider/backend/candidates/image-upload-email-compatibility.cjs
+      - name: Exercise parse5 8 through cheerio and the http-cache-semantics pin
+        run: node pod-provider/backend/candidates/html-parse5-compatibility.cjs
       - name: Install Yarn workspaces and documentation
         run: |
           npx --yes yarn@1.22.22 --cwd app-framework install --frozen-lockfile --ignore-scripts --non-interactive

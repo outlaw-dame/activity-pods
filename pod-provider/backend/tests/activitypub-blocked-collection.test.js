@@ -126,6 +126,7 @@ describe('activitypub-blocked-collection service', () => {
     const service = createService();
     const ctx = {
       call: jest.fn(async action => {
+        if (action === 'activitypub.collection.includes') return true;
         if (action === 'auth.account.findByWebId') {
           return { webId: 'https://fed.example.com/users/alice', username: 'alice' };
         }
@@ -154,6 +155,76 @@ describe('activitypub-blocked-collection service', () => {
       collectionUri: 'https://fed.example.com/users/alice/blocks',
       itemUri: 'https://fed.example.com/activities/block-1'
     });
+  });
+
+  test('blockActor accepts collections the actor gives as { id } or as an array', async () => {
+    const service = createService();
+    const ctx = {
+      call: jest.fn(async action => {
+        if (action === 'auth.account.findByWebId') {
+          return { webId: 'https://fed.example.com/users/alice', username: 'alice' };
+        }
+        if (action === 'activitypub.actor.get') {
+          return {
+            blocked: { id: 'https://fed.example.com/users/alice/blocked' },
+            blocks: [
+              'https://fed.example.com/users/alice/blocks',
+              { '@id': 'https://fed.example.com/users/alice/blocks' }
+            ]
+          };
+        }
+        return undefined;
+      })
+    };
+
+    await serviceDefinition.activities.blockActor.onEmit.call(
+      service,
+      ctx,
+      { id: 'https://fed.example.com/activities/block-1', type: 'Block' },
+      'https://fed.example.com/users/alice'
+    );
+
+    const adds = ctx.call.mock.calls.filter(([action]) => action === 'activitypub.collection.add').map(([, p]) => p);
+    expect(adds).toEqual([
+      {
+        collectionUri: 'https://fed.example.com/users/alice/blocked',
+        itemUri: 'https://fed.example.com/activities/block-1'
+      },
+      {
+        collectionUri: 'https://fed.example.com/users/alice/blocks',
+        itemUri: 'https://fed.example.com/activities/block-1'
+      }
+    ]);
+  });
+
+  test('an Undo of something other than a Block writes nothing to the block collections', async () => {
+    const service = createService();
+    const ctx = {
+      call: jest.fn(async action => {
+        if (action === 'auth.account.findByWebId') {
+          return { webId: 'https://fed.example.com/users/alice', username: 'alice' };
+        }
+        if (action === 'activitypub.actor.get') {
+          return {
+            blocked: 'https://fed.example.com/users/alice/blocked',
+            blocks: 'https://fed.example.com/users/alice/blocks'
+          };
+        }
+        if (action === 'activitypub.collection.includes') return false;
+        return undefined;
+      })
+    };
+
+    await serviceDefinition.activities.undoBlockActor.onEmit.call(
+      service,
+      ctx,
+      { type: 'Undo', object: 'https://fed.example.com/activities/like-1' },
+      'https://fed.example.com/users/alice'
+    );
+
+    const actions = ctx.call.mock.calls.map(([action]) => action);
+    expect(actions.filter(a => a === 'activitypub.collection.includes')).toHaveLength(2);
+    expect(actions).not.toContain('activitypub.collection.remove');
   });
 
   test('setBlockedCollectionPublicState enables public read and attaches followers collection', async () => {

@@ -1,10 +1,18 @@
 import crypto from 'crypto';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { KEY_TYPES, KeysService } from '@semapps/crypto';
+import { p256PublicPemToMultibase } from '../../lib/atproto-kem-key.mts';
 
 const ATPROTO_KEY_TYPE = 'urn:secp256k1-key';
 const VERIFICATION_METHOD_TYPE = 'https://w3id.org/security#VerificationMethod';
 const SECP256K1_MULTICODEC_PREFIX = Buffer.from([0xe7, 0x01]);
+/**
+ * An account's ATProto KEM key (the DID document's #atproto_kem method): a P-256 key the reference PDS
+ * (0.6.0 and later) publishes for permissioned spaces. It never signs anything here, and its private half never
+ * leaves the key store: only its public did:key is answered.
+ */
+export const ATPROTO_KEM_KEY_TYPE = 'urn:p256-kem-key';
+
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 /** A key resource, as keys.container.get and ldp.resource.get answer it (JSON). */
@@ -31,6 +39,7 @@ type LocalAction = <T = unknown>(params: Record<string, unknown>, opts: { parent
 interface KeysServiceThis {
   actions: {
     generateSecp256k1KeyMaterial: LocalAction;
+    generateP256KemKeyMaterial: LocalAction;
     generateEd25519Key: LocalAction;
     generateRsaKey: LocalAction;
     createKeyForActor: LocalAction;
@@ -60,6 +69,10 @@ export const ProviderKeysService = {
 
         if (keyType === ATPROTO_KEY_TYPE) {
           return this.actions.generateSecp256k1KeyMaterial({}, { parentCtx: ctx });
+        }
+
+        if (keyType === ATPROTO_KEM_KEY_TYPE) {
+          return this.actions.generateP256KemKeyMaterial({}, { parentCtx: ctx });
         }
 
         if (keyType === KEY_TYPES.ED25519) {
@@ -95,6 +108,104 @@ export const ProviderKeysService = {
             }
           );
         });
+      }
+    },
+
+    generateP256KemKeyMaterial: {
+      params: {},
+      async handler() {
+        return new Promise<KeyResource>((resolve, reject) => {
+          crypto.generateKeyPair(
+            'ec',
+            {
+              namedCurve: 'prime256v1',
+              publicKeyEncoding: { type: 'spki', format: 'pem' },
+              privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+            },
+            (err, publicKeyPem, privateKeyPem) => {
+              if (err) return reject(err);
+              resolve({
+                '@type': [ATPROTO_KEM_KEY_TYPE, VERIFICATION_METHOD_TYPE],
+                publicKeyPem,
+                privateKeyPem
+              });
+            }
+          );
+        });
+      }
+    },
+
+    /** Make an account's KEM key. Kept private: never attached to the WebID nor published as an LDP resource. */
+    generateAtprotoKemKey: {
+      params: {
+        webId: { type: 'string' }
+      },
+      async handler(this: KeysServiceThis, ctx: KeysContext) {
+        const keyObject = await this.actions.createKeyForActor<KeyResource & { id: string }>(
+          { webId: ctx.params.webId, keyType: ATPROTO_KEM_KEY_TYPE, attachToWebId: false, publishKey: false },
+          { parentCtx: ctx }
+        );
+        return {
+          keyRef: keyObject.id,
+          publicKeyMultibase: p256PublicPemToMultibase(keyObject.publicKeyPem as string)
+        };
+      }
+    },
+
+    /** The public did:key multibase of a KEM key. Never answers the private key. */
+    getAtprotoKemPublicKey: {
+      params: {
+        keyRef: { type: 'string' }
+      },
+      async handler(this: KeysServiceThis, ctx: KeysContext) {
+        const { keyRef } = ctx.params;
+        const keyObject = await ctx.call<KeyResource>('keys.container.get', {
+          resourceUri: keyRef,
+          accept: MIME_TYPES.JSON,
+          webId: 'system'
+        });
+        const keyTypes = asArray(keyObject['@type'] || keyObject.type);
+        if (!keyTypes.includes(ATPROTO_KEM_KEY_TYPE)) {
+          throw new Error('KEY_INVALID: keyRef must be a P-256 KEM key resource URI');
+        }
+        if (!keyObject.publicKeyPem) {
+          throw new Error('KEY_UNAVAILABLE: publicKeyPem missing on KEM key resource');
+        }
+        return { keyRef, publicKeyMultibase: p256PublicPemToMultibase(keyObject.publicKeyPem) };
+      }
+    },
+
+    /**
+     * A KEM key with its private half, for the signing service alone (it derives the per-request MAC secret of a space
+     * read from it). Never answered to any other caller; keys.container.get is a system read.
+     */
+    getAtprotoKemKeyPair: {
+      params: {
+        keyRef: { type: 'string' }
+      },
+      async handler(this: KeysServiceThis, ctx: KeysContext) {
+        // Only the signing service may hold the private half, even inside the broker.
+        if ((ctx as { caller?: string | null }).caller !== 'signing') {
+          throw new Error('KEY_FORBIDDEN: only the signing service may load a KEM private key');
+        }
+        const { keyRef } = ctx.params;
+        const keyObject = await ctx.call<KeyResource>('keys.container.get', {
+          resourceUri: keyRef,
+          accept: MIME_TYPES.JSON,
+          webId: 'system'
+        });
+        const keyTypes = asArray(keyObject['@type'] || keyObject.type);
+        if (!keyTypes.includes(ATPROTO_KEM_KEY_TYPE)) {
+          throw new Error('KEY_INVALID: keyRef must be a P-256 KEM key resource URI');
+        }
+        if (!keyObject.privateKeyPem || !keyObject.publicKeyPem) {
+          throw new Error('KEY_UNAVAILABLE: KEM key material missing on key resource');
+        }
+        return {
+          keyRef,
+          privateKeyPem: keyObject.privateKeyPem,
+          publicKeyMultibase: p256PublicPemToMultibase(keyObject.publicKeyPem)
+        };
       }
     },
 

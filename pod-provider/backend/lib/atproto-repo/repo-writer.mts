@@ -5,6 +5,7 @@
  *  1. Check the writes: at most 200, valid collection NSIDs and record keys, `$type` equal to the collection, the record
  *     encodable as DAG-CBOR (no floats) and at most 1,000,000 bytes, no path written twice.
  *  2. Under the DID's mutex: replay an idempotency key's stored result; check `swapCommit` and each `swapRecord`;
+ *     add the deletes that keep one follow, block, like or repost per subject (surplusRecords);
  *     `Repo.load` + `formatCommit` (rev = TID.next(previous rev), so it never goes backwards).
  *  3. The commit is signed by the signing service (the signer below): keys never enter this process or the file. The
  *     signature is verified against the DID's commit key (low-S only) before anything is written.
@@ -29,6 +30,7 @@ import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
 import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
 import { def, getRecords, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
+import { readRepoStar, readSpaceMetaStar, writeRepoStar, writeSpaceMetaStar } from '@atproto/space';
 import type { RecordWriteOp } from '@atproto/repo';
 import { isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
 import { assertRepoDid, repoError } from './repo-paths.mts';
@@ -36,12 +38,41 @@ import { ACCOUNT_STATUSES } from './sequencer.mts';
 import { SqliteRepoStorage } from './sqlite-repo-store.mts';
 import type { RepoHead, RepoStore } from './sqlite-repo-store.mts';
 import type { Database } from './repo-schema.mts';
+import {
+  applySpaceWrites,
+  clearSpaceRecords,
+  getSpaceRecord,
+  importSpaceRepo,
+  listSpaceRecords,
+  listSpaceRepoOps,
+  listSpaces,
+  parseSpace,
+  prepareSpaceImport,
+  prepareSpaceWrites,
+  spaceCommit,
+  spaceHasBlob,
+  listSpaceBlobs
+} from './space-repo.mts';
+import type { SpaceBlobChange, SpaceCommitJson, SpaceWriteInput } from './space-repo.mts';
+import * as authority from './space-authority.mts';
 
 export const MAX_WRITES_PER_COMMIT = 200;
 export const MAX_RECORD_BYTES = 1_000_000;
 export const MAX_COMMIT_BLOCKS_BYTES = 2_000_000;
+export const MAX_SPACE_STAR_BYTES = 32 * 1024 * 1024;
+/** A space meta archive (settings, members and writer set) above this is refused, either way. */
+export const MAX_SPACE_META_BYTES = 16 * 1024 * 1024;
 const MAX_INTERNAL_BYTES = 16 * 1024;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+const FOLLOW_COLLECTION = 'app.bsky.graph.follow';
+/** An account has at most one of each of these per subject. Posts, quote posts included, are never replaced. */
+const ONE_PER_SUBJECT = new Set([
+  FOLLOW_COLLECTION,
+  'app.bsky.graph.block',
+  'app.bsky.graph.listblock',
+  'app.bsky.feed.like',
+  'app.bsky.feed.repost'
+]);
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Signs commits with the DID's commit key, which only the signing service holds. */
@@ -50,6 +81,18 @@ export interface CommitSigner {
   commitDidKey(input: { did: string; canonicalAccountId: string }): Promise<string>;
   /** A 64-byte compact signature over the unsigned commit's DAG-CBOR bytes. */
   signCommit(input: { did: string; canonicalAccountId: string; bytes: Uint8Array; rev: string }): Promise<Uint8Array>;
+  /**
+   * The MAC answer to a space read, from the account's KEM key (signing service, lib/atproto-space-mac.mts): the
+   * response headers, or null when `acceptSignature` asks for no MAC of this profile.
+   */
+  spaceMac?(input: {
+    did: string;
+    canonicalAccountId: string;
+    acceptSignature: string;
+    profile: 'atproto-space-commit' | 'atproto-space-record';
+    commit?: SpaceCommitJson;
+    record?: { uri: string; cid: string };
+  }): Promise<Record<string, string> | null>;
 }
 
 /** One write of applyWrites, as JSON (records use `$link`/`$bytes` for links and bytes). */
@@ -79,7 +122,10 @@ export interface WriteResult {
 
 export interface ApplyWritesResult {
   commit: { cid: string; rev: string };
+  /** One per requested write, in order. */
   results: WriteResult[];
+  /** Records the same commit deleted besides: earlier copies of what it writes (see surplusRecords). */
+  removed?: string[];
 }
 
 /** Hooks of the outbox drainer (Phase 3). */
@@ -202,6 +248,13 @@ function collectBlobCids(value: LexValue, out: Set<string>, depth = 0) {
 
 function invalid(message: string, data?: unknown): never {
   throw repoError(message, 400, 'InvalidRequest', data);
+}
+
+/** What a follow, block, like or repost record points at: a DID, or the at:// URI of a list or post. */
+function subjectOf(record: unknown): string | undefined {
+  const subject = (record as { subject?: unknown } | null)?.subject;
+  const target = typeof subject === 'string' ? subject : (subject as { uri?: unknown } | null | undefined)?.uri;
+  return typeof target === 'string' && target ? target : undefined;
 }
 
 /** Check one write and turn it into an `@atproto/repo` write op (steps 1 of the write path). */
@@ -426,12 +479,12 @@ export class RepoWriter {
       }
     }
     const hash = requestHash(input);
-    const prepared = input.writes.map((write, index) => prepareWrite(did, write, index));
+    const requested = input.writes.map((write, index) => prepareWrite(did, write, index));
     const recordCids = await Promise.all(
-      prepared.map(async p => (p.bytes ? (await cidForCbor(p.bytes)).toString() : null))
+      requested.map(async p => (p.bytes ? (await cidForCbor(p.bytes)).toString() : null))
     );
     const paths = new Set<string>();
-    for (const write of prepared) {
+    for (const write of requested) {
       if (paths.has(write.uri)) invalid('A record may be written only once per commit', { uri: write.uri });
       paths.add(write.uri);
     }
@@ -447,6 +500,9 @@ export class RepoWriter {
         if (input.swapCommit !== undefined && input.swapCommit !== head.cid) {
           throw repoError('Commit was at a different revision', 400, 'InvalidSwap', { current: head.cid });
         }
+        this.checkRecords(handle.db, requested);
+        const surplus = this.surplusRecords(handle.db, did, requested);
+        const prepared = [...requested, ...surplus];
         const prevCids = this.checkRecords(handle.db, prepared);
 
         const repo = await Repo.load(handle.storage, parseCid(head.cid));
@@ -484,7 +540,11 @@ export class RepoWriter {
           frameOps.push(frameOp);
           internalOps.push({ action: op.action, collection: op.collection, rkey: op.rkey, cid, prev });
         }
-        const result: ApplyWritesResult = { commit: { cid: commit.cid.toString(), rev: commit.rev }, results };
+        const result: ApplyWritesResult = {
+          commit: { cid: commit.cid.toString(), rev: commit.rev },
+          results: results.slice(0, requested.length),
+          ...(surplus.length ? { removed: surplus.map(write => write.uri) } : {})
+        };
 
         this.store.markPending(did);
         handle.db
@@ -579,6 +639,49 @@ export class RepoWriter {
     return current;
   }
 
+  /**
+   * Deletes that leave one record per subject in the ONE_PER_SUBJECT collections this commit writes to. As in the
+   * reference PDS (createRecord, getBacklinkConflicts), a new record replaces the account's earlier ones of the same
+   * subject, whichever app wrote them. Follow copies left from before this check go too, except the oldest, the one
+   * Bluesky's AppView indexed. What does not fit in one commit waits for the next one.
+   */
+  private surplusRecords(db: Database, did: string, requested: PreparedWrite[]): PreparedWrite[] {
+    const uris = new Set(requested.map(write => write.uri));
+    // A delete (an unfollow, an unlike) removes only the record it names, so a client that deletes every copy itself
+    // still finds them all.
+    const subjects = new Map<string, Set<string>>();
+    for (const { op } of requested) {
+      if (op.action === WriteOpAction.Delete || !ONE_PER_SUBJECT.has(op.collection)) continue;
+      const subject = subjectOf(op.record);
+      if (subject) subjects.set(op.collection, (subjects.get(op.collection) ?? new Set()).add(subject));
+    }
+    const replaced: PreparedWrite[] = [];
+    const leftovers: PreparedWrite[] = [];
+    for (const [collection, written] of subjects) {
+      const sweep = collection === FOLLOW_COLLECTION;
+      // DAG-CBOR holds a string's UTF-8 bytes as they are, so SQLite can pass over the records that do not name the
+      // one subject; an account may have very many likes.
+      const only = !sweep && written.size === 1 ? [...written][0] : '';
+      const rows = db
+        .prepare(
+          `SELECT record.uri, record.rkey, repo_block.content FROM record JOIN repo_block ON repo_block.cid = record.cid
+           WHERE record.collection = ? AND instr(repo_block.content, CAST(? AS BLOB)) > 0
+           ORDER BY record.repo_rev, record.rkey`
+        )
+        .iterate(collection, only) as IterableIterator<{ uri: string; rkey: string; content: Uint8Array }>;
+      const kept = new Set<string>();
+      for (const row of rows) {
+        const subject = uris.has(row.uri) ? undefined : subjectOf(decode(row.content));
+        if (!subject) continue;
+        const remove = () => prepareWrite(did, { action: 'delete', collection, rkey: row.rkey }, replaced.length);
+        if (written.has(subject)) replaced.push(remove());
+        else if (sweep && kept.has(subject)) leftovers.push(remove());
+        else kept.add(subject);
+      }
+    }
+    return [...replaced, ...leftovers].slice(0, MAX_WRITES_PER_COMMIT - requested.length);
+  }
+
   private insertBlocks(db: Database, blocks: BlockMap, rev: string) {
     const stmt = db.prepare('INSERT OR IGNORE INTO repo_block (cid, repo_rev, size, content) VALUES (?, ?, ?, ?)');
     for (const { cid, bytes } of blocks) stmt.run(cid.toString(), rev, bytes.length, Buffer.from(bytes));
@@ -662,6 +765,524 @@ export class RepoWriter {
       if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
       return head;
     });
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Permissioned spaces, member side (space-repo.mts): the account's repos in spaces. Never on the firehose.
+  // -------------------------------------------------------------------------------------------------------------
+
+  /** com.atproto.space.applyWrites (and createRecord, putRecord, deleteRecord): one commit, under the DID's lock. */
+  async spaceApplyWrites(input: { did: string; space: string; writes: SpaceWriteInput[]; allowBlobs?: boolean }) {
+    const did = this.checkDid(input?.did);
+    const { ref, prepared } = await prepareSpaceWrites(did, input.space, input.writes, input?.allowBlobs === true);
+    if (prepared.length === 0) invalid('writes must be a non-empty array');
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        let result: ReturnType<typeof applySpaceWrites> = null;
+        handle.db
+          .transaction(() => {
+            result = applySpaceWrites(handle.db, did, ref, prepared, this.now);
+          })
+          .immediate();
+        return result as unknown as NonNullable<ReturnType<typeof applySpaceWrites>>;
+      })
+    );
+  }
+
+  /** com.atproto.space.clearRecords: null when there was nothing to delete. */
+  async spaceClearRecords(input: { did: string; space: string; keep?: string[] }) {
+    const did = this.checkDid(input?.did);
+    const ref = parseSpace(input.space);
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: ReturnType<typeof clearSpaceRecords> = null;
+        handle.db
+          .transaction(() => {
+            result = clearSpaceRecords(handle.db, did, ref, input.keep ?? []);
+          })
+          .immediate();
+        return result;
+      })
+    );
+  }
+
+  /** The MAC headers a space read asked for, if any (none without `acceptSignature`). */
+  private async spaceMacFor(
+    did: string,
+    canonicalAccountId: string,
+    acceptSignature: string | undefined,
+    profile: 'atproto-space-commit' | 'atproto-space-record',
+    subject: { commit?: SpaceCommitJson; record?: { uri: string; cid: string } }
+  ): Promise<Record<string, string> | null> {
+    if (acceptSignature === undefined || acceptSignature === '') return null;
+    if (typeof acceptSignature !== 'string' || acceptSignature.length > 4096) invalid('Malformed Accept-Signature');
+    if (!this.signer.spaceMac) throw repoError('Space MACs are not available here', 501, 'InvalidSpaceMac');
+    return this.signer.spaceMac({ did, canonicalAccountId, acceptSignature, profile, ...subject });
+  }
+
+  async spaceGetRecord(input: {
+    did: string;
+    space: string;
+    collection: string;
+    rkey: string;
+    cid?: string;
+    acceptSignature?: string;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, async handle => {
+      const record = getSpaceRecord(handle.db, did, input);
+      if (!record) throw repoError('Record not found', 404, 'RecordNotFound');
+      const macHeaders = await this.spaceMacFor(
+        did,
+        handle.info.canonicalAccountId,
+        input.acceptSignature,
+        'atproto-space-record',
+        {
+          record: { uri: record.uri, cid: record.cid }
+        }
+      );
+      return macHeaders ? { ...record, macHeaders } : record;
+    });
+  }
+
+  async spaceListRecords(input: {
+    did: string;
+    space: string;
+    collection?: string;
+    limit?: number;
+    cursor?: string;
+    excludeValues?: boolean;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => listSpaceRecords(handle.db, did, input));
+  }
+
+  async spaceGetLatestCommit(input: { did: string; space: string; acceptSignature?: string }) {
+    const did = this.checkDid(input?.did);
+    const space = parseSpace(input.space).toString();
+    return this.store.use(did, async handle => {
+      const commit = spaceCommit(handle.db, did, space);
+      if (!commit) throw repoError(`Could not find repo for space: ${space}`, 404, 'RepoNotFound');
+      const macHeaders = await this.spaceMacFor(
+        did,
+        handle.info.canonicalAccountId,
+        input.acceptSignature,
+        'atproto-space-commit',
+        {
+          commit
+        }
+      );
+      return macHeaders ? { commit, macHeaders } : { commit };
+    });
+  }
+
+  async spaceListRepoOps(input: {
+    did: string;
+    space: string;
+    since?: string;
+    cursor?: string;
+    limit?: number;
+    excludeValues?: boolean;
+    acceptSignature?: string;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, async handle => {
+      const result = listSpaceRepoOps(handle.db, did, input);
+      if (!result) throw repoError(`Could not find repo for space: ${String(input.space)}`, 404, 'RepoNotFound');
+      const macHeaders = await this.spaceMacFor(
+        did,
+        handle.info.canonicalAccountId,
+        input.acceptSignature,
+        'atproto-space-commit',
+        {
+          commit: result.commit
+        }
+      );
+      return macHeaders ? { ...result, macHeaders } : result;
+    });
+  }
+
+  /**
+   * com.atproto.space.getRepo: the whole repo as a STAR archive (@atproto/space writeRepoStar), read from one
+   * snapshot so it matches its commit. Space repos are small; one above MAX_SPACE_STAR_BYTES is refused.
+   */
+  async spaceGetRepo(input: { did: string; space: string; acceptSignature?: string }) {
+    const did = this.checkDid(input?.did);
+    const space = parseSpace(input.space).toString();
+    return this.store.use(did, async handle => {
+      const snapshot = this.store.openSnapshot(did);
+      try {
+        snapshot.exec('BEGIN');
+        const commit = spaceCommit(snapshot, did, space);
+        if (!commit) throw repoError(`Could not find repo for space: ${space}`, 404, 'RepoNotFound');
+        const page = snapshot.prepare(
+          'SELECT uri, collection, rkey, value FROM space_record WHERE space = ? AND uri > ? ORDER BY uri ASC LIMIT 500'
+        );
+        const records = async function* () {
+          let after = '';
+          for (;;) {
+            const rows = page.all(space, after) as {
+              uri: string;
+              collection: string;
+              rkey: string;
+              value: Uint8Array;
+            }[];
+            for (const row of rows)
+              yield { collection: row.collection as never, rkey: row.rkey as never, bytes: row.value };
+            const last = rows[rows.length - 1];
+            if (!last) return;
+            after = last.uri;
+          }
+        };
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        for await (const chunk of writeRepoStar(
+          { ...commit, data: new Uint8Array(Buffer.from(commit.data, 'base64')) } as never,
+          records()
+        )) {
+          size += chunk.length;
+          if (size > MAX_SPACE_STAR_BYTES) {
+            throw repoError(`Space repo is larger than ${MAX_SPACE_STAR_BYTES} bytes`, 413, 'RepoTooLarge');
+          }
+          chunks.push(chunk);
+        }
+        const macHeaders = await this.spaceMacFor(
+          did,
+          handle.info.canonicalAccountId,
+          input.acceptSignature,
+          'atproto-space-commit',
+          {
+            commit
+          }
+        );
+        return { commit, star: Buffer.concat(chunks), ...(macHeaders ? { macHeaders } : {}) };
+      } finally {
+        try {
+          if (snapshot.inTransaction) snapshot.exec('COMMIT');
+          snapshot.close();
+        } catch {
+          // already closed
+        }
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Permissioned spaces, authority side (space-authority.mts): the spaces this account governs.
+  // -------------------------------------------------------------------------------------------------------------
+
+  /** Run a planned authority change: plan, prepare its published records' writes, apply, all under the DID's lock. */
+  private async spaceAuthorityChange<T>(
+    did: string,
+    ref: import('@atproto/syntax').SpaceRef,
+    plan: (db: Database) => SpaceWriteInput[],
+    apply: (db: Database, prepared: authority.PreparedWrites) => T
+  ): Promise<T> {
+    return this.mutex.run(did, () =>
+      this.store.use(did, async handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        const prepared = await authority.preparePublished(ref, plan(handle.db));
+        let result: T | undefined;
+        handle.db
+          .transaction(() => {
+            result = apply(handle.db, prepared);
+          })
+          .immediate();
+        return result as T;
+      })
+    );
+  }
+
+  /** com.atproto.space.createSpace. */
+  async spaceCreate(input: { did: string; spaceType: string; skey?: string; policy: unknown }) {
+    const did = this.checkDid(input?.did);
+    const { ref, policy } = authority.checkCreateInput(did, input);
+    const commit = await this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planCreateSpace(db, ref, policy),
+      (db, prepared) => authority.createSpace(db, ref, policy, prepared, this.now)
+    );
+    return { space: ref.toString(), commit };
+  }
+
+  /** com.atproto.space.updateSpace. */
+  async spaceUpdate(input: { did: string; space: string; policy: unknown }) {
+    const did = this.checkDid(input?.did);
+    const ref = authority.ownSpace(did, input.space);
+    const policy = authority.normalizePolicy(input.policy);
+    const commit = await this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planUpdateSpace(db, ref, policy),
+      (db, prepared) => authority.updateSpace(db, ref, policy, prepared, this.now)
+    );
+    return { commit };
+  }
+
+  /** com.atproto.space.deleteSpace: the syncers owed a deletion notice (deleted false: already deleted). */
+  async spaceDelete(input: { did: string; space: string }) {
+    const did = this.checkDid(input?.did);
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: ReturnType<typeof authority.deleteSpace> = null;
+        handle.db
+          .transaction(() => {
+            result = authority.deleteSpace(handle.db, did, input.space, this.now);
+          })
+          .immediate();
+        const deleted = result as ReturnType<typeof authority.deleteSpace>;
+        return deleted
+          ? {
+              deleted: true,
+              registrations: deleted.registrations,
+              ...(deleted.blobs ? { blobs: deleted.blobs } : {})
+            }
+          : { deleted: false, registrations: [] };
+      })
+    );
+  }
+
+  /** com.atproto.memberspace.putMembers. */
+  async spacePutMembers(input: { did: string; space: string; members: unknown }) {
+    const did = this.checkDid(input?.did);
+    const ref = authority.ownSpace(did, input.space);
+    const members = authority.checkMembers(input.members);
+    return this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planPutMembers(db, ref, members),
+      (db, prepared) => authority.putMembers(db, ref, members, prepared, this.now)
+    );
+  }
+
+  /** com.atproto.memberspace.removeMembers. */
+  async spaceRemoveMembers(input: { did: string; space: string; dids: unknown }) {
+    const did = this.checkDid(input?.did);
+    const ref = authority.ownSpace(did, input.space);
+    const dids = authority.checkDids(input.dids);
+    return this.spaceAuthorityChange(
+      did,
+      ref,
+      db => authority.planRemoveMembers(db, ref, dids),
+      (db, prepared) => authority.removeMembers(db, ref, dids, prepared, this.now)
+    );
+  }
+
+  /** A synchronous authority write (writer set, registrations) in one transaction under the DID's lock. */
+  private async spaceAuthorityWrite<T>(did: string, write: (db: Database) => T): Promise<T> {
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        let result: T | undefined;
+        handle.db
+          .transaction(() => {
+            result = write(handle.db);
+          })
+          .immediate();
+        return result as T;
+      })
+    );
+  }
+
+  /** Record a member's newer repo state (notifyRepoUpdate, already authorized): the sequenced entry, or null. */
+  async spaceRecordWriter(input: { did: string; space: string; repo: string; repoRev: string; data: string }) {
+    const did = this.checkDid(input?.did);
+    return { entry: await this.spaceAuthorityWrite(did, db => authority.recordWriter(db, did, input, this.now)) };
+  }
+
+  /** com.atproto.space.removeWriter: the sequenced removal, or null when the repo was not a writer. */
+  async spaceRemoveWriter(input: { did: string; space: string; repo: string }) {
+    const did = this.checkDid(input?.did);
+    return { entry: await this.spaceAuthorityWrite(did, db => authority.removeWriter(db, did, input, this.now)) };
+  }
+
+  /** Register, renew or withdraw a syncer's endpoint for a space's notices. */
+  async spacePutNotifyRegistration(input: {
+    did: string;
+    space: string;
+    endpoint: string;
+    token: string;
+    expiresAt?: string;
+    remove?: boolean;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.spaceAuthorityWrite(did, db => authority.putNotifyRegistration(db, did, input));
+  }
+
+  /** The registrations a writer-set update goes to; lapsed ones are claimed for their one expiry notice. */
+  async spaceClaimNotifyTargets(input: { did: string; space: string }) {
+    const did = this.checkDid(input?.did);
+    return this.spaceAuthorityWrite(did, db => authority.claimNotifyTargets(db, did, input, this.now));
+  }
+
+  async spaceGet(input: { did: string; space: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.getSpace(handle.db, did, input.space));
+  }
+
+  async spaceListMembers(input: { did: string; space: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.listMembers(handle.db, did, input));
+  }
+
+  async spaceGetMember(input: { did: string; space: string; member: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.getMember(handle.db, did, input));
+  }
+
+  async spaceListWriters(input: { did: string; space: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.listWriters(handle.db, did, input));
+  }
+
+  async spaceSyncState(input: { did: string; space: string; endpoint?: string; token?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => authority.syncState(handle.db, did, input));
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Permissioned spaces, moving between hosts with the account (com.atproto.space.exportSpaceMeta, importSpaceMeta,
+  // importRepo). A Pod that moves as a whole takes its repository file along; these serve the ATProto way of moving
+  // an account, so a space moves with its authority to or from any PDS.
+  // -------------------------------------------------------------------------------------------------------------
+
+  /** com.atproto.space.exportSpaceMeta: a space this account governs, as a STAR archive (atproto-space-meta). */
+  async spaceExportMeta(input: { did: string; space: string }): Promise<Buffer> {
+    const did = this.checkDid(input?.did);
+    const archive = await this.store.use(did, handle => authority.exportSpaceMeta(handle.db, did, input.space));
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of writeSpaceMetaStar(archive as never)) {
+      size += chunk.length;
+      if (size > MAX_SPACE_META_BYTES) {
+        throw repoError(`Space settings are larger than ${MAX_SPACE_META_BYTES} bytes`, 413, 'ArchiveTooLarge');
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /** com.atproto.space.importSpaceMeta: govern a space of this account's own here, from its previous host's archive. */
+  async spaceImportMeta(input: { did: string; star: Uint8Array }) {
+    const did = this.checkDid(input?.did);
+    if (!(input.star instanceof Uint8Array) || input.star.length > MAX_SPACE_META_BYTES) {
+      throw repoError(
+        `Space settings must be a STAR archive of at most ${MAX_SPACE_META_BYTES} bytes`,
+        413,
+        'ArchiveTooLarge'
+      );
+    }
+    let archive: authority.SpaceMetaArchiveJson;
+    try {
+      archive = (await readSpaceMetaStar([input.star])) as never;
+    } catch (error) {
+      throw repoError(`Invalid space settings archive: ${(error as Error).message}`, 400, 'InvalidSpaceMeta');
+    }
+    const meta = authority.checkSpaceMeta(did, archive);
+    await this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        handle.db.transaction(() => authority.importSpaceMeta(handle.db, meta, this.now)).immediate();
+      })
+    );
+    return { space: meta.ref.toString() };
+  }
+
+  /**
+   * com.atproto.space.importRepo: this account's repo in a space, from its previous host's STAR archive. In a space
+   * this account governs, its settings come first (importSpaceMeta), and the policy and member records are published
+   * again from them rather than taken from the archive. The commit answers the writer set and the space's syncers.
+   */
+  async spaceImportRepo(input: { did: string; star: Uint8Array }) {
+    const did = this.checkDid(input?.did);
+    if (!(input.star instanceof Uint8Array) || input.star.length > MAX_SPACE_STAR_BYTES) {
+      throw repoError(
+        `A space repo must be a STAR archive of at most ${MAX_SPACE_STAR_BYTES} bytes`,
+        413,
+        'RepoTooLarge'
+      );
+    }
+    let repo: Awaited<ReturnType<typeof readRepoStar>>;
+    try {
+      repo = await readRepoStar([input.star]);
+    } catch (error) {
+      throw repoError(`Invalid space repo archive: ${(error as Error).message}`, 400, 'InvalidRepoFile');
+    }
+    let ref: ReturnType<typeof parseSpace>;
+    let records: Awaited<ReturnType<typeof prepareSpaceImport>>;
+    try {
+      if (repo.commit.repo !== did) {
+        throw repoError('Repo does not match the authenticated account', 400, 'RepoMismatch');
+      }
+      ref = parseSpace(repo.commit.space);
+      // Consuming every record lets readRepoStar check them against the commit's data when the archive ends.
+      records = await prepareSpaceImport(did, ref, repo.records as never, authority.PUBLISHED_COLLECTIONS);
+    } catch (error) {
+      if (typeof (error as { code?: unknown }).code === 'number') throw error; // already answered (repoError)
+      throw repoError(`Invalid space repo archive: ${(error as Error).message}`, 400, 'InvalidRepoFile');
+    } finally {
+      await Promise.resolve(repo[Symbol.asyncDispose]?.()).catch(() => undefined);
+    }
+    const own = ref.spaceDid === did;
+    const imported: { blobs?: SpaceBlobChange } = {};
+    return this.mutex.run(did, () =>
+      this.store.use(did, async handle => {
+        if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+        let commit: SpaceCommitJson | null = null;
+        handle.db
+          .transaction(() => {
+            commit = importSpaceRepo(
+              handle.db,
+              did,
+              ref,
+              records,
+              own ? authority.PUBLISHED_COLLECTIONS : [],
+              this.now,
+              imported
+            );
+          })
+          .immediate();
+        if (own) {
+          // Their CIDs are computed outside the transaction; a failure here leaves the import done and the published
+          // records as they were, and importing again republishes them.
+          const prepared = await authority.preparePublished(ref, authority.planRepublish(handle.db, ref));
+          handle.db
+            .transaction(() => {
+              commit = authority.republish(handle.db, ref, prepared, this.now) ?? commit;
+            })
+            .immediate();
+        }
+        return {
+          space: ref.toString(),
+          commit: commit as unknown as SpaceCommitJson,
+          ...(imported.blobs ? { blobs: imported.blobs } : {})
+        };
+      })
+    );
+  }
+
+  /** com.atproto.space.getBlob: whether a record of the space in this account's repo references the blob. */
+  async spaceHasBlob(input: { did: string; space: string; cid: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => ({ referenced: spaceHasBlob(handle.db, input) }));
+  }
+
+  /** com.atproto.space.listBlobs. */
+  async spaceListBlobs(input: { did: string; space: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => listSpaceBlobs(handle.db, input));
+  }
+
+  async spaceListSpaces(input: {
+    did: string;
+    limit?: number;
+    cursor?: string;
+    spaceType?: string;
+    spaceDid?: string;
+  }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => listSpaces(handle.db, did, input));
   }
 
   async getRecord(input: { did: string; collection: string; rkey: string; cid?: string }) {

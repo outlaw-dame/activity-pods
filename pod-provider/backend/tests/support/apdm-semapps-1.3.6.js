@@ -48,6 +48,11 @@ const FILES = {
     dist: 'signature/http-signatures.js'
   },
   keys: { fixture: 'crypto-keys.js.txt', pkg: '@semapps/crypto', dist: 'keys/keys.js' },
+  remoteGetNetwork: {
+    fixture: 'ldp-remote-get-network.js.txt',
+    pkg: '@semapps/ldp',
+    dist: 'services/remote/actions/getNetwork.js'
+  },
   collectionGet: {
     fixture: 'activitypub-collection-get.js.txt',
     pkg: '@semapps/activitypub',
@@ -69,6 +74,7 @@ function scripts() {
     combined: require('../../scripts/patch-semapps-activitypub-combined-local-write'),
     inbound: require('../../scripts/patch-semapps-activitypub-inbound-combined-write'),
     remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation'),
+    rfc9421: require('../../scripts/patch-semapps-rfc9421-signatures'),
     embedAnsweredFollow: require('../../scripts/patch-semapps-activitypub-embed-answered-follow'),
     collectionUnreadable: require('../../scripts/patch-semapps-activitypub-collection-unreadable-remote-items')
   };
@@ -91,7 +97,9 @@ const STEPS = [
   ['remoteFederation:actor', 'actor', s => s.remoteFederation.patchActor],
   ['remoteFederation', 'outbox', s => s.remoteFederation.patchOutbox],
   ['remoteFederation:httpSignatures', 'httpSignatures', s => s.remoteFederation.patchSignature],
+  ['rfc9421:httpSignatures', 'httpSignatures', s => s.rfc9421.patchSignature],
   ['remoteFederation:keys', 'keys', s => s.remoteFederation.patchKeys],
+  ['remoteFederation:remoteGetNetwork', 'remoteGetNetwork', s => s.remoteFederation.patchRemoteGetNetwork],
   ['embedAnsweredFollow', 'outbox', s => s.embedAnsweredFollow.patchOutbox],
   ['collectionUnreadable', 'collectionGet', s => s.collectionUnreadable.patchGet]
 ];

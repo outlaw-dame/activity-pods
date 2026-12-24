@@ -32,6 +32,10 @@ type ConsentScope =
   | 'read:trust'
   | 'write:blocks'
   | 'write:mutes'
+  | 'read:feeds'
+  | 'write:feeds'
+  | 'read:chat'
+  | 'write:chat'
   | string;
 
 type AppConsent = LdpResource & {
@@ -77,7 +81,36 @@ const SCOPE_META: Record<string, { label: string; description: string; color: Sc
     label: 'Read trust sources',
     description: 'Can read your trusted moderation packs and external lists',
     color: 'default'
+  },
+  'read:feeds': {
+    label: 'Read pinned feeds',
+    description: 'Can see the feeds you saved and pinned',
+    color: 'default'
+  },
+  'write:feeds': {
+    label: 'Pin feeds',
+    description: 'Can save, pin, unpin and remove feeds for you. Bluesky apps on your account show the same pins',
+    color: 'primary'
+  },
+  'read:chat': {
+    label: 'Read encrypted chats',
+    description:
+      'Can fetch your encrypted chats and their history to decrypt on your device. Your Pod holds only locked copies, so it sees who wrote to whom and when, never what was said',
+    color: 'default'
+  },
+  'write:chat': {
+    label: 'Chat for you',
+    description: 'Can send encrypted chats for you, set up your devices for them, and save your locked chat history',
+    color: 'warning'
   }
+};
+
+// A write permission is granted with the read permission it needs (the server refuses it alone).
+const READ_FOR_WRITE: Record<string, ConsentScope> = {
+  'write:moderation': 'read:moderation',
+  'write:trust': 'read:trust',
+  'write:feeds': 'read:feeds',
+  'write:chat': 'read:chat'
 };
 
 const KNOWN_SCOPES: ConsentScope[] = [
@@ -86,7 +119,11 @@ const KNOWN_SCOPES: ConsentScope[] = [
   'write:blocks',
   'write:mutes',
   'app:overrides',
-  'read:trust'
+  'read:trust',
+  'read:feeds',
+  'write:feeds',
+  'read:chat',
+  'write:chat'
 ];
 
 function normalizePermissions(p: string | string[] | undefined): ConsentScope[] {
@@ -134,8 +171,14 @@ const AppPermissionsPage = () => {
       const next = new Set(prev);
       if (next.has(scope)) {
         next.delete(scope);
+        // Taking away a read permission takes away the write permission that needs it.
+        for (const [write, read] of Object.entries(READ_FOR_WRITE)) {
+          if (read === scope) next.delete(write);
+        }
       } else {
         next.add(scope);
+        const read = READ_FOR_WRITE[scope];
+        if (read) next.add(read);
       }
       return next;
     });

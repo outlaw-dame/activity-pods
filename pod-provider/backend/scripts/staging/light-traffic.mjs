@@ -190,8 +190,10 @@ export async function round(config, { fetchImpl = fetch, log = console.log, now 
         type: 'Note',
         attributedTo: me,
         content: `Hourly staging check ${now().toISOString()}`,
-        to: [AS_PUBLIC, them],
-        cc: [`${me}/followers`],
+        // Addressed as Mastodon addresses a public post: the public address in `to`, followers and the
+        // mentioned account in `cc`. A mention in `to` reads as a direct message to the Pod, which emails it.
+        to: [AS_PUBLIC],
+        cc: [`${me}/followers`, them],
         tag: [{ type: 'Mention', href: them }]
       }
     });

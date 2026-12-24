@@ -176,6 +176,16 @@ function quad(subject: Term, predicate: Term, object: Term, graph: Term = DEFAUL
   };
 }
 
+function toResourceUris(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(toResourceUris);
+  if (typeof value === 'string') return value.trim() ? [value.trim()] : [];
+  if (value && typeof value === 'object') {
+    const id = (value as { id?: unknown }).id ?? (value as { '@id'?: unknown })['@id'];
+    return typeof id === 'string' && id.trim() ? [id.trim()] : [];
+  }
+  return [];
+}
+
 export const ActivityPubBlockedCollectionService = {
   name: 'activitypub.blocked',
   mixins: [ActivitiesHandlerMixin],
@@ -634,7 +644,7 @@ export const ActivityPubBlockedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return null;
 
-      return (actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE] || null) as string | null;
+      return toResourceUris(actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE])[0] || null;
     },
     async resolveBlocksCollectionUri(
       this: BlockedCollectionServiceThis,
@@ -645,7 +655,7 @@ export const ActivityPubBlockedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return null;
 
-      return (actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE] || null) as string | null;
+      return toResourceUris(actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE])[0] || null;
     },
     async resolveBlockCollectionUris(
       this: BlockedCollectionServiceThis,
@@ -656,10 +666,12 @@ export const ActivityPubBlockedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return [];
 
+      // The actor's JSON-LD can give each collection as a string, as { id } or
+      // { '@id' }, or as an array of those; collection actions only take a string.
       return [
-        actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE] || null,
-        actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE] || null
-      ].filter(Boolean) as string[];
+        ...toResourceUris(actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE]),
+        ...toResourceUris(actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE])
+      ];
     },
     async ensureCollectionsForActor(this: BlockedCollectionServiceThis, ctx: Caller, actorUri: string) {
       const dataset = await this.resolveActorDataset(ctx, actorUri);
@@ -958,6 +970,13 @@ export const ActivityPubBlockedCollectionService = {
 
       const uniqueCollectionUris = [...new Set(collectionUris)];
       for (const collectionUri of uniqueCollectionUris) {
+        // An Undo of a Like, Follow or Announce also names its object by URI
+        // alone. Only remove what is in the collection, so those Undos cost one
+        // read each instead of a write each.
+        if (operation === 'remove') {
+          const included = await ctx.call('activitypub.collection.includes', { collectionUri, itemUri });
+          if (!included) continue;
+        }
         await ctx.call(`activitypub.collection.${operation}`, {
           collectionUri,
           itemUri

@@ -5,6 +5,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useCheckAuthenticated } from '@semapps/auth-provider';
 import useTrustedApps from '../../hooks/useTrustedApps';
 import useGetAppStatus from '../../hooks/useGetAppStatus';
+import { getProviderAppUris } from '../../utils/providerApps';
 import RegistrationScreen from './RegistrationScreen';
 import UpgradeScreen from './UpgradeScreen';
 import { trustedAppAuthorizationCallback } from './authorizationNavigationPolicy.mjs';
@@ -20,7 +21,8 @@ const AuthorizePage = () => {
   const translate = useTranslate();
 
   const appUri = searchParams.get('client_id');
-  const isTrustedApp = trustedApps?.some(trustedApp => trustedApp.id === appUri) || false;
+  const isTrustedApp =
+    getProviderAppUris().includes(appUri) || trustedApps?.some(trustedApp => trustedApp.id === appUri) || false;
 
   const { data: application } = useGetOne('App', { id: appUri });
   const { data: appRegistrations, isLoading } = useGetList('AppRegistration', { page: 1, perPage: Infinity });

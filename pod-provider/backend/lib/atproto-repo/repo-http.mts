@@ -12,6 +12,37 @@
  *   GET  /internal/atproto/repo/getRecord     ?did&collection&rkey[&cid]
  *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
  *   GET  /internal/atproto/repo/describeRepo  ?did
+ *   Permissioned spaces, member side (space-repo.mts; read methods take &acceptSignature and answer macHeaders):
+ *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes, allowBlobs?}   {commit, results}
+ *   POST /internal/atproto/repo/spaceClearRecords  JSON {did, space, keep?}    {commit} (commit null: nothing deleted)
+ *   GET  /internal/atproto/repo/spaceGetRecord       ?did&space&collection&rkey[&cid]
+ *   GET  /internal/atproto/repo/spaceListRecords     ?did&space[&collection&limit&cursor&excludeValues=true]
+ *   GET  /internal/atproto/repo/spaceGetLatestCommit ?did&space
+ *   GET  /internal/atproto/repo/spaceListRepoOps     ?did&space[&since&cursor&limit&excludeValues=true]
+ *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&spaceType&spaceDid]
+ *   GET  /internal/atproto/repo/spaceHasBlob         ?did&space&cid        {referenced}
+ *   GET  /internal/atproto/repo/spaceListBlobs       ?did&space[&limit&cursor]   {cids, cursor?}
+ *   (writes, clearRecords, deleteSpace and importRepo answer blobs {held, released} when blobs changed)
+ *   GET  /internal/atproto/repo/spaceGetRepo         ?did&space   application/vnd.dasl.star, MAC in X-Space-Mac-Headers
+ *   POST /internal/atproto/repo/spaceImportRepo      ?did   body application/vnd.dasl.star (the account's repo in a space)
+ *                                                    {space, commit}
+ *   Permissioned spaces, authority side (space-authority.mts):
+ *   POST /internal/atproto/repo/spaceCreate              JSON {did, spaceType, skey?, policy}   {space, commit}
+ *   POST /internal/atproto/repo/spaceUpdate              JSON {did, space, policy}               {commit}
+ *   POST /internal/atproto/repo/spaceDelete              JSON {did, space}                       {deleted, registrations}
+ *   POST /internal/atproto/repo/spacePutMembers          JSON {did, space, members}              {commit, removedWriters}
+ *   POST /internal/atproto/repo/spaceRemoveMembers       JSON {did, space, dids}                 {commit, removedWriters}
+ *   POST /internal/atproto/repo/spaceRecordWriter        JSON {did, space, repo, repoRev, data}  {entry}
+ *   POST /internal/atproto/repo/spaceRemoveWriter        JSON {did, space, repo}                 {entry}
+ *   POST /internal/atproto/repo/spacePutNotifyRegistration JSON {did, space, endpoint, token, expiresAt?, remove?}
+ *   POST /internal/atproto/repo/spaceClaimNotifyTargets  JSON {did, space}                       {active, lapsed}
+ *   GET  /internal/atproto/repo/spaceGet           ?did&space
+ *   GET  /internal/atproto/repo/spaceListMembers   ?did&space[&limit&cursor]
+ *   GET  /internal/atproto/repo/spaceGetMember     ?did&space&member
+ *   GET  /internal/atproto/repo/spaceListWriters   ?did&space[&limit&cursor]
+ *   GET  /internal/atproto/repo/spaceSyncState     ?did&space[&endpoint&token]
+ *   GET  /internal/atproto/repo/spaceExportMeta    ?did&space   application/vnd.dasl.star (atproto-space-meta)
+ *   POST /internal/atproto/repo/spaceImportMeta    ?did   body application/vnd.dasl.star (atproto-space-meta)   {space}
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed application/vnd.ipld.car, header Atproto-Repo-Rev
  *   GET  /internal/atproto/repo/listRepos     [?limit<=1000&cursor=<did>]  {repos: [{did, head, rev, active, status?}], cursor?}
  *   GET  /internal/atproto/repo/getRepoStatus ?did   {did, active, status?, rev?}; 404 RepoNotFound
@@ -32,9 +63,32 @@ import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { internalTokenMatches } from '../internal-bearer-token.mts';
 import type { RepoWriter } from './repo-writer.mts';
+import { MAX_SPACE_META_BYTES, MAX_SPACE_STAR_BYTES } from './repo-writer.mts';
 import type { SqliteEventSequencer } from './sequencer.mts';
 
 const PREFIX = '/internal/atproto/repo/';
+
+type SpaceAuthorityPost =
+  | 'spaceCreate'
+  | 'spaceUpdate'
+  | 'spaceDelete'
+  | 'spacePutMembers'
+  | 'spaceRemoveMembers'
+  | 'spaceRecordWriter'
+  | 'spaceRemoveWriter'
+  | 'spacePutNotifyRegistration'
+  | 'spaceClaimNotifyTargets';
+const SPACE_AUTHORITY_POSTS: ReadonlySet<string> = new Set<SpaceAuthorityPost>([
+  'spaceCreate',
+  'spaceUpdate',
+  'spaceDelete',
+  'spacePutMembers',
+  'spaceRemoveMembers',
+  'spaceRecordWriter',
+  'spaceRemoveWriter',
+  'spacePutNotifyRegistration',
+  'spaceClaimNotifyTargets'
+]);
 export const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 
 export const FRAMES_CONTENT_TYPE = 'application/vnd.atproto.frames';
@@ -82,6 +136,24 @@ function sendError(res: ServerResponse, error: unknown) {
     return;
   }
   sendJson(res, status, { error: type, message });
+}
+
+/** A STAR archive body (application/vnd.dasl.star), read whole up to maxBytes. */
+async function readStarBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const type = String(req.headers['content-type'] || '');
+  if (!type.toLowerCase().startsWith('application/vnd.dasl.star')) {
+    throw new HttpError(415, 'InvalidRequest', 'Content-Type must be application/vnd.dasl.star');
+  }
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) throw new HttpError(413, 'PayloadTooLarge', 'Body too large');
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > maxBytes) throw new HttpError(413, 'PayloadTooLarge', 'Body too large');
+    parts.push(chunk as Buffer);
+  }
+  return Buffer.concat(parts);
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
@@ -209,6 +281,35 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         sendJson(res, 200, await writer.applyWrites(body as never));
         return;
       }
+      if (req.method === 'POST' && method === 'spaceApplyWrites') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        sendJson(res, 200, await writer.spaceApplyWrites(body as never));
+        return;
+      }
+      if (req.method === 'POST' && SPACE_AUTHORITY_POSTS.has(method)) {
+        const body = await readJsonBody(req, maxBodyBytes);
+        const handler = writer[method as SpaceAuthorityPost] as (input: never) => Promise<unknown>;
+        sendJson(res, 200, await handler.call(writer, body as never));
+        return;
+      }
+      if (req.method === 'POST' && (method === 'spaceImportMeta' || method === 'spaceImportRepo')) {
+        const did = query(url, 'did') as string;
+        const limit = method === 'spaceImportMeta' ? MAX_SPACE_META_BYTES : MAX_SPACE_STAR_BYTES;
+        const star = await readStarBody(req, limit);
+        sendJson(
+          res,
+          200,
+          method === 'spaceImportMeta'
+            ? await writer.spaceImportMeta({ did, star })
+            : await writer.spaceImportRepo({ did, star })
+        );
+        return;
+      }
+      if (req.method === 'POST' && method === 'spaceClearRecords') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        sendJson(res, 200, (await writer.spaceClearRecords(body as never)) ?? { commit: null });
+        return;
+      }
       if (req.method !== 'GET') throw new HttpError(405, 'MethodNotAllowed', 'Method not allowed');
       if (method === 'events') {
         await serveEvents(options.sequencer, url, res);
@@ -272,6 +373,174 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         case 'describeRepo':
           sendJson(res, 200, await writer.describeRepo({ did }));
           return;
+        // Permissioned spaces, member side. The sidecar passes the reader's Accept-Signature on as acceptSignature;
+        // a MAC comes back as macHeaders, for the sidecar to answer as response headers.
+        case 'spaceGetRecord':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGetRecord({
+              did,
+              space: query(url, 'space') as string,
+              collection: query(url, 'collection') as string,
+              rkey: query(url, 'rkey') as string,
+              cid: query(url, 'cid', false),
+              acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        case 'spaceListRecords': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListRecords({
+              did,
+              space: query(url, 'space') as string,
+              collection: query(url, 'collection', false),
+              limit: limit === undefined ? undefined : Number(limit),
+              cursor: query(url, 'cursor', false),
+              excludeValues: url.searchParams.get('excludeValues') === 'true'
+            })
+          );
+          return;
+        }
+        case 'spaceGetLatestCommit':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGetLatestCommit({
+              did,
+              space: query(url, 'space') as string,
+              acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        case 'spaceListRepoOps': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListRepoOps({
+              did,
+              space: query(url, 'space') as string,
+              since: query(url, 'since', false),
+              cursor: query(url, 'cursor', false),
+              limit: limit === undefined ? undefined : Number(limit),
+              excludeValues: url.searchParams.get('excludeValues') === 'true',
+              acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        }
+        case 'spaceHasBlob':
+          sendJson(
+            res,
+            200,
+            await writer.spaceHasBlob({ did, space: query(url, 'space') as string, cid: query(url, 'cid') as string })
+          );
+          return;
+        case 'spaceListBlobs': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListBlobs({
+              did,
+              space: query(url, 'space') as string,
+              limit: limit === undefined ? undefined : Number(limit),
+              cursor: query(url, 'cursor', false)
+            })
+          );
+          return;
+        }
+        case 'spaceListSpaces': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListSpaces({
+              did,
+              limit: limit === undefined ? undefined : Number(limit),
+              cursor: query(url, 'cursor', false),
+              spaceType: query(url, 'spaceType', false),
+              spaceDid: query(url, 'spaceDid', false)
+            })
+          );
+          return;
+        }
+        case 'spaceGet':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGet({ did: query(url, 'did') as string, space: query(url, 'space') as string })
+          );
+          return;
+        case 'spaceListMembers':
+        case 'spaceListWriters': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer[method]({
+              did: query(url, 'did') as string,
+              space: query(url, 'space') as string,
+              ...(limit !== undefined ? { limit: Number(limit) } : {}),
+              ...(query(url, 'cursor', false) !== undefined ? { cursor: query(url, 'cursor', false) } : {})
+            })
+          );
+          return;
+        }
+        case 'spaceGetMember':
+          sendJson(
+            res,
+            200,
+            await writer.spaceGetMember({
+              did: query(url, 'did') as string,
+              space: query(url, 'space') as string,
+              member: query(url, 'member') as string
+            })
+          );
+          return;
+        case 'spaceSyncState':
+          sendJson(
+            res,
+            200,
+            await writer.spaceSyncState({
+              did: query(url, 'did') as string,
+              space: query(url, 'space') as string,
+              endpoint: query(url, 'endpoint', false),
+              token: query(url, 'token', false)
+            })
+          );
+          return;
+        case 'spaceExportMeta': {
+          const star = await writer.spaceExportMeta({ did, space: query(url, 'space') as string });
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.dasl.star',
+            'Content-Length': star.length,
+            'Cache-Control': 'no-store'
+          });
+          res.end(star);
+          return;
+        }
+        case 'spaceGetRepo': {
+          const exported = await writer.spaceGetRepo({
+            did,
+            space: query(url, 'space') as string,
+            acceptSignature: query(url, 'acceptSignature', false)
+          });
+          // The MAC headers travel as one JSON header; the sidecar answers them as the response's own.
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.dasl.star',
+            'Content-Length': exported.star.length,
+            'Cache-Control': 'no-store',
+            'Atproto-Space-Rev': exported.commit.rev,
+            ...(exported.macHeaders ? { 'X-Space-Mac-Headers': JSON.stringify(exported.macHeaders) } : {})
+          });
+          res.end(exported.star);
+          return;
+        }
         case 'getRepo': {
           const stream = await writer.openCarStream({ did, since: query(url, 'since', false) });
           // Gone while the export was being opened: its 'close' has already fired, and no 'drain' would ever come.

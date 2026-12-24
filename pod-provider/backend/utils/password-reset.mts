@@ -11,10 +11,12 @@
  *
  * Here a reset needs a 64-hex token that matches the stored one (compared in constant time) and a
  * single-use marker in Redis that lapses after RESET_TTL_SECONDS. A request always gets the same answer,
- * and one account gets at most REQUEST_LIMIT emails per RESET_TTL_SECONDS.
+ * and one account gets at most REQUEST_LIMIT emails per RESET_TTL_SECONDS. The marker also names the email
+ * address and password hash the link was issued for, so changing either voids a link still in a mailbox.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import moleculer from 'moleculer';
+import { isUndeliverableEmail } from './mail-recipient.mts';
 
 const { Errors: { MoleculerError } } = moleculer;
 
@@ -32,9 +34,11 @@ export interface ResetRedis {
 export interface ResetAccount {
   webId?: unknown;
   resetPasswordToken?: unknown;
+  email?: unknown;
+  hashedPassword?: unknown;
 }
 
-/** KEYS[1] rate counter, KEYS[2] token marker; ARGV[1] limit, ARGV[2] ttl, ARGV[3] webId. 1 when allowed. */
+/** KEYS[1] rate counter; ARGV[1] ttl, ARGV[2] limit. 1 when allowed. */
 const COUNT_REQUEST_SCRIPT = `
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1])) end
@@ -42,22 +46,26 @@ if count > tonumber(ARGV[2]) then return 0 end
 return 1
 `;
 
-/** KEYS[1] token marker; ARGV[1] webId, ARGV[2] ttl. */
+/** KEYS[1] token marker; ARGV[1] what resetMarker returns, ARGV[2] ttl. */
 const REMEMBER_TOKEN_SCRIPT = `
 redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
 return 1
 `;
 
-/** KEYS[1] token marker. Returns the WebID it was issued for and deletes it, so a link works once. */
+/** KEYS[1] token marker. Returns what it was issued for and deletes it, so a link works once. */
 const CONSUME_TOKEN_SCRIPT = `
-local webId = redis.call('GET', KEYS[1])
-if webId then redis.call('DEL', KEYS[1]) end
-return webId
+local marker = redis.call('GET', KEYS[1])
+if marker then redis.call('DEL', KEYS[1]) end
+return marker
 `;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const rateKey = (webId: string) => `${KEY_PREFIX}rate:${sha256(webId)}`;
 const tokenKey = (token: string) => `${KEY_PREFIX}token:${sha256(token)}`;
+
+/** What a link is issued for: the account, with a digest of the email address and password hash it has now. */
+export const resetMarker = ({ webId, email, hashedPassword }: ResetAccount) =>
+  `${sha256(JSON.stringify([email ?? null, hashedPassword ?? null]))} ${String(webId)}`;
 
 function invalidLink(): never {
   throw new MoleculerError('This reset link is invalid or has expired', 400, 'PASSWORD_RESET_INVALID', { retryable: false });
@@ -90,7 +98,8 @@ export interface RequestResetDeps {
  */
 export async function requestPasswordReset(emailInput: unknown, deps: RequestResetDeps): Promise<{ ok: true }> {
   const email = normalizeEmail(emailInput);
-  if (!email) return { ok: true };
+  // A reserved test address can never receive the link; the answer stays the same.
+  if (!email || isUndeliverableEmail(email)) return { ok: true };
   try {
     const account = await deps.findAccount(email);
     const webId = account?.webId;
@@ -103,7 +112,7 @@ export async function requestPasswordReset(emailInput: unknown, deps: RequestRes
     }
     const token = await deps.issueToken(webId);
     if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) throw new Error('reset token has an unexpected form');
-    await redis.eval(REMEMBER_TOKEN_SCRIPT, 1, tokenKey(token), webId, RESET_TTL_SECONDS);
+    await redis.eval(REMEMBER_TOKEN_SCRIPT, 1, tokenKey(token), resetMarker(account), RESET_TTL_SECONDS);
     await deps.sendEmail(account, token);
   } catch (error) {
     // The kind of failure only: never the address, the account or the token.
@@ -147,7 +156,7 @@ export async function completePasswordReset(
   } catch {
     throw new MoleculerError('Password reset is unavailable right now', 503, 'PASSWORD_RESET_UNAVAILABLE', { retryable: true });
   }
-  if (issuedFor !== webId) invalidLink();
+  if (issuedFor !== resetMarker(account)) invalidLink();
 
   await deps.setNewPassword({ webId, token: account.resetPasswordToken as string, password });
   return { ok: true };

@@ -4,6 +4,7 @@ jest.mock('../config/config', () => ({ BASE_URL: 'https://pod.example', FRONTEND
 
 const PDS_SERVICES = [
   ['atproto-preferences-transfer', 'AtprotoPreferencesTransferService'],
+  ['atproto-space-transfer', 'AtprotoSpaceTransferService'],
   ['atproto-service-auth', 'AtprotoServiceAuthService'],
   ['atproto-blob-transfer', 'AtprotoBlobTransferService'],
   ['atproto-identity-transfer', 'AtprotoIdentityTransferService'],

@@ -253,6 +253,63 @@ describe('apdm.local-write.storeAndLink', () => {
     }
   });
 
+  test('storeAndLinkMany stores a Create with a link to the post written in the same update, not a second copy', async () => {
+    const { broker, calls } = startBroker();
+    await broker.start();
+    try {
+      const note = { '@context': ACTIVITY['@context'], id: 'https://pod.example/alice/data/notes/7', type: 'Note', content: 'hi' };
+      // The Create as the inbox folds it (SemApps objectIdToCurrent): the post's fields under a blank node.
+      const folded = { ...ACTIVITY, object: { type: 'Note', content: 'hi', current: note.id } };
+      const result = await broker.call(
+        'apdm.local-write.storeAndLinkMany',
+        {
+          webId: BOB,
+          dataset: 'bob',
+          items: [
+            { resource: note, containerUris: ['https://pod.example/bob/data/as/note'] },
+            { resource: folded, collectionUris: [INBOX], containerUris: [CONTAINER] }
+          ]
+        },
+        { meta: { dataset: 'bob' } }
+      );
+      expect(result.handled).toBe(true);
+      const activityInput = calls.filter(([name]) => name === 'toRDF').map(([, p]) => p.input).find(i => i.id === ACTIVITY.id);
+      expect(activityInput.object).toBe(note.id);
+      expect(activityInput['http://activitypods.org/ns/core#objectStoredSeparately']).toBe(true);
+      // The caller's items are left as they were.
+      expect(folded.object).toEqual({ type: 'Note', content: 'hi', current: note.id });
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('storeAndLinkMany keeps the folded post when the off switch is set', async () => {
+    const { broker, calls } = startBroker();
+    process.env.POD_INBOX_OBJECT_LINK = 'false';
+    await broker.start();
+    try {
+      const note = { '@context': ACTIVITY['@context'], id: 'https://pod.example/alice/data/notes/8', type: 'Note' };
+      const folded = { ...ACTIVITY, object: { type: 'Note', current: note.id } };
+      await broker.call(
+        'apdm.local-write.storeAndLinkMany',
+        {
+          webId: BOB,
+          dataset: 'bob',
+          items: [
+            { resource: note, containerUris: ['https://pod.example/bob/data/as/note'] },
+            { resource: folded, collectionUris: [INBOX], containerUris: [CONTAINER] }
+          ]
+        },
+        { meta: { dataset: 'bob' } }
+      );
+      const activityInput = calls.filter(([name]) => name === 'toRDF').map(([, p]) => p.input).find(i => i.id === ACTIVITY.id);
+      expect(activityInput.object).toEqual({ type: 'Note', current: note.id });
+    } finally {
+      delete process.env.POD_INBOX_OBJECT_LINK;
+      await broker.stop();
+    }
+  });
+
   test('storeAndLinkMany writes nothing when any item is already stored', async () => {
     const { broker, calls, events } = startBroker({ exists: { storedResources: ['i1_resource'] } });
     await broker.start();

@@ -7,6 +7,7 @@ import MailService from 'moleculer-mail';
 import QueueService from 'moleculer-bull';
 import { ActivitiesHandlerMixin } from '@semapps/activitypub';
 import { arrayOf, isObject } from '@semapps/ldp';
+import { isUndeliverableEmail } from '../utils/mail-recipient.mts';
 
 // config/config.js and config/transport.js are still CommonJS.
 const require = createRequire(import.meta.url);
@@ -199,6 +200,12 @@ export const MailNotificationsService = {
       title: unknown,
       payload: MailPayload
     ) {
+      // Never queue a mail that cannot arrive (a test account's reserved address): it would use the
+      // mail quota and bounce. The address itself is not logged.
+      if (isUndeliverableEmail(payload.to)) {
+        this.logger.info('Mail not sent: the recipient address is a reserved test address');
+        return null;
+      }
       payload.template = 'single-mail';
       if (this.createJob) {
         return this.createJob('sendMail', title, payload, { removeOnComplete: 10000, removeOnFail: 10000 });

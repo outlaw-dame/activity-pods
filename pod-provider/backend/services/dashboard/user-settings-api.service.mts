@@ -801,6 +801,13 @@ const IMMUTABLE_FIELDS_BY_CONTAINER: Record<string, string[]> = {
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
+// enforcement of a block the owner keeps private. Nothing is published: no ActivityPub Block sent, no ATProto block
+// or listblock record written, and a linked account is blocked privately too. Unlike a settings-only entry it is
+// enforced here as any block of the owner's: their activities are dropped, their signed fetches answered as missing,
+// the follows between two ActivityPub accounts cut. A list blocked privately is applied by the owner's apps, as a
+// muted list is (lib/moderation-lists.mts).
+const BLOCK_ENFORCEMENT_PRIVATE = 'private';
+
 // Bridgy Fed's bot accounts. Blocking one opts the account out of being bridged to that network
 // (fed.brid.gy/docs, "opt out"). The ATProto bot is named by its DID, which does not change with its handle.
 const BRIDGE_BOT_BLOCKS: readonly { subjectProtocol: string; subjectCanonicalId: string; aliases: string[] }[] = [
@@ -1266,6 +1273,8 @@ export const UserSettingsApiService = {
           'DELETE /apps/moderation/trust-sources': 'user-settings-api.removeAppTrustSource',
           'GET /apps/moderation/blocks': 'user-settings-api.listAppModerationBlocks',
           'POST /apps/moderation/blocks': 'user-settings-api.createAppModerationBlock',
+          // Its own path, so that a Pod without private blocks answers 404 rather than publish the block.
+          'POST /apps/moderation/blocks/private': 'user-settings-api.createAppModerationPrivateBlock',
           'DELETE /apps/moderation/blocks': 'user-settings-api.removeAppModerationBlock',
           'GET /apps/moderation/mutes': 'user-settings-api.listAppModerationMutes',
           'POST /apps/moderation/mutes': 'user-settings-api.createAppModerationMute',
@@ -1277,6 +1286,7 @@ export const UserSettingsApiService = {
           'GET /apps/moderation/lists/members': 'user-settings-api.appModerationListMembers',
           'GET /apps/moderation/lists/subscriptions': 'user-settings-api.listModerationListSubscriptions',
           'POST /apps/moderation/lists/subscriptions': 'user-settings-api.subscribeModerationList',
+          'POST /apps/moderation/lists/subscriptions/private': 'user-settings-api.subscribeModerationListPrivately',
           'DELETE /apps/moderation/lists/subscriptions': 'user-settings-api.unsubscribeModerationList',
           'POST /apps/moderation/lists/subscriptions/remove': 'user-settings-api.unsubscribeModerationList',
           'GET /apps/moderation/lists/:id': 'user-settings-api.getAppModerationList',
@@ -2716,9 +2726,9 @@ export const UserSettingsApiService = {
         const { webId, change } = ctx.params;
         const did = didOf(ctx.params.did);
         if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
-        // Settings-only entries (made by an app) are not tied to records: a record change leaves them alone.
+        // Settings-only and private entries are not tied to records: a record change leaves them alone.
         const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
-          entry => atprotoEntryDid(entry) === did && !this.isSettingsOnlyBlock(entry)
+          entry => atprotoEntryDid(entry) === did && !this.isUnpublishedBlock(entry)
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
@@ -2770,7 +2780,7 @@ export const UserSettingsApiService = {
         const listUri = listUriOf(ctx.params.listUri);
         if (!listUri) throw new MoleculerError('listUri must be an at:// list URI', 400, 'VALIDATION_ERROR');
         const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
-          entry => this.listBlockEntryUri(entry) === listUri && !this.isSettingsOnlyBlock(entry)
+          entry => this.listBlockEntryUri(entry) === listUri && !this.isUnpublishedBlock(entry)
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
@@ -3194,7 +3204,11 @@ export const UserSettingsApiService = {
         // Set by the server once the subject is resolved, never taken from the request.
         delete data.subjectActorUri;
         delete data.subjectDid;
-        if (data.enforcement !== undefined && data.enforcement !== BLOCK_ENFORCEMENT_SETTINGS_ONLY) {
+        if (
+          data.enforcement !== undefined &&
+          data.enforcement !== BLOCK_ENFORCEMENT_SETTINGS_ONLY &&
+          data.enforcement !== BLOCK_ENFORCEMENT_PRIVATE
+        ) {
           delete data.enforcement;
         }
         // An ATProto subject typed as a DID names its account already; a handle is resolved to its DID with the
@@ -3211,16 +3225,16 @@ export const UserSettingsApiService = {
 
       // A Bluesky block list: subscribe first (the list must be a moderation list), then keep one entry per list.
       // The answer is the refusal of a list that cannot be subscribed, so this one runs before the entry is stored.
-      if (c === 'blocks' && isAtprotoListProtocol(data.subjectProtocol)) {
+      if (c === 'blocks' && isAtprotoListProtocol(data.subjectProtocol) && !this.isPrivateBlock(data)) {
         const existing = await this.subscribeBlockListEntry(ctx, webId, data);
         if (existing) return { data: existing };
       }
-      // Any other list subscription (an ActivityPub list muted or blocked, a Bluesky list muted): checked, named
-      // and kept once per list (prepareListSubscriptionEntry).
+      // Any other list subscription (an ActivityPub list muted or blocked, a Bluesky list muted or blocked
+      // privately): checked, named and kept once per list (prepareListSubscriptionEntry).
       if (
         (c === 'blocks' || c === 'mutes') &&
         (isActivityPubListProtocol(data.subjectProtocol) ||
-          (c === 'mutes' && isAtprotoListProtocol(data.subjectProtocol)))
+          (isAtprotoListProtocol(data.subjectProtocol) && (c === 'mutes' || this.isPrivateBlock(data))))
       ) {
         const existing = await this.prepareListSubscriptionEntry(ctx, webId, c, data);
         if (existing) return { data: existing };
@@ -3602,7 +3616,7 @@ export const UserSettingsApiService = {
       if (delegated.clientId) {
         data = { ...data };
         if (this.delegatedHoldsPermission(delegated, WRITE_BLOCKS)) {
-          // The request does not choose the block's reach: never settings-only.
+          // Never settings-only, and not private here either: see createAppModerationPrivateBlock.
           delete data.enforcement;
         } else {
           data.enforcement = BLOCK_ENFORCEMENT_SETTINGS_ONLY;
@@ -3619,6 +3633,19 @@ export const UserSettingsApiService = {
             webId: delegated.ownerWebId
           }
         }
+      );
+    },
+
+    /**
+     * A block the owner keeps private (BLOCK_ENFORCEMENT_PRIVATE), made by an app: write:blocks only, as it is
+     * enforced like the owner's own.
+     */
+    async createAppModerationPrivateBlock(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, WRITE_BLOCKS);
+      return ctx.call(
+        'user-settings-api.create',
+        { container: 'blocks', data: { ...(ctx.params.data || {}), enforcement: BLOCK_ENFORCEMENT_PRIVATE } },
+        { meta: { webId: delegated.ownerWebId } }
       );
     },
 
@@ -3779,6 +3806,25 @@ export const UserSettingsApiService = {
         data: { subjectCanonicalId: subscription.list, subjectProtocol: subscription.protocol }
       });
       return { data: answer?.data ? this.subscriptionView(answer.data, containerOfUse(subscription.use)) : null };
+    },
+
+    /** Block a list { list } privately: made as POST /apps/moderation/blocks/private makes a block. */
+    async subscribeModerationListPrivately(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      let subscription: { list: string; protocol: ListSubscriptionProtocol; use: SubscriptionUse };
+      try {
+        subscription = prepareSubscription(this.listRequestBody(ctx.params));
+      } catch (error) {
+        throw this.listInputError(error);
+      }
+      if (subscription.use !== 'block') {
+        throw new MoleculerError('Only a blocked list can be private: a muted one always is', 400, 'VALIDATION_ERROR', {
+          field: 'as'
+        });
+      }
+      const answer = await ctx.call<{ data?: SettingsEntry }>('user-settings-api.createAppModerationPrivateBlock', {
+        data: { subjectCanonicalId: subscription.list, subjectProtocol: subscription.protocol }
+      });
+      return { data: answer?.data ? this.subscriptionView(answer.data, 'blocks') : null };
     },
 
     /**
@@ -4116,6 +4162,7 @@ export const UserSettingsApiService = {
      * block applies to that account too: its Settings entry is added (removed) and its protocol's block sent.
      * Entries an app made with write:moderation alone (enforcement "settings-only") are left as they are, on either
      * protocol. An app's block made with write:blocks is not settings-only: it takes effect like the owner's.
+     * A private entry publishes nothing, but is enforced here (syncPrivateBlock).
      *
      * Off the request path: resolving a handle or reading the actor document can take seconds, so the entry is
      * stored and answered at once and the sync runs after it, logged. Syncs for the same owner and subject run
@@ -4128,7 +4175,7 @@ export const UserSettingsApiService = {
       entry: SettingsEntry,
       direction: BlockDirection
     ) {
-      if (!this.shouldSyncBlockEntry(entry)) return null;
+      if (!this.isEnforcedBlockEntry(entry)) return null;
       if (!this._blockSyncChains) this._blockSyncChains = new Map();
       // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
       // (subjectActorUri and subjectDid only once its block ran).
@@ -4138,7 +4185,7 @@ export const UserSettingsApiService = {
       // after: a repo sync or a notice meanwhile must not bring the removed entry back (see isOwnRepoBlockEcho).
       const family = this.blockEntryFamily(entry);
       const subject =
-        direction !== 'unblock'
+        direction !== 'unblock' || this.isPrivateBlock(entry)
           ? null
           : family === 'atproto'
             ? { did: atprotoEntryDid(entry) }
@@ -4178,7 +4225,7 @@ export const UserSettingsApiService = {
       entry: SettingsEntry
     ) {
       // An app's settings-only entry never counts for the check (settingsListsDid), so nothing to drop.
-      if (!this.shouldSyncBlockEntry(entry)) return;
+      if (!this.isEnforcedBlockEntry(entry)) return;
       const family = this.blockEntryFamily(entry);
       if (family !== 'atproto' && family !== 'atproto-list') return;
       try {
@@ -4205,10 +4252,87 @@ export const UserSettingsApiService = {
       return protocolFamily(entry?.subjectProtocol);
     },
 
-    /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when it is settings-only. */
-    shouldSyncBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+    /** Is this entry a block the Pod enforces, published or private? Not when it is settings-only. */
+    isEnforcedBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
       return Boolean(subjectCanonicalId) && Boolean(this.blockEntryFamily(entry)) && !this.isSettingsOnlyBlock(entry);
+    },
+
+    /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when settings-only or private. */
+    shouldSyncBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+      return this.isEnforcedBlockEntry(entry) && !this.isPrivateBlock(entry);
+    },
+
+    /**
+     * Apply (or lift) a private block here, on both of the subject's accounts, publishing nothing. An ActivityPub
+     * subject is resolved to its actor, which is what the check reads (activitypub.block-enforcement), and the
+     * follows between the two are cut: the owner's own ends as any unfollow does. An ATProto handle is resolved to
+     * its DID (atproto.block-enforcement reads the entry itself).
+     */
+    async syncPrivateBlock(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      direction: BlockDirection,
+      { followLink = true }: { followLink?: boolean } = {}
+    ): Promise<BlockSyncResult | null> {
+      let subject = entry;
+      if (direction === 'block') {
+        if (family === 'ap') {
+          const known = typeof entry.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
+          const resolved = known
+            ? { actorUri: known }
+            : await ctx.call<{ actorUri?: string } | null>('activitypub.block-enforcement.resolveSubject', {
+                subject: entry.subjectCanonicalId!.trim()
+              });
+          if (!resolved?.actorUri) {
+            this.logger.warn('[user-settings] could not resolve the actor of a private block');
+            return null;
+          }
+          subject = { ...entry, subjectActorUri: resolved.actorUri };
+          await this.storeResolvedBlockSubject(ctx, webId, entry, family, { actorUri: resolved.actorUri });
+        } else if (!atprotoEntryDid(entry)) {
+          const did = await this.resolveEntrySubjectDid(ctx, webId, entry);
+          if (did) subject = { ...entry, subjectDid: did };
+        }
+        // Removed meanwhile, its unblock run on another node: nothing more to apply.
+        if (await this.isBlockEntryRemovedElsewhere(ctx, webId, entry)) return null;
+      }
+      if (family === 'ap') {
+        await ctx.call('activitypub.block-enforcement.applyPrivateBlock', {
+          ownerUri: webId,
+          direction,
+          ...(subject.subjectActorUri ? { actorUri: subject.subjectActorUri } : {})
+        });
+      } else {
+        await this.dropAtprotoRelations(ctx, webId, subject);
+      }
+      if (!followLink) return null;
+
+      const counterpart = await this.linkedBlockCounterpart(ctx, subject, family, direction);
+      if (!counterpart) return null;
+      const linkedFamily = this.blockEntryFamily(counterpart) as BlockFamily;
+      const keys = this.blockSubjectKeys(counterpart);
+      const enforced = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+        item =>
+          this.isEnforcedBlockEntry(item) &&
+          this.blockEntryFamily(item) === linkedFamily &&
+          [...this.blockSubjectKeys(item)].some(key => keys.has(key))
+      );
+      const linked = { ...counterpart, enforcement: BLOCK_ENFORCEMENT_PRIVATE };
+      if (direction === 'block') {
+        if (enforced.length > 0) return null;
+        const id = await this.createSettingsResource(ctx, webId, 'blocks', linked);
+        return this.syncPrivateBlock(ctx, webId, { ...linked, id }, linkedFamily, direction, { followLink: false });
+      }
+      const dataset = getDatasetFromUri(webId);
+      for (const item of enforced.filter(candidate => this.isPrivateBlock(candidate))) {
+        const resourceUri = item['@id'] || item.id;
+        if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+      }
+      return this.syncPrivateBlock(ctx, webId, linked, linkedFamily, direction, { followLink: false });
     },
 
     /** Never throws: the settings entry is kept whatever happens; a failure is logged. */
@@ -4219,9 +4343,15 @@ export const UserSettingsApiService = {
       entry: SettingsEntry,
       direction: BlockDirection
     ) {
-      if (!this.shouldSyncBlockEntry(entry)) return null;
+      if (!this.isEnforcedBlockEntry(entry)) return null;
       const family = this.blockEntryFamily(entry);
       try {
+        if (this.isPrivateBlock(entry)) {
+          if (family === 'atproto-list' || !isBlockEnforcementEnabled()) return null;
+          // Another private entry for the same subject keeps the block, on the linked account too.
+          if (direction === 'unblock' && (await this.isBlockSubjectStillListed(ctx, webId, entry))) return null;
+          return await this.syncPrivateBlock(ctx, webId, entry, family, direction);
+        }
         if (family === 'atproto-list') {
           return direction === 'unblock' ? await this.unsubscribeBlockListEntry(ctx, webId, entry) : null;
         }
@@ -4385,8 +4515,9 @@ export const UserSettingsApiService = {
     },
 
     /**
-     * Does another entry that acts on its protocol (not an app's settings-only entry) still block what `entry`
-     * blocked? Then its Undo, record delete or list unsubscribe is not sent. Any protocol.
+     * Does another entry of the same reach (both published, or both private; never settings-only) still block what
+     * `entry` blocked? Then its Undo, record delete or list unsubscribe is not sent. A private entry does not keep a
+     * published block: that one is taken back, and the private one goes on being enforced here. Any protocol.
      */
     async isBlockSubjectStillListed(
       this: UserSettingsApiServiceThis,
@@ -4400,7 +4531,8 @@ export const UserSettingsApiService = {
       const removedUri = entry?.['@id'] || entry?.id;
       const remaining = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
       return (remaining || []).some(item => {
-        if (!this.shouldSyncBlockEntry(item) || this.blockEntryFamily(item) !== family) return false;
+        if (!this.isEnforcedBlockEntry(item) || this.blockEntryFamily(item) !== family) return false;
+        if (this.isPrivateBlock(item) !== this.isPrivateBlock(entry)) return false;
         const itemUri = item?.['@id'] || item?.id;
         if (removedUri && itemUri === removedUri) return false;
         return [...this.blockSubjectKeys(item)].some(key => keys.has(key));
@@ -4434,6 +4566,15 @@ export const UserSettingsApiService = {
 
     isSettingsOnlyBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_SETTINGS_ONLY;
+    },
+
+    isPrivateBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+      return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_PRIVATE;
+    },
+
+    /** An entry with no Block, block record or listblock record of its own, whatever the repo or an app says. */
+    isUnpublishedBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+      return this.isSettingsOnlyBlock(entry) || this.isPrivateBlock(entry);
     },
 
     async sendBlockForEntry(
@@ -4614,6 +4755,47 @@ export const UserSettingsApiService = {
         family === 'ap'
           ? [sent?.actorUri, entry.subjectActorUri].find(uri => typeof uri === 'string' && /^https?:\/\//iu.test(uri))
           : undefined;
+      const counterpart = await this.linkedBlockCounterpart(ctx, entry, family, direction, actorUri);
+      if (!counterpart) return null;
+      const protocol = counterpart.subjectProtocol as BlockFamily;
+      const keys = this.blockSubjectKeys(counterpart);
+      const entries = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+        item =>
+          this.shouldSyncBlockEntry(item) &&
+          this.blockEntryFamily(item) === protocol &&
+          [...this.blockSubjectKeys(item)].some(key => keys.has(key))
+      );
+
+      if (direction === 'block') {
+        if (entries.length === 0) await this.createSettingsResource(ctx, webId, 'blocks', counterpart);
+        const result = await this.sendBlockForEntry(ctx, webId, counterpart, protocol, direction);
+        return { protocol: protocol, subjectCanonicalId: counterpart.subjectCanonicalId, result };
+      }
+      const unblock = async () => {
+        const dataset = getDatasetFromUri(webId);
+        for (const item of entries) {
+          const resourceUri = item?.['@id'] || item?.id;
+          if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+        }
+        return this.sendBlockForEntry(ctx, webId, counterpart, protocol, direction);
+      };
+      // An ATProto counterpart's removal is tracked as scheduleBlockSync tracks an unblock.
+      const result =
+        protocol === 'atproto'
+          ? await this.withOwnRepoBlockChange(ctx, webId, { did: counterpart.subjectDid }, 'unblock', unblock)
+          : await unblock();
+      return { protocol: protocol, subjectCanonicalId: counterpart.subjectCanonicalId, result };
+    },
+
+    /** The subject's account on the other protocol, when verifiably the same person's, as a blocks entry names it. */
+    async linkedBlockCounterpart(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      direction: BlockDirection,
+      actorUri: string | undefined = entry.subjectActorUri
+    ) {
       const link = await ctx.call<LinkedSubject | null>('atproto.block-enforcement.findLinkedSubject', {
         subjectCanonicalId:
           family === 'atproto' ? atprotoEntryDid(entry) || entry.subjectCanonicalId : entry.subjectCanonicalId,
@@ -4623,40 +4805,13 @@ export const UserSettingsApiService = {
       });
       if (!link || !link.subjectCanonicalId || (link.protocol !== 'ap' && link.protocol !== 'atproto')) return null;
 
-      const counterpart = {
+      return {
         subjectCanonicalId: link.subjectCanonicalId,
         subjectProtocol: link.protocol === 'ap' ? 'ap' : 'atproto',
         // Both verified by the link check: the actor's own id, the DID its document names.
         ...(link.protocol === 'ap' && typeof link.actorUri === 'string' ? { subjectActorUri: link.actorUri } : {}),
         ...(link.protocol === 'atproto' && isDid(link.did) ? { subjectDid: link.did } : {})
       };
-      const keys = this.blockSubjectKeys(counterpart);
-      const entries = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
-        item =>
-          this.shouldSyncBlockEntry(item) &&
-          this.blockEntryFamily(item) === link.protocol &&
-          [...this.blockSubjectKeys(item)].some(key => keys.has(key))
-      );
-
-      if (direction === 'block') {
-        if (entries.length === 0) await this.createSettingsResource(ctx, webId, 'blocks', counterpart);
-        const result = await this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
-        return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
-      }
-      const unblock = async () => {
-        const dataset = getDatasetFromUri(webId);
-        for (const item of entries) {
-          const resourceUri = item?.['@id'] || item?.id;
-          if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
-        }
-        return this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
-      };
-      // An ATProto counterpart's removal is tracked as scheduleBlockSync tracks an unblock.
-      const result =
-        link.protocol === 'atproto'
-          ? await this.withOwnRepoBlockChange(ctx, webId, { did: counterpart.subjectDid }, 'unblock', unblock)
-          : await unblock();
-      return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
     },
 
     isExternalAtprotoBinding(this: UserSettingsApiServiceThis, binding: IdentityBinding | null | undefined) {
@@ -4732,10 +4887,8 @@ export const UserSettingsApiService = {
           .trim()
           .toLowerCase(),
         name: typeof entry.name === 'string' ? entry.name : null,
-        // Blocks only: an app's settings-only entry (no listblock record) says so.
-        ...(container === 'blocks' && this.isSettingsOnlyBlock(entry)
-          ? { enforcement: BLOCK_ENFORCEMENT_SETTINGS_ONLY }
-          : {}),
+        // Blocks only: an entry with no listblock record (settings-only, or private) says so.
+        ...(container === 'blocks' && this.isUnpublishedBlock(entry) ? { enforcement: entry.enforcement } : {}),
         createdAt: entry.createdAt || null
       };
     },
@@ -4839,10 +4992,10 @@ export const UserSettingsApiService = {
       if (!data.name && typeof result?.name === 'string' && result.name) data.name = result.name.slice(0, 200);
       if (!listUri) return null;
       const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
-      // One entry per list, except that a settings-only entry never stands for a subscription the owner made.
+      // One entry per list, except that a settings-only or private entry never stands for a subscription the owner made.
       return (
         entries.find(
-          entry => this.listBlockEntryUri(entry) === listUri && (settingsOnly || !this.isSettingsOnlyBlock(entry))
+          entry => this.listBlockEntryUri(entry) === listUri && (settingsOnly || !this.isUnpublishedBlock(entry))
         ) || null
       );
     },
@@ -4881,8 +5034,8 @@ export const UserSettingsApiService = {
       const byList = new Map<string, SettingsEntry[]>();
       for (const entry of entries) {
         const listUri = this.listBlockEntryUri(entry);
-        // An app's settings-only entry has no record and is never given one or removed with one.
-        if (!listUri || this.isSettingsOnlyBlock(entry)) continue;
+        // A settings-only or private entry has no record and is never given one or removed with one.
+        if (!listUri || this.isUnpublishedBlock(entry)) continue;
         if (!byList.has(listUri)) byList.set(listUri, []);
         byList.get(listUri)!.push(entry);
       }
@@ -5550,8 +5703,8 @@ export const UserSettingsApiService = {
       const byDid = new Map<string, SettingsEntry[]>();
       let resolved = 0;
       for (const entry of entries) {
-        // An app's settings-only entry has no record and is never given one or removed with one.
-        if (!isAtprotoProtocol(entry?.subjectProtocol) || this.isSettingsOnlyBlock(entry)) continue;
+        // A settings-only or private entry has no record and is never given one or removed with one.
+        if (!isAtprotoProtocol(entry?.subjectProtocol) || this.isUnpublishedBlock(entry)) continue;
         let did = atprotoEntryDid(entry);
         if (!did && enforcing && resolved < 20) {
           resolved += 1;
@@ -8944,8 +9097,8 @@ export const UserSettingsApiService = {
       const existingById = new Map();
       for (const item of existing) {
         if (String(item?.subjectProtocol || '').toLowerCase() !== 'atproto') continue;
-        // An app's settings-only block is not the account's: the mirror neither counts nor removes it.
-        if (container === 'blocks' && this.isSettingsOnlyBlock(item)) continue;
+        // A settings-only or private block is not in the account's repo: the mirror neither counts nor removes it.
+        if (container === 'blocks' && this.isUnpublishedBlock(item)) continue;
         const key = String(item?.subjectCanonicalId || '')
           .trim()
           .toLowerCase();

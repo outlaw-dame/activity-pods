@@ -30,7 +30,8 @@ import {
   applySpaceWrites,
   parseSpace,
   prepareSpaceWrites,
-  type SpaceWriteInput
+  type SpaceWriteInput,
+  unlinkDeletedSpaceBlobs
 } from './space-repo.mts';
 
 export const POLICY_COLLECTION = 'com.atproto.space.policy';
@@ -351,6 +352,7 @@ export function deleteSpace(db: Database, did: string, space: unknown, now: () =
     .prepare('SELECT endpoint, token FROM space_notify_registration WHERE space = ?')
     .all(uri) as { endpoint: string; token: string }[];
   db.prepare('UPDATE space SET deleted_at = ? WHERE uri = ?').run(new Date(now()).toISOString(), uri);
+  const blobs = unlinkDeletedSpaceBlobs(db, uri);
   for (const table of [
     'memberspace_member',
     'space_writer',
@@ -362,7 +364,7 @@ export function deleteSpace(db: Database, did: string, space: unknown, now: () =
     db.prepare(`DELETE FROM ${table} WHERE space = ?`).run(uri);
   }
   db.prepare('DELETE FROM space_policy WHERE uri = ?').run(uri);
-  return { registrations };
+  return { registrations, ...(blobs ? { blobs } : {}) };
 }
 
 export function checkMembers(members: unknown): Member[] {

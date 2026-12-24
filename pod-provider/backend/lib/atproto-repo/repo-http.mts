@@ -13,13 +13,16 @@
  *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
  *   GET  /internal/atproto/repo/describeRepo  ?did
  *   Permissioned spaces, member side (space-repo.mts; read methods take &acceptSignature and answer macHeaders):
- *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes}   {commit, results}
+ *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes, allowBlobs?}   {commit, results}
  *   POST /internal/atproto/repo/spaceClearRecords  JSON {did, space, keep?}    {commit} (commit null: nothing deleted)
  *   GET  /internal/atproto/repo/spaceGetRecord       ?did&space&collection&rkey[&cid]
  *   GET  /internal/atproto/repo/spaceListRecords     ?did&space[&collection&limit&cursor&excludeValues=true]
  *   GET  /internal/atproto/repo/spaceGetLatestCommit ?did&space
  *   GET  /internal/atproto/repo/spaceListRepoOps     ?did&space[&since&cursor&limit&excludeValues=true]
  *   GET  /internal/atproto/repo/spaceListSpaces      ?did[&limit&cursor&spaceType&spaceDid]
+ *   GET  /internal/atproto/repo/spaceHasBlob         ?did&space&cid        {referenced}
+ *   GET  /internal/atproto/repo/spaceListBlobs       ?did&space[&limit&cursor]   {cids, cursor?}
+ *   (writes, clearRecords, deleteSpace and importRepo answer blobs {held, released} when blobs changed)
  *   GET  /internal/atproto/repo/spaceGetRepo         ?did&space   application/vnd.dasl.star, MAC in X-Space-Mac-Headers
  *   POST /internal/atproto/repo/spaceImportRepo      ?did   body application/vnd.dasl.star (the account's repo in a space)
  *                                                    {space, commit}
@@ -426,6 +429,27 @@ export function repoHttpHandler(options: RepoHttpOptions) {
               limit: limit === undefined ? undefined : Number(limit),
               excludeValues: url.searchParams.get('excludeValues') === 'true',
               acceptSignature: query(url, 'acceptSignature', false)
+            })
+          );
+          return;
+        }
+        case 'spaceHasBlob':
+          sendJson(
+            res,
+            200,
+            await writer.spaceHasBlob({ did, space: query(url, 'space') as string, cid: query(url, 'cid') as string })
+          );
+          return;
+        case 'spaceListBlobs': {
+          const limit = query(url, 'limit', false);
+          sendJson(
+            res,
+            200,
+            await writer.spaceListBlobs({
+              did,
+              space: query(url, 'space') as string,
+              limit: limit === undefined ? undefined : Number(limit),
+              cursor: query(url, 'cursor', false)
             })
           );
           return;

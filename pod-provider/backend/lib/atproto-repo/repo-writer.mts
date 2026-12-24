@@ -48,9 +48,11 @@ import {
   parseSpace,
   prepareSpaceImport,
   prepareSpaceWrites,
-  spaceCommit
+  spaceCommit,
+  spaceHasBlob,
+  listSpaceBlobs
 } from './space-repo.mts';
-import type { SpaceCommitJson, SpaceWriteInput } from './space-repo.mts';
+import type { SpaceBlobChange, SpaceCommitJson, SpaceWriteInput } from './space-repo.mts';
 import * as authority from './space-authority.mts';
 
 export const MAX_WRITES_PER_COMMIT = 200;
@@ -700,9 +702,9 @@ export class RepoWriter {
   // -------------------------------------------------------------------------------------------------------------
 
   /** com.atproto.space.applyWrites (and createRecord, putRecord, deleteRecord): one commit, under the DID's lock. */
-  async spaceApplyWrites(input: { did: string; space: string; writes: SpaceWriteInput[] }) {
+  async spaceApplyWrites(input: { did: string; space: string; writes: SpaceWriteInput[]; allowBlobs?: boolean }) {
     const did = this.checkDid(input?.did);
-    const { ref, prepared } = await prepareSpaceWrites(did, input.space, input.writes);
+    const { ref, prepared } = await prepareSpaceWrites(did, input.space, input.writes, input?.allowBlobs === true);
     if (prepared.length === 0) invalid('writes must be a non-empty array');
     return this.mutex.run(did, () =>
       this.store.use(did, handle => {
@@ -962,7 +964,11 @@ export class RepoWriter {
           .immediate();
         const deleted = result as ReturnType<typeof authority.deleteSpace>;
         return deleted
-          ? { deleted: true, registrations: deleted.registrations }
+          ? {
+              deleted: true,
+              registrations: deleted.registrations,
+              ...(deleted.blobs ? { blobs: deleted.blobs } : {})
+            }
           : { deleted: false, registrations: [] };
       })
     );
@@ -1149,6 +1155,7 @@ export class RepoWriter {
       await Promise.resolve(repo[Symbol.asyncDispose]?.()).catch(() => undefined);
     }
     const own = ref.spaceDid === did;
+    const imported: { blobs?: SpaceBlobChange } = {};
     return this.mutex.run(did, () =>
       this.store.use(did, async handle => {
         if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
@@ -1161,7 +1168,8 @@ export class RepoWriter {
               ref,
               records,
               own ? authority.PUBLISHED_COLLECTIONS : [],
-              this.now
+              this.now,
+              imported
             );
           })
           .immediate();
@@ -1175,9 +1183,25 @@ export class RepoWriter {
             })
             .immediate();
         }
-        return { space: ref.toString(), commit: commit as unknown as SpaceCommitJson };
+        return {
+          space: ref.toString(),
+          commit: commit as unknown as SpaceCommitJson,
+          ...(imported.blobs ? { blobs: imported.blobs } : {})
+        };
       })
     );
+  }
+
+  /** com.atproto.space.getBlob: whether a record of the space in this account's repo references the blob. */
+  async spaceHasBlob(input: { did: string; space: string; cid: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => ({ referenced: spaceHasBlob(handle.db, input) }));
+  }
+
+  /** com.atproto.space.listBlobs. */
+  async spaceListBlobs(input: { did: string; space: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => listSpaceBlobs(handle.db, input));
   }
 
   async spaceListSpaces(input: {

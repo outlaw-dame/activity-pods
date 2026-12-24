@@ -263,6 +263,41 @@ describe('space repos', () => {
     store.close();
   });
 
+  test('blob links: written only with allowBlobs, answered as held or released, cleared with their records', async () => {
+    const { store, writer } = await setup();
+    const CID_A = 'bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy';
+    const CID_B = 'bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku';
+    const withImage = (text, cid) => ({
+      $type: NOTE,
+      text,
+      image: { $type: 'blob', ref: { $link: cid }, mimeType: 'image/png', size: 1 }
+    });
+    const write = (writes, extra = { allowBlobs: true }) =>
+      writer.spaceApplyWrites({ did: DID, space: SPACE, writes, ...extra });
+    const created = await write([
+      { action: 'create', collection: NOTE, rkey: 'a', value: withImage('one', CID_A) },
+      { action: 'create', collection: NOTE, rkey: 'b', value: withImage('two', CID_A) }
+    ]);
+    expect(created.blobs).toEqual({ held: [CID_A], released: [] });
+    expect(await writer.spaceHasBlob({ did: DID, space: SPACE, cid: CID_A })).toEqual({ referenced: true });
+    expect(await writer.spaceHasBlob({ did: DID, space: SPACE, cid: CID_B })).toEqual({ referenced: false });
+    expect(await writer.spaceListBlobs({ did: DID, space: SPACE })).toEqual({ cids: [CID_A] });
+
+    // One record still references A, so it stays held; B is newly held.
+    const swapped = await write([{ action: 'update', collection: NOTE, rkey: 'a', value: withImage('one', CID_B) }]);
+    expect(swapped.blobs).toEqual({ held: [CID_A, CID_B], released: [] });
+    const dropped = await write([{ action: 'delete', collection: NOTE, rkey: 'b' }]);
+    expect(dropped.blobs).toEqual({ held: [], released: [CID_A] });
+
+    const cleared = await writer.spaceClearRecords({ did: DID, space: SPACE });
+    expect(cleared.blobs).toEqual({ held: [], released: [CID_B] });
+    expect(await writer.spaceListBlobs({ did: DID, space: SPACE })).toEqual({ cids: [] });
+    await expect(
+      write([{ action: 'create', collection: NOTE, rkey: 'c', value: withImage('x', CID_A) }], {})
+    ).rejects.toMatchObject({ type: 'SpaceBlobsNotSupported' });
+    store.close();
+  });
+
   test('clearRecords keeps the listed collections and resets the op log at a new rev', async () => {
     const { store, writer } = await setup();
     await writer.spaceApplyWrites({

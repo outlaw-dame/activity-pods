@@ -154,6 +154,19 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
         PRIMARY KEY (space, endpoint, token)
       );
     `
+  },
+  {
+    // Blobs in spaces (space-repo.mts): which blob each space record references, as the reference PDS's actor store
+    // keeps space_record_blob. A space blob is served only to readers of a space whose records reference it.
+    version: 4,
+    sql: `
+      CREATE TABLE IF NOT EXISTS space_record_blob (
+        record_uri TEXT NOT NULL,
+        blob_cid TEXT NOT NULL,
+        PRIMARY KEY (record_uri, blob_cid)
+      );
+      CREATE INDEX IF NOT EXISTS space_record_blob_cid_idx ON space_record_blob (blob_cid, record_uri);
+    `
   }
 ]);
 

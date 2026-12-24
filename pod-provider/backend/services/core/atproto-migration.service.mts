@@ -34,6 +34,7 @@ interface PreferencesTransferSummary {
 }
 /** What a permissioned spaces transfer left behind (atproto-space-transfer.service.mts). */
 interface SpaceTransferSummary {
+  blobCount?: number;
   supported: boolean;
   spaceCount: number;
   governedCount: number;

@@ -85,6 +85,7 @@ interface Caller {
 }
 /** The parameters of the actions and of the event. */
 interface BlockEnforcementParams extends SettingsEntryParams, FilterRecipientsParams {
+  direction?: 'block' | 'unblock';
   actorUri: string;
   actorUris: string[];
   fresh?: boolean;
@@ -168,6 +169,8 @@ interface BlockEnforcementServiceThis {
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const BLOCKED_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocked';
+/** A block the owner keeps private (a Settings blocks entry, never in the collection): its enforcement value. */
+const PRIVATE_ENFORCEMENT = 'private';
 const COMPLETED_PREDICATE = 'http://activitypods.org/ns/core#completed';
 const FOLLOW_BACKFILL_MARKER = 'urn:activitypods:migration:block-enforcement-follows-v1';
 const AP_SUBJECT_PROTOCOLS = new Set(['ap', 'activitypub']);
@@ -196,6 +199,13 @@ function datasetOf(actorUri: string) {
   const dataset = getDatasetFromUri(actorUri);
   if (!dataset) throw new Error(`No pod dataset for ${actorUri}`);
   return dataset;
+}
+
+/** <pod>/data/, where the owner's Settings entries are. */
+function dataContainerOf(ownerUri: string) {
+  const base = new URL(ownerUri);
+  base.hash = '';
+  return `${base.toString().replace(/\/?$/u, '/')}data/`;
 }
 
 function iriList(uris: string[]) {
@@ -340,6 +350,25 @@ export const ActivityPubBlockEnforcementService = {
         return this.blockFromSettingsEntry(ctx, ctx.params);
       }
     },
+    /**
+     * A private block was added to (removed from) Settings: the check reads it from now on, and a new one cuts the
+     * follows between the two. No Block or Undo of one is sent; the owner's own follow ends as any unfollow does.
+     */
+    applyPrivateBlock: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        direction: { type: 'enum', values: ['block', 'unblock'] },
+        actorUri: { type: 'string', optional: true }
+      },
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
+        const { ownerUri, actorUri } = ctx.params;
+        await this.invalidateOwner(ctx, ownerUri);
+        if (ctx.params.direction !== 'block' || !isEnabled()) return null;
+        if (!isHttpUri(actorUri) || sameUri(actorUri, ownerUri)) return null;
+        return this.severFollows(ctx, ownerUri, actorUri);
+      }
+    },
     unblockFromSettings: {
       visibility: 'public',
       params: {
@@ -478,17 +507,27 @@ export const ActivityPubBlockEnforcementService = {
     },
 
     // ------------------------------------------------------------------------------------------- the check
-    /** Actors in the owner's blocked collection, as stored (paged for the backfill). */
+    /** Actors the owner blocks, in their blocked collection or privately, as stored (paged for the backfill). */
     async listBlockedActors(ctx: Caller, ownerUri: string, { limit, offset = 0 }: { limit: number; offset?: number }) {
       const rows = await ctx.call('triplestore.query', {
         query: sanitizeSparqlQuery`
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
+          PREFIX apods: <https://activitypods.org/ns/core#>
           SELECT DISTINCT ?actor
           WHERE {
-            <${ownerUri}> <${BLOCKED_PREDICATE}> ?blocked .
-            ?blocked as:items ?block .
-            ?block a as:Block ;
-                   as:object ?actor .
+            {
+              <${ownerUri}> <${BLOCKED_PREDICATE}> ?blocked .
+              ?blocked as:items ?block .
+              ?block a as:Block ;
+                     as:object ?actor .
+            } UNION {
+              ?entry a apods:Block ;
+                     apods:enforcement ?enforcement ;
+                     apods:subjectActorUri ?subject .
+              FILTER(STR(?enforcement) = "${PRIVATE_ENFORCEMENT}")
+              FILTER(STRSTARTS(STR(?entry), "${dataContainerOf(ownerUri)}"))
+              BIND(IRI(STR(?subject)) AS ?actor)
+            }
             FILTER(isIRI(?actor))
           }
           ORDER BY ?actor
@@ -531,7 +570,7 @@ export const ActivityPubBlockEnforcementService = {
       }
       return summary;
     },
-    /** Which of candidates are in the owner's blocked collection: one query per batch, no cache. */
+    /** Which of candidates the owner blocks, in their blocked collection or privately: one query per batch, no cache. */
     async queryBlockedAmong(ctx: Caller, ownerUri: string, candidates: string[]) {
       const blocked = new Set<string>();
       for (let start = 0; start < candidates.length; start += QUERY_BATCH_SIZE) {
@@ -542,13 +581,23 @@ export const ActivityPubBlockEnforcementService = {
           // The VALUES list is built from sanitised IRIs (iriList); the template checks the owner's.
           query: sanitizeSparqlQuery`
             PREFIX as: <https://www.w3.org/ns/activitystreams#>
+            PREFIX apods: <https://activitypods.org/ns/core#>
             SELECT DISTINCT ?actor
             WHERE {
               VALUES ?actor { ${iriList(variants)} }
-              <${ownerUri}> <${BLOCKED_PREDICATE}> ?blocked .
-              ?blocked as:items ?block .
-              ?block a as:Block ;
-                     as:object ?actor .
+              {
+                <${ownerUri}> <${BLOCKED_PREDICATE}> ?blocked .
+                ?blocked as:items ?block .
+                ?block a as:Block ;
+                       as:object ?actor .
+              } UNION {
+                ?entry a apods:Block ;
+                       apods:enforcement ?enforcement ;
+                       apods:subjectActorUri ?subject .
+                FILTER(STR(?enforcement) = "${PRIVATE_ENFORCEMENT}")
+                FILTER(STRSTARTS(STR(?entry), "${dataContainerOf(ownerUri)}"))
+                BIND(IRI(STR(?subject)) AS ?actor)
+              }
             }
           `,
           accept: MIME_TYPES.JSON,
@@ -1078,7 +1127,8 @@ export const ActivityPubBlockEnforcementService = {
       if (!actorUri) return { sent: false, reason: 'unresolved' };
       if (sameUri(actorUri, ownerUri)) return { sent: false, reason: 'self' };
       // Idempotent: a Block already in the collection (for instance one an import just sent) is not sent again.
-      if (await this.isBlockedBy(ctx, ownerUri, actorUri, { fresh: true })) {
+      // A private block of the same actor does not count: this one is to be published.
+      if ((await this.findActiveBlockIds(ctx, ownerUri, actorUri)).length > 0) {
         return { sent: false, reason: 'already-blocked', actorUri };
       }
       const owner = await this.getOwnerActor(ctx, ownerUri);

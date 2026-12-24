@@ -574,3 +574,44 @@ describe('Bluesky chat through the sidecar', () => {
     ).rejects.toMatchObject({ code: 503 });
   });
 });
+
+describe('the owner’s own Bluesky identity', () => {
+  const DID = 'did:plc:abcdefghijklmnopqrstuvwx';
+
+  it('answers the DID and handle from the owner’s binding, with read:chat', async () => {
+    const service = createService();
+    const ctx = createCtx({}, async (action, params) =>
+      action === 'identitybindings.getByCanonicalAccountId' && params.canonicalAccountId === ALICE
+        ? { atprotoDid: DID, atprotoHandle: 'Alice.Example.com' }
+        : null
+    );
+    await expect(run(service, 'identity', ctx)).resolves.toEqual({ did: DID, handle: 'alice.example.com' });
+    expect(ctx.call).toHaveBeenCalledWith('user-settings-api.delegatedAccess', {
+      permissions: ['read:chat', 'write:chat']
+    });
+  });
+
+  it('answers null for no binding, a failed look-up or a value that is not a DID', async () => {
+    const service = createService();
+    for (const answer of [
+      async () => null,
+      async () => {
+        throw new Error('down');
+      },
+      async () => ({ atprotoDid: 'https://evil.example', atprotoHandle: 'alice.example.com' })
+    ]) {
+      await expect(run(service, 'identity', createCtx({}, answer))).resolves.toEqual({ did: null, handle: null });
+    }
+  });
+
+  it('refuses an anonymous caller', async () => {
+    const service = createService();
+    await expect(
+      run(
+        service,
+        'identity',
+        createCtx({}, async () => null, { webId: 'anon' })
+      )
+    ).rejects.toMatchObject({ code: 401 });
+  });
+});

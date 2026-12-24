@@ -12,6 +12,7 @@ const CONFIG = require('../config/config.js') as {
   ENABLE_GROUPS: boolean;
   BASE_URL: string;
   FRONTEND_URL?: string;
+  PROVIDER_APPS?: string;
   MAPBOX_ACCESS_TOKEN: string;
   COLOR_PRIMARY: string;
   COLOR_SECONDARY: string;
@@ -45,6 +46,20 @@ function color(value: unknown, fallback: string): string {
   return configured && COLOR.test(configured) ? configured : fallback;
 }
 
+/** The application URIs in a comma-separated setting. Anything but https (or http on localhost) is left out. */
+function appUris(value: unknown): string[] {
+  const uris = (setting(value) ?? '').split(',').map(entry => entry.trim());
+  return [...new Set(uris)].filter(uri => {
+    try {
+      const { protocol, hostname, username, password } = new URL(uri);
+      if (username || password) return false;
+      return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1'].includes(hostname));
+    } catch {
+      return false;
+    }
+  });
+}
+
 /**
  * The frontend's runtime configuration as a script. Every value goes through JSON.stringify, so a quote or a
  * backslash in an instance name cannot break the script or inject code, and unset settings are null.
@@ -63,6 +78,7 @@ export function frontendConfigScript(config: typeof CONFIG): string {
     BACKEND_URL: setting(config.BASE_URL),
     // The address the app lives at. An app opened anywhere else moves there (frontend/src/canonicalAddress.js).
     APP_URL: setting(config.FRONTEND_URL),
+    PROVIDER_APPS: appUris(config.PROVIDER_APPS),
     MAPBOX_ACCESS_TOKEN: setting(config.MAPBOX_ACCESS_TOKEN),
     COLOR_PRIMARY: color(config.COLOR_PRIMARY, DEFAULT_COLOR_PRIMARY),
     COLOR_SECONDARY: color(config.COLOR_SECONDARY, DEFAULT_COLOR_SECONDARY)

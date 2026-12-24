@@ -456,6 +456,9 @@ const NamedModerationListsPanel = () => {
                       {subscription.enforcement === 'settings-only' && (
                         <Chip size="small" variant="outlined" label="Added by an app (not published)" />
                       )}
+                      {subscription.enforcement === 'private' && (
+                        <Chip size="small" variant="outlined" label="Private (not published)" />
+                      )}
                     </Stack>
                   }
                 />

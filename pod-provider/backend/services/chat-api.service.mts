@@ -19,6 +19,7 @@
  *   DELETE /api/chat/vault?itemKey=[&ifVersion]           remove one item                             (write:chat)
  *   GET    /api/chat/bsky/:method[?...]                   a Bluesky chat read, for a Bluesky-only contact (read:chat)
  *   POST   /api/chat/bsky/:method        { ... }          a Bluesky chat write, for a Bluesky-only contact (write:chat)
+ *   GET    /api/chat/identity                             the owner's own Bluesky DID and handle, or null (read:chat)
  *
  * Bluesky chat (chat.bsky.*) isn't encrypted and is kept by Bluesky's chat service, as for any Bluesky account; it is
  * for people who are on Bluesky only. The call goes through the sidecar, which passes it on as the owner's own
@@ -145,6 +146,8 @@ export const BSKY_CHAT_WRITES: ReadonlySet<string> = new Set([
   'chat.bsky.group.withdrawJoinRequest'
 ]);
 const MAX_BSKY_BODY = 64 * 1024;
+const DID_PATTERN = /^did:(plc:[a-z2-7]{24}|web:[a-zA-Z0-9.%-]{1,253})$/;
+const HANDLE_PATTERN = /^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const DC_MODIFIED = 'http://purl.org/dc/terms/modified';
@@ -223,7 +226,8 @@ const ChatApiService = {
           'PUT /vault': 'chat-api.vaultPut',
           'DELETE /vault': 'chat-api.vaultDelete',
           'GET /bsky/:nsid': 'chat-api.bskyRead',
-          'POST /bsky/:nsid': 'chat-api.bskyWrite'
+          'POST /bsky/:nsid': 'chat-api.bskyWrite',
+          'GET /identity': 'chat-api.identity'
         }
       },
       toBottom: false
@@ -239,6 +243,28 @@ const ChatApiService = {
     bskyWrite: {
       async handler(this: ChatThis, ctx: ChatContext) {
         return this.bsky(ctx, 'POST');
+      }
+    },
+
+    /**
+     * The owner's own Bluesky identity, from their identity binding, so an app can tell which member of a Bluesky
+     * conversation is the owner: the WebID profile doesn't list the DID. Both are null for an account with none.
+     */
+    identity: {
+      async handler(this: ChatThis, ctx: ChatContext) {
+        const owner = await this.access(ctx, 'read:chat');
+        const binding = await ctx
+          .call<{ atprotoDid?: unknown; atprotoHandle?: unknown } | null>('identitybindings.getByCanonicalAccountId', {
+            canonicalAccountId: owner
+          })
+          .catch(() => null);
+        const did =
+          typeof binding?.atprotoDid === 'string' && DID_PATTERN.test(binding.atprotoDid) ? binding.atprotoDid : null;
+        const handle =
+          did && typeof binding?.atprotoHandle === 'string' && HANDLE_PATTERN.test(binding.atprotoHandle)
+            ? binding.atprotoHandle.toLowerCase()
+            : null;
+        return { did, handle };
       }
     },
 

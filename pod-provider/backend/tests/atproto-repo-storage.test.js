@@ -544,6 +544,141 @@ describe('write checks', () => {
   });
 });
 
+describe('one record per subject', () => {
+  const FOLLOW = 'app.bsky.graph.follow';
+  const bob = plcDid('bob');
+  const carol = plcDid('carol');
+  const dan = plcDid('dan');
+  const create = (subject, rkey) => ({
+    action: 'create',
+    collection: FOLLOW,
+    rkey,
+    value: { $type: FOLLOW, subject, createdAt: '2026-12-10T00:00:00.000Z' }
+  });
+  const uriOf = (did, rkey) => `at://${did}/${FOLLOW}/${rkey}`;
+  const followsOf = async (writer, did) =>
+    (await writer.listRecords({ did, collection: FOLLOW, limit: 100 })).records
+      .map(record => [record.uri.split('/').pop(), record.value.subject])
+      .sort();
+
+  /** Copies as they were left before the check: both creates in one commit are the caller's own and are kept. */
+  const leaveCopies = (writer, did) =>
+    writer.applyWrites({ did, writes: [create(bob, 'b1'), create(bob, 'b2'), create(bob, 'b3'), create(carol, 'c1')] });
+
+  test('a new follow replaces the earlier record of the same account, in the same commit', async () => {
+    const { store, writer, did, didKey } = await setup();
+    await writer.applyWrites({ did, writes: [create(bob, 'b1'), create(carol, 'c1')] });
+    const outboxRows = () => store.use(did, handle => count(handle, 'outbox'));
+    const outboxBefore = await outboxRows();
+    const request = { did, idempotencyKey: 'follow-bob', writes: [create(bob, 'b2')] };
+    const result = await writer.applyWrites(request);
+    expect(result.results).toEqual([expect.objectContaining({ action: 'create', uri: uriOf(did, 'b2') })]);
+    expect(result.removed).toEqual([uriOf(did, 'b1')]);
+    expect(await followsOf(writer, did)).toEqual([
+      ['b2', bob],
+      ['c1', carol]
+    ]);
+    expect(await outboxRows()).toBe(outboxBefore + 1);
+    expect(await writer.applyWrites(request)).toEqual(result);
+    const { car, root } = await exportCar(writer, did);
+    const { blocks } = await readCarWithRoot(car);
+    const verified = await verifyRepoCar(car, did, didKey);
+    expect(blocks.has(root)).toBe(true);
+    expect(verified.creates.map(write => write.rkey).sort()).toEqual(['b2', 'c1']);
+    store.close();
+  });
+
+  test('the next follow clears copies left from before, keeping the oldest', async () => {
+    const { store, writer, did } = await setup();
+    await leaveCopies(writer, did);
+    const result = await writer.applyWrites({ did, writes: [create(dan, 'd1')] });
+    expect(result.results).toHaveLength(1);
+    expect(result.removed).toEqual([uriOf(did, 'b2'), uriOf(did, 'b3')]);
+    expect(await followsOf(writer, did)).toEqual([
+      ['b1', bob],
+      ['c1', carol],
+      ['d1', dan]
+    ]);
+    store.close();
+  });
+
+  test('an unfollow and writes to other collections remove nothing else', async () => {
+    const { store, writer, did } = await setup();
+    await leaveCopies(writer, did);
+    const unfollow = await writer.applyWrites({ did, writes: [{ action: 'delete', collection: FOLLOW, rkey: 'b1' }] });
+    const posted = await writer.applyWrites({
+      did,
+      writes: [{ action: 'create', collection: POST, value: post('x') }]
+    });
+    expect(unfollow).not.toHaveProperty('removed');
+    expect(posted).not.toHaveProperty('removed');
+    expect((await followsOf(writer, did)).map(([rkey]) => rkey)).toEqual(['b2', 'b3', 'c1']);
+    store.close();
+  });
+
+  test('a commit stays within the write limit; the rest goes with the next follow', async () => {
+    const { store, writer, did } = await setup();
+    await writer.applyWrites({
+      did,
+      writes: Array.from({ length: MAX_WRITES_PER_COMMIT }, (_, i) => create(bob, `b${String(i).padStart(3, '0')}`))
+    });
+    const first = await writer.applyWrites({ did, writes: [create(carol, 'c1')] });
+    expect(first.removed).toHaveLength(MAX_WRITES_PER_COMMIT - 1);
+    expect(await followsOf(writer, did)).toEqual([
+      ['b000', bob],
+      ['c1', carol]
+    ]);
+    const full = await writer.applyWrites({
+      did,
+      writes: Array.from({ length: MAX_WRITES_PER_COMMIT }, (_, i) => create(plcDid(`p${i}`), `p${i}`))
+    });
+    expect(full).not.toHaveProperty('removed');
+    store.close();
+  });
+
+  test('likes, reposts, blocks and block lists follow the same rule, each on its own', async () => {
+    const { store, writer, did } = await setup();
+    const target = `at://${bob}/${POST}/3kpost`;
+    const ref = uri => ({ uri, cid: 'bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454' });
+    const cases = [
+      ['app.bsky.feed.like', ref(target), ref(`${target}2`)],
+      ['app.bsky.feed.repost', ref(target), ref(`${target}2`)],
+      ['app.bsky.graph.block', bob, carol],
+      ['app.bsky.graph.listblock', `at://${bob}/app.bsky.graph.list/l1`, `at://${bob}/app.bsky.graph.list/l12`]
+    ];
+    const write = (collection, rkey, subject) =>
+      writer.applyWrites({
+        did,
+        writes: [
+          {
+            action: 'create',
+            collection,
+            rkey,
+            value: { $type: collection, subject, createdAt: '2026-12-10T00:00:00.000Z' }
+          }
+        ]
+      });
+    for (const [collection, subject, other] of cases) {
+      expect(await write(collection, 'a', subject)).not.toHaveProperty('removed');
+      expect(await write(collection, 'other', other)).not.toHaveProperty('removed');
+      expect((await write(collection, 'b', subject)).removed).toEqual([`at://${did}/${collection}/a`]);
+      const { records } = await writer.listRecords({ did, collection });
+      expect(records.map(record => record.uri.split('/').pop()).sort()).toEqual(['b', 'other']);
+    }
+    store.close();
+  });
+
+  test('quoting the same post twice keeps both posts', async () => {
+    const { store, writer, did } = await setup();
+    const embed = { $type: 'app.bsky.embed.record', record: { uri: `at://${bob}/${POST}/3kpost`, cid: 'bafyx' } };
+    for (const text of ['first', 'second']) {
+      await writer.applyWrites({ did, writes: [{ action: 'create', collection: POST, value: post(text, { embed }) }] });
+    }
+    expect((await writer.listRecords({ did, collection: POST })).records).toHaveLength(2);
+    store.close();
+  });
+});
+
 describe('concurrency, crashes and idempotency', () => {
   test('8 concurrent writes with the same swapCommit: exactly one wins', async () => {
     const { store, writer, did, didKey } = await setup();
@@ -680,7 +815,10 @@ describe('files, migrations and open handles', () => {
     await new RepoWriter({ store, signer }).createRepo({ did, canonicalAccountId: ACCOUNT });
     store.close();
     const next = REPO_MIGRATIONS.length + 1;
-    const v2 = [...REPO_MIGRATIONS, { version: next, sql: 'CREATE TABLE IF NOT EXISTS extra (id INTEGER PRIMARY KEY);' }];
+    const v2 = [
+      ...REPO_MIGRATIONS,
+      { version: next, sql: 'CREATE TABLE IF NOT EXISTS extra (id INTEGER PRIMARY KEY);' }
+    ];
     store = new SqliteRepoStore({ dir, migrations: v2 });
     await store.use(did, handle => {
       expect(handle.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value).toBe(String(next));
@@ -779,9 +917,11 @@ describe('files, migrations and open handles', () => {
     other.store.close();
     fs.rmSync(path.join(otherDir, 'pod.json'));
     const reopened = new SqliteRepoStore({ dir: other.store.dir });
-    await expect(new RepoWriter({ store: reopened, signer: {} }).deleteRepo({ did: other.did })).resolves.toMatchObject({
-      deleted: true
-    });
+    await expect(new RepoWriter({ store: reopened, signer: {} }).deleteRepo({ did: other.did })).resolves.toMatchObject(
+      {
+        deleted: true
+      }
+    );
     expect(fs.existsSync(otherDir)).toBe(false);
     reopened.close();
   });

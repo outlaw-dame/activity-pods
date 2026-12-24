@@ -26,6 +26,8 @@ module.exports = {
   BASE_URL: process.env.SEMAPPS_HOME_URL,
   PORT: process.env.SEMAPPS_PORT,
   FRONTEND_URL: process.env.SEMAPPS_FRONTEND_URL,
+  // Apps this provider offers on its own Apps page: comma-separated application URIs
+  PROVIDER_APPS: process.env.SEMAPPS_PROVIDER_APPS,
   SHAPE_REPOSITORY_URL: process.env.SEMAPPS_SHAPE_REPOSITORY_URL,
   COLOR_PRIMARY: process.env.SEMAPPS_COLOR_PRIMARY,
   COLOR_SECONDARY: process.env.SEMAPPS_COLOR_SECONDARY,

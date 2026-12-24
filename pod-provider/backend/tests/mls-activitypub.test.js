@@ -137,7 +137,7 @@ describe('page cursors', () => {
 });
 
 describe('MlsOutboxMiddleware', () => {
-  const setup = ({ owner = ALICE, containerExists = false, env = {} } = {}) => {
+  const setup = ({ owner = ALICE, containerExists = false, registered = [], env = {} } = {}) => {
     const calls = [];
     const ctx = {
       params: null,
@@ -147,7 +147,11 @@ describe('MlsOutboxMiddleware', () => {
           case 'activitypub.collection.getOwner':
             return owner;
           case 'ldp.registry.getByType':
-            return { path: params.type === 'mls:KeyPackage' ? '/mls-key-packages' : '/mls-messages', typeIndex: 'x' };
+            return params.type === 'mls:KeyPackage'
+              ? { path: '/mls-key-packages', acceptedTypes: ['mls:KeyPackage'], typeIndex: 'public' }
+              : { path: '/mls-messages', acceptedTypes: ['mls:PrivateMessage'], typeIndex: 'private' };
+          case 'type-registrations.findContainersUris':
+            return registered;
           case 'solid-storage.getUrl':
             return `${ALICE}/data`;
           case 'ldp.container.exist':
@@ -189,6 +193,34 @@ describe('MlsOutboxMiddleware', () => {
     const created = calls.find(c => c[0] === 'ldp.container.createAndAttach')[1];
     expect(created.containerUri).toBe(`${ALICE}/data/mls-key-packages`);
     expect(created.webId).toBe(ALICE);
+  });
+
+  test('registers an existing container the type index lacks, before the post goes on', async () => {
+    const { ctx, handler, calls, next } = setup({ containerExists: true });
+    ctx.params = { collectionUri: `${ALICE}/outbox`, type: 'Create', to: 'as:Public', object: keyPackage() };
+    await handler(ctx);
+    const register = calls.find(c => c[0] === 'type-registrations.register');
+    expect(register[1]).toEqual({
+      types: ['mls:KeyPackage'],
+      containerUri: `${ALICE}/data/mls-key-packages`,
+      webId: ALICE,
+      isPrivate: false
+    });
+    const order = calls.map(c => c[0]);
+    expect(order.indexOf('type-registrations.register')).toBeGreaterThan(-1);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(calls.filter(c => c[0] === 'ldp.container.createAndAttach')).toHaveLength(0);
+  });
+
+  test('a private container is registered in the private index, and nothing is registered twice', async () => {
+    const { ctx, handler, calls } = setup({ containerExists: true });
+    ctx.params = { collectionUri: `${ALICE}/outbox`, type: 'Create', to: [BOB], object: privateMessage() };
+    await handler(ctx);
+    expect(calls.find(c => c[0] === 'type-registrations.register')[1].isPrivate).toBe(true);
+    const again = setup({ containerExists: true, registered: [`${ALICE}/data/mls-messages`] });
+    again.ctx.params = { collectionUri: `${ALICE}/outbox`, type: 'Create', to: [BOB], object: privateMessage() };
+    await again.handler(again.ctx);
+    expect(again.calls.filter(c => c[0] === 'type-registrations.register')).toHaveLength(0);
   });
 
   test('checks each container once per process', async () => {

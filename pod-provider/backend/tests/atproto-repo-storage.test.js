@@ -544,7 +544,7 @@ describe('write checks', () => {
   });
 });
 
-describe('one follow record per followed account', () => {
+describe('one record per subject', () => {
   const FOLLOW = 'app.bsky.graph.follow';
   const bob = plcDid('bob');
   const carol = plcDid('carol');
@@ -633,6 +633,48 @@ describe('one follow record per followed account', () => {
       writes: Array.from({ length: MAX_WRITES_PER_COMMIT }, (_, i) => create(plcDid(`p${i}`), `p${i}`))
     });
     expect(full).not.toHaveProperty('removed');
+    store.close();
+  });
+
+  test('likes, reposts, blocks and block lists follow the same rule, each on its own', async () => {
+    const { store, writer, did } = await setup();
+    const target = `at://${bob}/${POST}/3kpost`;
+    const ref = uri => ({ uri, cid: 'bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454' });
+    const cases = [
+      ['app.bsky.feed.like', ref(target), ref(`${target}2`)],
+      ['app.bsky.feed.repost', ref(target), ref(`${target}2`)],
+      ['app.bsky.graph.block', bob, carol],
+      ['app.bsky.graph.listblock', `at://${bob}/app.bsky.graph.list/l1`, `at://${bob}/app.bsky.graph.list/l12`]
+    ];
+    const write = (collection, rkey, subject) =>
+      writer.applyWrites({
+        did,
+        writes: [
+          {
+            action: 'create',
+            collection,
+            rkey,
+            value: { $type: collection, subject, createdAt: '2026-12-10T00:00:00.000Z' }
+          }
+        ]
+      });
+    for (const [collection, subject, other] of cases) {
+      expect(await write(collection, 'a', subject)).not.toHaveProperty('removed');
+      expect(await write(collection, 'other', other)).not.toHaveProperty('removed');
+      expect((await write(collection, 'b', subject)).removed).toEqual([`at://${did}/${collection}/a`]);
+      const { records } = await writer.listRecords({ did, collection });
+      expect(records.map(record => record.uri.split('/').pop()).sort()).toEqual(['b', 'other']);
+    }
+    store.close();
+  });
+
+  test('quoting the same post twice keeps both posts', async () => {
+    const { store, writer, did } = await setup();
+    const embed = { $type: 'app.bsky.embed.record', record: { uri: `at://${bob}/${POST}/3kpost`, cid: 'bafyx' } };
+    for (const text of ['first', 'second']) {
+      await writer.applyWrites({ did, writes: [{ action: 'create', collection: POST, value: post(text, { embed }) }] });
+    }
+    expect((await writer.listRecords({ did, collection: POST })).records).toHaveLength(2);
     store.close();
   });
 });

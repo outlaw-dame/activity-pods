@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  DateField,
   useTranslate,
   Button,
   RecordContextProvider,
@@ -13,18 +12,18 @@ import { useParams, useSearchParams, useLocation, Link } from 'react-router-dom'
 import { useWebfinger } from '@semapps/activitypub-components';
 import { MapField } from '@semapps/geo-components';
 import { ReferenceField } from '@semapps/field-components';
-import { Box, Alert, Typography, Link as MuiLink, useMediaQuery } from '@mui/material';
+import { Box, Alert, Stack, Typography, Link as MuiLink, useMediaQuery } from '@mui/material';
 import ListIcon from '@mui/icons-material/List';
 import EditIcon from '@mui/icons-material/Edit';
 import VerifiedIcon from '@mui/icons-material/Verified';
-import Hero from '../../common/list/Hero/Hero';
-import ContactCard from '../../common/cards/ContactCard';
+import ActorHeader from './ActorHeader';
 import ContactField from '../../common/fields/ContactField';
 import MainList from '../../common/list/MainList/MainList';
 import BlockAnonymous from '../../common/BlockAnonymous';
 import TagsListEdit from '../../common/tags/TagsListEdit';
 import ShowView from '../../layout/ShowView';
-import ValueField from '../../common/fields/ValueField';
+import SurfaceCard from '../../layout/SurfaceCard';
+import { colors } from '../../config/tokens';
 import useActor from '../../hooks/useActor';
 
 const EditPrivateProfileButton = props => {
@@ -83,7 +82,7 @@ const NetworkActorPage = () => {
       <ResourceContextProvider value="Actor">
         <RecordContextProvider value={actor}>
           <ShowView
-            title={actor.name}
+            title={translate('app.dashboard.page_profile')}
             actions={
               actor.isLoggedUser
                 ? [publicProfileOnly ? <EditButton /> : <EditPrivateProfileButton />]
@@ -93,36 +92,35 @@ const NetworkActorPage = () => {
                     </Button>
                   ]
             }
-            asides={[<ContactCard actor={actor} publicProfileOnly={publicProfileOnly} />]}
           >
             {actor.isLoggedUser && <ProfileWarning publicProfileOnly={publicProfileOnly} />}
-            <Hero image={actor.image}>
-              <ValueField value={actor.name} label={translate('resources.Profile.fields.vcard:given-name')} />
-              <ValueField value={actor.webfinger} label={translate('resources.Actor.fields.preferredUsername')} />
-              <ValueField
-                value={actor.summary}
-                label={translate('resources.Profile.fields.vcard:note')}
-                sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', mr: 4 }}
-              />
-              <DateField
-                source="dc:created"
-                locales={CONFIG.DEFAULT_LOCALE}
-                options={{ month: 'long', day: 'numeric', year: 'numeric' }}
-              />
-              {!actor.isLoggedUser && (
-                <TagsListEdit
-                  source="id"
-                  addLabel
-                  label={translate('app.tag.tag')}
-                  relationshipPredicate="vcard:hasMember"
-                  namePredicate="vcard:label"
-                  avatarPredicate="vcard:photo"
-                  tagResource="Tag"
-                  recordIdPredicate="id"
-                />
+            <Stack spacing={1}>
+              <ActorHeader actor={actor} publicProfileOnly={publicProfileOnly} />
+              {(actor.summary || !actor.isLoggedUser) && (
+                <SurfaceCard sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 1.5 }}>
+                  {actor.summary && (
+                    <Typography sx={{ fontSize: 14, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+                      {actor.summary}
+                    </Typography>
+                  )}
+                  {!actor.isLoggedUser && (
+                    <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
+                      <Typography sx={{ fontSize: 13, color: colors.dark50 }}>
+                        {translate('app.page.groups')}
+                      </Typography>
+                      <TagsListEdit
+                        source="id"
+                        relationshipPredicate="vcard:hasMember"
+                        namePredicate="vcard:label"
+                        avatarPredicate="vcard:photo"
+                        tagResource="Tag"
+                        recordIdPredicate="id"
+                      />
+                    </Box>
+                  )}
+                </SurfaceCard>
               )}
-            </Hero>
-            {/* <ResourceContextProvider value="Profile">
+              {/* <ResourceContextProvider value="Profile">
               <RecordContextProvider value={actor.privateProfile}>
                 <MainList>
                   <ReferenceField reference="Location" source="vcard:hasAddress" link={false}>
@@ -149,10 +147,9 @@ const NetworkActorPage = () => {
                 </MainList>
               </RecordContextProvider>
             </ResourceContextProvider> */}
-            <MainList>
               {Array.isArray(actor.metadataFields) && actor.metadataFields.length > 0 && (
-                <Box sx={{ width: '100%', mb: 2 }}>
-                  <Typography variant="h6" sx={{ mb: 1 }}>
+                <SurfaceCard>
+                  <Typography variant="h2" sx={{ mb: 1, color: colors.dark75 }}>
                     {translate('app.setting.profile_metadata')}
                   </Typography>
                   <Box sx={{ display: 'grid', gap: 1.25 }}>
@@ -201,10 +198,17 @@ const NetworkActorPage = () => {
                       </Box>
                     ))}
                   </Box>
-                </Box>
+                </SurfaceCard>
               )}
-              {!actor.isLoggedUser && <ContactField source="id" label={translate('app.action.send_message')} />}
-            </MainList>
+              {!actor.isLoggedUser && (
+                <SurfaceCard>
+                  <Typography variant="h2" sx={{ mb: 1, color: colors.dark75 }}>
+                    {translate('app.dashboard.send_message')}
+                  </Typography>
+                  <ContactField source="id" />
+                </SurfaceCard>
+              )}
+            </Stack>
           </ShowView>
         </RecordContextProvider>
       </ResourceContextProvider>

@@ -7,6 +7,9 @@ import { useQueryClient } from 'react-query';
 const inviteLinkFromCapUri = (capUri: string) => {
   return `${new URL(window.location.href).origin}/invite/${encodeURIComponent(capUri)}`;
 };
+// Shared between the components using this hook, so that they don't each create a link.
+const pendingCreations = new Map<string, Promise<string>>();
+
 /**
  * Loads or creates a contact link.
  * @returns A contact link that can be used to invite others to one's profile.
@@ -38,7 +41,14 @@ const useContactLink = () => {
         setStatus('loaded');
       } else {
         setCreatingLink(true);
-        createContactCapability(fetchFn, webIdDoc, profileData)
+        const profileUri = profileData.id;
+        let creation = pendingCreations.get(profileUri);
+        if (!creation) {
+          creation = createContactCapability(fetchFn, webIdDoc, profileData) as Promise<string>;
+          pendingCreations.set(profileUri, creation);
+          creation.catch(() => pendingCreations.delete(profileUri));
+        }
+        creation
           .then(vcLink => {
             setContactLink(inviteLinkFromCapUri(vcLink));
             setStatus('loaded');

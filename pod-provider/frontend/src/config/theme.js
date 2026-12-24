@@ -1,8 +1,9 @@
 import { createTheme, darken } from '@mui/material/styles';
 import { defaultTheme as raTheme } from 'react-admin';
 import { grey } from '@mui/material/colors';
+import { colors, fonts, radii } from './tokens';
 const muiTheme = createTheme();
-const fontFamily = '"Open Sans", "sans-serif"';
+const fontFamily = fonts.body;
 const theme = createTheme({
   ...raTheme,
   palette: {
@@ -14,9 +15,16 @@ const theme = createTheme({
     },
     black: {
       main: '#000'
+    },
+    text: {
+      primary: colors.dark
+    },
+    background: {
+      default: colors.page
     }
   },
   typography: {
+    fontFamily,
     h1: {
       fontFamily,
       fontSize: 48,
@@ -30,41 +38,32 @@ const theme = createTheme({
     },
     h2: {
       fontFamily,
-      fontSize: 40,
+      fontSize: 20,
       fontStyle: 'normal',
-      fontWeight: 'normal',
-      [muiTheme.breakpoints.down('sm')]: {
-        fontSize: 28
-      }
+      fontWeight: 500,
+      lineHeight: 1.3
     },
     h3: {
       fontFamily,
-      fontSize: 35,
+      fontSize: 20,
       fontStyle: 'normal',
-      fontWeight: 'normal',
-      [muiTheme.breakpoints.down('sm')]: {
-        fontSize: 23
-      }
+      fontWeight: 500,
+      lineHeight: 1.3
     },
 
     h4: {
       fontFamily,
-      fontSize: 30,
+      fontSize: 18,
       fontStyle: 'normal',
-      fontWeight: 'normal',
-      lineHeight: '44px',
-      [muiTheme.breakpoints.down('sm')]: {
-        fontSize: 18,
-        lineHeight: '26px'
-      }
+      fontWeight: 500,
+      lineHeight: 1.35
     },
     h6: {
       fontFamily,
-      fontSize: 20,
+      fontSize: 16,
       fontStyle: 'normal',
-      fontWeight: 'normal',
-      letterSpacing: -1,
-      lineHeight: 1.15
+      fontWeight: 500,
+      lineHeight: 1.3
     },
     subtitle1: {
       fontFamily,
@@ -95,25 +94,34 @@ const theme = createTheme({
     },
     button: {
       fontFamily,
-      fontSize: 14,
+      fontSize: 13,
       fontStyle: 'normal',
-      fontWeight: 'normal',
-      lineHeight: '14px',
-      textTransform: 'uppercase'
+      fontWeight: 500,
+      lineHeight: '18px',
+      textTransform: 'none'
     }
   },
   components: {
     ...raTheme.components,
+    MuiTextField: {
+      ...raTheme.components.MuiTextField,
+      defaultProps: { ...raTheme.components.MuiTextField.defaultProps, variant: 'outlined' }
+    },
+    MuiFormControl: {
+      defaultProps: { ...raTheme.components.MuiFormControl.defaultProps, variant: 'outlined' }
+    },
     MuiButton: {
       styleOverrides: {
         root: {
-          borderRadius: 50,
+          borderRadius: radii.control,
           height: 36,
-          minWidth: 100
+          minWidth: 64
         },
         contained: {
           color: '#fff',
+          boxShadow: 'none',
           '&:hover': {
+            boxShadow: 'none',
             color: '#FFFFFF'
           }
         },
@@ -121,22 +129,40 @@ const theme = createTheme({
           color: '#FFFF'
         },
         outlined: {
-          backgroundColor: '#FFFFFF',
-          borderColor: CONFIG.COLOR_PRIMARY,
-          color: darken(CONFIG.COLOR_PRIMARY, 0.2),
-          borderWidth: 1.5, // Meilleure visibilité
+          backgroundColor: 'transparent',
+          borderColor: colors.buttonBorder,
+          color: colors.dark75,
           '&:hover': {
-            color: darken(CONFIG.COLOR_PRIMARY, 0.6),
-            borderColor: darken(CONFIG.COLOR_PRIMARY, 0.6)
+            backgroundColor: colors.dark5,
+            borderColor: colors.fieldBorder,
+            color: colors.dark
           },
-          '&:focus': {
-            outline: `2px solid darken(CONFIG.COLOR_PRIMARY, 0.6)`,
+          '&:focus-visible': {
+            outline: `2px solid ${darken(CONFIG.COLOR_PRIMARY, 0.2)}`,
             outlineOffset: 2
           },
           '&.Mui-disabled': {
             borderColor: grey[300],
             color: grey[500]
           }
+        }
+      }
+    },
+    MuiAvatar: {
+      styleOverrides: {
+        colorDefault: {
+          backgroundColor: colors.dark5,
+          color: colors.text
+        }
+      }
+    },
+    MuiCard: {
+      styleOverrides: {
+        root: {
+          backgroundColor: colors.surface,
+          border: `1px solid ${colors.dark10}`,
+          borderRadius: radii.card,
+          boxShadow: `0 1.5px 2px 0 ${colors.dark5}, inset 0 2.5px 0 0 #fff`
         }
       }
     },

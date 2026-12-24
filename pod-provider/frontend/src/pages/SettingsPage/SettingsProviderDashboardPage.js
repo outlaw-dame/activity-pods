@@ -1,140 +1,157 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
+import { useTranslate } from 'react-admin';
+import { useQuery } from 'react-query';
 import { useCheckAuthenticated } from '@semapps/auth-provider';
-import { Box, Typography, List, Paper, Stack, Skeleton } from '@mui/material';
-import { useNavigate } from 'react-router-dom';
+import { Alert, Box, List, Skeleton, Typography } from '@mui/material';
+import { Link, useNavigate } from 'react-router-dom';
 import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import AnnouncementIcon from '@mui/icons-material/Announcement';
-import GroupIcon from '@mui/icons-material/Group';
-import GavelIcon from '@mui/icons-material/Gavel';
 import MailIcon from '@mui/icons-material/Mail';
 import PublicIcon from '@mui/icons-material/Public';
 import SecurityIcon from '@mui/icons-material/Security';
 import TuneIcon from '@mui/icons-material/Tune';
-import HistoryIcon from '@mui/icons-material/History';
 import Header from '../../common/Header';
+import PageHeader from '../../layout/PageHeader';
+import SurfaceCard from '../../layout/SurfaceCard';
+import { colors } from '../../config/tokens';
 import SettingsItem from './SettingsItem';
 import { dashboardApi } from './dashboardApi';
 
-const StatCard = ({ label, value, loading }) => (
-  <Paper variant="outlined" sx={{ p: 2, minWidth: 120, textAlign: 'center', borderRadius: 2 }}>
-    {loading ? (
-      <Skeleton variant="text" width={40} sx={{ mx: 'auto' }} />
-    ) : (
-      <Typography variant="h5" fontWeight={700}>
-        {value ?? '—'}
+const CONFIGURATION_ITEMS = [
+  { to: '/settings/provider/spam', icon: <SecurityIcon />, label: 'app.setting.provider_spam_protection' },
+  { to: '/settings/trust-sources', icon: <PublicIcon />, label: 'app.setting.trust_sources' },
+  { to: '/settings/provider/invitations', icon: <MailIcon />, label: 'app.setting.provider_invitations' },
+  { to: '/settings/provider/announcements', icon: <AnnouncementIcon />, label: 'app.setting.provider_announcements' },
+  { to: '/settings/advanced', icon: <TuneIcon />, label: 'app.page.settings_advanced' }
+];
+
+const linkSx = {
+  color: colors.dark,
+  textDecoration: 'none',
+  '&:hover': { borderColor: 'primary.main', color: colors.dark },
+  '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main' }
+};
+
+const StatCard = ({ label, query, value, delta, color = colors.dark, to, children }) => {
+  const translate = useTranslate();
+  return (
+    <SurfaceCard {...(to ? { component: Link, to } : {})} sx={{ display: 'block', ...(to ? linkSx : {}) }}>
+      <Typography sx={{ fontSize: 20, fontWeight: 500, lineHeight: 1.2, color: colors.dark75 }}>
+        {translate(label)}
       </Typography>
-    )}
-    <Typography variant="caption" color="text.secondary">
-      {label}
-    </Typography>
-  </Paper>
-);
+      <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 0.75 }}>
+        {query.isLoading ? (
+          <Skeleton width={64} sx={{ fontSize: 32 }} />
+        ) : (
+          <Typography sx={{ fontSize: 32, fontWeight: 500, lineHeight: 1.2, color }}>{value ?? '—'}</Typography>
+        )}
+        {delta > 0 && (
+          <Typography
+            title={translate('app.dashboard.new_this_week')}
+            sx={{ fontSize: 20, fontWeight: 500, color: colors.success }}
+          >
+            +{delta}
+          </Typography>
+        )}
+      </Box>
+      {children}
+    </SurfaceCard>
+  );
+};
 
 const SettingsProviderDashboardPage = () => {
   useCheckAuthenticated();
+  const translate = useTranslate();
   const navigate = useNavigate();
-  const [stats, setStats] = useState(null);
-  const [statsLoading, setStatsLoading] = useState(true);
-  const [defaultModerationSource, setDefaultModerationSource] = useState(null);
 
-  useEffect(() => {
-    dashboardApi
-      .getProviderStats()
-      .then(s => setStats(s))
-      .catch(() => setStats(null))
-      .finally(() => setStatsLoading(false));
+  const options = { retry: false };
+  const statsQuery = useQuery('providerStats', () => dashboardApi.getProviderStats(), options);
+  const incidentsQuery = useQuery(
+    'providerOpenIncidents',
+    () => dashboardApi.listModerationCases({ status: 'open', limit: 1 }),
+    options
+  );
+  const moderationQuery = useQuery(
+    'providerDefaultModerationSource',
+    () => dashboardApi.getProviderDefaultModerationSourceStatus(),
+    options
+  );
 
-    dashboardApi
-      .getProviderDefaultModerationSourceStatus()
-      .then(result => setDefaultModerationSource(result?.data || null))
-      .catch(() => setDefaultModerationSource(null));
-  }, []);
+  const stats = statsQuery.data;
+  const incidents = incidentsQuery.data?.total;
+  const moderationSource = moderationQuery.data?.data;
+  const hasError = statsQuery.isError || incidentsQuery.isError || moderationQuery.isError;
+
+  let moderationStatus = 'app.dashboard.unavailable';
+  if (moderationQuery.isSuccess) {
+    moderationStatus = moderationSource?.exists ? 'app.dashboard.active' : 'app.dashboard.not_seeded';
+  }
 
   return (
     <>
       <Header title="app.titles.settings" />
-      <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
-        Pod provider dashboard
-      </Typography>
-      <Typography variant="body2" sx={{ mt: 1, mb: 2 }}>
-        Manage moderation, blocked-image policy, trust sources, provider-level federation controls, announcements, and
-        invitations.
-      </Typography>
+      <PageHeader title={translate('app.dashboard.overview')} />
 
-      {/* Stats summary */}
-      <Stack direction="row" spacing={2} sx={{ mb: 3, flexWrap: 'wrap' }}>
-        <StatCard label="Total pods" value={stats?.pods?.total} loading={statsLoading} />
-        <StatCard label="New this week" value={stats?.pods?.newThisWeek} loading={statsLoading} />
-        <StatCard label="Announcements" value={stats?.announcements} loading={statsLoading} />
-        <StatCard label="Active invites" value={stats?.activeInvitations} loading={statsLoading} />
-      </Stack>
+      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+        {hasError && <Alert severity="warning">{translate('app.dashboard.load_error')}</Alert>}
 
-      <Paper variant="outlined" sx={{ p: 2, mb: 3, borderRadius: 2 }}>
-        <Typography variant="subtitle1" fontWeight={700}>
-          Default Moderation Service
-        </Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-          Provider moderation defaults to Bluesky-managed moderation to reduce operational and legal risk.
-        </Typography>
-        <Typography variant="body2" sx={{ mt: 1 }}>
-          Status: {defaultModerationSource?.exists ? 'Active' : 'Not seeded'}
-        </Typography>
-        <Typography variant="body2">
-          Source: {defaultModerationSource?.source || 'did:plc:ar7c4by46qjdydhdevvrndac'}
-        </Typography>
-        <Typography variant="body2">Immutable: {defaultModerationSource?.immutable ? 'Yes' : 'No'}</Typography>
-      </Paper>
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(3, 1fr)' }, gap: 1 }}>
+          <StatCard
+            label="app.dashboard.total_pods"
+            query={statsQuery}
+            value={stats?.pods?.total}
+            delta={stats?.pods?.newThisWeek}
+            to="/settings/provider/pods"
+          />
+          <StatCard
+            label="app.dashboard.active_invites"
+            query={statsQuery}
+            value={stats?.activeInvitations}
+            to="/settings/provider/invitations"
+          />
+          <StatCard
+            label="app.dashboard.announcements"
+            query={statsQuery}
+            value={stats?.announcements}
+            to="/settings/provider/announcements"
+          />
+        </Box>
 
-      <Box>
-        <List>
-          <SettingsItem
-            onClick={() => navigate('/settings/provider/moderation')}
-            icon={<GavelIcon />}
-            label="app.setting.provider_moderation"
-            actionIcon={<ArrowForwardIosIcon />}
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' }, gap: '10px' }}>
+          <StatCard
+            label="app.dashboard.moderation_service"
+            query={moderationQuery}
+            value={translate(moderationStatus)}
+            color={moderationSource?.exists ? colors.success : colors.dark}
+          >
+            {moderationSource?.source && (
+              <Typography noWrap title={moderationSource.source} sx={{ fontSize: 13, color: colors.dark50 }}>
+                {moderationSource.source}
+              </Typography>
+            )}
+          </StatCard>
+          <StatCard
+            label="app.dashboard.open_incidents"
+            query={incidentsQuery}
+            value={incidents}
+            color={incidents > 0 ? colors.danger : colors.dark}
+            to="/settings/provider/moderation"
           />
-          <SettingsItem
-            onClick={() => navigate('/settings/provider/spam')}
-            icon={<SecurityIcon />}
-            label="app.setting.provider_spam_protection"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/trust-sources')}
-            icon={<PublicIcon />}
-            label="app.setting.trust_sources"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/provider/pods')}
-            icon={<GroupIcon />}
-            label="app.setting.provider_pods"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/provider/invitations')}
-            icon={<MailIcon />}
-            label="app.setting.provider_invitations"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/provider/announcements')}
-            icon={<AnnouncementIcon />}
-            label="app.setting.provider_announcements"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/provider/audit-log')}
-            icon={<HistoryIcon />}
-            label="app.setting.provider_audit_log"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/advanced')}
-            icon={<TuneIcon />}
-            label="app.page.settings_advanced"
-            actionIcon={<ArrowForwardIosIcon />}
-          />
+        </Box>
+
+        <Typography variant="h2" sx={{ mt: 2, px: 2, color: colors.dark75 }}>
+          {translate('app.dashboard.system_configuration')}
+        </Typography>
+        <List disablePadding>
+          {CONFIGURATION_ITEMS.map(({ to, icon, label }) => (
+            <SettingsItem
+              key={to}
+              onClick={() => navigate(to)}
+              icon={icon}
+              label={label}
+              actionIcon={<ArrowForwardIosIcon />}
+            />
+          ))}
         </List>
       </Box>
     </>

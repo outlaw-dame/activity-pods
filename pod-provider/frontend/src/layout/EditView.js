@@ -1,22 +1,15 @@
 import React from 'react';
 import { ListButton, ShowButton, RecordRepresentation } from 'react-admin';
-import { Box, Typography, Grid, Card } from '@mui/material';
+import { Box, Card } from '@mui/material';
+import PageHeader from './PageHeader';
 
 const EditView = ({ title, actions = [<ListButton />, <ShowButton />], children }) => (
   <>
-    <Grid container sx={{ mt: 2 }}>
-      <Grid item xs={8}>
-        <Typography variant="h2" component="h1" noWrap>
-          {title || <RecordRepresentation />}
-        </Typography>
-      </Grid>
-      <Grid item xs={4}>
-        <Box display="flex" alignItems="middle" justifyContent="right">
-          {actions.map((action, key) => React.cloneElement(action, { key, color: 'black' }))}
-        </Box>
-      </Grid>
-    </Grid>
-    <Box mt={1}>
+    <PageHeader
+      title={title || <RecordRepresentation />}
+      actions={<>{actions.map((action, key) => React.cloneElement(action, { key }))}</>}
+    />
+    <Box>
       <Card>{children}</Card>
     </Box>
   </>

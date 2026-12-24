@@ -1,16 +1,17 @@
-import React from 'react';
-import { Button, useTranslate, useListContext } from 'react-admin';
+import React, { useState } from 'react';
+import { useTranslate, useListContext } from 'react-admin';
 import { Link } from 'react-router-dom';
-import { Avatar, Box, Typography, Paper } from '@mui/material';
+import { Avatar, Box, Button, Typography } from '@mui/material';
 import Header from '../../common/Header';
 import AddIcon from '@mui/icons-material/Add';
 import { useCheckAuthenticated } from '@semapps/auth-provider';
 import List from '../../layout/List';
-import ProfileCard from '../../common/cards/ProfileCard';
-import ShareContactCard from '../../common/cards/ShareContactCard';
+import SearchField from '../../layout/SearchField';
+import SurfaceCard from '../../layout/SurfaceCard';
 import TagsButton from '../../common/buttons/TagsButton';
 import ContactRequestsBlock from '../../common/blocks/ContactRequestsBlock';
 import { formatUsername } from '../../utils';
+import { colors } from '../../config/tokens';
 
 const ContactCard = ({ record }) => {
   const translate = useTranslate();
@@ -19,73 +20,59 @@ const ContactCard = ({ record }) => {
   const webfingerId = formatUsername(record.describes);
 
   return (
-    <Paper
+    <SurfaceCard
       component={Link}
       to={`/network/${webfingerId}`}
-      elevation={0}
       sx={{
         display: 'flex',
-        flexDirection: 'column',
         alignItems: 'center',
-        p: 2,
-        borderRadius: '12px',
-        border: '1px solid rgba(0,0,0,0.07)',
-        backgroundColor: '#fff',
+        gap: 1,
         textDecoration: 'none',
-        cursor: 'pointer',
-        transition: 'box-shadow 0.15s ease, border-color 0.15s ease',
-        '&:hover': {
-          boxShadow: '0 4px 16px rgba(0,0,0,0.10)',
-          borderColor: 'rgba(91,87,229,0.25)'
-        }
+        '&:hover': { borderColor: 'primary.main' },
+        '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main' }
       }}
       aria-label={translate('app.action.view_contact_profile', { name })}
     >
       <Avatar
         src={record['vcard:photo']}
         alt={translate('app.accessibility.profile_picture_of', { name })}
-        sx={{ width: 52, height: 52, mb: 1, fontSize: 20 }}
+        sx={{ width: 32, height: 32, fontSize: 14 }}
       >
         {initial}
       </Avatar>
-      <Typography
-        sx={{
-          fontSize: 13,
-          fontWeight: 600,
-          color: '#1a1a1a',
-          textAlign: 'center',
-          lineHeight: 1.3,
-          maxWidth: '100%',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap'
-        }}
-      >
-        {name}
-      </Typography>
-      {webfingerId && (
-        <Typography sx={{ fontSize: 11, color: '#999', mt: 0.25 }}>
-          {webfingerId.replace(/^@/, '').split('@')[0]}
+      <Box sx={{ minWidth: 0 }}>
+        <Typography noWrap sx={{ fontSize: 15, fontWeight: 500, lineHeight: 1.2, color: colors.dark }}>
+          {name}
         </Typography>
-      )}
-    </Paper>
+        {webfingerId && (
+          <Typography noWrap title={webfingerId} sx={{ fontSize: 13, lineHeight: 1.2, color: colors.dark50 }}>
+            @{webfingerId.replace(/^@/, '').split('@')[0]}
+          </Typography>
+        )}
+      </Box>
+    </SurfaceCard>
   );
 };
 
-const ContactGrid = () => {
+const ContactGrid = ({ search }) => {
+  const translate = useTranslate();
   const { data } = useListContext();
   if (!data || data.length === 0) return null;
 
+  const query = search.trim().toLowerCase();
+  const contacts = data.filter(
+    record =>
+      !query ||
+      `${record['vcard:given-name'] || ''} ${formatUsername(record.describes) || ''}`.toLowerCase().includes(query)
+  );
+
+  if (contacts.length === 0) {
+    return <Typography sx={{ py: 4, textAlign: 'center' }}>{translate('app.dashboard.no_results')}</Typography>;
+  }
+
   return (
-    <Box
-      sx={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))',
-        gap: 1.5,
-        mt: 1
-      }}
-    >
-      {data.map(record => (
+    <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 1 }}>
+      {contacts.map(record => (
         <ContactCard key={record.id} record={record} />
       ))}
     </Box>
@@ -95,23 +82,26 @@ const ContactGrid = () => {
 const NetworkPage = () => {
   const { identity } = useCheckAuthenticated();
   const translate = useTranslate();
+  const [search, setSearch] = useState('');
   if (!identity?.id) return null;
   return (
     <>
       <Header title="app.titles.network" />
       <List
         resource="Profile"
-        title={translate('app.page.contacts')}
+        title={translate('app.dashboard.page_contacts')}
         actions={[
-          <Button to="/network/request" component={Link} label="app.action.send_request" startIcon={<AddIcon />} />,
-          <TagsButton />
+          <TagsButton />,
+          <Button to="/network/request" component={Link} variant="contained" endIcon={<AddIcon />}>
+            {translate('app.dashboard.new_request')}
+          </Button>,
+          <SearchField value={search} onChange={setSearch} />
         ]}
-        asides={[<ProfileCard />, <ShareContactCard />]}
         sort={{ field: 'vcard:given-name', order: 'ASC' }}
         perPage={1000}
       >
         <ContactRequestsBlock />
-        <ContactGrid />
+        <ContactGrid search={search} />
       </List>
     </>
   );

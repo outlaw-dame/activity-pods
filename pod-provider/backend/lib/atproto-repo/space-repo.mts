@@ -77,7 +77,7 @@ export function parseSpace(space: unknown): SpaceRef {
 }
 
 /** The CIDs of the blobs a record references. */
-function blobCids(value: LexValue, out: Set<string> = new Set(), depth = 0): Set<string> {
+function blobCids(value: LexValue, out = new Set<string>(), depth = 0): Set<string> {
   if (depth > 64 || value === null || typeof value !== 'object' || value instanceof Uint8Array) return out;
   if (Array.isArray(value)) {
     for (const item of value) blobCids(item, out, depth + 1);

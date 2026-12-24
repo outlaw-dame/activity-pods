@@ -24,8 +24,12 @@ function createTriplestore(state) {
       return id ? [{ follow: { value: id } }] : [];
     }
     const owner = (BLOCKED_OWNER_RE.exec(sparql) || [])[1];
-    const stored = (owner && state.blockedBy[owner]) || [];
+    let stored = (owner && state.blockedBy[owner]) || [];
     const values = valuesOf(sparql);
+    // The private blocks of Settings (`privatelyBlockedBy[owner]()`), read with the collection's.
+    if (/"private"/u.test(sparql) && state.privatelyBlockedBy && state.privatelyBlockedBy[owner]) {
+      stored = [...new Set([...stored, ...state.privatelyBlockedBy[owner]()])];
+    }
     if (/SELECT DISTINCT \?block/u.test(sparql)) {
       return stored
         .filter(actor => values.includes(actor))

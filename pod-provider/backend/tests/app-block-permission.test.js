@@ -91,6 +91,9 @@ function createActivityPub({ blocked = [], followers = [], following = [] } = {}
   };
   return {
     state,
+    fake,
+    isBlocked: actorUri => service.isBlockedBy(ctx, ALICE, actorUri),
+    applyPrivate: params => apBlockEnforcement.actions.applyPrivateBlock.handler.call(service, { ...ctx, params }),
     posts: () => state.posts.map(({ type, object }) => ({ type, object })),
     // What the owner's outbox does with each Block it sends (enforceBlock, on emit): cut the follows both ways.
     async processOutbox() {
@@ -108,7 +111,7 @@ function createActivityPub({ blocked = [], followers = [], following = [] } = {}
  * Alice's Pod as the app endpoints see it: her Settings entries (an in-memory data container), her app consents,
  * the SAI special rights she granted the app, and both protocols' block services.
  */
-function createPod({ entries = [], consent = null, specialRights = [], tokenScope, activityPub } = {}) {
+function createPod({ entries = [], consent = null, specialRights = [], tokenScope, activityPub, linked = {} } = {}) {
   const ap = activityPub || createActivityPub();
   const pod = {
     entries: entries.map((entry, i) => ({ '@id': `${ALICE}/data/entry-${i}`, ...entry })),
@@ -118,6 +121,12 @@ function createPod({ entries = [], consent = null, specialRights = [], tokenScop
   if (consent) {
     pod.entries.push({ '@id': `${ALICE}/data/consent`, type: TYPES['app-consents'], clientId: APP, ...consent });
   }
+  ap.fake.privatelyBlockedBy = {
+    [ALICE]: () =>
+      pod.entries
+        .filter(entry => entry.type === TYPES.blocks && entry.enforcement === 'private' && entry.subjectActorUri)
+        .map(entry => entry.subjectActorUri)
+  };
   const ofContainer = container => pod.entries.filter(entry => entry.type === TYPES[container]);
   const service = {
     settings: {},
@@ -159,7 +168,14 @@ function createPod({ entries = [], consent = null, specialRights = [], tokenScop
       }
       if (action === 'activitypub.block-enforcement.blockFromSettings') return ap.block(params);
       if (action === 'activitypub.block-enforcement.unblockFromSettings') return ap.unblock(params);
-      if (action === 'atproto.block-enforcement.findLinkedSubject') return null;
+      if (action === 'activitypub.block-enforcement.resolveSubject')
+        return { actorUri: params.subject, verified: true };
+      if (action === 'activitypub.block-enforcement.applyPrivateBlock') return ap.applyPrivate(params);
+      if (action === 'moderation-lists.resolveSubscription') return { listUri: params.uri, name: 'Spammers' };
+      if (action === 'user-settings-api.createAppModerationPrivateBlock') {
+        return userSettings.actions.createAppModerationPrivateBlock.call(service, { ...ctx, params });
+      }
+      if (action === 'atproto.block-enforcement.findLinkedSubject') return linked[params.subjectCanonicalId] || null;
       if (action.startsWith('atproto.block-enforcement.')) {
         pod.atproto.push([action.replace('atproto.block-enforcement.', ''), params]);
         if (action.endsWith('.subscribeListFromSettings')) return { listUri: params.list, name: 'Spammers' };
@@ -302,6 +318,110 @@ describe('write:blocks: an app’s block is the owner’s own block', () => {
       expect(activityPub.posts()).toEqual([{ type: 'Block', object: MALLORY }]);
       expect(setup.blocks()[0].enforcement).toBeUndefined();
     }
+  });
+});
+
+describe('a private block: enforced here, published nowhere', () => {
+  const LINKED = {
+    [MALLORY]: { protocol: 'atproto', subjectCanonicalId: MALLORY_DID, did: MALLORY_DID, actorUri: MALLORY },
+    [MALLORY_DID]: { protocol: 'ap', subjectCanonicalId: MALLORY, did: MALLORY_DID, actorUri: MALLORY }
+  };
+  const published = setup => setup.atproto('').filter(([action]) => action !== 'invalidate');
+  const byDid = setup => setup.blocks().find(entry => entry.subjectProtocol === 'atproto');
+
+  test('ActivityPub: no Block is sent, the actor is blocked here, follows are cut and the linked account too', async () => {
+    const activityPub = createActivityPub({ followers: [MALLORY], following: [MALLORY] });
+    const setup = createPod({ consent: WITH_BLOCKS, activityPub, linked: LINKED });
+    await expect(activityPub.isBlocked(MALLORY)).resolves.toBe(false);
+
+    await asApp(setup, 'createAppModerationPrivateBlock', {
+      data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' }
+    });
+
+    expect(setup.blocks()).toEqual([
+      expect.objectContaining({ subjectProtocol: 'ap', subjectActorUri: MALLORY, enforcement: 'private' }),
+      expect.objectContaining({ subjectProtocol: 'atproto', subjectDid: MALLORY_DID, enforcement: 'private' })
+    ]);
+    // Only the owner's own unfollow goes out.
+    expect(activityPub.posts()).toEqual([
+      { type: 'Undo', object: expect.objectContaining({ type: 'Follow', object: MALLORY }) }
+    ]);
+    expect(published(setup)).toEqual([]);
+    // The cached "not blocked" is gone.
+    await expect(activityPub.isBlocked(MALLORY)).resolves.toBe(true);
+    expect(activityPub.state.followers.has(MALLORY)).toBe(false);
+
+    await asApp(setup, 'removeAppModerationBlock', { resourceUri: setup.blocks()[0]['@id'] });
+    expect(setup.blocks()).toEqual([]);
+    expect(activityPub.posts()).toHaveLength(1);
+    expect(published(setup)).toEqual([]);
+    await expect(activityPub.isBlocked(MALLORY)).resolves.toBe(false);
+  });
+
+  test('ATProto: no record is written or deleted, and the check reads Settings again at once', async () => {
+    const setup = createPod({ consent: WITH_BLOCKS, linked: LINKED });
+    await asApp(setup, 'createAppModerationPrivateBlock', {
+      data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' }
+    });
+    expect(setup.blocks().map(entry => entry.enforcement)).toEqual(['private', 'private']);
+    expect(setup.atproto('invalidate').length).toBeGreaterThan(0);
+    await asApp(setup, 'removeAppModerationBlock', { resourceUri: byDid(setup)['@id'] });
+    expect(setup.blocks()).toEqual([]);
+    expect(published(setup)).toEqual([]);
+    expect(setup.ap.posts()).toEqual([]);
+  });
+
+  test('the owner’s repo does not take a private entry for a record: neither removed nor published by it', async () => {
+    const entry = {
+      type: TYPES.blocks,
+      subjectCanonicalId: MALLORY_DID,
+      subjectProtocol: 'atproto',
+      enforcement: 'private'
+    };
+    const setup = createPod({ entries: [entry] });
+    const notice = change =>
+      userSettings.actions.applyRepoBlockChange.handler.call(setup.service, {
+        ...setup.ctx,
+        params: { webId: ALICE, did: MALLORY_DID, change }
+      });
+    await expect(notice('deleted')).resolves.toMatchObject({ deleted: 0 });
+    await expect(notice('created')).resolves.toMatchObject({ created: 1 });
+    expect(setup.blocks().map(item => item.enforcement)).toEqual(['private', undefined]);
+  });
+
+  test('blocking publicly later sends the Block; taking that back leaves the private block', async () => {
+    const activityPub = createActivityPub();
+    const setup = createPod({ consent: WITH_BLOCKS, activityPub });
+    const data = { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' };
+    await asApp(setup, 'createAppModerationPrivateBlock', { data });
+    await asApp(setup, 'createAppModerationBlock', { data });
+    expect(activityPub.posts()).toEqual([{ type: 'Block', object: MALLORY }]);
+    await asApp(setup, 'removeAppModerationBlock', { resourceUri: setup.blocks()[1]['@id'] });
+    expect(activityPub.posts().map(post => post.type)).toEqual(['Block', 'Undo']);
+    expect(setup.blocks().map(entry => entry.enforcement)).toEqual(['private']);
+    await expect(activityPub.isBlocked(MALLORY)).resolves.toBe(true);
+  });
+
+  test('a Bluesky list: checked and named, no listblock record written or deleted', async () => {
+    const setup = createPod({ consent: WITH_BLOCKS });
+    const answer = await asApp(setup, 'subscribeModerationListPrivately', { list: LIST, as: 'block' });
+    expect(answer.data).toMatchObject({ as: 'block', list: LIST, name: 'Spammers', enforcement: 'private' });
+    await asApp(setup, 'subscribeModerationListPrivately', { list: LIST, as: 'block' });
+    expect(setup.blocks()).toHaveLength(1);
+    await asApp(setup, 'unsubscribeModerationList', { list: LIST, as: 'block' });
+    expect(setup.blocks()).toEqual([]);
+    expect(published(setup)).toEqual([]);
+    await expect(asApp(setup, 'subscribeModerationListPrivately', { list: LIST, as: 'mute' })).rejects.toMatchObject({
+      code: 400
+    });
+  });
+
+  test('it takes write:blocks, and is not one of an app’s own settings-only entries', async () => {
+    const setup = createPod({ consent: MODERATION_ONLY });
+    await expect(
+      asApp(setup, 'createAppModerationPrivateBlock', { data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } })
+    ).rejects.toMatchObject({ code: 403 });
+    expect(setup.blocks()).toEqual([]);
   });
 });
 

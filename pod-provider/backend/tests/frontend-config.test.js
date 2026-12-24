@@ -64,3 +64,14 @@ test('names the address the app lives at, or null', () => {
   expect(run({ ...base, FRONTEND_URL: 'https://pods.example/' }).APP_URL).toBe('https://pods.example/');
   expect(run(base).APP_URL).toBeNull();
 });
+
+test('lists the provider apps, leaving out blanks, repeats and addresses that are not safe to open', () => {
+  expect(run(base).PROVIDER_APPS).toEqual([]);
+  const PROVIDER_APPS =
+    ' https://app.example/activitypods/app, ,https://app.example/activitypods/app,http://localhost:8794/app,' +
+    'http://app.example/app,javascript:alert(1),https://user:pass@app.example/app,nonsense';
+  expect(run({ ...base, PROVIDER_APPS }).PROVIDER_APPS).toEqual([
+    'https://app.example/activitypods/app',
+    'http://localhost:8794/app'
+  ]);
+});

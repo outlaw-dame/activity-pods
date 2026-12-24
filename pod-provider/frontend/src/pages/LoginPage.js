@@ -24,6 +24,7 @@ import Header from '../common/Header';
 import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
 import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
+import { readPodSession } from '../utils/podSession';
 
 // ─── Shared layout wrapper ────────────────────────────────────────────────────
 
@@ -565,6 +566,8 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
   const [loading, setLoading] = useState(false);
   const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [passwordError, setPasswordError] = useState('');
+  // An app is asking for a sign-in and this browser is already signed in to the Pod: offer that account.
+  const [podSession, setPodSession] = useState(() => (interactionId ? readPodSession(CONFIG.BACKEND_URL) : null));
 
   // A password change ends every sign-in, this one included, and changing passkeys needs a recent sign-in; the
   // settings page leaves a note to show here.
@@ -646,6 +649,20 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
     }
   };
 
+  // Only on the person's own click: an app must not get a sign-in just by opening this page.
+  const handleContinue = async () => {
+    setLoading(true);
+    try {
+      window.location.assign(await finishInteraction(interactionId, podSession.token));
+    } catch (err) {
+      // The Pod no longer accepts that sign-in (a password change ends it), so ask for the password.
+      setPodSession(null);
+      setIdentifier(podSession.username);
+      setPasswordError('Please enter your password to continue.');
+      setLoading(false);
+    }
+  };
+
   const handlePasskey = async () => {
     setPasskeyLoading(true);
     setPasswordError('');
@@ -690,6 +707,24 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
       >
         <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Log-In</Typography>
         <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>Create your personal space.</Typography>
+
+        {podSession && (
+          <>
+            <Button
+              type="button"
+              fullWidth
+              variant="contained"
+              onClick={handleContinue}
+              disabled={loading || passkeyLoading}
+              sx={{ ...primaryButtonSx, mb: 1.5 }}
+            >
+              Continue as {podSession.username}
+            </Button>
+            <Typography sx={{ fontSize: 13, color: '#888', mb: 2, textAlign: 'center' }}>
+              or use another account
+            </Typography>
+          </>
+        )}
 
         <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>
           Username or E-Mail Address

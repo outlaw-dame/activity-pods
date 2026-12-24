@@ -94,6 +94,7 @@ function createCtx({ settings = {}, actors = {}, queryError = null } = {}) {
     asks: 0,
     broadcast: jest.fn(async () => undefined),
     call: jest.fn(async (action, params) => {
+      if (action === 'blocked-list-members.among') return { lists: 0, blocked: [], settled: true };
       if (action === 'triplestore.query') {
         if (queryError) throw queryError;
         ctx.asks += 1;

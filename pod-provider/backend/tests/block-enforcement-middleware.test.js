@@ -45,6 +45,7 @@ function createHarness({ blockedBy = { [ALICE]: [MALLORY] }, objects = {}, diges
   const fakePod = createFakePodCall(state);
 
   const podCall = jest.fn(async (action, params) => {
+    if (action === 'blocked-list-members.among') return { lists: 0, blocked: [], settled: true };
     if (action.startsWith('triplestore.') || action.startsWith('auth.account.')) return fakePod(action, params);
     if (action === 'activitypub.actor.get') {
       return { id: params.actorUri, outbox: `${params.actorUri}/outbox` };

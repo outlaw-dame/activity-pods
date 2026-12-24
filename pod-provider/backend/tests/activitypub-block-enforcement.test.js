@@ -74,6 +74,7 @@ function createPod(state = {}) {
     meta: { webId: ALICE, dataset: 'alice' },
     broadcast: jest.fn(async () => undefined),
     call: jest.fn(async (action, params) => {
+      if (action === 'blocked-list-members.among') return { lists: 0, blocked: [], settled: true };
       if (action.startsWith('triplestore.') || action.startsWith('auth.account.')) return podCall(action, params);
       if (action === 'activitypub.actor.get') {
         return { id: ALICE, outbox: OUTBOX, followers: FOLLOWERS, following: FOLLOWING };

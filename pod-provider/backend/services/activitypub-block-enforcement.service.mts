@@ -98,6 +98,11 @@ interface BlockEnforcementContext extends Caller {
   params: BlockEnforcementParams;
   broadcast: (event: string, payload: object) => Promise<unknown>;
 }
+/** blocked-list-members.among */
+interface ListedAnswer {
+  lists: number;
+  blocked: string[];
+}
 /** The parts of the service the lifecycle handlers, the actions, the handlers and the methods use. */
 interface BlockEnforcementServiceThis {
   settings: {
@@ -133,6 +138,8 @@ interface BlockEnforcementServiceThis {
     candidates: string[] | null | undefined,
     options?: { fresh?: boolean }
   ) => Promise<Set<string>>;
+  namedAmong: (ctx: Caller, ownerUri: string, valid: string[], summary: OwnerSummary | null) => Promise<Set<string>>;
+  listedAmong: (ctx: Caller, ownerUri: string, ids: string[], fresh: boolean) => Promise<ListedAnswer>;
   isBlockedBy: (ctx: Caller, ownerUri: string, actorUri: string, options?: { fresh?: boolean }) => Promise<boolean>;
   filterBlockingRecipients: (ctx: Caller, params: FilterRecipientsParams) => Promise<{ blocked: string[] }>;
   authorsOfObject: (ctx: Caller, objectUri: string, ownerUri: string) => Promise<string[]>;
@@ -612,8 +619,9 @@ export const ActivityPubBlockEnforcementService = {
       return blocked;
     },
     /**
-     * The subset of candidates the local actor ownerUri blocked (compared as stored and normalised).
-     * Throws when the check cannot run (callers fail open).
+     * The subset of candidates the local actor ownerUri blocked: by name (compared as stored and normalised), or
+     * as members of a list they block. Throws when neither check found anyone and one could not run (callers fail
+     * open).
      */
     async blockedAmong(
       this: BlockEnforcementServiceThis,
@@ -624,10 +632,40 @@ export const ActivityPubBlockEnforcementService = {
     ) {
       const valid = [...new Set((candidates || []).filter(uri => isHttpUri(uri) && !sameUri(uri, ownerUri)))];
       if (valid.length === 0 || !isHttpUri(ownerUri)) return new Set<string>();
-      if (fresh) return this.queryBlockedAmong(ctx, ownerUri, valid);
-
-      const summary = await this.ownerSummary(ctx, ownerUri);
-      if (!summary.exists) return new Set<string>();
+      const summary = fresh ? null : await this.ownerSummary(ctx, ownerUri);
+      if (summary && !summary.exists) return new Set<string>();
+      const [named, listed] = await Promise.allSettled([
+        this.namedAmong(ctx, ownerUri, valid, summary),
+        this.listedAmong(ctx, ownerUri, valid, fresh)
+      ]);
+      const blocked = new Set<string>([
+        ...(named.status === 'fulfilled' ? named.value : []),
+        ...(listed.status === 'fulfilled' ? listed.value.blocked : [])
+      ]);
+      if (blocked.size === 0) {
+        if (named.status === 'rejected') throw named.reason;
+        if (listed.status === 'rejected') throw listed.reason;
+      }
+      return blocked;
+    },
+    /** Which of these are on a list the owner blocks (services/blocked-list-members.service.mts). */
+    async listedAmong(ctx: Caller, ownerUri: string, ids: string[], fresh: boolean) {
+      const answer = await ctx.call(
+        'blocked-list-members.among',
+        { ownerUri, ids, ...(fresh ? { fresh } : {}) },
+        SYSTEM
+      );
+      return answer as ListedAnswer;
+    },
+    /** Which of these the owner blocks by name; without their summary, asked anew. */
+    async namedAmong(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      ownerUri: string,
+      valid: string[],
+      summary: OwnerSummary | null
+    ) {
+      if (!summary) return this.queryBlockedAmong(ctx, ownerUri, valid);
       if (summary.actors) {
         return new Set(valid.filter(uri => uriVariants(uri).some(variant => summary.actors!.has(variant))));
       }
@@ -682,9 +720,12 @@ export const ActivityPubBlockEnforcementService = {
         try {
           if ((await this.blockedAmong(ctx, ownerUri, actors)).size > 0) return true;
           if (!isHttpUri(objectUri)) return false;
-          // Fetch the object only for an owner who blocks someone.
+          // Fetch the object only for an owner who blocks someone, by name or by a list.
           const summary = await this.ownerSummary(ctx, ownerUri);
-          if (!summary.exists || (summary.actors && summary.actors.size === 0)) return false;
+          if (!summary.exists) return false;
+          if (summary.actors && summary.actors.size === 0) {
+            if ((await this.listedAmong(ctx, ownerUri, [], false)).lists === 0) return false;
+          }
           const authors = await authorsOfObject(ownerUri);
           return authors.length > 0 && (await this.blockedAmong(ctx, ownerUri, authors)).size > 0;
         } catch (error) {

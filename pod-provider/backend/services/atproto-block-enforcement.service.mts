@@ -602,7 +602,7 @@ export const AtprotoBlockEnforcementService = {
       visibility: 'public',
       params: {
         list: { type: 'string', min: 1, max: 2048 },
-        limit: { type: 'number', integer: true, positive: true, max: 5000, optional: true }
+        limit: { type: 'number', integer: true, positive: true, max: 20000, optional: true }
       },
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const limit = ctx.params.limit as number | undefined;
@@ -770,6 +770,7 @@ export const AtprotoBlockEnforcementService = {
 
       let listed = false;
       let listedKnown = false;
+      let settled = true;
       let remote: Relationship | null = null;
       let failure: unknown = null;
       try {
@@ -777,6 +778,23 @@ export const AtprotoBlockEnforcementService = {
         listedKnown = true;
       } catch (error) {
         failure = error;
+      }
+      if (!listed) {
+        // On a list the owner blocks: a fediverse list, or a Bluesky list blocked privately, has no record the
+        // sidecar could know of (services/blocked-list-members.service.mts).
+        try {
+          const lists = await ctx.call<{ blocked: string[]; settled: boolean }>('blocked-list-members.among', {
+            ownerUri,
+            ids: [did],
+            ...(fresh ? { fresh } : {})
+          });
+          listed = lists.blocked.length > 0;
+          settled = listed || lists.settled;
+          if (!settled) failure = new Error('A blocked list has not been read yet');
+        } catch (error) {
+          settled = false;
+          failure = error;
+        }
       }
       try {
         const answer = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/relationships', {
@@ -798,7 +816,8 @@ export const AtprotoBlockEnforcementService = {
         blocking: listed || Boolean(remote && remote.blocking),
         blockedBy: Boolean(remote && remote.blockedBy)
       };
-      if (remote && listedKnown && generation === this.relationCacheGeneration) this.cacheSet(ownerUri, did, value);
+      if (remote && listedKnown && settled && generation === this.relationCacheGeneration)
+        this.cacheSet(ownerUri, did, value);
       if (failure) {
         this.logger.warn('[atproto-block-enforcement] block check was partial', {
           ownerUri,

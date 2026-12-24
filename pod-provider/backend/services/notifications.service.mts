@@ -393,7 +393,7 @@ const NotificationsService = {
           bodyParsers: { json: { strict: true, limit: '4kb' } },
           onBeforeCall: (ctx: ApiContext, _route: unknown, req: { headers: Record<string, string | undefined> }) => {
             const match = /^Bearer\s+(\S+)$/iu.exec(String(req.headers.authorization || '').trim());
-            const given = Buffer.from(match ? match[1] : '', 'utf8');
+            const given = Buffer.from(match?.[1] ?? '', 'utf8');
             const expected = Buffer.from(internalToken, 'utf8');
             if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
               throw new MoleculerError('Unauthorized', 401, 'UNAUTHORIZED');

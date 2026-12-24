@@ -33,7 +33,7 @@ import {
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
-import * as takedowns from './post-takedowns.mts';
+import * as takedowns from '../../lib/post-takedowns.mts';
 import {
   ModerationListInputError,
   containerOfUse,

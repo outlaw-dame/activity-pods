@@ -2,7 +2,7 @@
  * Provider moderators' takedowns of single posts and whole spaces, with strikes the author can appeal.
  */
 const shared = require('../middlewares/shared-remote-store.mts');
-const takedowns = require('../services/dashboard/post-takedowns.mts');
+const takedowns = require('../lib/post-takedowns.mts');
 
 const BASE = 'https://pods.example';
 const MOD = `${BASE}/mod`;

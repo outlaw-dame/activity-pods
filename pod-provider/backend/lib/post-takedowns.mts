@@ -22,8 +22,8 @@ import moleculer from 'moleculer';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { ulid } from 'ulid';
-import { defaultState, removeByModerator } from '../../middlewares/shared-remote-store.mts';
-import { isKeyPackage, isMlsMessage } from '../../lib/mls-activitypub.mts';
+import { defaultState, removeByModerator } from '../middlewares/shared-remote-store.mts';
+import { isKeyPackage, isMlsMessage } from './mls-activitypub.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -112,7 +112,10 @@ export interface Ctx {
 const bad = (message: string, code = 'VALIDATION_ERROR') => new MoleculerError(message, 400, code);
 const str = (value: unknown, max: number): string | null => {
   if (typeof value !== 'string') return null;
-  const trimmed = value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim();
+  // Control characters become spaces.
+  const trimmed = Array.from(value, ch => (ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? ' ' : ch))
+    .join('')
+    .trim();
   return trimmed ? trimmed.slice(0, max) : null;
 };
 const idOf = (value: unknown): string | null =>

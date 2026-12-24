@@ -78,7 +78,7 @@ describe('moving an account’s spaces in', () => {
       sourceAccessToken: SOURCE,
       targetAccessToken: TARGET
     });
-    expect(summary).toEqual({ supported: true, spaceCount: 3, governedCount: 2, repoCount: 2 });
+    expect(summary).toEqual({ supported: true, spaceCount: 3, governedCount: 2, repoCount: 2, blobCount: 0 });
     expect(old.seen.every(request => request.auth === `Bearer ${SOURCE}`)).toBe(true);
     expect(
       target.seen.every(request => request.auth === `Bearer ${TARGET}` && request.type === 'application/vnd.dasl.star')
@@ -137,5 +137,45 @@ describe('moving an account’s spaces in', () => {
         targetAccessToken: TARGET
       })
     ).rejects.toMatchObject({ type: 'ATPROTO_MIGRATION_SPACE_TRANSFER_FAILED' });
+  });
+
+  test('copies the blobs each space repo references, after its import, paging the list', async () => {
+    const CID_A = 'bafkrei' + 'a'.repeat(52);
+    const CID_B = 'bafkrei' + 'b'.repeat(52);
+    const old = await serve(url => {
+      if (url.pathname === '/xrpc/com.atproto.space.listSpaces') return json(200, { spaces: [{ space: THEIRS }] });
+      if (url.pathname === '/xrpc/com.atproto.space.getRepo') return star('repo');
+      if (url.pathname === '/xrpc/com.atproto.space.listBlobs') {
+        return url.searchParams.get('cursor')
+          ? json(200, { cids: [CID_B] })
+          : json(200, { cids: [CID_A], cursor: CID_A });
+      }
+      if (url.pathname === '/xrpc/com.atproto.space.getBlob') {
+        return { status: 200, type: 'image/png', body: Buffer.from(`bytes:${url.searchParams.get('cid')}`) };
+      }
+      return json(404, { error: 'NotFound' });
+    });
+    const target = await serve(() => json(200, {}));
+    servers = [old, target];
+    const summary = await service()({
+      oldPdsUrl: old.url,
+      newPdsUrl: target.url,
+      did: DID,
+      sourceAccessToken: SOURCE,
+      targetAccessToken: TARGET
+    });
+    expect(summary).toMatchObject({ repoCount: 1, blobCount: 2 });
+    expect(target.seen.map(request => request.path)).toEqual([
+      '/xrpc/com.atproto.space.importRepo',
+      '/xrpc/com.atproto.repo.uploadBlob',
+      '/xrpc/com.atproto.repo.uploadBlob'
+    ]);
+    expect(target.seen[1]).toMatchObject({ type: 'image/png' });
+    expect(target.seen[1].body.toString()).toBe(`bytes:${CID_A}`);
+    expect(old.seen.find(r => r.path === '/xrpc/com.atproto.space.getBlob').query).toEqual({
+      space: THEIRS,
+      repo: DID,
+      cid: CID_A
+    });
   });
 });

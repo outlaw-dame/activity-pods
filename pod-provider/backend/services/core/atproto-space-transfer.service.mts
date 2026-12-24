@@ -5,7 +5,9 @@
  * space with its authority:
  *  1. for each space the account governs, its settings, members and writer set: com.atproto.space.exportSpaceMeta on
  *     the old PDS, then importSpaceMeta here (before its repo, which publishes the policy and member records from it);
- *  2. for every space, the account's own repo in it: com.atproto.space.getRepo on the old PDS, then importRepo here.
+ *  2. for every space, the account's own repo in it: com.atproto.space.getRepo on the old PDS, then importRepo here;
+ *  3. the blobs that repo's records reference: com.atproto.space.listBlobs and getBlob on the old PDS, then
+ *     com.atproto.repo.uploadBlob here, after the import, as the reference PDS takes them (they stay private here).
  * An old PDS that does not implement spaces has none to move. Imports replace state, so a retry after a failure is
  * safe, and the migration does not go on to point the identity here until every space has moved.
  */
@@ -18,6 +20,10 @@ export const MAX_TRANSFER_SPACES = 10_000;
 /** Largest archives taken from the old PDS, as this host's repository accepts them. */
 export const MAX_SPACE_META_BYTES = 16 * 1024 * 1024;
 export const MAX_SPACE_REPO_BYTES = 32 * 1024 * 1024;
+/** Largest blob copied, as this host's blob store takes them; at most this many blobs per space. */
+export const MAX_SPACE_BLOB_BYTES = 100 * 1024 * 1024;
+export const MAX_SPACE_BLOBS = 10_000;
+const CID_RE = /^b[a-z2-7]{20,200}$/;
 const STAR = 'application/vnd.dasl.star';
 const SPACE_RE = /^at:space\/(did:[a-z]+:[a-zA-Z0-9._:%-]+)\/[a-zA-Z0-9.-]+\/[A-Za-z0-9._:~-]+$/;
 const ERROR_CODE = 'ATPROTO_MIGRATION_SPACE_TRANSFER_FAILED';
@@ -38,11 +44,13 @@ export interface SpaceTransferSummary {
   spaceCount: number;
   governedCount: number;
   repoCount: number;
+  blobCount?: number;
 }
 interface FetchResult {
   status: number;
   json: Record<string, unknown>;
   bytes: Buffer | null;
+  contentType?: string;
 }
 interface SpaceTransferServiceThis {
   settings: {
@@ -59,6 +67,14 @@ interface SpaceTransferServiceThis {
     opts: { binary?: boolean; maxBytes?: number; allowStatus?: number[] }
   ) => Promise<FetchResult>;
   listSpaces: (oldPdsUrl: string, token: string) => Promise<{ supported: boolean; spaces: string[] }>;
+  copySpaceBlobs: (
+    oldPdsUrl: string,
+    newPdsUrl: string,
+    space: string,
+    did: string,
+    source: Record<string, string>,
+    target: Record<string, string>
+  ) => Promise<number>;
   normalizePdsUrl: (rawUrl: unknown) => string;
 }
 
@@ -161,6 +177,7 @@ export const AtprotoSpaceTransferService = {
         }
 
         let repoCount = 0;
+        let blobCount = 0;
         for (const space of listed.spaces) {
           // A space the account governs without a repo of its own in it (nothing published yet) has none to move.
           const repo = await this.request(
@@ -182,13 +199,82 @@ export const AtprotoSpaceTransferService = {
             {}
           );
           repoCount += 1;
+          blobCount += await this.copySpaceBlobs(oldPdsUrl, newPdsUrl, space, did, source, target);
         }
-        return { supported: true, spaceCount: listed.spaces.length, governedCount: governed.length, repoCount };
+        return {
+          supported: true,
+          spaceCount: listed.spaces.length,
+          governedCount: governed.length,
+          repoCount,
+          blobCount
+        };
       }
     }
   },
 
   methods: {
+    /**
+     * The blobs the account's repo in a space references, copied from the old PDS. A host that answers no listBlobs
+     * (a space host without blobs) has none to copy.
+     */
+    async copySpaceBlobs(
+      this: SpaceTransferServiceThis,
+      oldPdsUrl: string,
+      newPdsUrl: string,
+      space: string,
+      did: string,
+      source: Record<string, string>,
+      target: Record<string, string>
+    ): Promise<number> {
+      let copied = 0;
+      let cursor: string | undefined;
+      for (;;) {
+        const query = new URLSearchParams({ space, repo: did, limit: '500', ...(cursor ? { cursor } : {}) });
+        const page = await this.request(
+          `${oldPdsUrl}/xrpc/com.atproto.space.listBlobs?${query}`,
+          { method: 'GET', headers: { ...source, accept: 'application/json' } },
+          { allowStatus: [400, 404, 501] }
+        );
+        if (page.status !== 200) {
+          const name = errorName(page.json);
+          if (copied === 0 && (page.status === 404 || page.status === 501 || name === 'MethodNotImplemented')) return 0;
+          throw new MoleculerError(
+            sanitizeErrorMessage(`Listing space blobs failed with status ${page.status} (${name})`),
+            502,
+            ERROR_CODE
+          );
+        }
+        const cids = Array.isArray(page.json.cids) ? page.json.cids : [];
+        for (const cid of cids) {
+          if (typeof cid !== 'string' || !CID_RE.test(cid)) {
+            throw new MoleculerError('The old PDS listed a malformed blob', 502, ERROR_CODE);
+          }
+          if (copied >= MAX_SPACE_BLOBS) {
+            throw new MoleculerError(`A space repo may move at most ${MAX_SPACE_BLOBS} blobs`, 413, ERROR_CODE);
+          }
+          const blob = await this.request(
+            `${oldPdsUrl}/xrpc/com.atproto.space.getBlob?${new URLSearchParams({ space, repo: did, cid })}`,
+            { method: 'GET', headers: { ...source } },
+            { binary: true, maxBytes: MAX_SPACE_BLOB_BYTES }
+          );
+          const contentType = (blob.contentType || 'application/octet-stream').split(';', 1)[0]!.trim();
+          await this.request(
+            `${newPdsUrl}/xrpc/com.atproto.repo.uploadBlob`,
+            {
+              method: 'POST',
+              headers: { ...target, 'content-type': contentType || 'application/octet-stream' },
+              body: blob.bytes as Buffer
+            },
+            {}
+          );
+          copied += 1;
+        }
+        const next = typeof page.json.cursor === 'string' && page.json.cursor ? page.json.cursor : undefined;
+        if (!next || cids.length === 0 || next === cursor) return copied;
+        cursor = next;
+      }
+    },
+
     /** Every space the account belongs to on the old PDS; supported is false where it does not implement spaces. */
     async listSpaces(this: SpaceTransferServiceThis, oldPdsUrl: string, token: string) {
       const spaces: string[] = [];
@@ -248,7 +334,8 @@ export const AtprotoSpaceTransferService = {
             return {
               status: response.status,
               json: {},
-              bytes: await readCapped(response, opts.maxBytes ?? MAX_SPACE_REPO_BYTES)
+              bytes: await readCapped(response, opts.maxBytes ?? MAX_SPACE_REPO_BYTES),
+              contentType: response.headers.get('content-type') ?? undefined
             };
           }
           const text = await response.text();

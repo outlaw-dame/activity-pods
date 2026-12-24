@@ -12,15 +12,17 @@
  *  - records are canonical DAG-CBOR, at most MAX_RECORD_SIZE bytes, `$type` equal to their collection;
  *  - none of it is ever sequenced on the public firehose.
  *
- * Records that reference blobs are refused for now: a space blob must only be served to readers of that space, and
- * this host's blobs are public (their public copies on the media pipeline). Space blobs come with their own storage.
+ * Blobs: which blob each record references is kept in space_record_blob, as the reference PDS does. A write that
+ * references blobs is taken only from a caller that has checked them (allowBlobs: the sidecar, which keeps their bytes
+ * private and serves them through com.atproto.space.getBlob). Every change answers which blobs are still referenced by
+ * this account's space records (held) and which no longer are (released), for the blob store's bookkeeping.
  *
  * Everything here runs inside a caller's better-sqlite3 transaction, under the DID's write lock (repo-writer.mts).
  */
 import { TID } from '@atproto/common-web';
 import { decode, encode } from '@atproto/lex-cbor';
 import type { LexMap, LexValue } from '@atproto/lex-data';
-import { cidForCbor, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
+import { cidForCbor, getBlobCidString, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
 import { MAX_RECORD_SIZE, RepoCommit } from '@atproto/space';
 import { SpaceRef, isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
@@ -74,12 +76,92 @@ export function parseSpace(space: unknown): SpaceRef {
   return ref;
 }
 
-function hasBlob(value: LexValue, depth = 0): boolean {
-  if (depth > 64 || value === null || typeof value !== 'object') return false;
-  if (value instanceof Uint8Array) return false;
-  if (Array.isArray(value)) return value.some(item => hasBlob(item, depth + 1));
-  if (isBlobRef(value)) return true;
-  return isLexMap(value) && Object.values(value).some(child => hasBlob(child as LexValue, depth + 1));
+/** The CIDs of the blobs a record references. */
+function blobCids(value: LexValue, out: Set<string> = new Set(), depth = 0): Set<string> {
+  if (depth > 64 || value === null || typeof value !== 'object' || value instanceof Uint8Array) return out;
+  if (Array.isArray(value)) {
+    for (const item of value) blobCids(item, out, depth + 1);
+    return out;
+  }
+  if (isBlobRef(value)) {
+    out.add(getBlobCidString(value));
+    return out;
+  }
+  if (isLexMap(value)) for (const child of Object.values(value)) blobCids(child as LexValue, out, depth + 1);
+  return out;
+}
+
+/** Which of these blobs this account's space records still reference, and which none does. */
+export interface SpaceBlobChange {
+  held: string[];
+  released: string[];
+}
+
+function blobChange(db: Database, cids: Iterable<string>): SpaceBlobChange | undefined {
+  const unique = [...new Set(cids)];
+  if (unique.length === 0) return undefined;
+  const linked = db.prepare('SELECT 1 FROM space_record_blob WHERE blob_cid = ? LIMIT 1');
+  const held: string[] = [];
+  const released: string[] = [];
+  for (const cid of unique) (linked.get(cid) ? held : released).push(cid);
+  return { held, released };
+}
+
+/** Replace a record's blob links with `cids` (none for a deleted record); answers every blob it touched. */
+function relinkBlobs(db: Database, uri: string, cids: readonly string[]): string[] {
+  const old = (
+    db.prepare('SELECT blob_cid FROM space_record_blob WHERE record_uri = ?').all(uri) as {
+      blob_cid: string;
+    }[]
+  ).map(row => row.blob_cid);
+  if (old.length === 0 && cids.length === 0) return [];
+  db.prepare('DELETE FROM space_record_blob WHERE record_uri = ?').run(uri);
+  const insert = db.prepare('INSERT OR IGNORE INTO space_record_blob (record_uri, blob_cid) VALUES (?, ?)');
+  for (const cid of cids) insert.run(uri, cid);
+  return [...old, ...cids];
+}
+
+/** Unlink the blobs of every record of `space` the WHERE clause picks; answers the blobs touched. */
+function unlinkSpaceBlobs(db: Database, where: string, ...params: unknown[]): string[] {
+  const rows = db
+    .prepare(`SELECT b.blob_cid FROM space_record_blob b JOIN space_record r ON r.uri = b.record_uri WHERE ${where}`)
+    .all(...params) as { blob_cid: string }[];
+  if (rows.length === 0) return [];
+  db.prepare(`DELETE FROM space_record_blob WHERE record_uri IN (SELECT r.uri FROM space_record r WHERE ${where})`).run(
+    ...params
+  );
+  return rows.map(row => row.blob_cid);
+}
+
+/** Unlink every blob of a deleted space (space-authority.mts deleteSpace); call before its records are deleted. */
+export function unlinkDeletedSpaceBlobs(db: Database, space: string): SpaceBlobChange | undefined {
+  return blobChange(db, unlinkSpaceBlobs(db, 'r.space = ?', space));
+}
+
+/** Whether a record of `space` in this account's repo references the blob (com.atproto.space.getBlob). */
+export function spaceHasBlob(db: Database, input: { space: unknown; cid: unknown }): boolean {
+  const ref = parseSpace(input.space);
+  if (typeof input.cid !== 'string' || input.cid.length > 256) invalid('cid is required');
+  return !!db
+    .prepare(
+      'SELECT 1 FROM space_record_blob b JOIN space_record r ON r.uri = b.record_uri WHERE b.blob_cid = ? AND r.space = ? LIMIT 1'
+    )
+    .get(input.cid, ref.toString());
+}
+
+/** The blobs the records of `space` in this account's repo reference, in CID order (com.atproto.space.listBlobs). */
+export function listSpaceBlobs(db: Database, input: { space: unknown; limit?: unknown; cursor?: unknown }) {
+  const ref = parseSpace(input.space);
+  const limit = Math.min(MAX_SPACE_RECORDS_LIMIT, Math.max(1, Number(input.limit ?? 500) || 500));
+  const cursor = typeof input.cursor === 'string' && input.cursor !== '' ? input.cursor : undefined;
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT b.blob_cid FROM space_record_blob b JOIN space_record r ON r.uri = b.record_uri
+       WHERE r.space = ?${cursor ? ' AND b.blob_cid > ?' : ''} ORDER BY b.blob_cid LIMIT ?`
+    )
+    .all(...(cursor ? [ref.toString(), cursor, limit] : [ref.toString(), limit])) as { blob_cid: string }[];
+  const cids = rows.map(row => row.blob_cid);
+  return cids.length === limit ? { cids, cursor: cids[cids.length - 1] } : { cids };
 }
 
 interface PreparedSpaceWrite {
@@ -89,9 +171,16 @@ interface PreparedSpaceWrite {
   uri: string;
   bytes: Uint8Array | null;
   cid: string | null;
+  blobs: string[];
 }
 
-async function prepare(did: string, ref: SpaceRef, input: SpaceWriteInput, index: number): Promise<PreparedSpaceWrite> {
+async function prepare(
+  did: string,
+  ref: SpaceRef,
+  input: SpaceWriteInput,
+  index: number,
+  allowBlobs: boolean
+): Promise<PreparedSpaceWrite> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) invalid(`writes[${index}] must be an object`);
   const { action, collection } = input;
   if (action !== 'create' && action !== 'update' && action !== 'delete') {
@@ -102,7 +191,7 @@ async function prepare(did: string, ref: SpaceRef, input: SpaceWriteInput, index
   if (rkey === undefined && action === 'create') rkey = TID.nextStr();
   if (typeof rkey !== 'string' || !isValidRecordKey(rkey)) invalid(`writes[${index}].rkey is not a valid record key`);
   const uri = ref.recordUri(did as never, collection as never, rkey as never).toString();
-  if (action === 'delete') return { action, collection, rkey, uri, bytes: null, cid: null };
+  if (action === 'delete') return { action, collection, rkey, uri, bytes: null, cid: null, blobs: [] };
 
   const value = input.value;
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(`writes[${index}].value must be an object`);
@@ -121,18 +210,21 @@ async function prepare(did: string, ref: SpaceRef, input: SpaceWriteInput, index
   if (bytes.length > MAX_RECORD_SIZE) {
     throw repoError(`writes[${index}] record is larger than ${MAX_RECORD_SIZE} bytes`, 400, 'RecordTooLarge');
   }
-  if (hasBlob(record)) {
-    throw repoError('Records with blobs are not supported in spaces on this host yet', 400, 'SpaceBlobsNotSupported');
+  const blobs = [...blobCids(record)];
+  // Only a caller that has checked the blobs, and keeps their bytes private, may reference them in a space.
+  if (blobs.length > 0 && !allowBlobs) {
+    throw repoError('Records with blobs in spaces must come through the space methods', 400, 'SpaceBlobsNotSupported');
   }
   const cid = (await cidForCbor(bytes)).toString();
-  return { action, collection, rkey, uri, bytes, cid };
+  return { action, collection, rkey, uri, bytes, cid, blobs };
 }
 
 /** Check a batch of writes before taking the write lock (their CIDs are computed here, outside the transaction). */
 export async function prepareSpaceWrites(
   did: string,
   space: unknown,
-  writes: unknown
+  writes: unknown,
+  allowBlobs = false
 ): Promise<{
   ref: SpaceRef;
   prepared: PreparedSpaceWrite[];
@@ -142,7 +234,7 @@ export async function prepareSpaceWrites(
   if (writes.length > MAX_SPACE_WRITES) invalid(`At most ${MAX_SPACE_WRITES} writes per commit`);
   const prepared: PreparedSpaceWrite[] = [];
   for (const [index, write] of writes.entries())
-    prepared.push(await prepare(did, ref, write as SpaceWriteInput, index));
+    prepared.push(await prepare(did, ref, write as SpaceWriteInput, index, allowBlobs));
   return { ref, prepared };
 }
 
@@ -179,7 +271,7 @@ export function applySpaceWrites(
   ref: SpaceRef,
   prepared: PreparedSpaceWrite[],
   now: () => number = Date.now
-): { commit: SpaceCommitJson; results: SpaceWriteResult[] } | null {
+): { commit: SpaceCommitJson; results: SpaceWriteResult[]; blobs?: SpaceBlobChange } | null {
   if (!db.inTransaction) throw repoError('A space write must run in a transaction', 500, 'RepoStorageError');
   if (prepared.length === 0) return null;
   const space = ref.toString();
@@ -215,6 +307,7 @@ export function applySpaceWrites(
     'INSERT INTO space_record_oplog (space, rev, idx, collection, rkey, cid, prev) VALUES (?, ?, ?, ?, ?, ?, ?)'
   );
   const results: SpaceWriteResult[] = [];
+  const touched: string[] = [];
   prepared.forEach((write, idx) => {
     // Each write lands before the next is read: a batch can create a record and then update it.
     const prev = (getCid.get(write.uri) as { cid: string } | undefined)?.cid ?? null;
@@ -230,6 +323,7 @@ export function applySpaceWrites(
       }
       upsert.run(write.uri, space, write.collection, write.rkey, write.cid, write.bytes, rev, time);
     }
+    touched.push(...relinkBlobs(db, write.uri, write.blobs));
     repo.applyOp({
       collection: write.collection as never,
       rkey: write.rkey as never,
@@ -248,7 +342,8 @@ export function applySpaceWrites(
     rev,
     space
   );
-  return { commit: spaceCommit(db, did, space) as SpaceCommitJson, results };
+  const blobs = blobChange(db, touched);
+  return { commit: spaceCommit(db, did, space) as SpaceCommitJson, results, ...(blobs ? { blobs } : {}) };
 }
 
 /**
@@ -265,6 +360,12 @@ export function clearSpaceRecords(db: Database, did: string, ref: SpaceRef, keep
   const state = repoState(db, space);
   if (!state) return null;
   const placeholders = keep.map(() => '?').join(', ');
+  const touched = unlinkSpaceBlobs(
+    db,
+    `r.space = ?${keep.length ? ` AND r.collection NOT IN (${placeholders})` : ''}`,
+    space,
+    ...keep
+  );
   const deleted = db
     .prepare(`DELETE FROM space_record WHERE space = ?${keep.length ? ` AND collection NOT IN (${placeholders})` : ''}`)
     .run(space, ...keep);
@@ -283,7 +384,8 @@ export function clearSpaceRecords(db: Database, did: string, ref: SpaceRef, keep
     rev,
     space
   );
-  return { commit: spaceCommit(db, did, space) as SpaceCommitJson };
+  const blobs = blobChange(db, touched);
+  return { commit: spaceCommit(db, did, space) as SpaceCommitJson, ...(blobs ? { blobs } : {}) };
 }
 
 function recordJson(row: { uri: string; cid: string; value: Uint8Array }) {
@@ -485,6 +587,7 @@ export interface ImportedSpaceRecord {
   uri: string;
   cid: string;
   bytes: Uint8Array;
+  blobs: string[];
 }
 
 /**
@@ -518,15 +621,14 @@ export async function prepareSpaceImport(
     if (bytes.length > MAX_RECORD_SIZE) {
       throw repoError(`The record at ${path} is larger than ${MAX_RECORD_SIZE} bytes`, 400, 'RecordTooLarge');
     }
-    if (hasBlob(record as LexValue)) {
-      throw repoError('Records with blobs are not supported in spaces on this host yet', 400, 'SpaceBlobsNotSupported');
-    }
+    // As the reference PDS, an import's blobs are linked unchecked: they are uploaded after it.
+    const blobs = [...blobCids(record as LexValue)];
     const computed = (await cidForCbor(bytes)).toString();
     if (computed !== cid.toString()) {
       invalid(`Invalid STAR: record is not canonical DRISL at ${path}`, 'InvalidRepoFile');
     }
     const uri = ref.recordUri(did as never, collection as never, rkey as never).toString();
-    imported.push({ collection, rkey, uri, cid: computed, bytes });
+    imported.push({ collection, rkey, uri, cid: computed, bytes, blobs });
   }
   return imported;
 }
@@ -543,7 +645,8 @@ export function importSpaceRepo(
   ref: SpaceRef,
   records: ImportedSpaceRecord[],
   keep: readonly string[] = [],
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  out: { blobs?: SpaceBlobChange } = {}
 ): SpaceCommitJson {
   if (!db.inTransaction) throw repoError('A space write must run in a transaction', 500, 'RepoStorageError');
   const space = ref.toString();
@@ -578,14 +681,20 @@ export function importSpaceRepo(
      ON CONFLICT (uri) DO UPDATE SET cid = excluded.cid, value = excluded.value, repo_rev = excluded.repo_rev,
        indexed_at = excluded.indexed_at`
   );
+  const touched: string[] = [];
   for (const record of records) {
     const prev = current.get(record.uri);
     current.delete(record.uri);
     if (prev === record.cid) continue;
     upsert.run(record.uri, space, record.collection, record.rkey, record.cid, record.bytes, rev, time);
+    touched.push(...relinkBlobs(db, record.uri, record.blobs));
   }
   const remove = db.prepare('DELETE FROM space_record WHERE uri = ?');
-  for (const uri of current.keys()) remove.run(uri);
+  for (const uri of current.keys()) {
+    touched.push(...relinkBlobs(db, uri, []));
+    remove.run(uri);
+  }
+  out.blobs = blobChange(db, touched);
 
   db.prepare('DELETE FROM space_record_oplog WHERE space = ?').run(space);
   const all = db.prepare('SELECT collection, rkey, cid FROM space_record WHERE space = ?').all(space) as {

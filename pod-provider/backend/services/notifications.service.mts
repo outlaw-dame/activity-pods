@@ -17,6 +17,10 @@
  *    The Pod's VAPID keys are made once and kept in Postgres (POD_PUSH_VAPID_PUBLIC_KEY and
  *    POD_PUSH_VAPID_PRIVATE_KEY take their place). POD_PUSH=false turns push off.
  *
+ *  - Bluesky apps: the sidecar reads this same list for app.bsky.notification.listNotifications, getUnreadCount
+ *    and updateSeen, at /api/internal/notifications with the internal token (ACTIVITYPODS_TOKEN): the rows a Bluesky
+ *    app can show, with the same mutes, blocks and hidden kinds, and the same read marker as every other app.
+ *
  *  - Account alerts: the people an account asked to hear about when they post (Mastodon's bell, Bluesky's
  *    activity subscriptions), at /api/notifications/alerts. A new post from one of them is a `status`
  *    notification, from either network, only while the account follows them and the poster allows it
@@ -27,12 +31,19 @@
  * log, the routes answer 503 and nothing else changes. POD_NOTIFICATIONS=false turns it off.
  * Rows older than NOTIFICATIONS_RETENTION_DAYS (90) are deleted hourly.
  */
+import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import { getDatasetFromUri } from '@semapps/ldp';
-import { classifyReceived, excerptIsCut, idOf, NOTIFICATION_KINDS, typeNames as typeList } from '../utils/notifications-classifier.mts';
+import {
+  classifyReceived,
+  excerptIsCut,
+  idOf,
+  NOTIFICATION_KINDS,
+  typeNames as typeList
+} from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
-import { NotificationsStore, parseId } from '../utils/notifications-store.mts';
+import { ATPROTO_KINDS, NotificationsStore, parseId } from '../utils/notifications-store.mts';
 import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
 import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.mts';
 import { alertDid, alertUri, ALERT_DELIVERIES, AlertsStore } from '../utils/alerts-store.mts';
@@ -130,6 +141,8 @@ interface NotificationsServiceThis {
     poolMax: number;
     retentionDays: number;
     routePath: string;
+    internalRoutePath: string;
+    internalToken: string;
     bridgePrefix: string;
     baseUrl: string;
     pushEnabled: boolean;
@@ -191,6 +204,7 @@ interface NotificationsServiceThis {
   requireStore: (ctx: ApiContext) => NotificationsStore;
   kindsParam: (value: unknown) => NotificationKind[] | undefined;
   noStore: (ctx: ApiContext) => void;
+  internalAccount: (ctx: ApiContext) => string;
 }
 
 /** `types[]=a&types[]=b`, `types=a,b` or an array: the known kinds only. */
@@ -209,6 +223,9 @@ const NotificationsService = {
     poolMax: Math.max(1, Math.min(20, Number(process.env.NOTIFICATIONS_PG_POOL_MAX) || 5)),
     retentionDays: Math.max(1, Number(process.env.NOTIFICATIONS_RETENTION_DAYS) || 90),
     routePath: '/api/notifications',
+    // The sidecar's reads for Bluesky apps, behind the internal token.
+    internalRoutePath: '/api/internal/notifications',
+    internalToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     baseUrl: (CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, ''),
     bridgePrefix: `${(CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, '')}/_bridge/canonical/`,
     pushEnabled: process.env.POD_PUSH !== 'false',
@@ -361,6 +378,39 @@ const NotificationsService = {
       },
       toBottom: false
     });
+
+    const internalToken = this.settings.internalToken;
+    if (!internalToken) {
+      this.logger.warn('[notifications] No internal token: Bluesky apps get no notification list from this Pod');
+    } else {
+      await this.broker.call('api.addRoute', {
+        route: {
+          name: 'notifications-internal',
+          path: this.settings.internalRoutePath,
+          mappingPolicy: 'restrict',
+          authorization: false,
+          authentication: false,
+          bodyParsers: { json: { strict: true, limit: '4kb' } },
+          onBeforeCall: (ctx: ApiContext, _route: unknown, req: { headers: Record<string, string | undefined> }) => {
+            const match = /^Bearer\s+(\S+)$/iu.exec(String(req.headers.authorization || '').trim());
+            const given = Buffer.from(match ? match[1] : '', 'utf8');
+            const expected = Buffer.from(internalToken, 'utf8');
+            if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+              throw new MoleculerError('Unauthorized', 401, 'UNAUTHORIZED');
+            }
+            // Only this route sets it: the account is named in the request, so no other route may reach these.
+            ctx.meta.internalNotificationsCaller = true;
+            this.noStore(ctx);
+          },
+          aliases: {
+            'POST /atproto/list': 'notifications.atprotoList',
+            'POST /atproto/unread-count': 'notifications.atprotoUnreadCount',
+            'POST /atproto/seen': 'notifications.atprotoSeen'
+          }
+        },
+        toBottom: false
+      });
+    }
   },
 
   async stopped(this: NotificationsServiceThis) {
@@ -422,6 +472,53 @@ const NotificationsService = {
             await this.hiddenKinds(account)
           )
         };
+      }
+    },
+    /** The sidecar, for a Bluesky app: the rows it can show, newest first, and when the account last looked. */
+    atprotoList: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const store = this.requireStore(ctx);
+        const account = this.internalAccount(ctx);
+        const asked = parseKinds(ctx.params.types)?.filter(kind => ATPROTO_KINDS.includes(kind));
+        if (ctx.params.types !== undefined && (!asked || asked.length === 0))
+          return { notifications: [], seenAt: null };
+        const hidden = await this.hiddenKinds(account, asked);
+        const { rows } = await store.atprotoPage(account, {
+          limit: ctx.params.limit as number | undefined,
+          maxId: parseId(ctx.params.cursor) ?? undefined,
+          types: asked,
+          excludeTypes: hidden,
+          exclude: await this.exclusionsFor(ctx, account)
+        });
+        return { notifications: rows, seenAt: await store.seenAt(account) };
+      }
+    },
+    atprotoUnreadCount: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const store = this.requireStore(ctx);
+        const account = this.internalAccount(ctx);
+        return {
+          count: await store.atprotoUnreadCount(
+            account,
+            await this.exclusionsFor(ctx, account),
+            await this.hiddenKinds(account)
+          )
+        };
+      }
+    },
+    atprotoSeen: {
+      async handler(this: NotificationsServiceThis, ctx: ApiContext) {
+        const store = this.requireStore(ctx);
+        const account = this.internalAccount(ctx);
+        const seenAt = new Date(String(ctx.params.seenAt ?? ''));
+        if (typeof ctx.params.seenAt !== 'string' || Number.isNaN(seenAt.getTime())) {
+          throw new MoleculerError('seenAt must be a date and time', 400, 'INVALID_INPUT');
+        }
+        // A clock ahead of ours marks nothing that hasn't arrived yet.
+        const until = new Date(Math.min(seenAt.getTime(), Date.now()));
+        const lastReadId = await store.markSeenUntil(account, until);
+        void this.announce(account, { type: 'marker', last_read_id: lastReadId }, `marker:${lastReadId}`);
+        return { last_read_id: lastReadId };
       }
     },
     getMarker: {
@@ -818,9 +915,11 @@ const NotificationsService = {
         const requests = this.followRequestsStore;
         const { follower, following } = ctx.params || {};
         if (!requests || !follower || !following || !this.isLocalActor(follower)) return;
-        await requests.remove(follower, following).catch(error =>
-          this.logger.warn('[notifications] Answered follow request not cleared', (error as Error).message)
-        );
+        await requests
+          .remove(follower, following)
+          .catch(error =>
+            this.logger.warn('[notifications] Answered follow request not cleared', (error as Error).message)
+          );
       }
     },
     'activitypub.inbox.received': {
@@ -870,7 +969,11 @@ const NotificationsService = {
       return typeof uri === 'string' && !!base && uri.startsWith(`${base}/`);
     },
     /** A Reject of a Follow, from the actor that was followed, answers that request for its recipients. */
-    async followRequestAnswered(this: NotificationsServiceThis, activity: Record<string, unknown>, recipients: unknown[]) {
+    async followRequestAnswered(
+      this: NotificationsServiceThis,
+      activity: Record<string, unknown>,
+      recipients: unknown[]
+    ) {
       const requests = this.followRequestsStore;
       if (!requests || !typeList(activity.type).includes('Reject')) return;
       const from = requestUri(idOf(activity.actor));
@@ -882,9 +985,11 @@ const NotificationsService = {
       for (const recipient of recipients) {
         if (typeof recipient !== 'string' || !from || !this.isLocalActor(recipient)) continue;
         if (follow && idOf(follow.actor) && idOf(follow.actor) !== recipient) continue;
-        await requests.removeAnswered(recipient, from, followId).catch(error =>
-          this.logger.warn('[notifications] Rejected follow request not cleared', (error as Error).message)
-        );
+        await requests
+          .removeAnswered(recipient, from, followId)
+          .catch(error =>
+            this.logger.warn('[notifications] Rejected follow request not cleared', (error as Error).message)
+          );
       }
     },
     /**
@@ -1479,6 +1584,18 @@ const NotificationsService = {
     },
     kindsParam(value: unknown) {
       return parseKinds(value);
+    },
+    /** The account the sidecar asks for: one of this provider's. */
+    internalAccount(this: NotificationsServiceThis, ctx: ApiContext) {
+      if (ctx.meta.internalNotificationsCaller !== true) {
+        throw new MoleculerError('Not available here', 404, 'NOT_FOUND');
+      }
+      const account = typeof ctx.params.canonicalAccountId === 'string' ? ctx.params.canonicalAccountId.trim() : '';
+      const base = this.settings.baseUrl;
+      if (!base || !account.startsWith(`${base}/`) || account.length > 2048) {
+        throw new MoleculerError('canonicalAccountId must be an account of this provider', 400, 'INVALID_INPUT');
+      }
+      return account;
     },
     noStore(ctx: ApiContext) {
       ctx.meta.$responseHeaders = {

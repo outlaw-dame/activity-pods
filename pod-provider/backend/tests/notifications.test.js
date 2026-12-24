@@ -413,6 +413,27 @@ describe('canonical endpoint with the durable record', () => {
     expect(inboxPosts).toHaveLength(1);
   });
 
+  test('a Bluesky like keeps the like record behind it, so Bluesky apps can be given it', async () => {
+    await start();
+    await broker.call(
+      'internal-bridge-canonical-notification-api.ingest',
+      intent({
+        canonicalIntentId: 'i-like-src',
+        sourceEventId: 'at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.like/3kl'
+      }),
+      { meta: {} }
+    );
+    expect(recorded[0].perAccount[0].drafts[0].activityUri).toBe(
+      'at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.like/3kl'
+    );
+    await broker.call(
+      'internal-bridge-canonical-notification-api.ingest',
+      intent({ canonicalIntentId: 'i-like-bad', sourceEventId: 'https://evil.example/x' }),
+      { meta: {} }
+    );
+    expect(recorded[1].perAccount[0].drafts[0].activityUri).toBeNull();
+  });
+
   test('a Bluesky direct message keeps its message address and excerpt', async () => {
     await start();
     await broker.call(

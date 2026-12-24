@@ -167,6 +167,12 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
       );
       CREATE INDEX IF NOT EXISTS space_record_blob_cid_idx ON space_record_blob (blob_cid, record_uri);
     `
+  },
+  {
+    // A space this account governs, hidden by the provider's moderators (reversible): nobody but its authority reads
+    // or writes it while hidden_at is set.
+    version: 5,
+    sql: `ALTER TABLE space ADD COLUMN hidden_at TEXT;`
   }
 ]);
 

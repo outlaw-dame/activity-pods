@@ -33,6 +33,7 @@ import {
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
+import * as takedowns from './post-takedowns.mts';
 import {
   ModerationListInputError,
   containerOfUse,
@@ -1209,6 +1210,11 @@ export const UserSettingsApiService = {
           'DELETE /provider/invitations/:id': 'user-settings-api.revokeInvitation',
           'GET /provider/audit-log': 'user-settings-api.listAuditLog',
           'POST /provider/moderation/decisions': 'user-settings-api.applyModerationDecision',
+          // Single-post takedowns, space hides, and the strikes and appeals that follow (post-takedowns.mts).
+          'POST /provider/moderation/post-takedowns': 'user-settings-api.takeDownPost',
+          'POST /provider/moderation/space-takedowns': 'user-settings-api.setSpaceTakedown',
+          'GET /provider/moderation/strikes': 'user-settings-api.listModerationStrikes',
+          'POST /provider/moderation/strikes/:id/appeal-decision': 'user-settings-api.decideModerationAppeal',
           'GET /provider/moderation/decisions': 'user-settings-api.listModerationDecisions',
           'DELETE /provider/moderation/decisions/:id': 'user-settings-api.revokeModerationDecision',
           'GET /provider/moderation/cases': 'user-settings-api.listModerationCases',
@@ -1226,6 +1232,8 @@ export const UserSettingsApiService = {
           'GET /moderation/cases': 'user-settings-api.listOwnerModerationCases',
           'GET /moderation/cases/:id': 'user-settings-api.getOwnerModerationCase',
           'GET /moderation/decisions': 'user-settings-api.listOwnerModerationDecisions',
+          'GET /moderation/strikes': 'user-settings-api.listOwnModerationStrikes',
+          'POST /moderation/strikes/:id/appeal': 'user-settings-api.appealModerationStrike',
           'POST /moderation/atproto/lists/fetch': 'user-settings-api.fetchAtprotoUserLists',
           'POST /moderation/atproto/lists/sync': 'user-settings-api.syncAtprotoUserLists',
           'GET /moderation/atproto/labelers/catalog': 'user-settings-api.listAtprotoLabelerCatalog',
@@ -1896,6 +1904,30 @@ export const UserSettingsApiService = {
       });
 
       return upstream;
+    },
+
+    async takeDownPost(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.takeDownPost(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async setSpaceTakedown(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.setSpaceTakedown(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async listModerationStrikes(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.listStrikes(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async decideModerationAppeal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.decideAppeal(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async listOwnModerationStrikes(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.listOwnStrikes(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async appealModerationStrike(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.appealStrike(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
     },
 
     async createModerationReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {

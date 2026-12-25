@@ -71,9 +71,6 @@ const publicDocs = {
     { 'http://www.w3.org/ns/shacl#targetClass': [{ '@id': 'https://www.w3.org/ns/activitystreams#Note' }] }
   ],
   'https://shapes.example/tree/file': { label: { en: 'Files' }, expectsType: 'st:NonRDFResource' },
-  'https://www.w3.org/ns/activitystreams': {
-    '@context': { as: 'https://www.w3.org/ns/activitystreams#', name: 'as:name' }
-  },
   [`${BASE}/.well-known/context.jsonld`]: {
     '@context': { as: 'https://override.example/as#', pim: 'http://www.w3.org/ns/pim/space#' }
   }
@@ -150,7 +147,11 @@ describe('loadUserStorage', () => {
   it('loads the ontologies with the data, in order, later contexts winning', async () => {
     const config = await loadUserStorage().transformConfig(makeConfig(makeTracker()));
     expect(config.ontologies).toEqual({
+      xsd: 'http://www.w3.org/2001/XMLSchema#',
       as: 'https://override.example/as#',
+      bl: 'https://purl.archive.org/socialweb/blocked#',
+      ldp: 'http://www.w3.org/ns/ldp#',
+      vcard: 'http://www.w3.org/2006/vcard/ns#',
       pim: 'http://www.w3.org/ns/pim/space#'
     });
   });

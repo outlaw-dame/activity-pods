@@ -230,6 +230,116 @@ The "Staging remote fetch shadow report" workflow sums the mirror up every 6 hou
 the copies match and no difference is logged, by pointing `SEMAPPS_SPARQL_ENDPOINT` at Oxigraph. To turn the mirror
 off, remove `SEMAPPS_TRIPLESTORE_MIRROR_URL`; the main store never depends on it.
 
+## Backups
+
+The backend's `backup` service (`pod-provider/backend/services/backup.service.mts`, logic in
+`pod-provider/backend/lib/backup/`) copies the Pod provider to S3-compatible object storage: Backblaze B2,
+Cloudflare R2, a Railway bucket or AWS S3. Railway's own volume backups stay on as well; this copy is off-provider
+and encrypted.
+
+### What a run covers
+
+- **Every Oxigraph dataset** (each Pod and `settings`), streamed as N-Quads from one RocksDB snapshot per dataset with
+  `GET /<dataset>/data?backup=1`. Our Oxigraph patch `0005-backup-completion-line.patch` ends that dump with
+  `# complete quads=<n>` only when the whole dataset was written (the HTTP response ends normally even when a dump
+  fails half-way). A dump without that line, with data after it or with another count is refused; the Pod is
+  retried twice with back-off, then recorded as failed, and the run carries on and is marked failed. A refused dump
+  is never uploaded: each object is sealed into a private temporary file first and uploaded only once verified.
+- **Each Pod's ATProto repository** (`repo.sqlite` with its `pod.json`) and the shard's `shard.sqlite` and
+  `sequencer.sqlite`, copied with SQLite's online backup API, so a copy never holds a half-written commit. Only the
+  process that owns the repository shard can do this (it holds `shard.sqlite` in exclusive locking mode): in
+  single-process mode that is the backend itself. In distributed mode the shard processes are not backed up by
+  this service yet; the run says so in its summary (`skipped.atproto`).
+- **The login keys folder** (`SEMAPPS_JWT_DIR`, or `<volume>/jwt`) and **the uploads folder** (`POD_UPLOADS_DIR`), one
+  object per file.
+
+Every object is compressed (zstd level 3, Node's built-in) and then encrypted with [age](https://age-encryption.org)
+(the `age-encryption` package) to `BACKUP_AGE_RECIPIENTS` before it leaves the process: the datasets hold the
+actors' private keys. Object keys are opaque, `<prefix>/<daily|weekly>/runs/<runId>/<oxigraph|atproto|jwt|uploads>/
+<random>.<ext>.zst.age`. The run's manifest, uploaded last as `manifest.json.age`, is encrypted too, since it is what
+names the Pods: for each object its dataset or DID, size, SHA-256 of the stored bytes and of the content, and quad
+count. A plain `COMPLETE` marker beside it, with counts and times only, is written when no item failed. A run
+without a manifest is a failed run.
+
+The run on `BACKUP_FULL_WEEKDAY` (Sunday by default) uploads everything. Every other day uploads only what changed
+since that weekly run: an item whose content hashes the same as the weekly copy is listed in the daily manifest with
+the weekly copy's key. Unchanged Pods are still read (a full dump each), which is acceptable at today's size; marking
+Pods as changed when they are written would remove that read and is a follow-up. The service keeps the weekly
+references in `<PROVIDER_DATA_DIR>/backup-state.json` (hashes and keys, no content).
+
+**Not covered yet**: Postgres (rely on Railway's point-in-time recovery; a `pg_dump` job to the same bucket is the next
+step), the R2 media bucket (a bucket-to-bucket copy is a later step), and an automatic weekly restore drill.
+
+### Turning it on
+
+Off until all six of these are set on `pod-backend` (the log says `[backup] off: ...` with what is missing):
+
+| Variable | Value |
+| --- | --- |
+| `BACKUP_S3_ENDPOINT` | the bucket service's S3 endpoint, https (for example `https://s3.us-west-004.backblazeb2.com` or `https://<account>.r2.cloudflarestorage.com`) |
+| `BACKUP_S3_REGION` | its region (`auto` for R2) |
+| `BACKUP_S3_BUCKET` | the bucket |
+| `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` | a key limited to writing into that bucket (no delete, no list needed) |
+| `BACKUP_AGE_RECIPIENTS` | the operators' age public keys (`age1...`), comma-separated; all X25519 or all post-quantum (`age1pq1...`) |
+
+Optional: `BACKUP_S3_PREFIX` (default `pod-provider/<Railway environment name>`), `BACKUP_S3_FORCE_PATH_STYLE=true`
+(for services that need path-style URLs), `BACKUP_CRON` (UTC, default `30 3 * * *`), `BACKUP_FULL_WEEKDAY` (0-6,
+default 0, Sunday), `BACKUP_OBJECT_LOCK_DAYS` and `BACKUP_OBJECT_LOCK_WEEKLY_DAYS` (below), `BACKUP_CONCURRENCY`
+(Pods at a time, default 1), `BACKUP_RETRIES` (default 2), `BACKUP_TEMP_DIR` (default the system temporary folder;
+it holds one sealed object at a time), `BACKUP_STATE_FILE`. In distributed mode set `BACKUP_NODE_ID` to the one
+node that runs it. The triplestore address and password are the backend's own (`SEMAPPS_TRIPLESTORE_URL`, ...),
+and the Oxigraph image must carry patch 0005, or every dump is refused.
+
+`backup.run` (`{ full: true }` for a weekly-style run) runs one now; `backup.status` gives the schedule, the target
+(host, bucket, prefix) and the last run's summary. A failed run is logged as `[backup] <runId> (...) FAILED` and emits
+the `backup.failed` event.
+
+### Retention: the bucket's rules, not ours
+
+The service never deletes, overwrites or lists objects, so its key can be write-only and retention is the bucket's:
+
+- lifecycle rules: delete objects under `<prefix>/daily/` 30 days after creation and under `<prefix>/weekly/` after
+  84 days (12 weeks). A daily manifest points only to weekly copies at most 14 days older than itself, so those rules
+  never remove an object a live manifest needs. Also abort incomplete multipart uploads after 1 day;
+- Object Lock (the bucket must be created with it): set `BACKUP_OBJECT_LOCK_DAYS=30` and
+  `BACKUP_OBJECT_LOCK_WEEKLY_DAYS=84`, and every object is sent with `x-amz-object-lock-mode: COMPLIANCE` and a
+  retain-until date that many days ahead, so not even the bucket's owner can delete it early. Leave them unset until
+  the bucket has Object Lock.
+
+An account's deletion (`management.deleteAccount`) calls `backup.deleteDataset`, which only forgets the Pod's weekly
+reference: copies already stored expire with these rules, so a deleted account's data stays in backups for up to
+12 weeks. Say so in the privacy notice.
+
+### Keys
+
+The operator generates the age key pair offline (`age-keygen -o backup-identity.txt`, or `age-keygen -pq` for a
+post-quantum key) and puts only the public key on the server. Keep two private keys, each recipient of every
+object: the main restore key, kept offline (for example on paper and in a password manager outside Railway), and a
+separate drill key used for staging restore drills. Staging and production use different buckets or prefixes, and
+the server refuses an `AGE-SECRET-KEY-...` in `BACKUP_AGE_RECIPIENTS`. Changing the keys only affects later runs.
+
+### Restoring
+
+`pod-provider/backend/scripts/backup-restore.mts` restores, run by an operator from a checkout with the backend's
+dependencies:
+
+1. Copy the run (`<prefix>/<class>/runs/<runId>/`, plus `<prefix>/weekly/` for a daily run's unchanged objects) to a
+   local folder, e.g. with `rclone copy`, or read the bucket directly with `--s3` and the `BACKUP_S3_*` variables of
+   a read-only key.
+2. List it: `node scripts/backup-restore.mts --manifest <folder>/<key of manifest.json.age> --identity
+   backup-identity.txt --objects-dir <folder> --list`.
+3. Restore one Pod (`--dataset alice`, and `--did did:plc:...` for its repository) or everything:
+   `--oxigraph-url http://<oxigraph>:3030 --oxigraph-password-file <file> --files-dir <restore folder>`. Each
+   object's SHA-256 is checked before it is decrypted and after; each dataset is created, loaded with
+   `POST /<dataset>/data` and dumped again to compare its quad count and fingerprint with the backup. An existing
+   non-empty dataset is refused unless `--replace`.
+4. SQLite files, login keys and uploads are written under the restore folder (`atproto/`, `jwt/`, `uploads/`), each
+   SQLite file checked with `PRAGMA integrity_check`. With the backend stopped, move them into `ATPROTO_REPO_DIR`,
+   the JWT folder and `POD_UPLOADS_DIR`.
+
+The identity is read from the file named on the command line only, never from the environment or the backend's
+configuration.
+
 ## Rolling back by hand
 
 Each run uploads `result.json` with every service's earlier image. For

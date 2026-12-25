@@ -54,7 +54,7 @@ const StatCard = ({ label, query, value, delta, color = colors.dark, to, childre
         {delta > 0 && (
           <Typography
             title={translate('app.dashboard.new_this_week')}
-            sx={{ fontSize: 20, fontWeight: 500, color: colors.success }}
+            sx={{ fontSize: 20, fontWeight: 500, color: colors.successText }}
           >
             +{delta}
           </Typography>
@@ -128,7 +128,7 @@ const SettingsProviderDashboardPage = () => {
             label="app.dashboard.moderation_service"
             query={moderationQuery}
             value={translate(moderationStatus)}
-            color={moderationSource?.exists ? colors.success : colors.dark}
+            color={moderationSource?.exists ? colors.successText : colors.dark}
           >
             {moderationSource?.source && (
               <Typography noWrap title={moderationSource.source} sx={{ fontSize: 13, color: colors.muted }}>
@@ -146,7 +146,7 @@ const SettingsProviderDashboardPage = () => {
             label="app.dashboard.open_incidents"
             query={incidentsQuery}
             value={incidents}
-            color={incidents > 0 ? colors.danger : colors.dark}
+            color={incidents > 0 ? colors.dangerText : colors.dark}
             to="/settings/provider/moderation"
           />
         </Box>

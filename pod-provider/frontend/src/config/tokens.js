@@ -15,6 +15,9 @@ export const colors = {
   fieldBorder: '#dddddd',
   success: '#82c754',
   danger: '#f66363',
+  // Darker shades for text and icons, with a contrast of at least 4.5:1 (WCAG 2.1 AA).
+  successText: '#4c7f2a',
+  dangerText: '#c93030',
   danger10: '#f663631a',
   dangerBorder: '#f9d4d4'
 };

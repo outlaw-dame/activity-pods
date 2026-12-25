@@ -7,7 +7,7 @@ const muiTheme = createTheme();
 const COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const configColor = (value, fallback) =>
   typeof value === 'string' && COLOR.test(value.trim()) ? value.trim() : fallback;
-const primaryColor = configColor(CONFIG.COLOR_PRIMARY, '#8563f6');
+const primaryColor = configColor(CONFIG.COLOR_PRIMARY, '#7954f5');
 const secondaryColor = configColor(CONFIG.COLOR_SECONDARY, '#373737');
 const fontFamily = fonts.body;
 const theme = createTheme({

@@ -64,7 +64,7 @@ SEMAPPS_INSTANCE_DESCRIPTION_FR="Un hébergeur de Pod ouvert à tous et à toute
 
 # Frontend config
 SEMAPPS_MAPBOX_ACCESS_TOKEN=
-SEMAPPS_COLOR_PRIMARY="#8563f6"
+SEMAPPS_COLOR_PRIMARY="#7954f5"
 SEMAPPS_COLOR_SECONDARY="#373737"
 
 # Email provider settings

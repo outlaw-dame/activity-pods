@@ -638,7 +638,12 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
         navigate(redirectTargetResolved.url, { replace: true });
       }
     } catch (err) {
-      setPasswordError('Invalid username/email or password.');
+      // fetch throws a TypeError when it gets no answer: then nothing is known about the password.
+      setPasswordError(
+        err instanceof TypeError
+          ? 'Unable to log in right now. Check your connection and try again.'
+          : 'Invalid username/email or password.'
+      );
     } finally {
       setLoading(false);
     }
@@ -767,7 +772,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
             startIcon={<KeyIcon />}
             sx={{
               px: 1.5,
-              color: 'primary.main',
+              color: 'primary.dark',
               border: '1px solid',
               borderColor: theme => alpha(theme.palette.primary.main, 0.25),
               backgroundColor: theme => alpha(theme.palette.primary.main, 0.1),

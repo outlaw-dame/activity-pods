@@ -151,7 +151,7 @@ const AccountRow = () => {
         title={translate('ra.auth.logout')}
         sx={{
           p: 1,
-          color: colors.danger,
+          color: colors.dangerText,
           backgroundColor: colors.danger10,
           border: `1px solid ${colors.dangerBorder}`,
           borderRadius: radii.control

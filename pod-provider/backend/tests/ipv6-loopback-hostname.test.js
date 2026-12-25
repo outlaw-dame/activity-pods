@@ -83,6 +83,15 @@ describe('passkeys-api validateSecurityConfiguration', () => {
 
 describe('reply-policies-api objectUri', () => {
   const { ReplyPoliciesApiService: definition } = require('../services/reply-policies-api.service.mts');
+  // The account in these requests is one of this provider's.
+  const home = process.env.SEMAPPS_HOME_URL;
+  beforeAll(() => {
+    process.env.SEMAPPS_HOME_URL = 'https://pod.example/';
+  });
+  afterAll(() => {
+    if (home === undefined) delete process.env.SEMAPPS_HOME_URL;
+    else process.env.SEMAPPS_HOME_URL = home;
+  });
   function resolve(objectUri) {
     const call = jest.fn(async () => ({ ok: true }));
     const ctx = { params: { objectUri }, meta: { webId: 'https://pod.example/alice' }, call };

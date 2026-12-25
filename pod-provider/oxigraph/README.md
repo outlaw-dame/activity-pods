@@ -33,7 +33,9 @@ deployments use it by digest.
   normally even when a dump fails half-way, so without this line a truncated backup looked complete. Other formats
   or a single graph with `backup=1` are refused (400); without `backup=1` nothing changes. The line is an N-Quads
   comment, so the dump loads back as it is. The backend's backup service (`backend/services/backup.service.mts`)
-  refuses any dump without it.
+  refuses any dump without it. A backup dump opens the dataset writable (with the read-only reopen of patch 0001, a
+  plain GET opens it read-only), so a write arriving during the nightly dump does not wait up to 60 s for the
+  read-only instance to be upgraded.
 - `prepare-source.sh DIR`: fetches the pinned source, vendors and checks the crate, applies the patches. Then
   `docker build DIR`.
 - `smoke-test.sh IMAGE`: what CI checks before publishing.

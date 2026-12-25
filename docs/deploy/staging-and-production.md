@@ -245,6 +245,11 @@ and encrypted.
   fails half-way). A dump without that line, with data after it or with another count is refused; the Pod is
   retried twice with back-off, then recorded as failed, and the run carries on and is marked failed. A refused dump
   is never uploaded: each object is sealed into a private temporary file first and uploaded only once verified.
+  A backup dump opens the dataset writable, so a write that arrives during the nightly dump does not wait for the
+  read-only instance to be upgraded. The listing itself is checked: a run whose listing lacks `settings`, or lists
+  fewer than half the datasets of the last weekly run (once that run had at least 4; each account deletion counts
+  one fewer), fails without uploading anything. A dump that answers 404 counts as a Pod deleted during the run only
+  if a second listing no longer has it; otherwise it is a failure.
 - **Each Pod's ATProto repository** (`repo.sqlite` with its `pod.json`) and the shard's `shard.sqlite` and
   `sequencer.sqlite`, copied with SQLite's online backup API, so a copy never holds a half-written commit. Only the
   process that owns the repository shard can do this (it holds `shard.sqlite` in exclusive locking mode): in
@@ -258,14 +263,24 @@ Every object is compressed (zstd level 3, Node's built-in) and then encrypted wi
 actors' private keys. Object keys are opaque, `<prefix>/<daily|weekly>/runs/<runId>/<oxigraph|atproto|jwt|uploads>/
 <random>.<ext>.zst.age`. The run's manifest, uploaded last as `manifest.json.age`, is encrypted too, since it is what
 names the Pods: for each object its dataset or DID, size, SHA-256 of the stored bytes and of the content, and quad
-count. A plain `COMPLETE` marker beside it, with counts and times only, is written when no item failed. A run
-without a manifest is a failed run.
+count. A plain `COMPLETE` marker beside it, with counts, times and the kinds of content the run did not cover
+(`skipped`, for example `["atproto"]` on a process without the repository shard; the log warns about it too), is
+written when no item failed. A run without a manifest is a failed run.
 
 The run on `BACKUP_FULL_WEEKDAY` (Sunday by default) uploads everything. Every other day uploads only what changed
 since that weekly run: an item whose content hashes the same as the weekly copy is listed in the daily manifest with
 the weekly copy's key. Unchanged Pods are still read (a full dump each), which is acceptable at today's size; marking
 Pods as changed when they are written would remove that read and is a follow-up. The service keeps the weekly
-references in `<PROVIDER_DATA_DIR>/backup-state.json` (hashes and keys, no content).
+references in `<PROVIDER_DATA_DIR>/backup-state.json` (hashes and keys, no content), with a fingerprint of the target
+they were stored in: the SHA-256 of the endpoint, bucket, prefix, recipients and weekly lock and expiry days. When the
+configured target's fingerprint differs, the run drops every weekly reference (one log line says so) and uploads
+everything, so a daily manifest never points to a copy in another bucket, under another prefix, readable only by an
+old key or kept for a shorter time.
+
+A run still going after `BACKUP_RUN_TIMEOUT_MINUTES` (default 360) is aborted: its in-flight dump and upload stop, no
+manifest is written, and it is reported failed. Every S3 request also has a 30 s connection timeout and a 5 min
+request timeout. Stopping the backend aborts a run in progress the same way (it waits up to 30 s), and on start the
+service removes temporary run folders an interrupted run left behind.
 
 **Not covered yet**: Postgres (rely on Railway's point-in-time recovery; a `pg_dump` job to the same bucket is the next
 step), the R2 media bucket (a bucket-to-bucket copy is a later step), and an automatic weekly restore drill.
@@ -279,20 +294,22 @@ Off until all six of these are set on `pod-backend` (the log says `[backup] off:
 | `BACKUP_S3_ENDPOINT` | the bucket service's S3 endpoint, https (for example `https://s3.us-west-004.backblazeb2.com` or `https://<account>.r2.cloudflarestorage.com`) |
 | `BACKUP_S3_REGION` | its region (`auto` for R2) |
 | `BACKUP_S3_BUCKET` | the bucket |
-| `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` | a key limited to writing into that bucket (no delete, no list needed) |
+| `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` | a write-only key for that bucket: no read, no list, no delete (the service never reads); see "Overwrites" below |
 | `BACKUP_AGE_RECIPIENTS` | the operators' age public keys (`age1...`), comma-separated; all X25519 or all post-quantum (`age1pq1...`) |
 
 Optional: `BACKUP_S3_PREFIX` (default `pod-provider/<Railway environment name>`), `BACKUP_S3_FORCE_PATH_STYLE=true`
 (for services that need path-style URLs), `BACKUP_CRON` (UTC, default `30 3 * * *`), `BACKUP_FULL_WEEKDAY` (0-6,
 default 0, Sunday), `BACKUP_OBJECT_LOCK_DAYS` and `BACKUP_OBJECT_LOCK_WEEKLY_DAYS` (below), `BACKUP_CONCURRENCY`
-(Pods at a time, default 1), `BACKUP_RETRIES` (default 2), `BACKUP_TEMP_DIR` (default the system temporary folder;
-it holds one sealed object at a time), `BACKUP_STATE_FILE`. In distributed mode set `BACKUP_NODE_ID` to the one
+(Pods at a time, default 1), `BACKUP_RETRIES` (default 2), `BACKUP_RUN_TIMEOUT_MINUTES` (default 360),
+`BACKUP_S3_CONDITIONAL_PUT=true` (below), `BACKUP_TEMP_DIR` (default the system temporary folder; it holds one sealed
+object at a time), `BACKUP_STATE_FILE`. In distributed mode set `BACKUP_NODE_ID` to the one
 node that runs it. The triplestore address and password are the backend's own (`SEMAPPS_TRIPLESTORE_URL`, ...),
 and the Oxigraph image must carry patch 0005, or every dump is refused.
 
 `backup.run` (`{ full: true }` for a weekly-style run) runs one now; `backup.status` gives the schedule, the target
 (host, bucket, prefix) and the last run's summary. A failed run is logged as `[backup] <runId> (...) FAILED` and emits
-the `backup.failed` event.
+the `backup.failed` event; so do a run that throws and a scheduled run skipped because the previous one is still
+going (both with `runId: null`).
 
 ### On Storj
 
@@ -301,7 +318,10 @@ Set `BACKUP_S3_PROVIDER=storj`. It fills in whatever is left empty: `BACKUP_S3_E
 checksum headers newer AWS SDKs send by default; Storj tracks this in storj/gateway-st#89), and per-object expiry
 of 30 days for daily objects and 84 for weekly ones (`BACKUP_OBJECT_EXPIRE_DAYS`,
 `BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS`), because Storj has no bucket lifecycle rules: each object is sent with
-`X-Amz-Meta-Object-Expires`. Expiry may not be set shorter than the Object Lock days.
+`X-Amz-Meta-Object-Expires`. Expiry may not be set shorter than the Object Lock days. It leaves
+`BACKUP_S3_CONDITIONAL_PUT` off: Storj's gateway does not support conditional writes
+(docs/paper-s3-archive-provider-qualification.md). With the preset, setting `BACKUP_OBJECT_LOCK_DAYS` alone is
+refused: set `BACKUP_OBJECT_LOCK_WEEKLY_DAYS` too (at least 14 more; 30 and 84 fit the preset's expiry).
 
 In the Storj console, the operator:
 
@@ -310,19 +330,23 @@ In the Storj console, the operator:
 2. creates a project or bucket for Pod backups only, separate from the November custody test bucket
    (`paper-worm-disposable` in `APods_test`), with versioning and Object Lock turned on when it is created and no
    default retention (the service sends each object's own retention);
-3. creates an S3 access key for that bucket only, allowed to write and read and not to delete or list, and puts
-   the access key and secret into Railway's `pod-backend` variables (`BACKUP_S3_ACCESS_KEY_ID`,
-   `BACKUP_S3_SECRET_ACCESS_KEY`) directly, never through a chat or the repository.
+3. creates an S3 access key for that bucket only that can write and nothing else (no read, no list, no delete), and
+   puts the access key and secret into Railway's `pod-backend` variables (`BACKUP_S3_ACCESS_KEY_ID`,
+   `BACKUP_S3_SECRET_ACCESS_KEY`) directly, never through a chat or the repository;
+4. creates a second key for restores, allowed to read and list (versions included) and not to write or delete, and
+   keeps it with the restore identity, off the server.
 
 Storj bills objects under 50 kB as 50 kB and keeps each object for at least 30 days. Small Pods make small objects,
 so the bill counts about 50 kB per object; at 1,000 Pods that is a few GB, far below the $5 minimum. Check the first
-run against a test bucket before the real one: Object Lock headers on multipart uploads and the checksum setting
-have been tested only against a local S3 stub.
+run against a test bucket before the real one, with the same versioning and Object Lock settings: that Storj accepts
+a locked put with its CRC32 checksum (single and multipart), keeps each object's lock, deletes it at its
+`X-Amz-Meta-Object-Expires` date and not before, and that the write-only key can upload. All of this has been tested
+only against a local S3 stub.
 
 ### Retention: the bucket's rules, not ours
 
-The service never deletes, overwrites or lists objects, so its key can be write-only and retention is the bucket's
-(on Storj, which has no lifecycle rules, each object's own expiry; see above):
+The service never reads, deletes, overwrites or lists objects, so its key can be write-only and retention is the
+bucket's (on Storj, which has no lifecycle rules, each object's own expiry; see above):
 
 - lifecycle rules: delete objects under `<prefix>/daily/` 30 days after creation and under `<prefix>/weekly/` after
   84 days (12 weeks). A daily manifest points only to weekly copies at most 14 days older than itself, so those rules
@@ -330,7 +354,31 @@ The service never deletes, overwrites or lists objects, so its key can be write-
 - Object Lock (the bucket must be created with it): set `BACKUP_OBJECT_LOCK_DAYS=30` and
   `BACKUP_OBJECT_LOCK_WEEKLY_DAYS=84`, and every object is sent with `x-amz-object-lock-mode: COMPLIANCE` and a
   retain-until date that many days ahead, so not even the bucket's owner can delete it early. Leave them unset until
-  the bucket has Object Lock.
+  the bucket has Object Lock. A locked put always carries a CRC32 checksum (`x-amz-checksum-crc32`), whatever
+  `BACKUP_S3_CHECKSUMS` says, since S3 refuses lock parameters without one.
+
+Since a daily manifest can point to a weekly copy up to 14 days older than itself, weekly objects must be kept and
+locked at least 14 days longer than daily ones: the service turns itself off, saying why, unless
+`BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS >= BACKUP_OBJECT_EXPIRE_DAYS + 14` and
+`BACKUP_OBJECT_LOCK_WEEKLY_DAYS >= BACKUP_OBJECT_LOCK_DAYS + 14` whenever the daily value is set. A weekly value is never
+taken from the daily one.
+
+### Overwrites
+
+Object Lock protects each stored version, not the key, and age does not say who encrypted an object (anyone with the
+public keys can). So whoever holds the server's write key, for example someone who took over the server, could put
+a new object, or a forged manifest, at an existing key; a locked bucket keeps the original as an older version, but
+a plain read returns the newest. Three things limit this:
+
+- the server's key is write-only, and restores use a separate read+list key held by the operator;
+- `BACKUP_S3_CONDITIONAL_PUT=true` sends `If-None-Match: *` with every put (the single PUT and the completion of a
+  multipart upload), so a service that supports it refuses any write to an existing key. Leave it off on Storj, which
+  does not;
+- the restore tool with `--s3` lists the versions of the manifest's key and of every object's key before reading it,
+  and refuses a key with more than one version or a delete marker (exit code 1, naming the key). With
+  `--allow-overwritten` it reads that key's oldest version instead, with a warning. It always reads the version it
+  checked. A bucket without versioning cannot show overwrites, and neither can a local copy (`--objects-dir`): the
+  tool warns, and the bucket should be versioned.
 
 An account's deletion (`management.deleteAccount`) calls `backup.deleteDataset`, which only forgets the Pod's weekly
 reference: copies already stored expire with these rules, so a deleted account's data stays in backups for up to
@@ -342,18 +390,23 @@ The operator generates the age key pair offline (`age-keygen -o backup-identity.
 post-quantum key) and puts only the public key on the server. Keep two private keys, each recipient of every
 object: the main restore key, kept offline (for example on paper and in a password manager outside Railway), and a
 separate drill key used for staging restore drills. Staging and production use different buckets or prefixes, and
-the server refuses an `AGE-SECRET-KEY-...` in `BACKUP_AGE_RECIPIENTS`. Changing the keys only affects later runs.
+the server refuses an `AGE-SECRET-KEY-...` in `BACKUP_AGE_RECIPIENTS`. Changing the keys (or the endpoint, bucket,
+prefix or weekly lock or expiry) changes the target fingerprint: the next run uploads everything instead of pointing
+to weekly copies only the old keys can open, and every run after it builds on the new keys. Copies already stored
+stay readable with the old private key until they expire, so keep it until then.
 
 ### Restoring
 
 `pod-provider/backend/scripts/backup-restore.mts` restores, run by an operator from a checkout with the backend's
 dependencies:
 
-1. Copy the run (`<prefix>/<class>/runs/<runId>/`, plus `<prefix>/weekly/` for a daily run's unchanged objects) to a
-   local folder, e.g. with `rclone copy`, or read the bucket directly with `--s3` and the `BACKUP_S3_*` variables of
-   a read-only key.
-2. List it: `node scripts/backup-restore.mts --manifest <folder>/<key of manifest.json.age> --identity
-   backup-identity.txt --objects-dir <folder> --list`.
+1. Read the bucket directly with `--s3` and the `BACKUP_S3_*` variables of the operator's read+list key (preferred:
+   each key's versions are checked, see "Overwrites"), giving the manifest as `--manifest-key
+   <prefix>/<class>/runs/<runId>/manifest.json.age`. Or copy the run (`<prefix>/<class>/runs/<runId>/`, plus
+   `<prefix>/weekly/` for a daily run's unchanged objects) to a local folder, e.g. with `rclone copy`, and give
+   `--objects-dir <folder>` and `--manifest <folder>/<key of manifest.json.age>`; the tool then warns that it cannot
+   tell overwritten objects.
+2. List it: `node scripts/backup-restore.mts --manifest-key <key> --identity backup-identity.txt --s3 --list`.
 3. Restore one Pod (`--dataset alice`, and `--did did:plc:...` for its repository) or everything:
    `--oxigraph-url http://<oxigraph>:3030 --oxigraph-password-file <file> --files-dir <restore folder>`. Each
    object's SHA-256 is checked before it is decrypted and after; each dataset is created, loaded with

@@ -22,10 +22,15 @@
  * which are missing). In distributed mode it runs on one node only, the one named by BACKUP_NODE_ID.
  * See docs/deploy/staging-and-production.md, "Backups".
  *
+ * A run still going after BACKUP_RUN_TIMEOUT_MINUTES (default 360) is aborted and reported failed; stopping the
+ * service aborts a run in progress too (waiting up to 30 s for it to wind down).
+ *
  * Actions: backup.run ({ full? }) runs now, backup.status reports the last run, backup.deleteDataset (called when
  * an account is deleted) forgets the Pod's copy reference; the copies already stored expire with the bucket's
- * retention. Event: backup.failed ({ runId, runClass, failed, error }) after a failed run.
+ * retention. Event: backup.failed ({ runId, runClass, failed, error }) after a failed run, a run that threw, and a
+ * scheduled run skipped because the previous one was still going (runId null in the last two).
  */
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,7 +44,7 @@ import type { RunResult, RunSources } from '../lib/backup/run.mts';
 import { nextRun } from '../lib/backup/schedule.mts';
 import { assertRecipients } from '../lib/backup/seal.mts';
 import { createS3ObjectStore } from '../lib/backup/s3-object-store.mts';
-import { emptyState, loadState, saveState } from '../lib/backup/state.mts';
+import { emptyState, loadState, saveState, targetFingerprint } from '../lib/backup/state.mts';
 import type { BackupState, RunSummary } from '../lib/backup/state.mts';
 import { REPO_SERVICE_NAME } from '../lib/atproto-repo/repo-router.mts';
 import { resolveJwtKeyDir } from '../utils/jwt-key-dir.mts';
@@ -55,6 +60,41 @@ const {
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 /** setTimeout's limit; a later run is reached in steps. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** How long stopping the service waits for an aborted run to wind down. */
+const STOP_WAIT_MS = 30_000;
+/** The prefix of each run's temporary folder (lib/backup/run.mts). */
+const TEMP_DIR_PREFIX = 'activitypods-backup-';
+
+const formatDuration = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${ms} ms`);
+
+/** The fingerprint of the target weekly copies are reused in (lib/backup/state.mts). */
+export function configFingerprint(config: BackupConfig): string {
+  return targetFingerprint({
+    endpoint: config.s3.endpoint,
+    bucket: config.s3.bucket,
+    prefix: config.prefix,
+    recipients: config.recipients,
+    weeklyLockDays: config.objectLockDays.weekly,
+    weeklyExpiryDays: config.objectExpiryDays.weekly
+  });
+}
+
+/** Remove run folders left by a process that stopped mid-run (they hold sealed objects, never plaintext dumps). */
+async function removeStaleTempDirs(tempRoot: string): Promise<number> {
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(tempRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.startsWith(TEMP_DIR_PREFIX)) continue;
+    await fs.promises.rm(path.join(tempRoot, name), { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
+}
 
 /** The configuration from the environment and the backend's own settings. */
 export function backupConfigFromEnv(env: NodeJS.ProcessEnv = process.env): BackupConfigResult {
@@ -71,10 +111,23 @@ interface LocalRepoService {
   store?: { dir: string; backupShardIndex: (dest: string) => Promise<void> } | null;
 }
 
+/** The backup.failed event. */
+interface FailedPayload {
+  runId: string | null;
+  runClass: string;
+  failed: number | null;
+  error: string | null;
+}
+
 interface BackupServiceThis {
   configResult: BackupConfigResult;
   state: BackupState | null;
   running: Promise<RunResult> | null;
+  /** Aborts the run in progress. */
+  runAbort: AbortController | null;
+  /** Datasets forgotten (account deleted) while the current run was going. */
+  forgottenDuringRun: Set<string>;
+  stopping: boolean;
   timer: ReturnType<typeof setTimeout> | null;
   nextAt: Date | null;
   broker: {
@@ -88,7 +141,9 @@ interface BackupServiceThis {
   createSources: (config: BackupConfig) => RunSources;
   currentState: (config: BackupConfig) => Promise<BackupState>;
   scheduleNext: () => void;
+  runScheduled: (full: boolean) => Promise<void>;
   startRun: (full: boolean) => Promise<RunResult>;
+  emitFailed: (payload: FailedPayload) => Promise<void>;
 }
 
 export const BackupService = {
@@ -97,6 +152,9 @@ export const BackupService = {
   created(this: BackupServiceThis) {
     this.state = null;
     this.running = null;
+    this.runAbort = null;
+    this.forgottenDuringRun = new Set();
+    this.stopping = false;
     this.timer = null;
     this.nextAt = null;
     this.configResult = this.readConfig();
@@ -126,6 +184,8 @@ export const BackupService = {
       return;
     }
     const { config } = result;
+    const stale = await removeStaleTempDirs(config.tempRoot);
+    if (stale > 0) this.logger.info(`[backup] removed ${stale} temporary folder(s) left by an interrupted run`);
     this.state = await this.currentState(config);
     this.scheduleNext();
     this.logger.info(
@@ -138,10 +198,27 @@ export const BackupService = {
   },
 
   async stopped(this: BackupServiceThis) {
+    this.stopping = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    // A run in progress is left to fail: its temporary files are removed and nothing half-done is listed.
-    if (this.running) await this.running.catch(() => undefined);
+    // A run in progress is aborted: it writes no manifest, its temporary files are removed and it is reported failed.
+    const running = this.running;
+    if (running) {
+      this.runAbort?.abort(new Error('the service is stopping'));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waited = new Promise<'timeout'>(resolve => {
+        timer = setTimeout(() => resolve('timeout'), STOP_WAIT_MS);
+      });
+      const outcome = await Promise.race([
+        running.then(
+          () => 'ended' as const,
+          () => 'ended' as const
+        ),
+        waited
+      ]);
+      clearTimeout(timer);
+      if (outcome === 'timeout') this.logger.warn('[backup] the aborted run did not end in time; stopping anyway');
+    }
   },
 
   actions: {
@@ -179,7 +256,11 @@ export const BackupService = {
         const state = await this.currentState(result.config);
         const id = `oxigraph:${ctx.params.dataset}`;
         const forgotten = id in state.weekly;
-        if (forgotten) {
+        if (this.running) this.forgottenDuringRun.add(id);
+        // One dataset fewer is expected in the next listing (runBackup refuses one that shrinks suddenly).
+        const counted = typeof state.weeklyDatasetCount === 'number' && state.weeklyDatasetCount > 0;
+        if (counted) state.weeklyDatasetCount! -= 1;
+        if (forgotten || counted) {
           delete state.weekly[id];
           // An account's deletion waits on this call; a state file that cannot be written must not stop it.
           await saveState(result.config.stateFile, state).catch((error: unknown) =>
@@ -232,7 +313,7 @@ export const BackupService = {
 
     scheduleNext(this: BackupServiceThis) {
       const result = this.configResult;
-      if (!result.enabled) return;
+      if (!result.enabled || this.stopping) return;
       const { config } = result;
       this.nextAt = nextRun(config.schedule, new Date());
       if (!this.nextAt) return;
@@ -246,11 +327,7 @@ export const BackupService = {
         this.timer = setTimeout(
           () => {
             this.timer = null;
-            const full = at.getUTCDay() === config.fullWeekday;
-            const run = this.running
-              ? Promise.resolve(this.logger.warn('[backup] the previous run is still going; this one is skipped'))
-              : this.startRun(full).then(() => undefined);
-            run
+            this.runScheduled(at.getUTCDay() === config.fullWeekday)
               .catch((error: unknown) =>
                 this.logger.error(`[backup] scheduled run failed: ${(error as Error).message}`)
               )
@@ -263,11 +340,44 @@ export const BackupService = {
       wait();
     },
 
+    /** The scheduled run: skipped, and reported, while the previous one is still going. */
+    async runScheduled(this: BackupServiceThis, full: boolean): Promise<void> {
+      if (this.stopping) return;
+      const runClass = full ? 'weekly' : 'daily';
+      if (this.running) {
+        this.logger.warn('[backup] the previous run is still going; this one is skipped');
+        await this.emitFailed({
+          runId: null,
+          runClass,
+          failed: 0,
+          error: 'skipped: the previous run was still going'
+        });
+        return;
+      }
+      await this.startRun(full);
+    },
+
+    async emitFailed(this: BackupServiceThis, payload: FailedPayload) {
+      try {
+        await this.broker.emit('backup.failed', { ...payload });
+      } catch (error) {
+        this.logger.warn(`[backup] backup.failed not emitted: ${(error as Error).message}`);
+      }
+    },
+
     startRun(this: BackupServiceThis, full: boolean): Promise<RunResult> {
       const result = this.configResult;
       if (!result.enabled) return Promise.reject(new Error(result.reason));
       const { config } = result;
       const runClass = full ? 'weekly' : 'daily';
+      const abort = new AbortController();
+      const deadline = setTimeout(
+        () => abort.abort(new Error(`the run passed its deadline of ${formatDuration(config.runTimeoutMs)}`)),
+        config.runTimeoutMs
+      );
+      deadline.unref?.();
+      this.runAbort = abort;
+      this.forgottenDuringRun = new Set();
       // Set before the first await, so a second call sees the run in progress.
       const running = (async () => {
         const outcome = await runBackup({
@@ -283,8 +393,12 @@ export const BackupService = {
           retries: config.retries,
           retryDelayMs: config.retryDelayMs,
           tempRoot: config.tempRoot,
-          logger: this.logger
+          logger: this.logger,
+          signal: abort.signal,
+          targetFingerprint: configFingerprint(config)
         });
+        // An account deleted during the run must not get its reference back from the run's new state.
+        for (const id of this.forgottenDuringRun) delete outcome.state.weekly[id];
         this.state = outcome.state;
         await saveState(config.stateFile, outcome.state);
         const { summary } = outcome;
@@ -299,10 +413,10 @@ export const BackupService = {
             `[backup] ${summary.runId} (${runClass}) FAILED: ${counts.failed} item(s) failed` +
               `${summary.error ? `, ${summary.error}` : ''}`
           );
-          await this.broker.emit('backup.failed', {
+          await this.emitFailed({
             runId: summary.runId,
             runClass,
-            failed: counts.failed,
+            failed: counts.failed ?? null,
             error: summary.error ?? null
           });
         }
@@ -310,9 +424,15 @@ export const BackupService = {
           this.logger.warn(`[backup] ${summary.runId} did not cover: ${JSON.stringify(summary.skipped)}`);
         }
         return outcome;
-      })();
+      })().catch(async (error: unknown) => {
+        this.logger.error(`[backup] ${runClass} run FAILED: ${(error as Error)?.message}`);
+        await this.emitFailed({ runId: null, runClass, failed: null, error: (error as Error)?.message ?? 'unknown' });
+        throw error;
+      });
       this.running = running;
       return running.finally(() => {
+        clearTimeout(deadline);
+        if (this.runAbort === abort) this.runAbort = null;
         if (this.running === running) this.running = null;
       });
     }

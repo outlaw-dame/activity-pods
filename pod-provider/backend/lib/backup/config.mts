@@ -21,6 +21,11 @@ export interface S3TargetConfig {
    * that refuse the newer checksum headers.
    */
   checksums: 'when_supported' | 'when_required';
+  /**
+   * Send `If-None-Match: *` so the service refuses to overwrite an existing key (BACKUP_S3_CONDITIONAL_PUT=true). Off by
+   * default: Storj's gateway does not support conditional writes.
+   */
+  conditionalPut: boolean;
 }
 
 export interface BackupConfig {
@@ -40,6 +45,8 @@ export interface BackupConfig {
   /** Extra attempts per item after the first. */
   retries: number;
   retryDelayMs: number;
+  /** A run still going after this long is aborted and reported failed (BACKUP_RUN_TIMEOUT_MINUTES, default 6 h). */
+  runTimeoutMs: number;
   triplestore: { url: string; user: string; password: string };
   /** ATProto repository directory of the shard this process owns, or null when it owns none. */
   atprotoRepoDir: string | null;
@@ -70,6 +77,12 @@ export const REQUIRED_ENV = [
 ] as const;
 
 export const DEFAULT_CRON = '30 3 * * *';
+export const DEFAULT_RUN_TIMEOUT_MINUTES = 360;
+/**
+ * A daily manifest points to a weekly copy at most this many days older than itself (one missed weekly run is
+ * tolerated), so weekly objects must be kept and locked at least this much longer than daily ones.
+ */
+export const REUSE_MAX_AGE_DAYS = 14;
 
 /**
  * Settings that BACKUP_S3_PROVIDER fills in when they are left empty. Storj's S3 gateway takes any region name and
@@ -84,7 +97,9 @@ export const PROVIDER_PRESETS: Readonly<Record<string, Readonly<Record<string, s
     BACKUP_OBJECT_EXPIRE_DAYS: '30',
     BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS: '84',
     // Storj's gateway may refuse the checksum headers newer AWS SDKs send by default.
-    BACKUP_S3_CHECKSUMS: 'when_required'
+    BACKUP_S3_CHECKSUMS: 'when_required',
+    // Storj's gateway does not support conditional writes (If-None-Match).
+    BACKUP_S3_CONDITIONAL_PUT: 'false'
   }
 };
 
@@ -126,11 +141,12 @@ export function parseRecipients(text: string): string[] {
     );
   }
   if (recipients.length === 0) throw new Error('BACKUP_AGE_RECIPIENTS names no recipient');
-  for (const r of recipients) {
+  recipients.forEach((r, i) => {
+    // The value is not echoed: a malformed entry may be a secret pasted in the wrong place.
     if (!X25519_RECIPIENT.test(r) && !PQ_RECIPIENT.test(r)) {
-      throw new Error(`BACKUP_AGE_RECIPIENTS: "${r.slice(0, 12)}..." is not an age public key`);
+      throw new Error(`BACKUP_AGE_RECIPIENTS: entry ${i + 1} of ${recipients.length} is not an age public key`);
     }
-  }
+  });
   const pq = recipients.filter(r => r.startsWith('age1pq1')).length;
   if (pq !== 0 && pq !== recipients.length) {
     throw new Error(
@@ -152,6 +168,55 @@ function cleanPrefix(text: string): string {
     throw new Error('BACKUP_S3_PREFIX must be a non-empty path without empty, "." or ".." segments');
   }
   return prefix;
+}
+
+/** true or false (default false); anything else throws. */
+function flag(text: string, name: string): boolean {
+  const lower = text.toLowerCase();
+  if (!lower || lower === 'false') return false;
+  if (lower === 'true') return true;
+  throw new Error(`${name} must be true or false`);
+}
+
+/**
+ * Daily and weekly retention: each object's expiry must not come before its lock ends, and since a daily manifest can
+ * point to a weekly copy up to REUSE_MAX_AGE_DAYS older than itself, weekly objects must be kept and locked at least
+ * that much longer than daily ones. A weekly value is never taken from the daily one: an unset weekly value with a
+ * set daily one is refused.
+ */
+function checkRetention(
+  lock: { daily: number | null; weekly: number | null },
+  expiry: { daily: number | null; weekly: number | null }
+): void {
+  for (const [values, daily, weekly] of [
+    [lock, 'BACKUP_OBJECT_LOCK_DAYS', 'BACKUP_OBJECT_LOCK_WEEKLY_DAYS'],
+    [expiry, 'BACKUP_OBJECT_EXPIRE_DAYS', 'BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS']
+  ] as const) {
+    if (values.daily === null) continue;
+    if (values.weekly === null) {
+      throw new Error(
+        `${daily} is set but ${weekly} is not: set it to at least ${values.daily + REUSE_MAX_AGE_DAYS} ` +
+          `(${daily} + ${REUSE_MAX_AGE_DAYS}, since daily runs point to weekly copies up to ${REUSE_MAX_AGE_DAYS} days old)`
+      );
+    }
+    if (values.weekly < values.daily + REUSE_MAX_AGE_DAYS) {
+      throw new Error(
+        `${weekly} (${values.weekly}) must be at least ${daily} + ${REUSE_MAX_AGE_DAYS} ` +
+          `(${values.daily + REUSE_MAX_AGE_DAYS}), since daily runs point to weekly copies up to ${REUSE_MAX_AGE_DAYS} days old`
+      );
+    }
+  }
+  for (const runClass of ['daily', 'weekly'] as const) {
+    const expires = expiry[runClass];
+    const locked = lock[runClass];
+    if (expires !== null && locked !== null && expires < locked) {
+      throw new Error(
+        runClass === 'daily'
+          ? 'BACKUP_OBJECT_EXPIRE_DAYS must not be shorter than BACKUP_OBJECT_LOCK_DAYS'
+          : 'BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS must not be shorter than BACKUP_OBJECT_LOCK_WEEKLY_DAYS'
+      );
+    }
+  }
 }
 
 function readEndpoint(text: string): string {
@@ -184,21 +249,13 @@ export function readBackupConfig(rawEnv: NodeJS.ProcessEnv, defaults: BackupConf
   const password = defaults.triplestore.password ?? '';
   if (!url) return { enabled: false, reason: 'no triplestore URL is configured (SEMAPPS_TRIPLESTORE_URL)' };
   try {
-    const lockDays = positiveInteger(value(env, 'BACKUP_OBJECT_LOCK_DAYS'), 'BACKUP_OBJECT_LOCK_DAYS', 0);
-    const weeklyLockDays = positiveInteger(
-      value(env, 'BACKUP_OBJECT_LOCK_WEEKLY_DAYS'),
-      'BACKUP_OBJECT_LOCK_WEEKLY_DAYS',
-      lockDays
-    );
-    const expireDays = positiveInteger(value(env, 'BACKUP_OBJECT_EXPIRE_DAYS'), 'BACKUP_OBJECT_EXPIRE_DAYS', 0);
-    const weeklyExpireDays = positiveInteger(
-      value(env, 'BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS'),
-      'BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS',
-      expireDays
-    );
-    if ((expireDays && expireDays < lockDays) || (weeklyExpireDays && weeklyExpireDays < weeklyLockDays)) {
-      throw new Error('BACKUP_OBJECT_EXPIRE_DAYS must not be shorter than BACKUP_OBJECT_LOCK_DAYS');
-    }
+    const days = (name: string) => positiveInteger(value(env, name), name, 0) || null;
+    const objectLockDays = { daily: days('BACKUP_OBJECT_LOCK_DAYS'), weekly: days('BACKUP_OBJECT_LOCK_WEEKLY_DAYS') };
+    const objectExpiryDays = {
+      daily: days('BACKUP_OBJECT_EXPIRE_DAYS'),
+      weekly: days('BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS')
+    };
+    checkRetention(objectLockDays, objectExpiryDays);
     const checksums = (value(env, 'BACKUP_S3_CHECKSUMS') || 'when_supported').toLowerCase();
     if (checksums !== 'when_supported' && checksums !== 'when_required') {
       throw new Error('BACKUP_S3_CHECKSUMS must be when_supported or when_required');
@@ -211,17 +268,26 @@ export function readBackupConfig(rawEnv: NodeJS.ProcessEnv, defaults: BackupConf
         accessKeyId: value(env, 'BACKUP_S3_ACCESS_KEY_ID'),
         secretAccessKey: value(env, 'BACKUP_S3_SECRET_ACCESS_KEY'),
         forcePathStyle: value(env, 'BACKUP_S3_FORCE_PATH_STYLE').toLowerCase() === 'true',
-        checksums
+        checksums,
+        conditionalPut: flag(value(env, 'BACKUP_S3_CONDITIONAL_PUT'), 'BACKUP_S3_CONDITIONAL_PUT')
       },
       prefix: cleanPrefix(value(env, 'BACKUP_S3_PREFIX') || defaultPrefix(env)),
       recipients: parseRecipients(value(env, 'BACKUP_AGE_RECIPIENTS')),
-      objectLockDays: { daily: lockDays || null, weekly: weeklyLockDays || null },
-      objectExpiryDays: { daily: expireDays || null, weekly: weeklyExpireDays || null },
+      objectLockDays,
+      objectExpiryDays,
       schedule: parseCron(value(env, 'BACKUP_CRON') || DEFAULT_CRON),
       fullWeekday: positiveInteger(value(env, 'BACKUP_FULL_WEEKDAY'), 'BACKUP_FULL_WEEKDAY', 0, 0) % 7,
       concurrency: positiveInteger(value(env, 'BACKUP_CONCURRENCY'), 'BACKUP_CONCURRENCY', 1),
       retries: positiveInteger(value(env, 'BACKUP_RETRIES'), 'BACKUP_RETRIES', 2, 0),
       retryDelayMs: positiveInteger(value(env, 'BACKUP_RETRY_DELAY_MS'), 'BACKUP_RETRY_DELAY_MS', 5000, 0),
+      runTimeoutMs:
+        positiveInteger(
+          value(env, 'BACKUP_RUN_TIMEOUT_MINUTES'),
+          'BACKUP_RUN_TIMEOUT_MINUTES',
+          DEFAULT_RUN_TIMEOUT_MINUTES
+        ) *
+        60 *
+        1000,
       triplestore: { url, user: defaults.triplestore.user?.trim() || 'admin', password },
       atprotoRepoDir: defaults.atprotoRepoDir ? path.resolve(defaults.atprotoRepoDir) : null,
       jwtDir: defaults.jwtDir ? path.resolve(defaults.jwtDir) : null,

@@ -215,9 +215,16 @@ export const ManagementService = {
         const uploadsPath = path.join('./uploads/', username);
         await fs.promises.rm(uploadsPath, { recursive: true, force: true });
 
-        // Delete backups.
+        // Backups: forget the Pod's weekly reference (stored copies expire with the bucket's retention). It must not
+        // stop the deletion.
         if (this.broker.registry.hasService('backup')) {
-          await ctx.call('backup.deleteDataset', { dataset: username });
+          await ctx
+            .call('backup.deleteDataset', { dataset: username })
+            .catch((error: unknown) =>
+              this.logger.warn(
+                `[management] backup reference not cleared for a deleted account: ${(error as Error)?.message}`
+              )
+            );
         }
 
         // Send `Delete` activity to the outside world (so they delete cached data and contact info, etc.).

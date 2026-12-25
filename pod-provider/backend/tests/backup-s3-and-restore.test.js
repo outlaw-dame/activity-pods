@@ -5,15 +5,32 @@ const os = require('node:os');
 const path = require('node:path');
 const BetterSqlite3 = require('better-sqlite3');
 const { generateX25519Identity, identityToRecipient } = require('age-encryption');
-const { createS3ObjectStore } = require('../lib/backup/s3-object-store.mts');
+const { createS3ObjectStore, createS3ObjectReader } = require('../lib/backup/s3-object-store.mts');
 const { runBackup } = require('../lib/backup/run.mts');
 const { emptyState } = require('../lib/backup/state.mts');
 const { createOxigraphSource } = require('../lib/backup/oxigraph-source.mts');
-const { restore, directoryReader, loadManifest, readIdentityFile } = require('../scripts/backup-restore.mts');
+const {
+  restore,
+  directoryReader,
+  loadManifest,
+  loadManifestFrom,
+  readIdentityFile,
+  versionCheckedReader,
+  oldestVersion
+} = require('../scripts/backup-restore.mts');
 
-/** Records the S3 requests the SDK sends and answers like S3 (single PUT and multipart). */
+const xmlEscape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * Records the S3 requests the SDK sends and answers like S3 (single PUT and multipart). For reads, `versions` maps a
+ * key to its versions, newest first ({ versionId, body, lastModified }), and `deleteMarkers` a key to a count;
+ * `noVersionsApi` answers ListObjectVersions with 501 NotImplemented.
+ */
 function startStubS3() {
   const requests = [];
+  const versions = new Map();
+  const deleteMarkers = new Map();
+  const flags = { noVersionsApi: false };
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -39,6 +56,52 @@ function startStubS3() {
       } else if (req.method === 'PUT') {
         res.writeHead(200, { ETag: `"${crypto.randomBytes(4).toString('hex')}"` });
         res.end();
+      } else if (req.method === 'GET' && url.searchParams.has('versions')) {
+        if (flags.noVersionsApi) {
+          res.writeHead(501, { 'Content-Type': 'application/xml' });
+          res.end('<?xml version="1.0"?><Error><Code>NotImplemented</Code><Message>no</Message></Error>');
+          return;
+        }
+        const prefix = url.searchParams.get('prefix') || '';
+        const keys = [...new Set([...versions.keys(), ...deleteMarkers.keys()])]
+          .filter(k => k.startsWith(prefix))
+          .sort();
+        const body = keys
+          .map(key => {
+            const markers = Array.from(
+              { length: deleteMarkers.get(key) || 0 },
+              (_, i) =>
+                `<DeleteMarker><Key>${xmlEscape(key)}</Key><VersionId>dm${i}</VersionId><IsLatest>${i === 0}</IsLatest>` +
+                '<LastModified>2027-01-01T00:00:00.000Z</LastModified></DeleteMarker>'
+            );
+            const listed = (versions.get(key) || []).map(
+              (v, i) =>
+                `<Version><Key>${xmlEscape(key)}</Key><VersionId>${v.versionId}</VersionId>` +
+                `<IsLatest>${i === 0 && markers.length === 0}</IsLatest>` +
+                `<LastModified>${v.lastModified}</LastModified><ETag>"e"</ETag><Size>${v.body.length}</Size>` +
+                '<StorageClass>STANDARD</StorageClass></Version>'
+            );
+            return [...listed, ...markers].join('');
+          })
+          .join('');
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        res.end(
+          '<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+            `<Name>backups</Name><Prefix>${xmlEscape(prefix)}</Prefix><MaxKeys>1000</MaxKeys>` +
+            `<IsTruncated>false</IsTruncated>${body}</ListVersionsResult>`
+        );
+      } else if (req.method === 'GET') {
+        const key = decodeURIComponent(url.pathname.replace(/^\/backups\//, ''));
+        const stored = versions.get(key) || [];
+        const wanted = url.searchParams.get('versionId');
+        const version = wanted ? stored.find(v => v.versionId === wanted) : stored[0];
+        if (!version) {
+          res.writeHead(404, { 'Content-Type': 'application/xml' });
+          res.end('<?xml version="1.0"?><Error><Code>NoSuchKey</Code><Message>no</Message></Error>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': version.body.length });
+        res.end(version.body);
       } else {
         res.writeHead(400).end();
       }
@@ -46,7 +109,14 @@ function startStubS3() {
   });
   return new Promise(resolve =>
     server.listen(0, '127.0.0.1', () =>
-      resolve({ server, requests, endpoint: `http://127.0.0.1:${server.address().port}` })
+      resolve({
+        server,
+        requests,
+        versions,
+        deleteMarkers,
+        flags,
+        endpoint: `http://127.0.0.1:${server.address().port}`
+      })
     )
   );
 }
@@ -101,6 +171,139 @@ describe('the S3 object store', () => {
       await new Promise(resolve => stub.server.close(resolve));
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  const target = (stub, extra = {}) => ({
+    endpoint: stub.endpoint,
+    region: 'us-east-1',
+    bucket: 'backups',
+    accessKeyId: 'test-key-id',
+    secretAccessKey: 'test-secret',
+    forcePathStyle: true,
+    checksums: 'when_required',
+    conditionalPut: false,
+    ...extra
+  });
+
+  test('a locked put carries a checksum even when checksums are only sent when required', async () => {
+    const stub = await startStubS3();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-s3-test-'));
+    try {
+      const store = createS3ObjectStore(target(stub));
+      const retainUntil = new Date('2027-01-24T03:30:00Z');
+      await store.putBytes('locked', Buffer.from('{}'), { retainUntil });
+      const single = stub.requests[0];
+      expect(single.headers['x-amz-object-lock-mode']).toBe('COMPLIANCE');
+      expect(single.headers['x-amz-checksum-crc32']).toMatch(/^[A-Za-z0-9+/]+=*$/);
+      // Without a lock, when_required sends no checksum (gateways that refuse the newer headers).
+      await store.putBytes('unlocked', Buffer.from('{}'));
+      expect(stub.requests[1].headers['x-amz-checksum-crc32']).toBeUndefined();
+      expect(stub.requests[1].headers['x-amz-sdk-checksum-algorithm']).toBeUndefined();
+
+      const big = path.join(dir, 'big.age');
+      fs.writeFileSync(big, crypto.randomBytes(17 * 1024 * 1024));
+      stub.requests.length = 0;
+      await store.putFile('locked-big', big, fs.statSync(big).size, { retainUntil });
+      const create = stub.requests.find(r => r.method === 'POST' && r.query.includes('uploads'));
+      expect(create.headers['x-amz-checksum-algorithm']).toBe('CRC32');
+      const parts = stub.requests.filter(r => r.method === 'PUT' && r.query.includes('partNumber'));
+      expect(parts).toHaveLength(2);
+      for (const part of parts) expect(part.headers['x-amz-checksum-crc32']).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    } finally {
+      await new Promise(resolve => stub.server.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('sends If-None-Match: * on single and multipart puts only when conditional puts are on', async () => {
+    const stub = await startStubS3();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-s3-test-'));
+    try {
+      await createS3ObjectStore(target(stub)).putBytes('plain', Buffer.from('x'));
+      expect(stub.requests[0].headers['if-none-match']).toBeUndefined();
+
+      const store = createS3ObjectStore(target(stub, { conditionalPut: true }));
+      stub.requests.length = 0;
+      await store.putBytes('once', Buffer.from('x'));
+      expect(stub.requests[0].headers['if-none-match']).toBe('*');
+      const big = path.join(dir, 'big.age');
+      fs.writeFileSync(big, crypto.randomBytes(17 * 1024 * 1024));
+      stub.requests.length = 0;
+      await store.putFile('once-big', big, fs.statSync(big).size);
+      // S3 checks the condition when the multipart upload completes.
+      const complete = stub.requests.find(r => r.method === 'POST' && r.query.includes('uploadId'));
+      expect(complete.headers['if-none-match']).toBe('*');
+    } finally {
+      await new Promise(resolve => stub.server.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('an aborted upload stops', async () => {
+    const stub = await startStubS3();
+    try {
+      const controller = new AbortController();
+      controller.abort(new Error('deadline'));
+      await expect(
+        createS3ObjectStore(target(stub)).putBytes('k', Buffer.from('x'), { signal: controller.signal })
+      ).rejects.toThrow('deadline');
+      expect(stub.requests).toEqual([]);
+    } finally {
+      await new Promise(resolve => stub.server.close(resolve));
+    }
+  });
+});
+
+describe('checking versions before a restore reads a key', () => {
+  const v = (versionId, lastModified) => ({ versionId, lastModified: new Date(lastModified), isLatest: false });
+
+  test('the oldest version is the earliest written, or the last listed', () => {
+    expect(oldestVersion([v('c', '2027-01-03'), v('a', '2027-01-01'), v('b', '2027-01-02')]).versionId).toBe('a');
+    expect(oldestVersion([v('new', '2027-01-01'), v('old', '2027-01-01')]).versionId).toBe('old');
+  });
+
+  test('reads a key with one version at that version, refuses one with more unless allowed', async () => {
+    const reads = [];
+    const listings = {
+      one: { versions: [v('v1', '2027-01-01')], deleteMarkers: 0 },
+      two: { versions: [v('v2', '2027-01-02'), v('v1', '2027-01-01')], deleteMarkers: 0 },
+      deleted: { versions: [v('v1', '2027-01-01')], deleteMarkers: 1 },
+      unversioned: { versions: [{ versionId: 'null', lastModified: null, isLatest: true }], deleteMarkers: 0 }
+    };
+    const reader = {
+      async get(key, versionId) {
+        reads.push([key, versionId]);
+        return require('node:stream').Readable.from([Buffer.from(key)]);
+      },
+      async listVersions(key) {
+        return listings[key] ?? null;
+      }
+    };
+    const warnings = [];
+    const strict = versionCheckedReader(reader, { warn: line => warnings.push(line) });
+    await strict.get('one');
+    expect(reads.pop()).toEqual(['one', 'v1']);
+    await expect(strict.get('two')).rejects.toThrow(/two has 2 version\(s\).*Refusing.*--allow-overwritten/);
+    await expect(strict.get('deleted')).rejects.toThrow(/1 version\(s\) and 1 delete marker/);
+    expect(reads).toEqual([]);
+    // A bucket that cannot show versions is read with one warning.
+    await strict.get('unversioned');
+    await strict.get('no-api');
+    await strict.get('no-api');
+    expect(warnings).toEqual([expect.stringMatching(/not versioned.*cannot tell whether an object was overwritten/)]);
+
+    const lenient = versionCheckedReader(reader, { allowOverwritten: true, warn: line => warnings.push(line) });
+    reads.length = 0;
+    await lenient.get('two');
+    await lenient.get('deleted');
+    expect(reads).toEqual([
+      ['two', 'v1'],
+      ['deleted', 'v1']
+    ]);
+    expect(warnings.slice(1)).toEqual([
+      'warning: two has 2 version(s); reading its oldest version (v1)',
+      'warning: deleted has 1 version(s) and 1 delete marker(s); reading its oldest version (v1)'
+    ]);
   });
 });
 
@@ -160,6 +363,7 @@ describe('restoring a backup', () => {
       store,
       state: emptyState(),
       sources: { oxigraph: empty, atproto: { dir: shard }, jwtDir: path.join(dir, 'jwt'), uploadsDir: null },
+      requiredDatasets: [],
       objectLockDays: { daily: null, weekly: null },
       concurrency: 2,
       retries: 0,
@@ -194,6 +398,122 @@ describe('restoring a backup', () => {
       { id: 'jwt:jwtRS256.key', error: expect.stringMatching(/does not match the manifest/) }
     ]);
     expect(() => readIdentityFile(path.join(bucket, summary.manifestKey))).toThrow(/no age identity/);
+  });
+
+  test('reads the manifest and objects from S3 only while each key has a single version', async () => {
+    fs.mkdirSync(path.join(dir, 'jwt'));
+    fs.writeFileSync(path.join(dir, 'jwt', 'jwtRS256.key'), 'key bytes');
+    fs.writeFileSync(path.join(dir, 'jwt', 'other.key'), 'other bytes');
+    const empty = { listDatasets: async () => [], openDump: async () => null };
+    const { summary } = await runBackup({
+      runClass: 'weekly',
+      prefix: 'p',
+      recipients: [recipient],
+      store,
+      state: emptyState(),
+      sources: {
+        oxigraph: empty,
+        atproto: { dir: null, reason: 'test' },
+        jwtDir: path.join(dir, 'jwt'),
+        uploadsDir: null
+      },
+      requiredDatasets: [],
+      objectLockDays: { daily: null, weekly: null },
+      concurrency: 1,
+      retries: 0,
+      retryDelayMs: 0,
+      tempRoot: path.join(dir, 'tmp')
+    });
+    expect(summary.status).toBe('complete');
+    const stub = await startStubS3();
+    try {
+      // Every object the run wrote, as version v1.
+      const walk = sub =>
+        fs.readdirSync(path.join(bucket, sub), { withFileTypes: true }).flatMap(d => {
+          const key = sub ? `${sub}/${d.name}` : d.name;
+          return d.isDirectory() ? walk(key) : [key];
+        });
+      for (const key of walk('')) {
+        stub.versions.set(key, [
+          { versionId: 'v1', body: fs.readFileSync(path.join(bucket, key)), lastModified: '2026-12-25T03:30:00.000Z' }
+        ]);
+      }
+      const s3 = createS3ObjectReader({
+        endpoint: stub.endpoint,
+        region: 'us-east-1',
+        bucket: 'backups',
+        accessKeyId: 'read-key',
+        secretAccessKey: 'read-secret',
+        forcePathStyle: true,
+        checksums: 'when_supported',
+        conditionalPut: false
+      });
+      const warnings = [];
+      const checked = (allowOverwritten = false) =>
+        versionCheckedReader(s3, { allowOverwritten, warn: line => warnings.push(line) });
+      const manifest = await loadManifestFrom(checked(), summary.manifestKey, [identity]);
+      expect(manifest.runId).toBe(summary.runId);
+      const first = await restore({
+        manifest,
+        identities: [identity],
+        reader: checked(),
+        filesDir: path.join(dir, 'r1')
+      });
+      expect(first.failed).toEqual([]);
+      expect(stub.requests.filter(r => r.method === 'GET' && r.query.includes('versionId=v1'))).toHaveLength(3);
+      expect(warnings).toEqual([]);
+
+      // A forged object put at an existing key (a new version) is refused, or with --allow-overwritten skipped over.
+      const entry = manifest.entries.find(e => e.id === 'jwt:jwtRS256.key');
+      stub.versions.get(entry.key).unshift({
+        versionId: 'v2',
+        body: Buffer.from('forged'),
+        lastModified: '2026-12-26T00:00:00.000Z'
+      });
+      const strict = await restore({
+        manifest,
+        identities: [identity],
+        reader: checked(),
+        filesDir: path.join(dir, 'r2')
+      });
+      expect(strict.failed).toEqual([
+        { id: 'jwt:jwtRS256.key', error: expect.stringMatching(/2 version\(s\).*Refusing/) }
+      ]);
+      expect(strict.restored.map(r => r.id)).toEqual(['jwt:other.key']);
+      const lenient = await restore({
+        manifest,
+        identities: [identity],
+        reader: checked(true),
+        filesDir: path.join(dir, 'r3')
+      });
+      expect(lenient.failed).toEqual([]);
+      expect(fs.readFileSync(path.join(dir, 'r3', 'jwt', 'jwtRS256.key'), 'utf8')).toBe('key bytes');
+      expect(warnings).toEqual([expect.stringMatching(/2 version\(s\); reading its oldest version \(v1\)/)]);
+
+      // A replaced manifest is refused the same way.
+      stub.versions.get(summary.manifestKey).unshift({
+        versionId: 'v2',
+        body: Buffer.from('forged'),
+        lastModified: '2026-12-26T00:00:00.000Z'
+      });
+      await expect(loadManifestFrom(checked(), summary.manifestKey, [identity])).rejects.toThrow(/Refusing/);
+
+      // A service without ListObjectVersions: read anyway, with one warning.
+      stub.flags.noVersionsApi = true;
+      warnings.length = 0;
+      const reader = checked();
+      const unchecked = await restore({
+        manifest,
+        identities: [identity],
+        reader,
+        filesDir: path.join(dir, 'r4'),
+        only: ['jwt']
+      });
+      expect(unchecked.failed.map(f => f.id)).toEqual(['jwt:jwtRS256.key']); // the forged latest version fails its SHA-256
+      expect(warnings).toEqual([expect.stringMatching(/answers no version list/)]);
+    } finally {
+      await new Promise(resolve => stub.server.close(resolve));
+    }
   });
 
   // Against a real Oxigraph server with patch 0005 (e.g. a local build): BACKUP_TEST_OXIGRAPH_URL and
@@ -231,6 +551,7 @@ describe('restoring a backup', () => {
         store,
         state: emptyState(),
         sources,
+        requiredDatasets: [],
         objectLockDays: { daily: null, weekly: null },
         concurrency: 1,
         retries: 0,

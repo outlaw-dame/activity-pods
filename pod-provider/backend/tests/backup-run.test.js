@@ -7,7 +7,7 @@ const { ServiceBroker } = require('moleculer');
 const { generateX25519Identity, identityToRecipient } = require('age-encryption');
 const { runBackup } = require('../lib/backup/run.mts');
 const { createOxigraphSource } = require('../lib/backup/oxigraph-source.mts');
-const { emptyState } = require('../lib/backup/state.mts');
+const { emptyState, saveState, loadState } = require('../lib/backup/state.mts');
 const { openSealed } = require('../lib/backup/seal.mts');
 const { parseManifest } = require('../lib/backup/manifest.mts');
 const { snapshotSqlite } = require('../lib/backup/file-sources.mts');
@@ -52,6 +52,8 @@ function startStubOxigraph() {
     else if (mode === 'missing') res.end(body);
     else if (mode === 'mismatch') res.end(`${body}# complete quads=${quads.length + 1}\n`);
     else if (mode === 'truncated') res.end(body.slice(0, body.length - 5));
+    // Sends part of the dump and then nothing, until the client gives up.
+    else if (mode === 'stall') res.write(body.slice(0, 5));
   });
   return new Promise(resolve =>
     server.listen(0, '127.0.0.1', () =>
@@ -156,6 +158,8 @@ describe('a backup run', () => {
     const marker = JSON.parse(store.objects.get(`${runPrefix}/COMPLETE`).body.toString());
     expect(marker).toMatchObject({ runId: summary.runId, counts: { oxigraph: 3, failed: 0 } });
     expect(JSON.stringify(marker)).not.toMatch(/alice|bob|jwt/);
+    // The plain marker names the kinds of content the run did not cover, never why or for which Pod.
+    expect(marker.skipped).toEqual(['atproto', 'uploads']);
 
     const decrypted = parseManifest(
       (await decrypt(store.objects.get(`${runPrefix}/manifest.json.age`).body, identity)).toString()
@@ -200,16 +204,114 @@ describe('a backup run', () => {
     }
   );
 
-  test('a Pod deleted between the listing and its dump is left out without failing the run', async () => {
+  /** A source listing `listings` in turn (the last one again after that), dumping through the stub. */
+  const listingSource = (...listings) => {
     const source = createOxigraphSource({ url: stub.url, user: 'admin', password: PASSWORD });
-    const sources = {
+    let call = 0;
+    return {
       ...options(null).sources,
-      oxigraph: { listDatasets: async () => ['alice', 'gone'], openDump: dataset => source.openDump(dataset) }
+      oxigraph: {
+        listDatasets: async () => listings[Math.min(call++, listings.length - 1)],
+        openDump: (dataset, signal) => source.openDump(dataset, signal)
+      }
     };
+  };
+
+  test('a Pod deleted between the listing and its dump is left out without failing the run', async () => {
+    const sources = listingSource(['alice', 'gone', 'settings'], ['alice', 'settings']);
     const { summary, manifest } = await runBackup(options(memoryStore(), { sources }));
     expect(summary.status).toBe('complete');
-    expect(manifest.entries.map(e => e.id)).toEqual(['oxigraph:alice', 'jwt:jwtRS256.key']);
+    expect(manifest.entries.map(e => e.id)).toEqual(['oxigraph:alice', 'oxigraph:settings', 'jwt:jwtRS256.key']);
     expect(stub.requests.filter(r => r === 'GET /gone/data?backup=1')).toHaveLength(1);
+  });
+
+  test('a dump that answers 404 while the dataset is still listed is a failure, not a deletion', async () => {
+    const sources = listingSource(['alice', 'gone', 'settings']);
+    const { summary, manifest } = await runBackup(options(memoryStore(), { sources }));
+    expect(summary.status).toBe('failed');
+    expect(summary.failures).toEqual([{ id: 'oxigraph:gone', error: expect.stringMatching(/still listed/) }]);
+    expect(manifest.entries.map(e => e.id)).toEqual(['oxigraph:alice', 'oxigraph:settings', 'jwt:jwtRS256.key']);
+  });
+
+  test('a listing without the settings dataset fails the run before anything is uploaded', async () => {
+    const store = memoryStore();
+    const { summary } = await runBackup(options(store, { sources: listingSource(['alice', 'bob']) }));
+    expect(summary.status).toBe('failed');
+    expect(summary.error).toMatch(/listing failed: the dataset listing lacks settings/);
+    expect(store.puts).toEqual([]);
+  });
+
+  test('a listing that shrank below half of the last weekly run fails the run', async () => {
+    const weekly = await runBackup(options(memoryStore()));
+    expect(weekly.state.weeklyDatasetCount).toBe(3);
+    // Four or more datasets at the last weekly run: a listing of under half of them is refused.
+    const store = memoryStore();
+    const shrunk = await runBackup(options(store, { state: { ...weekly.state, weeklyDatasetCount: 8 } }));
+    expect(shrunk.summary.status).toBe('failed');
+    expect(shrunk.summary.error).toMatch(/3 datasets, fewer than half of the 8/);
+    expect(store.puts).toEqual([]);
+    // Half is still accepted, and so is any listing when the last weekly run had fewer than four.
+    const half = await runBackup(options(memoryStore(), { state: { ...weekly.state, weeklyDatasetCount: 6 } }));
+    expect(half.summary.status).toBe('complete');
+    const small = await runBackup(options(memoryStore(), { runClass: 'daily', state: weekly.state }));
+    expect(small.summary.status).toBe('complete');
+  });
+
+  test('weekly copies are reused only in the target that stored them', async () => {
+    const weekly = await runBackup(options(memoryStore(), { targetFingerprint: 'target-a' }));
+    expect(weekly.state.targetFingerprint).toBe('target-a');
+    const same = await runBackup(
+      options(memoryStore(), { runClass: 'daily', state: weekly.state, targetFingerprint: 'target-a' })
+    );
+    expect(same.summary.counts).toMatchObject({ uploaded: 0, reused: 4 });
+
+    const warnings = [];
+    const store = memoryStore();
+    const moved = await runBackup(
+      options(store, {
+        runClass: 'daily',
+        state: weekly.state,
+        targetFingerprint: 'target-b',
+        logger: { info: () => undefined, warn: line => warnings.push(line) }
+      })
+    );
+    expect(moved.summary.status).toBe('complete');
+    expect(moved.summary.counts).toMatchObject({ uploaded: 4, reused: 0 });
+    expect(moved.manifest.entries.every(e => e.reusedFrom === undefined)).toBe(true);
+    expect(warnings.filter(w => /target or keys changed/.test(w))).toHaveLength(1);
+    // The old references are dropped, so the next daily run uploads everything too, without a second warning.
+    expect(moved.state).toMatchObject({ weekly: {}, targetFingerprint: 'target-b' });
+    const after = await runBackup(
+      options(memoryStore(), {
+        runClass: 'daily',
+        state: moved.state,
+        targetFingerprint: 'target-b',
+        logger: { info: () => undefined, warn: line => warnings.push(line) }
+      })
+    );
+    expect(after.summary.counts).toMatchObject({ uploaded: 4, reused: 0 });
+    expect(warnings.filter(w => /target or keys changed/.test(w))).toHaveLength(1);
+  });
+
+  test('an aborted run stops its dump, writes no manifest and is reported failed', async () => {
+    stub.modes.set('bob', 'stall');
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('the run passed its deadline')), 150);
+    const store = memoryStore();
+    const started = Date.now();
+    const { summary, manifest } = await runBackup(options(store, { signal: controller.signal }));
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(summary).toMatchObject({
+      status: 'failed',
+      manifestKey: null,
+      error: 'aborted: the run passed its deadline'
+    });
+    expect(manifest).toBeNull();
+    expect(store.puts.some(key => key.endsWith('manifest.json.age') || key.endsWith('/COMPLETE'))).toBe(false);
+    // bob is not retried once the run is aborted, and settings is never started.
+    expect(stub.requests.filter(r => r === 'GET /bob/data?backup=1')).toHaveLength(1);
+    expect(stub.requests.filter(r => r === 'GET /settings/data?backup=1')).toHaveLength(0);
+    expect(fs.readdirSync(path.join(dir, 'tmp'))).toEqual([]);
   });
 
   test('retries a dataset whose dump fails once', async () => {
@@ -236,6 +338,17 @@ describe('a backup run', () => {
     expect(daily.state.weekly).toEqual(weekly.state.weekly);
     const next = await runBackup(options(memoryStore(), { state: daily.state }));
     expect(next.summary.counts).toMatchObject({ uploaded: 4, reused: 0 });
+  });
+
+  test('state saves of one file run one after the other, the last one winning', async () => {
+    const file = path.join(dir, 'state', 'backup-state.json');
+    const saves = [];
+    for (let i = 0; i < 20; i++) {
+      saves.push(saveState(file, { ...emptyState(), weeklyDatasetCount: i }));
+    }
+    await Promise.all(saves);
+    expect((await loadState(file)).weeklyDatasetCount).toBe(19);
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['backup-state.json']);
   });
 
   test('an unreachable store fails the run before anything is uploaded', async () => {
@@ -277,6 +390,26 @@ describe('SQLite online backup', () => {
   });
 });
 
+/** The service's configuration in these tests: a stub target that never leaves the process. */
+function serviceConfig(dir, recipient, extra = {}) {
+  return {
+    prefix: 'pod-provider/test',
+    recipients: [recipient],
+    objectLockDays: { daily: null, weekly: null },
+    objectExpiryDays: { daily: null, weekly: null },
+    schedule: require('../lib/backup/schedule.mts').parseCron('30 3 * * *'),
+    fullWeekday: 0,
+    concurrency: 1,
+    retries: 0,
+    retryDelayMs: 0,
+    runTimeoutMs: 60 * 60 * 1000,
+    s3: { endpoint: 'https://s3.example.test', bucket: 'b' },
+    stateFile: path.join(dir, 'state.json'),
+    tempRoot: path.join(dir, 'tmp'),
+    ...extra
+  };
+}
+
 describe('the backup service', () => {
   test('is off without a target, says why, and refuses to run', async () => {
     const broker = new ServiceBroker({ logger: false });
@@ -307,20 +440,9 @@ describe('the backup service', () => {
     stub.datasets.set('alice', [quad('alice', 'a1')]);
     const identity = await generateX25519Identity();
     const recipient = await identityToRecipient(identity);
+    stub.datasets.set('settings', [quad('settings', 's1')]);
     const store = memoryStore();
-    const config = {
-      prefix: 'pod-provider/test',
-      recipients: [recipient],
-      objectLockDays: { daily: null, weekly: null },
-      schedule: require('../lib/backup/schedule.mts').parseCron('30 3 * * *'),
-      fullWeekday: 0,
-      concurrency: 1,
-      retries: 0,
-      retryDelayMs: 0,
-      s3: { endpoint: 'https://s3.example.test', bucket: 'b' },
-      stateFile: path.join(dir, 'state.json'),
-      tempRoot: path.join(dir, 'tmp')
-    };
+    const config = serviceConfig(dir, recipient);
     const failed = [];
     const broker = new ServiceBroker({ logger: false });
     broker.createService({
@@ -340,9 +462,11 @@ describe('the backup service', () => {
     await broker.start();
     try {
       const summary = await broker.call('backup.run', { full: true });
-      expect(summary).toMatchObject({ status: 'complete', runClass: 'weekly', counts: { oxigraph: 1 } });
+      expect(summary).toMatchObject({ status: 'complete', runClass: 'weekly', counts: { oxigraph: 2 } });
       const saved = JSON.parse(fs.readFileSync(config.stateFile, 'utf8'));
-      expect(Object.keys(saved.weekly)).toEqual(['oxigraph:alice']);
+      expect(Object.keys(saved.weekly)).toEqual(['oxigraph:alice', 'oxigraph:settings']);
+      expect(saved.weeklyDatasetCount).toBe(2);
+      expect(saved.targetFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(saved.lastSuccess.runId).toBe(summary.runId);
       const status = await broker.call('backup.status');
       expect(status).toMatchObject({ enabled: true, running: false, lastRun: { runId: summary.runId } });
@@ -355,11 +479,130 @@ describe('the backup service', () => {
       expect(failed).toEqual([{ runId: second.runId, runClass: 'daily', failed: 1, error: null }]);
 
       await expect(broker.call('backup.deleteDataset', { dataset: 'alice' })).resolves.toEqual({ forgotten: true });
-      expect(JSON.parse(fs.readFileSync(config.stateFile, 'utf8')).weekly).toEqual({});
+      const afterDelete = JSON.parse(fs.readFileSync(config.stateFile, 'utf8'));
+      expect(Object.keys(afterDelete.weekly)).toEqual(['oxigraph:settings']);
+      // The deleted Pod is not expected in the next listing.
+      expect(afterDelete.weeklyDatasetCount).toBe(1);
     } finally {
       await broker.stop();
       await new Promise(resolve => stub.server.close(resolve));
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe('runs that stall, throw or overlap', () => {
+    let dir;
+    let stub;
+    let recipient;
+    let broker;
+    let failed;
+    let service;
+
+    async function start(extra = {}, methods = {}) {
+      failed = [];
+      broker = new ServiceBroker({ logger: false });
+      const config = serviceConfig(dir, recipient, extra);
+      broker.createService({
+        mixins: [BackupService],
+        methods: {
+          readConfig: () => ({ enabled: true, config }),
+          createObjectStore: () => memoryStore(),
+          createSources: () => ({
+            oxigraph: createOxigraphSource({ url: stub.url, user: 'admin', password: PASSWORD }),
+            atproto: { dir: null, reason: 'none' },
+            jwtDir: null,
+            uploadsDir: null
+          }),
+          ...methods
+        }
+      });
+      broker.createService({ name: 'watcher', events: { 'backup.failed': ctx => failed.push(ctx.params) } });
+      await broker.start();
+      service = broker.getLocalService('backup');
+      return config;
+    }
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+
+    beforeEach(async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-service-test-'));
+      stub = await startStubOxigraph();
+      stub.datasets.set('alice', [quad('alice', 'a1')]);
+      stub.datasets.set('settings', [quad('settings', 's1')]);
+      recipient = await identityToRecipient(await generateX25519Identity());
+    });
+    afterEach(async () => {
+      await broker?.stop();
+      broker = null;
+      stub.server.closeAllConnections();
+      await new Promise(resolve => stub.server.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    test('removes temporary folders left by an interrupted run when it starts', async () => {
+      const tempRoot = path.join(dir, 'tmp');
+      fs.mkdirSync(path.join(tempRoot, 'activitypods-backup-old'), { recursive: true });
+      fs.writeFileSync(path.join(tempRoot, 'activitypods-backup-old', 'x.age'), 'sealed');
+      fs.mkdirSync(path.join(tempRoot, 'something-else'));
+      await start();
+      expect(fs.readdirSync(tempRoot)).toEqual(['something-else']);
+    });
+
+    test('a run past its deadline is aborted and reported failed', async () => {
+      stub.modes.set('alice', 'stall');
+      await start({ runTimeoutMs: 100 });
+      const summary = await broker.call('backup.run', {});
+      expect(summary).toMatchObject({
+        status: 'failed',
+        error: expect.stringMatching(/^aborted: the run passed its deadline/)
+      });
+      await settle();
+      expect(failed).toEqual([
+        { runId: summary.runId, runClass: 'daily', failed: 1, error: expect.stringMatching(/deadline/) }
+      ]);
+    });
+
+    test('a run that throws emits backup.failed', async () => {
+      await start(
+        {},
+        {
+          createSources() {
+            throw new Error('no sources here');
+          }
+        }
+      );
+      await expect(broker.call('backup.run', { full: true })).rejects.toThrow('no sources here');
+      await settle();
+      expect(failed).toEqual([{ runId: null, runClass: 'weekly', failed: null, error: 'no sources here' }]);
+      expect(service.running).toBeNull();
+    });
+
+    test('a scheduled run is skipped, and reported, while the previous one is still going', async () => {
+      stub.modes.set('alice', 'stall');
+      await start();
+      const first = service.startRun(false);
+      await service.runScheduled(false);
+      await settle();
+      expect(failed).toEqual([
+        { runId: null, runClass: 'daily', failed: 0, error: 'skipped: the previous run was still going' }
+      ]);
+      service.runAbort.abort(new Error('test over'));
+      await expect(first).resolves.toMatchObject({ summary: { status: 'failed' } });
+    });
+
+    test('stopping the service aborts the run in progress and arms no timer', async () => {
+      stub.modes.set('alice', 'stall');
+      await start();
+      const run = service.startRun(false);
+      while (!stub.requests.some(r => r === 'GET /alice/data?backup=1')) await settle();
+      const started = Date.now();
+      await broker.stop();
+      broker = null;
+      expect(Date.now() - started).toBeLessThan(5000);
+      await expect(run).resolves.toMatchObject({
+        summary: { status: 'failed', error: 'aborted: the service is stopping' }
+      });
+      expect(service.timer).toBeNull();
+      expect(fs.readdirSync(path.join(dir, 'tmp'))).toEqual([]);
+    });
   });
 });

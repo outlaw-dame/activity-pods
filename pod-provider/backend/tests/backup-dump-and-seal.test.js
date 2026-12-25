@@ -101,6 +101,10 @@ describe('sealing (zstd, then age)', () => {
     expect(() => parseRecipients(identity)).toThrow(/private key/);
     expect(() => parseRecipients(`${recipient},${identity}`)).toThrow(/private key/);
     expect(() => parseRecipients('age1notakey')).toThrow(/not an age public key/);
+    // A malformed entry is not echoed, not even its start: it may be a secret pasted in the wrong place.
+    expect(() => parseRecipients(`${recipient}, age1pastedSecretValue`)).toThrow(
+      'BACKUP_AGE_RECIPIENTS: entry 2 of 2 is not an age public key'
+    );
   });
 });
 
@@ -138,6 +142,17 @@ describe('backup configuration and schedule', () => {
       retries: 2
     });
     expect(on.config.schedule.expression).toBe('30 3 * * *');
+    expect(on.config.runTimeoutMs).toBe(360 * 60 * 1000);
+    expect(on.config.s3.conditionalPut).toBe(false);
+    expect(readBackupConfig({ ...complete, BACKUP_RUN_TIMEOUT_MINUTES: '5' }, defaults).config.runTimeoutMs).toBe(
+      300000
+    );
+    expect(
+      readBackupConfig({ ...complete, BACKUP_S3_CONDITIONAL_PUT: 'true' }, defaults).config.s3.conditionalPut
+    ).toBe(true);
+    expect(readBackupConfig({ ...complete, BACKUP_S3_CONDITIONAL_PUT: 'yes' }, defaults).reason).toMatch(
+      /CONDITIONAL_PUT must be true or false/
+    );
     const locked = readBackupConfig(
       { ...complete, BACKUP_OBJECT_LOCK_DAYS: '30', BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '84' },
       defaults
@@ -153,18 +168,61 @@ describe('backup configuration and schedule', () => {
       endpoint: 'https://gateway.storjshare.io',
       region: 'us1',
       forcePathStyle: true,
-      checksums: 'when_required'
+      checksums: 'when_required',
+      conditionalPut: false
     });
     expect(storj.config.objectExpiryDays).toEqual({ daily: 30, weekly: 84 });
+    // A daily lock without a weekly one is refused, not taken over for weekly objects.
     expect(
       readBackupConfig({ ...rest, BACKUP_S3_PROVIDER: 'storj', BACKUP_OBJECT_LOCK_DAYS: '40' }, defaults).reason
-    ).toMatch(/EXPIRE_DAYS must not be shorter/);
+    ).toMatch(/BACKUP_OBJECT_LOCK_DAYS is set but BACKUP_OBJECT_LOCK_WEEKLY_DAYS is not: set it to at least 54/);
+    expect(
+      readBackupConfig(
+        { ...rest, BACKUP_S3_PROVIDER: 'storj', BACKUP_OBJECT_LOCK_DAYS: '40', BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '84' },
+        defaults
+      ).reason
+    ).toMatch(/BACKUP_OBJECT_EXPIRE_DAYS must not be shorter/);
+    expect(
+      readBackupConfig(
+        { ...rest, BACKUP_S3_PROVIDER: 'storj', BACKUP_OBJECT_LOCK_DAYS: '30', BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '84' },
+        defaults
+      ).config.objectLockDays
+    ).toEqual({ daily: 30, weekly: 84 });
     const own = readBackupConfig({ ...complete, BACKUP_S3_PROVIDER: 'storj' }, defaults);
     expect(own.config.s3).toMatchObject({ endpoint: 'https://s3.example.test', region: 'auto' });
     expect(readBackupConfig({ ...complete, BACKUP_S3_PROVIDER: 'nope' }, defaults)).toEqual({
       enabled: false,
       reason: 'BACKUP_S3_PROVIDER "nope" is not one of: storj'
     });
+  });
+
+  test('keeps weekly objects at least 14 days longer than daily ones, which point to them', () => {
+    const read = extra => readBackupConfig({ ...complete, ...extra }, defaults);
+    expect(read({ BACKUP_OBJECT_LOCK_DAYS: '30', BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '43' }).reason).toMatch(
+      /BACKUP_OBJECT_LOCK_WEEKLY_DAYS \(43\) must be at least BACKUP_OBJECT_LOCK_DAYS \+ 14 \(44\)/
+    );
+    expect(read({ BACKUP_OBJECT_LOCK_DAYS: '30', BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '44' }).config.objectLockDays).toEqual(
+      {
+        daily: 30,
+        weekly: 44
+      }
+    );
+    expect(read({ BACKUP_OBJECT_EXPIRE_DAYS: '30' }).reason).toMatch(
+      /BACKUP_OBJECT_EXPIRE_DAYS is set but BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS is not/
+    );
+    expect(read({ BACKUP_OBJECT_EXPIRE_DAYS: '30', BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS: '40' }).reason).toMatch(
+      /EXPIRE_WEEKLY_DAYS \(40\) must be at least/
+    );
+    // Weekly values alone are fine (nothing daily points to them for longer than they are kept).
+    expect(read({ BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '84' }).config.objectLockDays).toEqual({ daily: null, weekly: 84 });
+    expect(
+      read({
+        BACKUP_OBJECT_LOCK_DAYS: '30',
+        BACKUP_OBJECT_LOCK_WEEKLY_DAYS: '84',
+        BACKUP_OBJECT_EXPIRE_DAYS: '30',
+        BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS: '80'
+      }).reason
+    ).toMatch(/BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS must not be shorter than BACKUP_OBJECT_LOCK_WEEKLY_DAYS/);
   });
 
   test('turns off with a reason on a malformed value', () => {

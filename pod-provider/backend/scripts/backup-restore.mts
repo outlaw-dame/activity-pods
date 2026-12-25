@@ -1,8 +1,8 @@
 /**
  * Restores a backup made by services/backup.service.mts. Run by an operator, never by the server:
  *
- *   node scripts/backup-restore.mts --manifest <manifest.json.age> --identity <age identity file> \
- *     (--objects-dir <local copy of the bucket> | --s3) \
+ *   node scripts/backup-restore.mts (--manifest <manifest.json.age> | --manifest-key <its key>) \
+ *     --identity <age identity file> (--objects-dir <local copy of the bucket> | --s3 [--allow-overwritten]) \
  *     [--oxigraph-url <url> --oxigraph-password-file <file> [--oxigraph-user admin]] \
  *     [--files-dir <dir>] [--only oxigraph|atproto|jwt|uploads]... [--dataset <name>]... [--did <did>]... \
  *     [--replace] [--list]
@@ -10,7 +10,14 @@
  * - The manifest and every object are decrypted with the identity (the private key of one of BACKUP_AGE_RECIPIENTS),
  *   read from the file named on the command line, never from the environment or the backend's configuration.
  * - Objects are read from a local copy of the bucket (`--objects-dir`, keys as paths under it, e.g. after
- *   `rclone copy`), or straight from the bucket with `--s3` and the BACKUP_S3_* variables of a read-only key.
+ *   `rclone copy`), or straight from the bucket with `--s3` and the BACKUP_S3_* variables of a read+list key (never
+ *   the server's write-only key). `--manifest-key` reads the manifest from there too.
+ * - Overwrites: Object Lock keeps each version, not each key, and age does not say who encrypted an object, so a
+ *   server that holds the write key could put a forged object at an existing key. With `--s3`, the manifest and each
+ *   object are read only once ListObjectVersions shows a single version of that exact key (and that version is the
+ *   one read); a key with more versions or a delete marker is refused, or with `--allow-overwritten` its oldest
+ *   version is read, with a warning. A bucket without versioning, and a local copy (`--objects-dir`), cannot show
+ *   overwrites: a warning says so.
  * - Each object's SHA-256 is checked before it is decrypted, and the content's SHA-256 after.
  * - Oxigraph datasets: the dataset is created (an existing non-empty one is refused unless --replace), the N-Quads
  *   are loaded with `POST /<dataset>/data`, then the restored dataset is dumped again (`?backup=1`, so the server must
@@ -32,7 +39,7 @@ import { parseArgs } from 'node:util';
 import BetterSqlite3 from 'better-sqlite3';
 import { parseManifest } from '../lib/backup/manifest.mts';
 import type { Manifest, ManifestEntry } from '../lib/backup/manifest.mts';
-import type { ObjectReader } from '../lib/backup/object-store.mts';
+import type { ObjectReader, ObjectVersion } from '../lib/backup/object-store.mts';
 import { DigestStream, openSealed } from '../lib/backup/seal.mts';
 import { DumpVerifier } from '../lib/backup/dump-verifier.mts';
 import { createOxigraphSource } from '../lib/backup/oxigraph-source.mts';
@@ -77,6 +84,64 @@ export function directoryReader(dir: string): ObjectReader {
       const file = path.resolve(root, key);
       if (!file.startsWith(`${root}${path.sep}`)) throw new Error(`object key escapes the directory: ${key}`);
       return fs.createReadStream(file);
+    }
+  };
+}
+
+/** The oldest of a key's versions: by LastModified, then by list position (S3 lists each key's versions newest first). */
+export function oldestVersion(versions: readonly ObjectVersion[]): ObjectVersion {
+  const ordered = versions
+    .map((version, index) => ({ version, index }))
+    .sort((a, b) => {
+      const at = a.version.lastModified?.getTime() ?? 0;
+      const bt = b.version.lastModified?.getTime() ?? 0;
+      return at !== bt ? at - bt : b.index - a.index;
+    });
+  return ordered[0]!.version;
+}
+
+const versionIdOf = (version: ObjectVersion) => version.versionId ?? undefined;
+
+/**
+ * A reader that checks each key's versions before reading it (see the head of this file). `warn` gets each warning;
+ * the one about a bucket that cannot show versions is given once.
+ */
+export function versionCheckedReader(
+  reader: ObjectReader,
+  options: { allowOverwritten?: boolean; warn: (line: string) => void }
+): ObjectReader {
+  let warnedUnchecked = false;
+  const unchecked = (why: string) => {
+    if (warnedUnchecked) return;
+    warnedUnchecked = true;
+    options.warn(`warning: ${why}, so this restore cannot tell whether an object was overwritten after the backup`);
+  };
+  return {
+    async get(key) {
+      const listed = reader.listVersions ? await reader.listVersions(key) : null;
+      if (!listed) {
+        unchecked('the bucket answers no version list');
+        return reader.get(key);
+      }
+      const { versions, deleteMarkers } = listed;
+      if (versions.length === 0) {
+        throw new Error(`${key}: no stored version${deleteMarkers ? ` (${deleteMarkers} delete marker(s))` : ''}`);
+      }
+      if (versions.every(v => !v.versionId || v.versionId === 'null')) {
+        unchecked('the bucket is not versioned');
+        return reader.get(key);
+      }
+      if (versions.length === 1 && deleteMarkers === 0) return reader.get(key, versionIdOf(versions[0]!));
+      const changes = `${versions.length} version(s)${deleteMarkers ? ` and ${deleteMarkers} delete marker(s)` : ''}`;
+      if (!options.allowOverwritten) {
+        throw new Error(
+          `${key} has ${changes}: it was replaced or deleted after the backup wrote it. Refusing; ` +
+            '--allow-overwritten reads its oldest version instead'
+        );
+      }
+      const oldest = oldestVersion(versions);
+      options.warn(`warning: ${key} has ${changes}; reading its oldest version (${oldest.versionId})`);
+      return reader.get(key, versionIdOf(oldest));
     }
   };
 }
@@ -231,14 +296,49 @@ export async function loadManifest(file: string, identities: string[]): Promise<
   return decryptManifest(fs.createReadStream(file), identities);
 }
 
+/** The manifest at `key`, read through `reader` (a versionCheckedReader for --s3). */
+export async function loadManifestFrom(
+  reader: ObjectReader,
+  key: string,
+  identities: string[],
+  warn: (line: string) => void = () => undefined
+): Promise<Manifest> {
+  const manifest = await decryptManifest(await reader.get(key), identities);
+  const expected = `${manifest.prefix}/${manifest.runClass}/runs/${manifest.runId}/manifest.json.age`;
+  if (expected !== key) warn(`warning: the manifest at ${key} describes run ${manifest.runId}, stored as ${expected}`);
+  return manifest;
+}
+
+async function createS3Reader(): Promise<ObjectReader> {
+  const { createS3ObjectReader } = await import('../lib/backup/s3-object-store.mts');
+  const { PROVIDER_PRESETS } = await import('../lib/backup/config.mts');
+  const preset = PROVIDER_PRESETS[(process.env.BACKUP_S3_PROVIDER || '').trim().toLowerCase()] || {};
+  const env: NodeJS.ProcessEnv = {
+    ...preset,
+    ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v))
+  };
+  return createS3ObjectReader({
+    endpoint: env.BACKUP_S3_ENDPOINT || '',
+    region: env.BACKUP_S3_REGION || '',
+    bucket: env.BACKUP_S3_BUCKET || '',
+    accessKeyId: env.BACKUP_S3_ACCESS_KEY_ID || '',
+    secretAccessKey: env.BACKUP_S3_SECRET_ACCESS_KEY || '',
+    forcePathStyle: (env.BACKUP_S3_FORCE_PATH_STYLE || '').toLowerCase() === 'true',
+    checksums: (env.BACKUP_S3_CHECKSUMS || '').toLowerCase() === 'when_required' ? 'when_required' : 'when_supported',
+    conditionalPut: false
+  });
+}
+
 async function main(argv: string[]): Promise<number> {
   const { values } = parseArgs({
     args: argv,
     options: {
       manifest: { type: 'string' },
+      'manifest-key': { type: 'string' },
       identity: { type: 'string' },
       'objects-dir': { type: 'string' },
       s3: { type: 'boolean' },
+      'allow-overwritten': { type: 'boolean' },
       'oxigraph-url': { type: 'string' },
       'oxigraph-user': { type: 'string', default: 'admin' },
       'oxigraph-password-file': { type: 'string' },
@@ -251,18 +351,56 @@ async function main(argv: string[]): Promise<number> {
       help: { type: 'boolean' }
     }
   });
-  if (values.help || !values.manifest || !values.identity) {
+  const manifestGiven = Boolean(values.manifest) !== Boolean(values['manifest-key']);
+  if (values.help || !manifestGiven || !values.identity) {
     console.log(
-      'Usage: node scripts/backup-restore.mts --manifest FILE --identity FILE (--objects-dir DIR | --s3) ' +
-        '[--oxigraph-url URL --oxigraph-password-file FILE] [--files-dir DIR] [--only GROUP] [--dataset NAME] ' +
-        '[--did DID] [--replace] [--list]'
+      'Usage: node scripts/backup-restore.mts (--manifest FILE | --manifest-key KEY) --identity FILE ' +
+        '(--objects-dir DIR | --s3 [--allow-overwritten]) [--oxigraph-url URL --oxigraph-password-file FILE] ' +
+        '[--files-dir DIR] [--only GROUP] [--dataset NAME] [--did DID] [--replace] [--list]'
     );
     return values.help ? 0 : 2;
+  }
+  if (values['objects-dir'] && values.s3) {
+    console.error('Give --objects-dir or --s3, not both');
+    return 2;
+  }
+  if (values['allow-overwritten'] && !values.s3) {
+    console.error('--allow-overwritten applies to --s3 only');
+    return 2;
+  }
+  const warn = (line: string) => console.warn(line);
+  let reader: ObjectReader | null = null;
+  if (values['objects-dir']) {
+    reader = directoryReader(values['objects-dir']);
+    warn(
+      'warning: a local copy cannot show whether an object was overwritten in the bucket after the backup wrote it; ' +
+        'restore with --s3 (and a read+list key) to have each key checked for other versions'
+    );
+  } else if (values.s3) {
+    reader = versionCheckedReader(await createS3Reader(), {
+      allowOverwritten: Boolean(values['allow-overwritten']),
+      warn
+    });
   }
   const identityStat = fs.statSync(values.identity);
   if (identityStat.mode & 0o077) console.warn(`warning: ${values.identity} is readable by other users`);
   const identities = readIdentityFile(values.identity);
-  const manifest = await loadManifest(values.manifest, identities);
+  let manifest: Manifest;
+  if (values['manifest-key']) {
+    if (!reader) {
+      console.error('--manifest-key needs --s3 or --objects-dir');
+      return 2;
+    }
+    manifest = await loadManifestFrom(reader, values['manifest-key'], identities, warn);
+  } else {
+    if (values.s3) {
+      warn(
+        'warning: the manifest was read from a local file, so its versions in the bucket were not checked; ' +
+          'give --manifest-key to read and check it there'
+      );
+    }
+    manifest = await loadManifest(values.manifest!, identities);
+  }
   console.log(
     `run ${manifest.runId} (${manifest.runClass}), ${manifest.entries.length} objects, ` +
       `${manifest.failures.length} failed at backup time${manifest.failures.length ? ' (a partial run)' : ''}`
@@ -275,26 +413,7 @@ async function main(argv: string[]): Promise<number> {
     }
     return 0;
   }
-  let reader: ObjectReader;
-  if (values['objects-dir']) reader = directoryReader(values['objects-dir']);
-  else if (values.s3) {
-    const { createS3ObjectReader } = await import('../lib/backup/s3-object-store.mts');
-    const { PROVIDER_PRESETS } = await import('../lib/backup/config.mts');
-    const preset = PROVIDER_PRESETS[(process.env.BACKUP_S3_PROVIDER || '').trim().toLowerCase()] || {};
-    const env: NodeJS.ProcessEnv = {
-      ...preset,
-      ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v))
-    };
-    reader = createS3ObjectReader({
-      endpoint: env.BACKUP_S3_ENDPOINT || '',
-      region: env.BACKUP_S3_REGION || '',
-      bucket: env.BACKUP_S3_BUCKET || '',
-      accessKeyId: env.BACKUP_S3_ACCESS_KEY_ID || '',
-      secretAccessKey: env.BACKUP_S3_SECRET_ACCESS_KEY || '',
-      forcePathStyle: (env.BACKUP_S3_FORCE_PATH_STYLE || '').toLowerCase() === 'true',
-      checksums: (env.BACKUP_S3_CHECKSUMS || '').toLowerCase() === 'when_required' ? 'when_required' : 'when_supported'
-    });
-  } else {
+  if (!reader) {
     console.error('Give --objects-dir or --s3');
     return 2;
   }

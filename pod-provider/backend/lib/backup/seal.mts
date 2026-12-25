@@ -78,25 +78,29 @@ export function assertRecipients(recipients: readonly string[]): void {
 
 /**
  * Compress, encrypt and write `source` to `dest` (created, owner-only; it must not exist), passing it first through
- * `checks` (e.g. the dump verifier), which can fail the whole write. Returns the size and SHA-256 of the file, i.e. of
+ * `checks` (e.g. the dump verifier), which can fail the whole write; `signal` aborts it. Returns the size and SHA-256 of the file, i.e. of
  * the bytes that will be uploaded.
  */
 export async function sealToFile(
   source: Readable,
   dest: string,
   recipients: readonly string[],
-  checks: Transform[] = []
+  checks: Transform[] = [],
+  signal?: AbortSignal
 ): Promise<Digest> {
   const digest = new DigestStream();
   try {
-    await pipeline([
-      source,
-      ...checks,
-      zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL } }),
-      encryptStream(recipients),
-      digest,
-      fs.createWriteStream(dest, { flags: 'wx', mode: 0o600 })
-    ]);
+    await pipeline(
+      [
+        source,
+        ...checks,
+        zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL } }),
+        encryptStream(recipients),
+        digest,
+        fs.createWriteStream(dest, { flags: 'wx', mode: 0o600 })
+      ],
+      signal ? { signal } : {}
+    );
   } catch (error) {
     await fs.promises.rm(dest, { force: true });
     throw error;

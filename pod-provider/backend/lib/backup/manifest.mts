@@ -4,8 +4,8 @@
  * The manifest is uploaded last and encrypted like everything else, because it names the Pods (datasets and DIDs)
  * that the opaque object keys hide. It lists every object the run's restore needs: those uploaded by this run, and,
  * on a daily run, the unchanged ones it points to in the last weekly run. A run without a manifest is a failed run.
- * The COMPLETE marker beside it is plain JSON with counts and times only, so an operator or a monitor can see that a
- * run finished without any key; it is written only when no item failed.
+ * The COMPLETE marker beside it is plain JSON with counts, times and skipped kinds only, so an operator or a monitor
+ * can see that a run finished without any key; it is written only when no item failed.
  */
 
 export const MANIFEST_FORMAT = 'activitypods-backup';
@@ -91,7 +91,10 @@ export function countEntries(entries: readonly ManifestEntry[], failures: readon
   return counts;
 }
 
-/** The plain completion marker: counts and times, never a Pod name. */
+/**
+ * The plain completion marker: counts, times and the kinds of content the run did not cover (e.g. `atproto` on a
+ * process that owns no repository shard), never a Pod name.
+ */
 export function completionMarker(manifest: Manifest): Record<string, unknown> {
   return {
     format: MANIFEST_FORMAT,
@@ -100,7 +103,8 @@ export function completionMarker(manifest: Manifest): Record<string, unknown> {
     runClass: manifest.runClass,
     startedAt: manifest.startedAt,
     finishedAt: manifest.finishedAt,
-    counts: manifest.counts
+    counts: manifest.counts,
+    skipped: Object.keys(manifest.skipped).sort()
   };
 }
 

@@ -43,10 +43,11 @@ export function createOxigraphSource(target: TriplestoreTarget, options: Oxigrap
   const idleTimeoutMs = options.idleTimeoutMs ?? 120_000;
 
   return {
-    async listDatasets(): Promise<string[]> {
+    async listDatasets(signal?: AbortSignal): Promise<string[]> {
+      const timeout = AbortSignal.timeout(30_000);
       const response = await fetchImpl(`${root}/$/datasets`, {
         headers: { Authorization: authorization, Accept: 'application/json' },
-        signal: AbortSignal.timeout(30_000)
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
       });
       if (!response.ok) throw new Error(`GET /$/datasets: ${response.status}`);
       const body = (await response.json()) as { datasets?: { 'ds.name'?: unknown }[] };
@@ -56,20 +57,30 @@ export function createOxigraphSource(target: TriplestoreTarget, options: Oxigrap
       return names.sort();
     },
 
-    /** The dataset's backup dump as a stream; it errors if the server goes quiet for idleTimeoutMs. */
-    async openDump(dataset: string): Promise<Readable> {
+    /**
+     * The dataset's backup dump as a stream; it errors if the server goes quiet for idleTimeoutMs, or when `signal`
+     * aborts. A 404 throws DatasetGoneError: the caller decides whether the dataset was really deleted.
+     */
+    async openDump(dataset: string, signal?: AbortSignal): Promise<Readable> {
       assertDatasetName(dataset);
       const controller = new AbortController();
       let timer = setTimeout(() => controller.abort(new Error('the dump stalled')), idleTimeoutMs);
+      const onAbort = () => controller.abort(signal?.reason ?? new Error('aborted'));
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+      const release = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
       const response = await fetchImpl(`${root}/${encodeURIComponent(dataset)}/data?backup=1`, {
         headers: { Authorization: authorization, Accept: 'application/n-quads' },
         signal: controller.signal
       }).catch(error => {
-        clearTimeout(timer);
+        release();
         throw error;
       });
       if (!response.ok || !response.body) {
-        clearTimeout(timer);
+        release();
         if (response.status === 404) throw new DatasetGoneError(dataset);
         const text = await response.text().catch(() => '');
         throw new Error(`GET /${dataset}/data?backup=1: ${response.status} ${text.slice(0, 200)}`);
@@ -85,7 +96,7 @@ export function createOxigraphSource(target: TriplestoreTarget, options: Oxigrap
           callback();
         }
       });
-      watchdog.on('close', () => clearTimeout(timer));
+      watchdog.on('close', release);
       const body = Readable.fromWeb(response.body as unknown as NodeWebReadableStream);
       // pipe() does not pass errors on; a failed or aborted body must fail the dump.
       body.on('error', error => watchdog.destroy(error));

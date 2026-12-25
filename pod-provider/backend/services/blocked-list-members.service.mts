@@ -31,6 +31,8 @@ export const LIST_CHANGED_EVENT = 'blocked-list-members.list-changed';
 const SUBSCRIPTIONS_TTL_MS = 60 * 1000;
 const MEMBERS_TTL_MS = 5 * 60 * 1000;
 const RETRY_MS = 30 * 1000;
+/** A list read only in part: the sidecar is still reading the rest of it, which takes seconds. */
+const PARTIAL_RETRY_MS = 5 * 1000;
 const ALIAS_TTL_MS = 5 * 60 * 1000;
 const FIRST_READ_WAIT_MS = 5 * 1000;
 /** How long a list that has never answered may leave checks unsettled, and how soon it is asked again meanwhile. */
@@ -182,6 +184,15 @@ export const BlockedListMembersService = {
       for (const list of this.lists.values()) {
         if (sameIri(list.uri, ctx.params?.listUri as string)) list.readAt = 0;
       }
+      // Apps keep the members too: those known here to block this list are named to them.
+      const ownerUris: string[] = [];
+      for (const [ownerUri, { value }] of this.subscriptions) {
+        if (value.some(({ uri }) => sameIri(uri, ctx.params?.listUri as string))) ownerUris.push(ownerUri);
+      }
+      if (ownerUris.length === 0) return;
+      this.broker.call('atproto.block-enforcement.noteChanged', { ownerUris }).catch((error: unknown) => {
+        this.logger.warn('[blocked-list-members] apps were not told about a changed list', errorMessage(error));
+      });
     }
   },
   methods: {
@@ -260,7 +271,7 @@ export const BlockedListMembersService = {
         if (answer?.complete === false) {
           // Read only in part: who was on it before stays on it, and the rest is asked for again soon.
           for (const id of list.members || []) members.add(id);
-          dueAt = startedAt - this.settings.membersTtlMs + RETRY_MS;
+          dueAt = startedAt - this.settings.membersTtlMs + PARTIAL_RETRY_MS;
         }
         list.members = members;
       } catch (error) {

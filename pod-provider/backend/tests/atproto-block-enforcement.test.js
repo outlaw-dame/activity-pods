@@ -597,3 +597,69 @@ describe('notices from the sidecar', () => {
     expect(service.safeTokenEquals('', service.parseBearerToken('Bearer '))).toBe(false);
   });
 });
+
+describe('telling apps whose blocks changed', () => {
+  const ORIGINAL = process.env.POD_BLOCK_ENFORCEMENT;
+  const PATH = '/api/internal/atproto/blocks/changed';
+  beforeEach(() => {
+    delete process.env.POD_BLOCK_ENFORCEMENT;
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    if (ORIGINAL !== undefined) process.env.POD_BLOCK_ENFORCEMENT = ORIGINAL;
+  });
+  function start(answers = []) {
+    const service = createService(createSidecar());
+    const told = [];
+    service.fetchImpl = jest.fn(async (url, init) => {
+      told.push([new URL(url).pathname, JSON.parse(init.body).canonicalAccountIds]);
+      return jsonResponse(answers.shift() || 200, {});
+    });
+    const changed = (event, ownerUri) => serviceDefinition.events[event].call(service, { params: { ownerUri } });
+    return { service, told, changed };
+  }
+
+  test('one notice for the changes of a moment, on either protocol, naming only the owners', async () => {
+    const { service, told, changed } = start();
+    changed(INVALIDATE_EVENT, ALICE);
+    changed(INVALIDATE_EVENT, ALICE);
+    changed('activitypub.block-enforcement.invalidate', BOB);
+    changed(INVALIDATE_EVENT, null);
+    expect(told).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(told).toEqual([[PATH, [ALICE, BOB]]]);
+    serviceDefinition.actions.noteChanged.handler.call(service, { params: { ownerUris: [BOB] } });
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(told[1]).toEqual([PATH, [BOB]]);
+    await jest.advanceTimersByTimeAsync(120000);
+    expect(told).toHaveLength(2);
+  });
+
+  test('a notice that fails is tried again, a few times at most', async () => {
+    const once = start([502]);
+    once.changed(INVALIDATE_EVENT, ALICE);
+    await jest.advanceTimersByTimeAsync(1000);
+    once.changed(INVALIDATE_EVENT, BOB);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(
+      once.told
+        .slice(1)
+        .flatMap(([, owners]) => owners)
+        .sort()
+    ).toEqual([ALICE, BOB]);
+
+    const never = start(Array(20).fill(503));
+    never.changed(INVALIDATE_EVENT, ALICE);
+    await jest.advanceTimersByTimeAsync(300000);
+    expect(never.told).toHaveLength(4);
+    expect(never.service.logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  test('a sidecar that does not know the notice is not asked again', async () => {
+    const { told, changed } = start([404]);
+    changed(INVALIDATE_EVENT, ALICE);
+    await jest.advanceTimersByTimeAsync(120000);
+    expect(told).toHaveLength(1);
+  });
+});

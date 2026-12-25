@@ -246,5 +246,28 @@ describe('reading blocked lists', () => {
     await among([]);
     await new Promise(resolve => setImmediate(resolve));
     expect((await among([CAROL])).blocked).toEqual([CAROL]);
+
+    // Apps keep the members too: who blocks the list is named to them, and nobody else.
+    lists.events['blocked-list-members.list-changed'].call(services.lists, { params: { listUri: AP_LIST } });
+    expect(broker.call).toHaveBeenLastCalledWith('atproto.block-enforcement.noteChanged', { ownerUris: [ALICE] });
+    broker.call.mockClear();
+    lists.events['blocked-list-members.list-changed'].call(services.lists, { params: { listUri: `${AP_LIST}2` } });
+    expect(broker.call).not.toHaveBeenCalled();
+  });
+
+  test('a list read only in part is asked for again within seconds', async () => {
+    const { among, state } = setup({ members: { [AP_LIST]: [MALLORY] } });
+    state.complete = false;
+    await among([]);
+    const at = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(at + 6000);
+    try {
+      state.members = { [AP_LIST]: [MALLORY, CAROL] };
+      await among([]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect((await among([CAROL])).blocked).toEqual([CAROL]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

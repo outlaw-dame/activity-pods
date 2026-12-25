@@ -49,6 +49,7 @@ const { SharedRemoteStoreMiddleware } = require('./middlewares/shared-remote-sto
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
+const { CollectionReadAccessMiddleware } = require('./middlewares/collection-read-access.mts');
 const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
 const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
 const { PostEditHistoryMiddleware } = require('./middlewares/post-edit-history.mts');
@@ -161,6 +162,8 @@ function createPodCellMiddlewares() {
   middlewares.push(
     CacherMiddleware(cacherConfig),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
+    // WebAclMiddleware leaves collections to the triplestore, which checks no rights. Keep it before AppControl.
+    CollectionReadAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
     // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
     // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.

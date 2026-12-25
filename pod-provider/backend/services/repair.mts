@@ -52,6 +52,23 @@ const namedNode = (value: string) => dataModel.namedNode(value);
 const triple = (subject: unknown, predicate: unknown, object: unknown) =>
   dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
 
+const AS = 'https://www.w3.org/ns/activitystreams#';
+/** What links a collection that is created readable by anyone (an actor's or a post's) to its owner. */
+const PUBLIC_COLLECTION_PREDICATES = [
+  'http://www.w3.org/ns/ldp#inbox',
+  `${AS}outbox`,
+  `${AS}followers`,
+  `${AS}following`,
+  `${AS}liked`,
+  `${AS}likes`,
+  `${AS}shares`,
+  `${AS}replies`,
+  `${AS}context`,
+  'https://w3id.org/fep/f228#contextHistory',
+  'http://joinmastodon.org/ns#featured',
+  'https://purl.archive.org/socialweb/mls#keyPackages'
+];
+
 /**
  * Service to repair Pods data
  */
@@ -251,6 +268,52 @@ export const RepairService = {
               });
             }
           }
+        }
+      }
+    },
+    /**
+     * Give anonymous read to the public collections (followers, outbox, a post's replies...) that have no
+     * authorization at all: those whose creation was cut short, and the replies collections reply-policies used to
+     * create without any. Collections are refused to whoever has no read right, so these can't be read otherwise.
+     * A collection with any authorization of its own is left alone: its owner may have closed it.
+     */
+    async addMissingCollectionRights(this: RepairServiceThis, ctx: RepairContext) {
+      const { username } = ctx.params;
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
+
+      for (const { webId, username: dataset } of accounts) {
+        ctx.meta.dataset = dataset;
+        ctx.meta.webId = webId;
+
+        // The followers of a mute or block list hang from a collection, not an actor, and are private.
+        const results = await ctx.call<Pick<CollectionRow, 'collectionUri'>[]>('triplestore.query', {
+          query: `
+            PREFIX as: <${AS}>
+            PREFIX acl: <http://www.w3.org/ns/auth/acl#>
+            SELECT DISTINCT ?collectionUri
+            WHERE {
+              VALUES ?predicate { ${PUBLIC_COLLECTION_PREDICATES.map(predicate => `<${predicate}>`).join(' ')} }
+              ?objectUri ?predicate ?collectionUri .
+              ?collectionUri a as:Collection .
+              FILTER (strstarts(str(?collectionUri), "${webId}/"))
+              FILTER NOT EXISTS { ?objectUri a as:Collection }
+              FILTER NOT EXISTS { GRAPH <http://semapps.org/webacl> { ?authorization acl:accessTo ?collectionUri } }
+            }
+          `,
+          accept: MIME_TYPES.JSON,
+          webId: 'system',
+          dataset
+        });
+
+        for (const { collectionUri } of results) {
+          this.logger.info(`Collection ${collectionUri.value} has no rights, making it public...`);
+          await ctx.call('webacl.resource.addRights', {
+            resourceUri: collectionUri.value,
+            additionalRights: { anon: { read: true } },
+            webId: 'system'
+          });
         }
       }
     },

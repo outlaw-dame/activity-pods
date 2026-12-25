@@ -61,8 +61,10 @@ function fakeRedis() {
   };
 }
 
-async function start({ stored, post } = {}) {
+async function start({ stored, post, standing = [], liked } = {}) {
   const posted = [];
+  const queries = [];
+  const put = [];
   const events = [];
   const redis = fakeRedis();
   broker = new ServiceBroker({ logger: false });
@@ -94,11 +96,22 @@ async function start({ stored, post } = {}) {
   broker.createService({
     name: 'ldp.resource',
     actions: {
+      put(ctx) {
+        put.push({ resource: ctx.params.resource, webId: ctx.params.webId, quiet: ctx.meta.skipObjectsWatcher });
+      },
       get() {
         if (!stored) throw Object.assign(new Error('not found'), { code: 404 });
         return stored;
       }
     }
+  });
+  broker.createService({
+    name: 'triplestore',
+    actions: { query(ctx) { queries.push(ctx.params); return standing.map(value => ({ activity: { value } })); } }
+  });
+  broker.createService({
+    name: 'activitypub.object',
+    actions: { get: () => liked || { type: 'Note', attributedTo: 'https://remote.example/users/bob' } }
   });
   broker.createService({
     name: 'activitypub.outbox',
@@ -122,7 +135,7 @@ async function start({ stored, post } = {}) {
     const answer = await broker.call('atproto-post-receiver.receive', params, ctx);
     return { status: ctx.meta.$statusCode, ...answer };
   };
-  return { posted, events, redis, receive };
+  return { posted, events, redis, receive, queries, put };
 }
 const settle = () => new Promise(resolve => { setTimeout(resolve, 20); });
 
@@ -276,4 +289,80 @@ test('only the sidecar\'s own credential opens the route', async () => {
   const accepts = authorization => { try { route.onBeforeCall({}, {}, { headers: { authorization } }); return true; } catch { return false; } };
   expect(accepts('Bearer the-token')).toBe(true);
   for (const header of [undefined, '', 'Bearer', 'Bearer other-token', 'Basic the-token']) expect(accepts(header)).toBe(false);
+});
+
+const NOTE = 'https://remote.example/notes/1';
+const BOB = 'https://remote.example/users/bob';
+const undo = (type, object) => body('Undo', { type, actor: ALICE, object });
+
+test('a like, a repost and a follow go to the people concerned, and are not written to ATProto again', async () => {
+  const { posted, events, queries, receive } = await start();
+  expect(await receive(body('Like', NOTE))).toMatchObject({ status: 200, success: true, objectId: NOTE });
+  await receive(body('Announce', NOTE, { bridge: { ...body().bridge, canonicalIntentId: intent('b') } }));
+  await receive(body('Follow', BOB, { bridge: { ...body().bridge, canonicalIntentId: intent('c') } }));
+  expect(posted.map(({ params: { type, object, to, cc } }) => ({ type, object, to, cc }))).toEqual([
+    { type: 'Like', object: NOTE, to: [BOB], cc: undefined },
+    { type: 'Announce', object: NOTE, to: [PUBLIC], cc: [`${ALICE}/followers-list`, BOB] },
+    { type: 'Follow', object: BOB, to: [BOB], cc: undefined }
+  ]);
+  expect(queries[0]).toMatchObject({ dataset: 'alice', query: expect.stringContaining(`as:object <${NOTE}>`) });
+  await settle();
+  const marked = events.filter(event => event.activityType !== 'QuoteRequest');
+  expect(marked).toHaveLength(3);
+  for (const event of marked) {
+    expect(event.meta.protocolBridge).toMatchObject({ provenance: { originProtocol: 'atproto', projectionMode: 'mirrored' } });
+  }
+});
+
+test('what the Pod has already is not posted again, but a follow is asked for again', async () => {
+  const { posted, receive } = await start({ standing: [`${ALICE}/data/like/1`] });
+  expect(await receive(body('Like', NOTE))).toMatchObject({ status: 200, skipped: 'already', activityId: `${ALICE}/data/like/1` });
+  expect(posted).toHaveLength(0);
+  expect(await receive(body('Follow', BOB, { bridge: { ...body().bridge, canonicalIntentId: intent('c') } }))).toMatchObject({ success: true });
+  expect(posted).toHaveLength(1);
+});
+
+test('taking one back undoes what the account has on that target, wherever it was made', async () => {
+  const likes = [`${ALICE}/data/like/2`, `${ALICE}/data/like/1`];
+  const { posted, receive } = await start({ standing: likes });
+  expect(await receive(undo('Like', NOTE))).toMatchObject({ status: 200, success: true });
+  expect(posted.map(({ params }) => params)).toMatchObject(
+    likes.map(id => ({ type: 'Undo', object: { id, type: 'Like', actor: ALICE, object: NOTE }, to: [BOB] }))
+  );
+});
+
+test('taking back what the Pod does not have changes nothing', async () => {
+  const { posted, receive } = await start();
+  expect(await receive(undo('Follow', BOB))).toMatchObject({ status: 200, skipped: 'gone' });
+  expect(posted).toHaveLength(0);
+});
+
+test('a profile change touches only its own fields', async () => {
+  const actor = {
+    '@context': ['as'], id: ALICE, type: 'Person', name: 'Alice', 'as:summary': 'old', icon: { type: 'Image', url: 'x' }, inbox: `${ALICE}/inbox`
+  };
+  const { posted, put, receive } = await start({ stored: actor });
+  expect(await receive(body('Update', { id: ALICE, type: 'Person', summary: '<p>new</p>', icon: null, inbox: 'https://evil.example' })))
+    .toMatchObject({ status: 200, success: true });
+  expect(put).toEqual([{
+    resource: { '@context': ['as', 'pod', 'x'], id: ALICE, type: 'Person', name: 'Alice', summary: '<p>new</p>', inbox: `${ALICE}/inbox` },
+    webId: ALICE,
+    quiet: true
+  }]);
+  expect(posted[0].params).toMatchObject({ type: 'Update', object: ALICE, to: [PUBLIC], cc: [`${ALICE}/followers-list`] });
+});
+
+test('refuses actions without a usable target', async () => {
+  const { posted, receive } = await start();
+  for (const params of [
+    body('Like', 'at://did:plc:x/app.bsky.feed.post/1'),
+    body('Like', 'https://remote.example/> . } #'),
+    body('Follow', ALICE),
+    undo('Block', BOB),
+    undo('Like', undefined),
+    body('Update', { id: ALICE, type: 'Person', inbox: 'https://evil.example' })
+  ]) {
+    expect(await receive(params)).toMatchObject({ status: 400, success: false });
+  }
+  expect(posted).toHaveLength(0);
 });

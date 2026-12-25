@@ -1,6 +1,3 @@
-import fs from 'fs';
-import path from 'path';
-
 /*
  * Signing in with www.w3.org unreachable, through the real jsonld library and
  * the real SemApps data provider: only the network is replaced.
@@ -103,6 +100,5 @@ describe('with www.w3.org unreachable', () => {
 });
 
 it('bundles the same context as the backend', () => {
-  const read = file => JSON.parse(fs.readFileSync(path.resolve(__dirname, file), 'utf8'));
-  expect(read('context-as.json')).toEqual(read('../../../backend/config/context-as.json'));
+  expect(require('./context-as.json')).toEqual(require('../../../backend/config/context-as.json'));
 });

@@ -19,20 +19,41 @@ export const WRITE_MUTES = 'write:mutes';
 
 export const OWNER_GRANTED_SCOPES: ReadonlySet<string> = Object.freeze(new Set([WRITE_BLOCKS, WRITE_MUTES]));
 
+/**
+ * The moderation scopes (read:moderation: the owner's filters, mutes, blocks, preferences and trust sources;
+ * write:moderation: changing them, which includes reading them) can also come from the SAI authorisation screen,
+ * for an app that asks for apods:ReadModeration or apods:WriteModeration in its access needs. This is how an
+ * ActivityPods app gets them without the owner typing its address in Settings > App permissions. A scope in an
+ * access token still counts for these as before.
+ */
+export const READ_MODERATION = 'read:moderation';
+export const WRITE_MODERATION = 'write:moderation';
+
 // Application requests use compact CURIEs; persisted JSON-LD reads may return the expanded IRI. Exact forms only.
 const NS = 'http://activitypods.org/ns/core#';
 const SCOPE_BY_SPECIAL_RIGHT: Readonly<Record<string, string>> = Object.freeze({
   'apods:WriteBlocks': WRITE_BLOCKS,
   [`${NS}WriteBlocks`]: WRITE_BLOCKS,
   'apods:WriteMutes': WRITE_MUTES,
-  [`${NS}WriteMutes`]: WRITE_MUTES
+  [`${NS}WriteMutes`]: WRITE_MUTES,
+  'apods:ReadModeration': READ_MODERATION,
+  [`${NS}ReadModeration`]: READ_MODERATION,
+  'apods:WriteModeration': WRITE_MODERATION,
+  [`${NS}WriteModeration`]: WRITE_MODERATION
 });
+
+const SPECIAL_RIGHT_SCOPES: ReadonlySet<string> = Object.freeze(new Set(Object.values(SCOPE_BY_SPECIAL_RIGHT)));
+
+/** Can a special right the owner granted on the SAI screen carry this scope? */
+export function isSpecialRightScope(scope: unknown): boolean {
+  return SPECIAL_RIGHT_SCOPES.has(scope as string);
+}
 
 export function isOwnerGrantedScope(scope: unknown): boolean {
   return OWNER_GRANTED_SCOPES.has(scope as string);
 }
 
-/** The block and mute scopes that a list of SAI special rights grants. */
+/** The block, mute and moderation scopes that a list of SAI special rights grants. */
 export function scopesFromSpecialRights(rights: unknown): string[] {
   if (!Array.isArray(rights)) return [];
   const scopes = new Set<string>();

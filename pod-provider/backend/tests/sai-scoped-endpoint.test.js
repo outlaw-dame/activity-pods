@@ -8,6 +8,16 @@ test('only the exact disposable origin and test markers can enable the scoped en
     expect(nativeScopedEndpointEnabled({...env,...patch})).toBe(false);
   }
 });
+test('secondary fixture requires its exact identity and all disposable confirmations', () => {
+  const second = {...env, SEMAPPS_HOME_URL:'https://paper-e2e-secondary.test:3443/', APODS_SAI_SECOND_PROVIDER_DISPOSABLE:'confirmed'};
+  expect(nativeScopedEndpointEnabled(second)).toBe(true);
+  for(const patch of [{NODE_ENV:'production'}, {APODS_SAI_SECOND_PROVIDER_DISPOSABLE:undefined},
+    {APODS_ATPROTO_TEST_STORAGE_DISPOSABLE:undefined},{APODS_SAI_SCOPED_ENDPOINT_DISPOSABLE:undefined},
+    {SEMAPPS_HOME_URL:'https://paper-e2e.test:3443/'},{SEMAPPS_HOME_URL:'https://other.test:3443/'}]){
+    expect(nativeScopedEndpointEnabled({...second,...patch})).toBe(false);
+  }
+  expect(nativeScopedEndpointEnabled({...env,APODS_SAI_SECOND_PROVIDER_DISPOSABLE:'invalid'})).toBe(false);
+});
 test('direct broker invocation fails closed outside the disposable environment', async () => {
   const ctx = { params: {}, meta: {}, call: jest.fn() };
   await expect(mutateNativeScopedResource(ctx, false)).rejects.toMatchObject({code:403});

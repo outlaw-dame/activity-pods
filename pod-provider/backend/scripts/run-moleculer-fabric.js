@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { createMoleculerFabricConfig } = require('../config/moleculer-fabric');
 const { assertNativeProtectedStorageReleased } = require('../services/utils/atproto-production-release-gate.mts');
+const { ensurePersistentUploads } = require('../utils/persistent-uploads');
 
 function resolveMoleculerRunner() {
   // Moleculer 0.14 exports its public package entry but does not export the
@@ -33,6 +34,8 @@ function run() {
   // Do not start any replica with experimental managed-ATProto storage/SAI
   // flags while ordinary SemApps SPARQL credentials can bypass the fence.
   assertNativeProtectedStorageReleased();
+  // Uploaded files must survive redeploys (POD_UPLOADS_DIR, set in the image).
+  ensurePersistentUploads();
   const fabric = createMoleculerFabricConfig();
   const runner = resolveMoleculerRunner();
   const args = [runner];

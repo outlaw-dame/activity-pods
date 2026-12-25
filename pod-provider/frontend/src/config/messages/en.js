@@ -3,6 +3,13 @@
 module.exports = {
   app: {
     action: {
+      adjust_profile_picture: 'Adjust your profile picture',
+      fit_whole_photo: 'Fit whole photo',
+      use_photo_as_is: 'Use photo as is',
+      use_this_crop: 'Use this crop',
+      zoom_in: 'Zoom in',
+      zoom_out: 'Zoom out',
+      choose_profile_picture: 'Choose a profile picture',
       accept: 'Accept',
       accept_contact_request: 'Accept contact request',
       add: 'Add',
@@ -105,7 +112,7 @@ module.exports = {
       private_profile: 'Private profile',
       private_profile_desc: 'Visible only by my contact',
       public_profile: 'Public profile',
-      public_profile_desc: 'Visible by everyone, without restriction',
+      public_profile_desc: 'Your name, picture and bio, visible to everyone',
       profile_metadata: 'Profile fields',
       profile_metadata_field: 'Field',
       author_attribution: 'Author attribution domains',
@@ -168,6 +175,12 @@ module.exports = {
       write_mutes: 'Mute and unmute accounts for me, on every network',
       write_mutes_help:
         'A mute works as if I made it in Settings: it stays on my Pod and applies in every app. The muted account is not told. The app can also remove any of my mutes.',
+      read_moderation: 'See my filters, mutes, blocks and moderation settings',
+      read_moderation_help:
+        'The app uses them to hide what I asked to hide, the same way my other apps do. It cannot change them.',
+      write_moderation: 'Change my filters and moderation settings, and mute accounts for me',
+      write_moderation_help:
+        'The app can read my filters, mutes, blocks and moderation settings, add, change and remove filters and settings, and mute accounts for me (a mute applies in every app). A block it adds stays in Settings only, and it can remove a block or mute only if I also let it block or mute for me.',
       unknown: 'Unknown special right "%{key}"'
     },
     card: {
@@ -179,6 +192,7 @@ module.exports = {
       contact_requests: 'New contact requests'
     },
     input: {
+      zoom: 'Zoom',
       about_you: 'A few words about you',
       message: 'Message',
       atproto_pds_url: 'ATProto PDS URL',
@@ -202,9 +216,13 @@ module.exports = {
       profile_field_type_link: 'Link',
       profile_field_value: 'Value',
       profile_field_rel_me: 'Use rel=me',
-      author_attribution_domain: 'Allowed domain'
+      author_attribution_domain: 'Allowed domain',
+      profile_picture: 'Profile picture'
     },
     helper: {
+      adjust_profile_picture:
+        'Drag the photo to move it and use the slider or pinch to zoom. The circle shows what people will see.',
+      profile_picture: 'Tap the box to pick a photo from your device, then press Save.',
       add_contact: 'To add an user to your network, you need to know his ID (format: @bob@server.com).',
       user_id: 'Enter the ID of the person you want to contact',
       about_you: 'Introduce yourself briefly so the person can identify you',
@@ -269,6 +287,7 @@ module.exports = {
       cannot_display_resource: 'For security reasons, this resource cannot be displayed here'
     },
     notification: {
+      profile_picture_crop_failed: 'That photo could not be cropped. Try again, or use the photo as is.',
       contact_request_accepted: 'Contact request accepted',
       contact_request_ignored: 'Contact request ignored',
       contact_request_rejected: 'Contact request rejected',
@@ -286,8 +305,10 @@ module.exports = {
       reset_password_error: 'An error occurred',
       signup_network_error: 'Network error. Please try again.',
       password_changed: 'Password changed successfully',
-      password_changed_sign_in_again: 'Your password was changed, so you were signed out everywhere. Sign in with your new password.',
-      passkey_sign_in_again: 'For your safety, changing passkeys or app passwords needs a recent sign-in. Sign in again to continue.',
+      password_changed_sign_in_again:
+        'Your password was changed, so you were signed out everywhere. Sign in with your new password.',
+      passkey_sign_in_again:
+        'For your safety, changing passkeys or app passwords needs a recent sign-in. Sign in again to continue.',
       new_password_error: 'An error occurred',
       invalid_password: 'Invalid password',
       locale_changed: 'Language changed successfully',
@@ -317,7 +338,7 @@ module.exports = {
       contact_link_copying_failed: 'Copying contact link failed. Please manually copy it: \n%{link}',
       already_connected: 'You are already connected with the person who invited you.',
       export_failed: 'The export failed: %{error}',
-      profile_metadata_verification_summary: '%{verified} of %{total} links verified',
+      profile_metadata_verification_summary: '%{verified} of %{total} links verified'
     },
     atproto_identity: {
       title: 'ATProto identity',

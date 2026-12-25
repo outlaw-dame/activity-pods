@@ -1,5 +1,5 @@
 # Reviewed candidate base; refresh after the pending December Node security release.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 
 RUN node -v
 RUN npm -v
@@ -40,24 +40,34 @@ ADD backend/scripts/patch-semapps-activitypub-inbox-side-effects.js /app/backend
 ADD backend/scripts/patch-semapps-sync-create-reuse-dataset.js /app/backend/scripts/patch-semapps-sync-create-reuse-dataset.js
 ADD backend/scripts/patch-semapps-activitypub-combined-local-write.js /app/backend/scripts/patch-semapps-activitypub-combined-local-write.js
 ADD backend/scripts/patch-semapps-ldp-tag-before-created-event.js /app/backend/scripts/patch-semapps-ldp-tag-before-created-event.js
+ADD backend/scripts/patch-semapps-ldp-sparql-terms.js /app/backend/scripts/patch-semapps-ldp-sparql-terms.js
+ADD backend/scripts/patch-semapps-one-write-per-item.js /app/backend/scripts/patch-semapps-one-write-per-item.js
+ADD backend/scripts/patch-semapps-audience-rights-one-write.js /app/backend/scripts/patch-semapps-audience-rights-one-write.js
 ADD backend/scripts/patch-semapps-activitypub-inbound-combined-write.js /app/backend/scripts/patch-semapps-activitypub-inbound-combined-write.js
 ADD backend/scripts/patch-semapps-activitypub-remote-federation.js /app/backend/scripts/patch-semapps-activitypub-remote-federation.js
+ADD backend/scripts/patch-semapps-rfc9421-signatures.js /app/backend/scripts/patch-semapps-rfc9421-signatures.js
 ADD backend/scripts/patch-semapps-activitypub-embed-answered-follow.js /app/backend/scripts/patch-semapps-activitypub-embed-answered-follow.js
 ADD backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js /app/backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js
+ADD backend/scripts/patch-semapps-middlewares-content-type-params.js /app/backend/scripts/patch-semapps-middlewares-content-type-params.js
+ADD backend/scripts/patch-node-fetch-user-agent.js /app/backend/scripts/patch-node-fetch-user-agent.js
+ADD backend/scripts/patch-semapps-solid-webhook-keep-channel.js /app/backend/scripts/patch-semapps-solid-webhook-keep-channel.js
+ADD backend/scripts/patch-domutils-v3-names.js /app/backend/scripts/patch-domutils-v3-names.js
 ADD backend/scripts/patch-oidc-provider-solid-token.js /app/backend/scripts/patch-oidc-provider-solid-token.js
 RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean
 
 ADD backend /app/backend
 
 # Fresh runtime: do not copy compilers, apk build dependencies or npm/Yarn.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app/backend
 # Preserve shell, key-generation, Git/SSH and Python compatibility during
 # the first candidate. Prove application startup before removing more tools.
 # Grype CVE-2026-119170: refuse the vulnerable 3.14.10-r1 runtime package.
 # APK resolves the matching Python subpackages together; fail closed if the
 # reviewed Alpine repository cannot supply the fixed minimum.
-RUN apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
+# Pick up Alpine fixes released after the base image (Grype CVE-2026-38753 busybox, CVE-2026-119586 sqlite-libs).
+RUN apk upgrade --no-cache \
+    && apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
     && python3 -c 'import sys; assert sys.version_info >= (3, 14, 11), sys.version' \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn* \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
@@ -66,6 +76,9 @@ COPY --from=builder /opt/pod-supervisor /opt/pod-supervisor
 COPY --from=builder /app/backend /app/backend
 # Keep the existing runtime UID and volume ownership contract in this proof.
 # Non-root conversion requires separate persistent-data acceptance.
+# Uploaded files live on the persistent volume, not in the image layer
+# (utils/persistent-uploads.js links ./uploads there at startup).
+ENV POD_UPLOADS_DIR=/data/uploads
 EXPOSE 3000
 
 CMD [ "pm2-runtime", "ecosystem.config.js" ]

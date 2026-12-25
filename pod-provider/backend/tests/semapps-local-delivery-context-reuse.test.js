@@ -15,7 +15,7 @@ const {
   locateOutboxSource,
   patchOutboxSource
 } = require('../scripts/patch-semapps-activitypub-local-delivery');
-const { assertSupportedSemappsOutboxShape } = require('../lib/activitypub-service-with-delivery-strategy');
+const { assertSupportedSemappsOutboxShape } = require('../lib/activitypub-service-with-delivery-strategy.mts');
 const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
 const {
   ALICE,

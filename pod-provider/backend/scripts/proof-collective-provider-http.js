@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { proveNativeMembershipHttp } = require('./proof-native-membership-http.cjs');
 
-const provider = 'https://paper-e2e.test:3443';
+const provider = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
 const application = 'https://app-e2e.test:3443/app';
 const fuseki = process.env.FUSEKI_URL || 'http://127.0.0.1:3040';
 const admin = 'Basic ' + Buffer.from(

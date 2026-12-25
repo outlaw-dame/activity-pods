@@ -25,7 +25,11 @@ services:
     labels:
       - 'traefik.enable=false'
 
+  # The previous store, kept only for installs that still hold their Pods in Fuseki: it starts only with
+  # --profile fuseki, on host port 3031. Point SEMAPPS_SPARQL_ENDPOINT at http://localhost:3031/ to keep using it,
+  # or copy the Pods to Oxigraph with the triplestore mirror (SEMAPPS_TRIPLESTORE_MIRROR_URL) and switch over.
   fuseki:
+    profiles: ['fuseki']
     image: semapps/jena-fuseki-webacl
     container_name: fuseki
     # Rewrites shiro.ini on every start: no anonymous /$/status (it lists every
@@ -55,7 +59,7 @@ services:
     # Expose only on the local Docker host. Other services reach Fuseki via
     # the internal compose network; none should publish admin SPARQL publicly.
     ports:
-      - '127.0.0.1:3030:3030'
+      - '127.0.0.1:3031:3030'
     expose:
       - '3030'
     environment:
@@ -85,12 +89,10 @@ services:
       # Long enough for compaction at start (about 0.15 s per grown Pod, measured) before checks count.
       start_period: 10m
 
-  # Our Oxigraph build (pod-provider/oxigraph), the store the Pods move to. Opt-in until the move: nothing uses it
-  # unless started with --profile oxigraph, and the backend keeps using Fuseki until SEMAPPS_TRIPLESTORE_URL points
-  # here. Pinned by the digest the "Oxigraph image" workflow published from master.
+  # The Pods' store: our Oxigraph build (pod-provider/oxigraph), which staging runs since Dec 14 2026.
+  # Pinned by the digest the "Oxigraph image" workflow published from master.
   oxigraph:
-    profiles: ['oxigraph']
-    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:4f63fd215c7c07211e47988297aa4265fd85c1fee3c190f5ec04cbca7a9e99ea
+    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:a9c9201976e53ae58b7096113666d570a55ad8baf2b74e232f47f55be029032c
     container_name: oxigraph
     volumes:
       - ./data/oxigraph:/data:z
@@ -100,13 +102,13 @@ services:
       nofile:
         soft: ${OXIGRAPH_NOFILE:-1048576}
         hard: ${OXIGRAPH_NOFILE:-1048576}
-    # Same rule as Fuseki: local host only; other services reach it on the compose network.
+    # Local host only; other services reach it on the compose network. None should publish admin SPARQL publicly.
     ports:
-      - '127.0.0.1:3031:3030'
+      - '127.0.0.1:3030:3030'
     expose:
       - '3030'
     environment:
-      # The same secret as Fuseki's; the image refuses to start without one of at least 16 characters.
+      # At least 16 characters (e.g. openssl rand -base64 32), or the image refuses to start. Fuseki, if started, uses the same one.
       ADMIN_PASSWORD: ${SEMAPPS_TRIPLESTORE_PASSWORD:-${SEMAPPS_JENA_PASSWORD:?Set a unique triplestore admin password in deployment secrets}}
       # Pods kept open (about 0.8 MB each, measured); the rest reopen on their next request. Tuned in phase 3 of the move.
       MAX_OPEN_DATASETS: '${OXIGRAPH_MAX_OPEN_DATASETS:-200}'
@@ -164,11 +166,11 @@ services:
     image: mguihal/tripleadmin
     container_name: tripleadmin
     depends_on:
-      - fuseki
+      - oxigraph
     ports:
       - '127.0.0.1:3033:3033'
     environment:
-      - TRIPLEADMIN_HOST=http://fuseki:3030/
+      - TRIPLEADMIN_HOST=http://oxigraph:3030/
       - TRIPLEADMIN_USERNAME=admin
 
 volumes:

@@ -15,6 +15,8 @@
  *   normalizeActorSearchConsentForOutput(actor) → actor with normalized fields
  */
 
+import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from './hashtags.mts';
+
 type JsonRecord = Record<string, unknown>;
 
 export type SearchConsentSource = 'object_searchableBy' | 'actor_searchableBy' | 'actor_indexable' | 'none';
@@ -28,10 +30,24 @@ export interface PublicSearchConsent {
   actorSearchableBy: string[];
   actorIndexable: boolean | null;
   actorIndexableExplicit: boolean;
+  actorDiscoverable?: boolean | null;
+  policyOptOut?: boolean;
+  /** The author's profile could not be read just now: their choice is unknown, not refused. */
+  unresolved?: boolean;
+  /**
+   * The post may be found by its hashtags even though its author's account is out of search, as on Mastodon. Only
+   * true when the author's profile was read and neither it nor the post opts out by tag, noindex or a narrower
+   * searchableBy of the post's own. The sidecar cannot tell this from policyOptOut, which also covers account search.
+   */
+  hashtagDiscoverable?: boolean;
 }
 
 export interface PublicSearchConsentOptions {
   attributedToActor?: unknown;
+  /** A provider-owned local actor lookup is required for global indexing. */
+  localActor?: boolean;
+  /** The lookup of the author's profile failed, as opposed to finding none. */
+  actorUnavailable?: boolean;
 }
 
 export interface IsSearchableByOptions {
@@ -151,12 +167,70 @@ export const isPublicAddressed = (object: unknown): boolean => {
 };
 
 const includesPublic = (searchableBy: string[]): boolean => searchableBy.includes(AS_PUBLIC);
+// The same tags the sidecar honours (SEARCH_OPTOUT_TAGS there): it never sees a local author's bio, so a tag
+// missing here would not be respected.
+const SEARCH_OPTOUT_TAGS = new Set([
+  'noai', 'noindex', 'noindexing', 'nocrawl', 'nocrawling', 'noscrape', 'noscraping',
+  'nobot', 'nobots', 'robotstxt', 'nollm', 'nollms', 'nosearch'
+]);
+const isFalse = (value: unknown): boolean => value === false || value === 'false';
+
+/**
+ * Local global-index policy only. Do not alter permissioned personal search.
+ * ignoreIndexable: read only the tags and noindex, for an author whose post states its own searchableBy, which
+ * FEP-268d puts above the account's indexable.
+ */
+export const hasPublicSearchOptOut = (value: unknown, opts: { ignoreIndexable?: boolean } = {}): boolean => {
+  const record = asRecord(value);
+  if (!record) return false;
+  if (record.noindex === true || record.noindex === 'true' ||
+      (opts.ignoreIndexable !== true &&
+        [record.indexable, record[TOOT_INDEXABLE_IRI], record[TOOT_INDEXABLE_SHORT]].some(isFalse))) return true;
+  const tags = extractHashtagsFromActivityPubTags(record.tag);
+  for (const field of ['summary', 'content', 'name']) tags.push(...extractHashtagsFromText(record[field]));
+  return tags.some(tag => SEARCH_OPTOUT_TAGS.has(tag));
+};
+
+const allowsHashtagDiscovery = (object: unknown, actor: JsonRecord | null): boolean => {
+  const own = getSearchableBy(object);
+  return actor !== null && (own.length === 0 || includesPublic(own)) &&
+    !hasPublicSearchOptOut(object) && !hasPublicSearchOptOut(actor, { ignoreIndexable: true });
+};
 
 export const resolvePublicSearchConsent = (
   object: unknown,
   opts: PublicSearchConsentOptions = {}
 ): PublicSearchConsent => {
+  const consent = resolveSearchConsent(object, opts);
+  return allowsHashtagDiscovery(object, asRecord(opts.attributedToActor))
+    ? { ...consent, hashtagDiscoverable: true }
+    : consent;
+};
+
+const resolveSearchConsent = (
+  object: unknown,
+  opts: PublicSearchConsentOptions
+): PublicSearchConsent => {
   const objectSearchableBy = getSearchableBy(object);
+  const actor = asRecord(opts.attributedToActor);
+  const actorSearchableBy = getSearchableBy(actor);
+  const actorIndexable = getIndexableValue(actor);
+  const actorDiscoverable = getDiscoverableValue(actor);
+  // The Discoverable switch is this provider's account setting for search, so a post's own choice goes before it
+  // too. Relays still leave the author out (actorDiscoverable).
+  const postGrantsSearch = includesPublic(objectSearchableBy);
+  const localDiscoveryDisabled = opts.localActor === true && !!actor && !postGrantsSearch &&
+    [actor.discoverable, actor[TOOT_DISCOVERABLE_IRI], actor[TOOT_DISCOVERABLE_SHORT]].some(isFalse);
+  const optOut = hasPublicSearchOptOut(object) ||
+    hasPublicSearchOptOut(actor, { ignoreIndexable: postGrantsSearch }) || localDiscoveryDisabled;
+  if (optOut || (opts.localActor === true && !actor)) {
+    return {
+      raw: [], isPublic: false, explicitlySet: optOut, source: 'none',
+      objectSearchableBy, actorSearchableBy, actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null, actorDiscoverable,
+      ...(optOut ? { policyOptOut: true } : opts.actorUnavailable === true ? { unresolved: true } : {})
+    };
+  }
   if (objectSearchableBy.length > 0) {
     return {
       raw: objectSearchableBy,
@@ -164,13 +238,13 @@ export const resolvePublicSearchConsent = (
       explicitlySet: true,
       source: 'object_searchableBy',
       objectSearchableBy,
-      actorSearchableBy: [],
-      actorIndexable: null,
-      actorIndexableExplicit: false
+      actorSearchableBy,
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable
     };
   }
 
-  const actorSearchableBy = getSearchableBy(opts.attributedToActor);
   if (actorSearchableBy.length > 0) {
     return {
       raw: actorSearchableBy,
@@ -179,12 +253,12 @@ export const resolvePublicSearchConsent = (
       source: 'actor_searchableBy',
       objectSearchableBy: [],
       actorSearchableBy,
-      actorIndexable: null,
-      actorIndexableExplicit: false
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable
     };
   }
 
-  const actorIndexable = getIndexableValue(opts.attributedToActor);
   if (actorIndexable !== null) {
     return {
       raw: [],
@@ -194,7 +268,8 @@ export const resolvePublicSearchConsent = (
       objectSearchableBy: [],
       actorSearchableBy: [],
       actorIndexable,
-      actorIndexableExplicit: true
+      actorIndexableExplicit: true,
+      actorDiscoverable
     };
   }
 
@@ -206,7 +281,9 @@ export const resolvePublicSearchConsent = (
     objectSearchableBy: [],
     actorSearchableBy: [],
     actorIndexable: null,
-    actorIndexableExplicit: false
+    actorIndexableExplicit: false,
+    actorDiscoverable,
+    ...(opts.actorUnavailable === true ? { unresolved: true } : {})
   };
 };
 

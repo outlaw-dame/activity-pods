@@ -126,6 +126,44 @@ describe('Fuseki compaction run selection', () => {
     fs.chmodSync(jjs, 0o755);
     return home;
   };
+  const fakeDfPath = freeKb => {
+    const bin = path.join(base, 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    const df = path.join(bin, 'df');
+    fs.writeFileSync(df, '#!/bin/sh\nprintf "%s\\n" "Filesystem 1024-blocks Used Available Capacity Mounted on" "fixture 1000000 900000 '+freeKb+' 90% /fuseki"\n');
+    fs.chmodSync(df, 0o755);
+    return bin + path.delimiter + process.env.PATH;
+  };
+
+  test('a volume below the reserve starts no compaction JVM and preserves existing generations', () => {
+    const db = makeDb('pod1', ['Data-0001']);
+    const r = run(COMPACT, [], {
+      JAVA_HOME: fakeJava(),
+      PATH: fakeDfPath(72000),
+      FUSEKI_COMPACT_MIN_MB: '0'
+    });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('insufficient free space reserve');
+    expect(generationsOf(db)).toEqual(['Data-0001']);
+    expect(fs.existsSync(path.join(base, 'jvm-calls'))).toBe(false);
+  });
+
+  test('free space above the reserve but below copy budget does not start a compaction JVM', () => {
+    const db = makeDb('pod1', ['Data-0001']);
+    fs.writeFileSync(path.join(db, 'Data-0001', 'nodes.dat'), 'x'.repeat(64 * 1024));
+    const r = run(COMPACT, [], {
+      JAVA_HOME: fakeJava(),
+      PATH: fakeDfPath(128 * 1024 + 1),
+      FUSEKI_COMPACT_RESERVE_MB: '128',
+      FUSEKI_COMPACT_MIN_MB: '0',
+      FUSEKI_COMPACT_BATCH: '1'
+    });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('insufficient copy headroom');
+    expect(generationsOf(db)).toEqual(['Data-0001']);
+    expect(fs.existsSync(path.join(base, 'jvm-calls'))).toBe(false);
+  });
+
   const compacted = () =>
     fs
       .readFileSync(path.join(base, 'jvm-calls'), 'utf8')

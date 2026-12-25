@@ -64,7 +64,7 @@ export const TRIPLESTORE_PASSWORD_ENV: readonly string[] = Object.freeze([
 ]);
 
 // The second store the triplestore mirror copies every Pod to while Pods move from Fuseki to Oxigraph
-// (mixins/triplestore-mirror.js). Off (null) unless SEMAPPS_TRIPLESTORE_MIRROR_URL is set.
+// (mixins/triplestore-mirror.mts). Off (null) unless SEMAPPS_TRIPLESTORE_MIRROR_URL is set.
 //   SEMAPPS_TRIPLESTORE_MIRROR_URL / _USER (default admin) / _PASSWORD (required)
 //   SEMAPPS_TRIPLESTORE_MIRROR_READ_SAMPLE       share of reads also run on the mirror and compared (default 0.02)
 //   SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START     copy every Pod not in sync when the backend starts (default true)

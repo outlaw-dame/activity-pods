@@ -24,13 +24,13 @@ interface ActivityPubSchema {
   [key: string]: unknown;
 }
 
-// config/config.js and lib/activitypub-service-with-delivery-strategy.js are still CommonJS. The ES modules are
-// required after them, in the order this service has always loaded them: config/config.js reads the .env files,
-// and the delivery handoff module reads NODE_ENV when it loads.
+// config/config.js is still CommonJS. The ES modules are required after it, in the order this service has always
+// loaded them: config/config.js reads the .env files, and the delivery handoff module (which the delivery strategy
+// imports) reads NODE_ENV when it loads.
 const require = createRequire(import.meta.url);
 const CONFIG = require('../../config/config.js') as ActivityPubConfig;
 const { createActivityPubServiceWithDeliveryStrategy } =
-  require('../../lib/activitypub-service-with-delivery-strategy.js') as {
+  require('../../lib/activitypub-service-with-delivery-strategy.mts') as {
     createActivityPubServiceWithDeliveryStrategy: (options: Record<string, unknown>) => ActivityPubSchema;
   };
 const { describePhase5RemoteAuthority, resolvePhase5RemoteAuthority } =

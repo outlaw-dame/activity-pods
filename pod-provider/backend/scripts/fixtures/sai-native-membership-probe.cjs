@@ -5,10 +5,12 @@
 // override: the real gateway must authenticate the incoming credential.
 const { Errors } = require('moleculer');
 function assertDisposable() {
+  const primary = process.env.SEMAPPS_HOME_URL === 'https://paper-e2e.test:3443/' && !process.env.APODS_SAI_SECOND_PROVIDER_DISPOSABLE;
+  const secondary = process.env.SEMAPPS_HOME_URL === 'https://paper-e2e-secondary.test:3443/' && process.env.APODS_SAI_SECOND_PROVIDER_DISPOSABLE === 'confirmed';
   if (process.env.NODE_ENV !== 'test' ||
       process.env.APODS_ATPROTO_TEST_STORAGE_DISPOSABLE !== 'confirmed' ||
       process.env.APODS_SAI_NATIVE_MEMBERSHIP_PROBE !== 'confirmed' ||
-      process.env.SEMAPPS_HOME_URL !== 'https://paper-e2e.test:3443/') {
+      (!primary && !secondary)) {
     throw Error('Disposable native membership probe refused');
   }
 }

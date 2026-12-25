@@ -4,7 +4,7 @@ const {
   assertExternalDeliveryConfiguration,
   createOutboxPostHandler,
   createPrivacySafeOutboxContext
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 const {
   containsBlindAudienceFields,
   sanitizeDeliveryActivity

@@ -1,9 +1,11 @@
+require('./utils/outbound-user-agent').installOutboundUserAgent();
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
 const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
 const { AccountRouteGuardsMiddleware } = require('./middlewares/account-route-guards.mts');
 const { SessionLifetimeMiddleware } = require('./middlewares/session-lifetime.mts');
+const { OidcTokenFenceMiddleware } = require('./middlewares/oidc-token-fence.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
 const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
 const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
@@ -20,12 +22,17 @@ const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
 const MediaAudienceMiddleware = require('./middlewares/media-audience');
 const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
 const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
+const { RemoteProfileMediaMiddleware } = require('./middlewares/remote-profile-media.mts');
+const { InboxObjectLinkMiddleware } = require('./middlewares/inbox-object-link.mts');
 const { PollsMiddleware } = require('./middlewares/polls.mts');
 const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
+const { MlsOutboxMiddleware } = require('./middlewares/mls-outbox.mts');
 const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
 const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
+const { FeaturePolicyMiddleware } = require('./middlewares/feature-policy.mts');
+const { LocalFragmentMiddleware } = require('./middlewares/local-fragment.mts');
 const { FederationWireReadMiddleware } = require('./middlewares/federation-wire-read.mts');
 const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
 const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
@@ -38,9 +45,21 @@ const { AdspRootEntryEvidenceMiddleware } = require('./middlewares/adsp-root-ent
 const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-local-ontology-registration.mts');
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
+const { SharedRemoteStoreMiddleware } = require('./middlewares/shared-remote-store.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
+const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
+const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
+const { PostEditHistoryMiddleware } = require('./middlewares/post-edit-history.mts');
+const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
+const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
+const { SameServerFollowDedupeMiddleware } = require('./middlewares/same-server-follow-dedupe.mts');
+const { LocalPodActorReadMiddleware } = require('./middlewares/local-pod-actor-read.mts');
+const { ActorProfileUpdateMiddleware } = require('./middlewares/actor-profile-update.mts');
+const { PollVotesNotRepliesMiddleware } = require('./middlewares/poll-votes-not-replies.mts');
+const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
+const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -82,7 +101,10 @@ function createPodCellMiddlewares() {
       ? new IndexedRedisCacher({
           ...redisCacherOptions,
           prefix: `${redisCacherOptions.prefix}${INDEXED_PREFIX_SUFFIX}`,
-          legacyPrefix: redisCacherOptions.prefix
+          legacyPrefix: redisCacherOptions.prefix,
+          // Refuse to cache a read that a write's clean overtook (lib/indexed-redis-cacher.mts).
+          // SEMAPPS_CACHE_READ_GUARD=false turns it off.
+          readGuard: CONFIG.CACHE_READ_GUARD_ENABLED
         })
       : new IndexedRedisCacher({ ...redisCacherOptions, mode: 'scan' })
     : undefined;
@@ -140,6 +162,28 @@ function createPodCellMiddlewares() {
     CacherMiddleware(cacherConfig),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
+    // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
+    // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.
+    CollectionPodDatasetMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.COLLECTION_POD_DATASET_ENABLED }),
+    // A post links its replies/context/history collections from the start; they are made on first use.
+    LazyPostCollectionsMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.LAZY_POST_COLLECTIONS }),
+    // An edit keeps the post's publish time, sets its edit time and keeps its earlier versions.
+    PostEditHistoryMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.POST_EDIT_HISTORY, logger: console }),
+    // Replies between two Pods on this provider skip the inbox's reply-policy check; check them here.
+    LocalReplyPolicyGateMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.CONVERSATION_RECORD_RECEIVED }),
+    // Unfollow also removes a remote account's published id when it was followed by another of its URLs.
+    FollowTargetAliasMiddleware({
+      baseUrl: CONFIG.BASE_URL,
+      enabled: CONFIG.UNFOLLOW_BY_ACTOR_ID_ENABLED,
+      logger: console
+    }),
+    // A follow or unfollow between two Pods on this provider is written once, not again when received.
+    SameServerFollowDedupeMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.SAME_SERVER_FOLLOW_DEDUPE_ENABLED }),
+    LocalPodActorReadMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.LOCAL_POD_ACTOR_READ_ENABLED }),
+    // Poll votes are counted by the polls service and stay out of the poll's replies collection.
+    PollVotesNotRepliesMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.POLL_VOTES_NOT_REPLIES_ENABLED }),
+    InboxActorMismatchLogMiddleware({ logger: console }),
+    SignerKeyCacheMiddleware(),
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one
     // process-global local-delivery scope seam and refuses ambiguous duplicate ownership.
     ApdmLocalDeliveryDatasetExistMemoMiddleware({ enabled: CONFIG.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED }),
@@ -148,14 +192,22 @@ function createPodCellMiddlewares() {
       ttlMs: CONFIG.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS
     }),
     ObjectsWatcherMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true, postWithoutRecipients: true }),
+    // After the watcher, so it wraps it: a person's own profile save goes out as a public Update(actor).
+    ActorProfileUpdateMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.ACTOR_PROFILE_UPDATE_ENABLED }),
     LongFormTextMiddleware(),
     ContentWarningMiddleware(),
     PollsMiddleware(),
     QuotePostsMiddleware(),
     ReplyPoliciesMiddleware(),
+    // End-to-end encrypted DMs (MLS in ActivityPub): checks what a device posts. Off switch: MLS_OUTBOX_CHECK=false.
+    MlsOutboxMiddleware(),
     ActorMetadataMiddleware(),
     // Other servers see the Pod's key at <actor>#main-key, as Mastodon publishes it (Bonfire needs this form).
     ActorMainKeyMiddleware(),
+    // Other servers see each actor's FEP-7aa9 canFeature policy (starter packs). Off: POD_STARTER_PACK_FEDERATION=false.
+    FeaturePolicyMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // A fragment of a Pod's own document (<actor>#main-key) is local to that Pod, not another server's resource.
+    LocalFragmentMiddleware(),
     // Other servers read posts with the full public address and a published date, as Mastodon serves them.
     FederationWireReadMiddleware(),
     AuthorAttributionMiddleware(),
@@ -167,6 +219,9 @@ function createPodCellMiddlewares() {
     MediaAudienceMiddleware({ baseUrl: CONFIG.BASE_URL }),
     MediaFileAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    RemoteProfileMediaMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // A received post is stored once per Pod: its Create links to it, and reads put it back.
+    InboxObjectLinkMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
@@ -198,6 +253,9 @@ middlewares.unshift(ActorBindingMiddleware());
 // object of a Create, a fetched resource) only says something about what its sender owns; what it embeds about
 // anything else is stored as a reference. Off switch: POD_INBOUND_EMBED_CHECK=false.
 middlewares.unshift(InboundEmbedCheckMiddleware({ baseUrl: CONFIG.BASE_URL }));
+// Innermost of all, after the embed check has made a received post safe: a shareable remote post's body is stored once
+// for the provider and each Pod keeps a stub; reads of a stub put the body back. Off switch: POD_SHARED_REMOTE_STORE=false.
+middlewares.unshift(SharedRemoteStoreMiddleware({ baseUrl: CONFIG.BASE_URL, logger: console }));
 // Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
 const actionCacheKind =
   fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL
@@ -210,6 +268,7 @@ const actionCacheKind =
 middlewares.push(UsernameCaseMiddleware());
 middlewares.push(AccountRouteGuardsMiddleware({ ownUrls: [CONFIG.FRONTEND_URL, CONFIG.BASE_URL] }));
 middlewares.push(SessionLifetimeMiddleware());
+middlewares.push(OidcTokenFenceMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
 // Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
 // instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.

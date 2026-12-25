@@ -26,6 +26,8 @@ module.exports = {
   BASE_URL: process.env.SEMAPPS_HOME_URL,
   PORT: process.env.SEMAPPS_PORT,
   FRONTEND_URL: process.env.SEMAPPS_FRONTEND_URL,
+  // Apps this provider offers on its own Apps page: comma-separated application URIs
+  PROVIDER_APPS: process.env.SEMAPPS_PROVIDER_APPS,
   SHAPE_REPOSITORY_URL: process.env.SEMAPPS_SHAPE_REPOSITORY_URL,
   COLOR_PRIMARY: process.env.SEMAPPS_COLOR_PRIMARY,
   COLOR_SECONDARY: process.env.SEMAPPS_COLOR_SECONDARY,
@@ -40,10 +42,37 @@ module.exports = {
   JENA_USER: TRIPLESTORE.user,
   JENA_PASSWORD: TRIPLESTORE.password,
   // Second store every Pod is copied and every write mirrored to while Pods move to Oxigraph; null when off
-  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.mts and mixins/triplestore-mirror.js)
+  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.mts and mixins/triplestore-mirror.mts)
   TRIPLESTORE_MIRROR,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
+  // Answer activitypub.collection.exist for a local collection from its own Pod, so follow and unfollow
+  // between two Pods on this provider work (on by default; SEMAPPS_COLLECTION_POD_DATASET=false turns it off).
+  COLLECTION_POD_DATASET_ENABLED: process.env.SEMAPPS_COLLECTION_POD_DATASET !== 'false',
+  // Make a post's replies, context and context history collections on first use, with links to
+  // them in the post from the start (on by default; SEMAPPS_LAZY_POST_COLLECTIONS=false makes them up front).
+  LAZY_POST_COLLECTIONS: process.env.SEMAPPS_LAZY_POST_COLLECTIONS !== 'false',
+  // An edited post keeps its publish time, gets `updated` set to the edit time, and keeps its earlier
+  // versions in the post itself (on by default; SEMAPPS_POST_EDIT_HISTORY=false stores puts as sent).
+  POST_EDIT_HISTORY: process.env.SEMAPPS_POST_EDIT_HISTORY !== 'false',
+  // Add replies that other Pods and servers send to the root post's conversation (FEP-7888), and hold
+  // replies between two Pods on this provider to the parent's reply policy (on by default;
+  // SEMAPPS_CONVERSATION_RECORD_RECEIVED=false turns both off).
+  CONVERSATION_RECORD_RECEIVED: process.env.SEMAPPS_CONVERSATION_RECORD_RECEIVED !== 'false',
+  // Unfollowing a remote account followed by another of its URLs (Mastodon 4.4+ /users/name vs /ap/users/N)
+  // also removes the id its server publishes (on by default; SEMAPPS_UNFOLLOW_BY_ACTOR_ID=false turns it off).
+  UNFOLLOW_BY_ACTOR_ID_ENABLED: process.env.SEMAPPS_UNFOLLOW_BY_ACTOR_ID !== 'false',
+  // A follow or unfollow between two Pods on this provider writes each side once, not once as sent and again as
+  // received (on by default; SEMAPPS_SAME_SERVER_FOLLOW_DEDUPE=false turns it off).
+  SAME_SERVER_FOLLOW_DEDUPE_ENABLED: process.env.SEMAPPS_SAME_SERVER_FOLLOW_DEDUPE !== 'false',
+  // Read the actor of another Pod on this provider from the store, not over HTTP to this same server
+  // (on by default; SEMAPPS_LOCAL_POD_ACTOR_READ=false turns it off).
+  LOCAL_POD_ACTOR_READ_ENABLED: process.env.SEMAPPS_LOCAL_POD_ACTOR_READ !== 'false',
+  // A person's own profile save is announced as a public Update(actor) to followers and the ATProto bridge
+  // (on by default; SEMAPPS_ACTOR_PROFILE_UPDATE=false turns it off).
+  ACTOR_PROFILE_UPDATE_ENABLED: process.env.SEMAPPS_ACTOR_PROFILE_UPDATE !== 'false',
+  // Poll votes stay out of the poll's replies collection (on by default; SEMAPPS_POLL_VOTES_NOT_REPLIES=false).
+  POLL_VOTES_NOT_REPLIES_ENABLED: process.env.SEMAPPS_POLL_VOTES_NOT_REPLIES !== 'false',
   // ActivityPub delivery migration (APDM)
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:
@@ -53,7 +82,8 @@ module.exports = {
   // default, Dec 4 2026); APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED=false is the kill switch.
   // The fan-out benchmark has always run with it on. See docs/apdm-phase10-closure.md for the
   // earlier opt-in decision.
-  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED !== 'false',
+  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED:
+    process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED !== 'false',
   // Reuse a positive dataset-exists answer for the check SemApps makes before every data operation.
   // Default ON; APDM_DATASET_EXIST_GUARD_CACHE=false turns it off (see middlewares/apdm-dataset-exist-guard-cache.js).
   // A TTL of 0 also turns it off.
@@ -78,6 +108,10 @@ module.exports = {
   // Redis cache prefix cleans via a lexicographic index instead of whole-keyspace SCAN.
   // Default ON; SEMAPPS_INDEXED_CACHE_CLEAN=false is the kill switch (upstream SCAN cleans).
   INDEXED_CACHE_CLEAN_ENABLED: process.env.SEMAPPS_INDEXED_CACHE_CLEAN !== 'false',
+  // A cache miss stores its result only if no clean covering it ran while it read the store, so a slow read
+  // cannot cache a copy older than the last write for the whole TTL. Default ON (indexed cache only);
+  // SEMAPPS_CACHE_READ_GUARD=false is the kill switch.
+  CACHE_READ_GUARD_ENABLED: process.env.SEMAPPS_CACHE_READ_GUARD !== 'false',
   // Local fan-out call-path profile: measurement only, default OFF.
   APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED === 'true',
   APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT:

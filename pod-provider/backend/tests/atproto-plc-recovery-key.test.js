@@ -89,6 +89,23 @@ function makeKey() {
   };
 }
 
+/** A P-256 key, as the key store keeps an account's KEM key. */
+function makeKemKey() {
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = pair.publicKey.export({ format: 'jwk' });
+  const uncompressed = Buffer.concat([
+    Buffer.from([0x04]),
+    Buffer.from(jwk.x, 'base64url'),
+    Buffer.from(jwk.y, 'base64url')
+  ]);
+  return {
+    privateKeyPem: pair.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' }),
+    didKey: formatDidKey('ES256', uncompressed),
+    kem: true
+  };
+}
+
 async function setClock(at) {
   await fetch(`${directoryUrl}/_test/clock`, {
     method: 'POST',
@@ -212,6 +229,22 @@ function makeProvider({ handle = HANDLE } = {}) {
         keys.set(keyRef, key);
         return { keyRef, publicKeyMultibase: key.didKey.slice('did:key:'.length) };
       }
+      case 'keys.generateAtprotoKemKey': {
+        const key = makeKemKey();
+        const keyRef = `http://localhost:3000/alice/data/key-kem-${++keyCounter}`;
+        keys.set(keyRef, key);
+        return { keyRef, publicKeyMultibase: key.didKey.slice('did:key:'.length) };
+      }
+      case 'keys.getAtprotoKemKeyPair': {
+        const key = keys.get(params.keyRef);
+        if (!key?.kem) throw new Error('KEY_INVALID');
+        return { keyRef: params.keyRef, privateKeyPem: key.privateKeyPem };
+      }
+      case 'keys.getAtprotoKemPublicKey': {
+        const key = keys.get(params.keyRef);
+        if (!key?.kem) throw new Error('KEY_INVALID');
+        return { keyRef: params.keyRef, publicKeyMultibase: key.didKey.slice('did:key:'.length) };
+      }
       case 'rate-limiter.check':
         return { allowed: !limited.has(params.bucket) };
       case 'auth.account.findByWebId':
@@ -334,7 +367,9 @@ function makeProvider({ handle = HANDLE } = {}) {
     addRecoveryKey,
     signUpdate,
     rotationDidKey: () => keys.get(binding.atRotationKeyRef).didKey,
-    commitDidKey: () => keys.get(binding.atSigningKeyRef).didKey
+    commitDidKey: () => keys.get(binding.atSigningKeyRef).didKey,
+    kemDidKey: () => keys.get(binding.atKemKeyRef)?.didKey,
+    publishKemKeys: () => modules.Identity.methods.publishKemKeys.call(identity)
   };
 }
 
@@ -1305,5 +1340,212 @@ describe('PLC submission switch', () => {
     expect(allowMockAtprotoIdentity({ NODE_ENV: 'production', APODS_ATPROTO_ENABLE_PLC_SUBMISSION: 'false' })).toBe(
       false
     );
+  });
+});
+
+// Permissioned spaces, step 1: each hosted account's KEM key (#atproto_kem, P-256) in its DID document, as the
+// reference PDS (0.6.0 and later) publishes it.
+describe('the KEM key', () => {
+  test('the key store writes P-256 keys as the did:key @atproto/crypto reads', () => {
+    const { p256PublicPemToMultibase } = require('../lib/atproto-kem-key.mts');
+    for (let i = 0; i < 16; i += 1) {
+      const key = makeKemKey();
+      expect(`did:key:${p256PublicPemToMultibase(key.publicKeyPem)}`).toBe(key.didKey);
+      expect(modules.policy.canonicalKemDidKey(key.didKey)).toBe(key.didKey);
+    }
+    // A secp256k1 key is never a KEM key.
+    const k256 = makeKey();
+    expect(modules.policy.canonicalKemDidKey(k256.didKey)).toBeNull();
+    expect(() => p256PublicPemToMultibase(k256.publicKeyPem)).toThrow();
+  });
+
+  test('is made once, published in the DID document, and the run after that leaves it alone', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    await provider.deliverEvents();
+    provider.mails.length = 0;
+
+    const first = await provider.publishKemKeys();
+    expect(first).toMatchObject({ ran: 1, checked: 1, published: 1, errors: 0 });
+    const kemKey = provider.kemDidKey();
+    expect(kemKey).toMatch(/^did:key:zDn/);
+    const log = await audit(did);
+    expect(log).toHaveLength(2);
+    expect(log[1].operation.verificationMethods).toEqual({ atproto: provider.commitDidKey(), atproto_kem: kemKey });
+    // Nothing else changes, and it is signed with the provider's rotation key.
+    expect(log[1].operation.rotationKeys).toEqual(log[0].operation.rotationKeys);
+    expect(log[1].operation.alsoKnownAs).toEqual(log[0].operation.alsoKnownAs);
+    expect(log[1].operation.services).toEqual(log[0].operation.services);
+
+    // Confirmed: kept in the notices, not mailed.
+    await provider.deliverEvents();
+    expect(provider.mails).toEqual([]);
+    const notices = await provider.asUser('listNotices');
+    expect(JSON.stringify(notices)).toContain('publish-kem-key');
+
+    // The next run (the submitted marker expired) sees it published and changes nothing; the key is not remade.
+    await provider.identity.redis.del(provider.identity.kemKey(did));
+    expect(await provider.publishKemKeys()).toMatchObject({ checked: 1, published: 0, alreadyPublished: 1 });
+    expect(provider.kemDidKey()).toBe(kemKey);
+    expect(await audit(did)).toHaveLength(2);
+    // Marked done: the run after that does not read the directory for it.
+    expect(await provider.publishKemKeys()).toMatchObject({ checked: 0, published: 0 });
+
+    // The host's recommended credentials name it, and the drift check is clean.
+    expect((await provider.asSidecar('getRecommendedDidCredentials')).verificationMethods).toEqual({
+      atproto: provider.commitDidKey(),
+      atproto_kem: kemKey
+    });
+    expect(
+      modules.log.comparePlcStateWithBinding({
+        state: await provider.identity.readState(did),
+        binding: provider.binding,
+        provider: await provider.identity.providerKeys(provider.identity.broker, ACCOUNT)
+      })
+    ).toEqual([]);
+  });
+
+  test('ensureAtprotoKemKey never replaces a key the account has', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    const made = await provider.call(
+      'signing.ensureAtprotoKemKey',
+      { canonicalAccountId: ACCOUNT },
+      { meta: AUTH_META }
+    );
+    expect(made).toMatchObject({
+      created: true,
+      algorithm: 'p256',
+      keyId: `${provider.binding.atprotoDid}#atproto_kem`
+    });
+    const again = await provider.call(
+      'signing.ensureAtprotoKemKey',
+      { canonicalAccountId: ACCOUNT },
+      { meta: AUTH_META }
+    );
+    expect(again).toMatchObject({ created: false, publicKeyMultibase: made.publicKeyMultibase });
+    expect(made).not.toHaveProperty('privateKeyPem');
+    await expect(provider.call('signing.ensureAtprotoKemKey', { canonicalAccountId: ACCOUNT })).rejects.toBeTruthy();
+  });
+
+  test('space MACs: keyed by the account’s KEM key, only for its own repo', async () => {
+    const { COMMIT_MAC_PROFILE, encapsulate, formatMacRequest, verifyCommit } = require('@atproto/space');
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const space = 'at:space/did:plc:zyxwvutsrqponmlkjihgfedc/com.example.group/self';
+    const commit = { ver: 1, repo: did, space, rev: '3l3qo2vutsw2b', data: Buffer.alloc(32, 7).toString('base64') };
+    const mac = share => ({
+      canonicalAccountId: ACCOUNT,
+      acceptSignature: formatMacRequest(COMMIT_MAC_PROFILE, share.keyShare),
+      profile: COMMIT_MAC_PROFILE
+    });
+    // No KEM key yet.
+    const before = await encapsulate(makeKemKey().didKey);
+    await expect(
+      provider.call('signing.atprotoSpaceMac', { ...mac(before), commit }, { meta: AUTH_META })
+    ).rejects.toMatchObject({
+      type: 'KEY_UNAVAILABLE'
+    });
+    const made = await provider.call(
+      'signing.ensureAtprotoKemKey',
+      { canonicalAccountId: ACCOUNT },
+      { meta: AUTH_META }
+    );
+    const share = await encapsulate(`did:key:${made.publicKeyMultibase}`);
+    const result = await provider.call('signing.atprotoSpaceMac', { ...mac(share), commit }, { meta: AUTH_META });
+    expect(() =>
+      verifyCommit(
+        { ...commit, data: new Uint8Array(Buffer.from(commit.data, 'base64')) },
+        { ...share, headers: new Headers(result.headers), space, repo: did }
+      )
+    ).not.toThrow();
+    // Another account's repo, and an unauthenticated caller, are refused.
+    await expect(
+      provider.call(
+        'signing.atprotoSpaceMac',
+        { ...mac(share), commit: { ...commit, repo: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' } },
+        { meta: AUTH_META }
+      )
+    ).rejects.toMatchObject({ type: 'DID_MISMATCH' });
+    await expect(provider.call('signing.atprotoSpaceMac', { ...mac(share), commit })).rejects.toBeTruthy();
+  });
+
+  test('a DID that names another KEM key, or a key that is not the account’s, is refused', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    await provider.call('signing.ensureAtprotoKemKey', { canonicalAccountId: ACCOUNT }, { meta: AUTH_META });
+    const state = await provider.identity.readState(did);
+    const other = makeKemKey().didKey;
+    const ownKeys = await provider.identity.providerKeys(provider.identity.broker, ACCOUNT);
+
+    // The builder: only the account's own key.
+    expect(() =>
+      modules.policy.buildPlcUpdateOperation({
+        current: state,
+        transition: { kind: 'publish-kem-key', kemKey: other },
+        provider: ownKeys
+      })
+    ).toThrow(/own KEM key/);
+    // The signer: whatever key the caller names, it checks the operation against the account's own key.
+    const forged = {
+      ...state.operation,
+      verificationMethods: { ...state.operation.verificationMethods, atproto_kem: other },
+      prev: state.cid
+    };
+    delete forged.sig;
+    await expect(provider.signUpdate(did, forged, { kind: 'publish-kem-key', kemKey: other })).rejects.toMatchObject({
+      type: 'PLC_TRANSITION_NOT_AUTHORIZED'
+    });
+
+    // Another host's KEM key already named: left alone.
+    const withOther = {
+      ...state.operation,
+      verificationMethods: { ...state.operation.verificationMethods, atproto_kem: other },
+      prev: state.cid
+    };
+    delete withOther.sig;
+    expect(() =>
+      modules.policy.buildPlcUpdateOperation({
+        current: { cid: state.cid, operation: { ...withOther, sig: 'x' } },
+        transition: { kind: 'publish-kem-key', kemKey: ownKeys.kemKey },
+        provider: ownKeys
+      })
+    ).toThrow(/another KEM key/);
+    expect(
+      modules.log
+        .comparePlcStateWithBinding({
+          state: { ...state, operation: { ...withOther, sig: 'x' } },
+          binding: provider.binding,
+          provider: ownKeys
+        })
+        .map(item => item.code)
+    ).toContain('kem-key-mismatch');
+  });
+
+  test('a move away drops this host’s KEM key, or takes the new host’s, even when the key is unreadable', async () => {
+    for (const [newHostKem, lose] of [
+      [undefined, false],
+      [makeKemKey().didKey, false],
+      [undefined, true]
+    ]) {
+      const provider = makeProvider();
+      const did = await provider.createIdentity();
+      await provider.publishKemKeys();
+      expect((await audit(did))[1].operation.verificationMethods.atproto_kem).toBe(provider.kemDidKey());
+      // A KEM key the key store can no longer read must not keep the account from moving.
+      if (lose) provider.keys.delete(provider.binding.atKemKeyRef);
+      const newHost = await Secp256k1Keypair.create();
+      const newSigning = await Secp256k1Keypair.create();
+      const recommended = {
+        alsoKnownAs: ['at://alice.new-host.example'],
+        rotationKeys: [newHost.did()],
+        services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://new-host.example' } },
+        verificationMethods: { atproto: newSigning.did(), ...(newHostKem ? { atproto_kem: newHostKem } : {}) }
+      };
+      const token = await provider.requestToken();
+      const { operation } = await provider.asSidecar('signPlcOperation', { ...recommended, token });
+      expect(operation.verificationMethods).toEqual(recommended.verificationMethods);
+      expect((await postOp(did, operation)).status).toBe(200);
+    }
   });
 });

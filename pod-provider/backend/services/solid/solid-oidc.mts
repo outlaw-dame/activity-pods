@@ -8,6 +8,8 @@ import moleculerWeb from 'moleculer-web';
 import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
+import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
+import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
 interface WebErrorsUsed {
@@ -29,6 +31,8 @@ interface TokenPayload {
 interface LoginUser {
   webId?: string;
   azp?: unknown;
+  iat?: number;
+  cid?: string;
 }
 /** An HTTP request, as the actions and the methods read it. */
 type OidcRequest = IncomingMessage & {
@@ -125,7 +129,7 @@ export const SolidOidcService = {
   },
   async started(this: SolidOidcServiceThis) {
     // Dynamically import Provider since it's an ESM module
-    const { default: Provider, errors } = await import('oidc-provider');
+    const { default: Provider, errors, interactionPolicy } = await import('oidc-provider');
 
     const { privateJwk } = await this.broker.call<{ privateJwk: unknown }>('jwk.get');
 
@@ -136,6 +140,12 @@ export const SolidOidcService = {
     // the current native SAI registration, never against a cached grant.
     installPaperOidcAdmission(config, {
       broker: this.broker, issuer: this.settings.baseUrl, AccessDenied: errors.AccessDenied
+    });
+
+    // A password reset or change, or removing the passkey used, ends the owner's OIDC sign-ins too.
+    installOidcCredentialFence(config, {
+      interactionPolicy,
+      call: (action, params) => this.broker.call(action, params)
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -357,6 +367,12 @@ export const SolidOidcService = {
             !await paperAppAccess(this.broker, webId, interaction.params.client_id, this.settings.baseUrl)) {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
+        // A session from before a password reset or change starts no OIDC sign-in, even while a reset is running.
+        const signedInAt = user.iat;
+        const fencedAt = await signInFenceAt((action, params) => this.broker.call(action, params), user.webId);
+        if (signedInAt === undefined || !Number.isSafeInteger(signedInAt) || predatesFence(signedInAt, fencedAt)) {
+          throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+        }
         // Serialize concurrent submissions across replicas. If the write has
         // an unknown outcome, the browser can start a new authorization.
         const ttl = interaction.exp - Math.floor(Date.now() / 1000);
@@ -365,7 +381,9 @@ export const SolidOidcService = {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
         const returnTo = await (this.oidc as OidcProvider).interactionResult(req, res, {
-          login: { accountId: webId, remember: true }
+          // ts: when the person really signed in. Without it the provider uses the time returnTo is opened, so one
+          // kept back until after a reset would count as a new sign-in. amr: the passkey used, if one was.
+          login: { accountId: webId, remember: true, ts: signedInAt, amr: amrForPasskey(user.cid) }
         }, { mergeWithLastSubmission: false });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ returnTo }));

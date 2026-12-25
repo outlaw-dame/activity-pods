@@ -13,7 +13,9 @@ afterAll(() => {
 const {
   planSharedInboxRecipients,
   localOwnerOf,
-  isSharedInboxEnabled
+  isSharedInboxEnabled,
+  describeSignature,
+  sharedInboxUrlOverride
 } = require('../utils/activitypub-shared-inbox.mts');
 const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
 const { ActivityPubSharedInboxService } = require('../services/activitypub-shared-inbox.service.mts');
@@ -165,22 +167,67 @@ describe('actor documents advertise the shared inbox', () => {
   });
 });
 
+describe('the shared inbox can be the federation sidecar', () => {
+  const actor = () => ({ id: `${ORIGIN}/alice`, type: 'Person', inbox: `${ORIGIN}/alice/inbox` });
+
+  test('APDM_SHARED_INBOX_URL names the sidecar for local actors', () => {
+    process.env.APDM_SHARED_INBOX_URL = 'https://sidecar.example/sharedInbox';
+    try {
+      expect(presentActivityStreamsActor(actor()).endpoints).toEqual({ sharedInbox: 'https://sidecar.example/sharedInbox' });
+    } finally {
+      delete process.env.APDM_SHARED_INBOX_URL;
+    }
+  });
+
+  test('an unusable value falls back to the Pod\'s own /inbox', () => {
+    for (const value of [
+      'http://sidecar.example/sharedInbox',
+      'https://sidecar.example/other',
+      'https://user:pw@sidecar.example/inbox',
+      'https://sidecar.example/inbox?x=1',
+      'not a url',
+      ''
+    ]) {
+      expect(sharedInboxUrlOverride({ APDM_SHARED_INBOX_URL: value })).toBeNull();
+    }
+    expect(sharedInboxUrlOverride({ APDM_SHARED_INBOX_URL: 'http://localhost:8080/inbox' })).toBe('http://localhost:8080/inbox');
+    process.env.APDM_SHARED_INBOX_URL = 'https://sidecar.example/other';
+    try {
+      expect(presentActivityStreamsActor(actor()).endpoints).toEqual({ sharedInbox: `${ORIGIN}/inbox` });
+    } finally {
+      delete process.env.APDM_SHARED_INBOX_URL;
+    }
+  });
+
+  test('the kill switch still wins', () => {
+    process.env.APDM_SHARED_INBOX_URL = 'https://sidecar.example/sharedInbox';
+    process.env.APDM_SHARED_INBOX = 'false';
+    try {
+      expect(presentActivityStreamsActor(actor()).endpoints).toBeUndefined();
+    } finally {
+      delete process.env.APDM_SHARED_INBOX_URL;
+      delete process.env.APDM_SHARED_INBOX;
+    }
+  });
+});
+
 describe('POST /inbox', () => {
   function makeService({
     followers = [],
     verify = { isValid: true, actorUri: SENDER },
     failInbox = null,
     flaky = [],
-    noAccount = []
+    noAccount = [],
+    headers = { host: 'pods.example', signature: `keyId="${SENDER}#main-key",signature="x"` }
   } = {}) {
     const calls = [];
     const ctx = {
       params: {},
-      meta: { rawBody: '{}', originalHeaders: { host: 'pods.example' } },
+      meta: { rawBody: '{}', originalHeaders: headers },
       call: jest.fn(async (action, params) => {
         calls.push({ action, params });
         if (action === 'signature.verifyDigest') return true;
-        if (action === 'signature.verifyHttpSignature') return verify;
+        if (action === 'signature.verifyHttpSignature') return typeof verify === 'function' ? verify(params) : verify;
         if (action === 'activitypub.actor.get') return { id: SENDER, followers: SENDER_FOLLOWERS };
         if (action === 'ldp.resource.get') {
           const uri = params.resourceUri;
@@ -215,7 +262,7 @@ describe('POST /inbox', () => {
     };
     const posted = () =>
       calls.filter(call => call.action === 'activitypub.inbox.post').map(call => call.params.collectionUri);
-    return { receive, posted, ctx };
+    return { receive, posted, ctx, service };
   }
 
   const followersPost = {
@@ -286,6 +333,124 @@ describe('POST /inbox', () => {
     await expect(
       makeService({ verify: { isValid: true, actorUri: 'https://relay.example/actor' } }).receive(followersPost)
     ).rejects.toMatchObject({ code: 401 });
+  });
+
+  test('a sender whose server refuses unsigned fetches is checked with a key fetched as the Pod addressed', async () => {
+    const asked = [];
+    const { receive, posted } = makeService({
+      verify: params => {
+        asked.push(params.signAs);
+        return { isValid: true, actorUri: SENDER };
+      }
+    });
+    await receive({ ...followersPost, to: [`${ORIGIN}/alice`] });
+    expect(asked).toEqual([`${ORIGIN}/alice`]);
+    expect(posted()).toEqual([`${ORIGIN}/alice/inbox`]);
+  });
+
+  test('with no Pod addressed, a key no one could fetch is fetched again as a local follower of the sender', async () => {
+    const asked = [];
+    const { receive, posted } = makeService({
+      followers: [`${ORIGIN}/bob`],
+      verify: params => {
+        asked.push(params.signAs);
+        return params.signAs ? { isValid: true, actorUri: SENDER } : { isValid: false, keysUnavailable: true };
+      }
+    });
+    await receive(followersPost);
+    expect(asked).toEqual([null, `${ORIGIN}/bob`]);
+    expect(posted()).toEqual([`${ORIGIN}/bob/inbox`]);
+  });
+
+  test('a signature that is wrong, or a refusal when a Pod already signed the fetch, gets no second try', async () => {
+    for (const [activity, result] of [
+      [followersPost, { isValid: false }],
+      [{ ...followersPost, to: [`${ORIGIN}/alice`] }, { isValid: false, keysUnavailable: true }]
+    ]) {
+      const asked = [];
+      const { receive, ctx } = makeService({
+        followers: [`${ORIGIN}/bob`],
+        verify: params => {
+          asked.push(params.signAs);
+          return result;
+        }
+      });
+      await expect(receive(activity)).rejects.toMatchObject({ code: 401 });
+      expect(asked).toHaveLength(1);
+      expect(ctx.call.mock.calls.map(([action]) => action)).not.toContain('activitypub.inbox.post');
+    }
+  });
+
+  test('a refused delivery is logged with why, and never with the signature or the body', async () => {
+    const headers = {
+      host: 'pods.example',
+      digest: 'SHA-256=abc',
+      signature: `keyId="${SENDER}#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="SECRETSIG"`
+    };
+    const { receive, service } = makeService({ headers, verify: { isValid: false, keysUnavailable: true } });
+    await expect(receive({ ...followersPost, to: [`${ORIGIN}/alice`] })).rejects.toMatchObject({ code: 401 });
+    expect(service.logger.warn).toHaveBeenCalledWith('[SharedInbox] Refused a delivery', {
+      reason: 'signer_key_unavailable',
+      signedKeyFetch: true,
+      scheme: 'cavage',
+      keyIdHost: 'remote.example',
+      senderHost: 'remote.example',
+      activityType: 'Create',
+      algorithm: 'rsa-sha256',
+      signedHeaders: '(request-target) host date digest',
+      hasDigest: true,
+      hasContentDigest: false,
+      forwardedHost: false
+    });
+    const logged = JSON.stringify(service.logger.warn.mock.calls);
+    expect(logged).not.toContain('SECRETSIG');
+    expect(logged).not.toContain('abc');
+    expect(logged).not.toContain('hi');
+  });
+
+  test('a signature that does not check out is logged apart from a key that could not be fetched', async () => {
+    const { receive, service } = makeService({ verify: { isValid: false } });
+    await expect(receive(followersPost)).rejects.toMatchObject({ code: 401 });
+    expect(service.logger.warn.mock.calls[0][1]).toMatchObject({
+      reason: 'signature_not_verified',
+      signedKeyFetch: false
+    });
+  });
+
+  test('no Pod signs a fetch for a keyId on another server than the sender', async () => {
+    const asked = [];
+    const { receive } = makeService({
+      followers: [`${ORIGIN}/bob`],
+      headers: { host: 'pods.example', signature: 'keyId="https://elsewhere.example/key",signature="x"' },
+      verify: params => {
+        asked.push(params.signAs);
+        return { isValid: false, keysUnavailable: true };
+      }
+    });
+    await expect(receive({ ...followersPost, to: [`${ORIGIN}/alice`] })).rejects.toMatchObject({ code: 401 });
+    expect(asked).toEqual([null]);
+  });
+
+  test('an RFC 9421 signature names its key in Signature-Input, and a key on the sender’s server is fetched as the Pod addressed', async () => {
+    for (const [keyid, expected] of [
+      [`${SENDER}#main-key`, [`${ORIGIN}/alice`]],
+      ['https://elsewhere.example/key', [null]]
+    ]) {
+      const asked = [];
+      const { receive } = makeService({
+        headers: {
+          host: 'pods.example',
+          'signature-input': `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="${keyid}"`,
+          signature: 'sig1=:AAAA:'
+        },
+        verify: params => {
+          asked.push(params.signAs);
+          return { isValid: false, keysUnavailable: true };
+        }
+      });
+      await expect(receive({ ...followersPost, to: [`${ORIGIN}/alice`] })).rejects.toMatchObject({ code: 401 });
+      expect(asked).toEqual(expected);
+    }
   });
 
   test('an activity id on another server than its actor is refused', async () => {
@@ -387,5 +552,58 @@ describe('deliverVerified (from the sidecar)', () => {
     };
     await expect(handler.call(self, foreign)).rejects.toMatchObject({ code: 400 });
     expect(fanOut).toHaveBeenCalledTimes(1);
+  });
+
+  test('accepts the sidecar origin-confirmed Update and Delete of a post on the author server, and nothing else so named', async () => {
+    const handler = ActivityPubSharedInboxService.actions.deliverVerified.handler;
+    const fanOut = jest.fn().mockResolvedValue({ accepted: true, recipients: 1, failed: 0 });
+    const self = { fanOut };
+    const sender = 'https://remote.example/users/alice';
+    const id = `urn:fedify-sidecar:origin-reconcile:${'a'.repeat(64)}`;
+    const call = activity => handler.call(self, { params: { activity: { actor: sender, ...activity }, verifiedActorUri: sender } });
+
+    await expect(call({ id, type: 'Update', object: { id: 'https://remote.example/notes/1', type: 'Note' } })).resolves.toMatchObject({ accepted: true });
+    await expect(call({ id, type: 'Delete', object: 'https://remote.example/notes/1' })).resolves.toMatchObject({ accepted: true });
+
+    // A post on another server, another type, or a malformed id: refused as before.
+    await expect(call({ id, type: 'Update', object: { id: 'https://other.example/notes/1' } })).rejects.toMatchObject({ code: 400 });
+    await expect(call({ id, type: 'Create', object: { id: 'https://remote.example/notes/1' } })).rejects.toMatchObject({ code: 400 });
+    await expect(call({ id: 'urn:fedify-sidecar:origin-reconcile:xyz', type: 'Update', object: 'https://remote.example/notes/1' })).rejects.toMatchObject({ code: 400 });
+    await expect(call({ id: `urn:other:${'a'.repeat(64)}`, type: 'Update', object: 'https://remote.example/notes/1' })).rejects.toMatchObject({ code: 400 });
+    expect(fanOut).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('describeSignature', () => {
+  const activity = { type: 'Create', actor: SENDER };
+
+  test('tells an RFC 9421 signature from a draft-cavage one', () => {
+    expect(
+      describeSignature({ 'Signature-Input': 'sig1=("@method");keyid="x"', Signature: 'sig1=:AAA:', 'Content-Digest': 'sha-256=:x:' }, activity)
+    ).toMatchObject({ scheme: 'rfc9421', hasContentDigest: true, hasDigest: false });
+    expect(
+      describeSignature(
+        {
+          'signature-input':
+            'sig1=("@method" "@target-uri" "content-digest");created=1;keyid="https://remote.example/users/bob#main-key";alg="rsa-v1_5-sha256"',
+          signature: 'sig1=:AAA:'
+        },
+        activity
+      )
+    ).toMatchObject({
+      scheme: 'rfc9421',
+      keyIdHost: 'remote.example',
+      algorithm: 'rsa-v1_5-sha256',
+      signedHeaders: '@method @target-uri content-digest'
+    });
+    expect(describeSignature({}, activity)).toMatchObject({ scheme: 'none', keyIdHost: null, algorithm: null });
+  });
+
+  test('drops header values that are not plain names, so nothing odd reaches the logs', () => {
+    const described = describeSignature(
+      { signature: 'keyId="not a url",algorithm="rsa\nfake log line",headers="host <script>"' },
+      { type: 'Create', actor: { id: 'https://remote.example/users/bob' } }
+    );
+    expect(described).toMatchObject({ keyIdHost: null, algorithm: null, signedHeaders: null, senderHost: 'remote.example' });
   });
 });

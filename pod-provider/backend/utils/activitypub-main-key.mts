@@ -13,7 +13,7 @@
  * `<actor>#main-key` (same PEM, same owner), and the signer uses that keyId.
  * The `…/keys/main` resource stays as SemApps' own record of the key.
  */
-import { isSharedInboxEnabled } from './activitypub-shared-inbox.mts';
+import { isSharedInboxEnabled, sharedInboxUrlOverride } from './activitypub-shared-inbox.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -153,7 +153,9 @@ export function presentActivityStreamsActor<T>(actor: T): T {
 /**
  * The provider's shared inbox (services/activitypub-shared-inbox.service.mts), for one of the provider's
  * own actors whose inbox is on the provider: other servers then send an activity once per provider, not
- * once per Pod. APDM_SHARED_INBOX=false stops advertising it.
+ * once per Pod. APDM_SHARED_INBOX_URL points it at the federation sidecar's /sharedInbox instead, which
+ * verifies the delivery once and hands it to this provider's shared inbox. APDM_SHARED_INBOX=false stops
+ * advertising it.
  */
 function sharedInboxFor(record: JsonRecord): string | null {
   if (!isSharedInboxEnabled()) return null;
@@ -171,5 +173,5 @@ function sharedInboxFor(record: JsonRecord): string | null {
   } catch {
     return null;
   }
-  return `${origin}/inbox`;
+  return sharedInboxUrlOverride() ?? `${origin}/inbox`;
 }

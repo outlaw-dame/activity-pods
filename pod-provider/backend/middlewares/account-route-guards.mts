@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { raiseSignInFence } from '../utils/credential-fence.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 const { Errors: { MoleculerError } } = moleculer;
@@ -113,11 +114,34 @@ async function equalizeFailedLogin(ctx: GuardContext, decoyHash: Promise<string>
   }
 }
 
+/** Whether this is the account's current password. A lookup failure is thrown. */
+async function currentPasswordMatches(ctx: GuardContext, webId: string, password: unknown): Promise<boolean> {
+  const account = await ctx.call('auth.account.findByWebId', { webId }) as { username?: unknown } | null;
+  if (typeof account?.username !== 'string' || typeof password !== 'string') return false;
+  try {
+    const verified = await ctx.call('auth.account.verify', { username: account.username, password }) as { webId?: unknown } | null;
+    return verified?.webId === webId;
+  } catch (error) {
+    if ((error as { message?: unknown })?.message === 'account.not-found') return false;
+    throw error;
+  }
+}
+
+/** SemApps answers a settings change with the whole stored account, its password hash and reset token included. */
+function withoutSecrets(account: unknown): unknown {
+  if (!account || typeof account !== 'object') return account;
+  const visible = { ...account } as Record<string, unknown>;
+  delete visible.hashedPassword;
+  delete visible.resetPasswordToken;
+  return visible;
+}
+
 export function AccountRouteGuardsMiddleware({
   ownUrls = [process.env.SEMAPPS_FRONTEND_URL, process.env.SEMAPPS_HOME_URL],
-  logger = null as Logger | null
+  logger: givenLogger = null as Logger | null
 }: { ownUrls?: unknown[]; logger?: Logger | null } = {}) {
   const allowedOrigins = originsOf(ownUrls);
+  let logger = givenLogger;
   let decoyHash: Promise<string> | null = null;
   const decoy = () => {
     decoyHash ??= bcrypt.hash(crypto.randomBytes(24).toString('base64url'), SEMAPPS_BCRYPT_ROUNDS);
@@ -125,6 +149,9 @@ export function AccountRouteGuardsMiddleware({
   };
   return {
     name: 'AccountRouteGuards',
+    created(broker: { logger?: Logger }) {
+      logger ??= broker.logger ?? null;
+    },
     localAction(next: ActionHandler, action: { name: string }) {
       if (EMAIL_ACTIONS.has(action.name)) {
         return function lowercaseEmail(ctx: GuardContext) {
@@ -194,12 +221,31 @@ export function AccountRouteGuardsMiddleware({
             params.email = email;
           }
           ctx.params = params;
-          const result = await next(ctx);
-          // A new password signs out ATProto apps too (their sessions live in the sidecar). The change has
-          // already happened, so a failure is logged rather than undoing it.
-          if (params.newPassword && ctx.meta?.webId) {
+          const webId = typeof ctx.meta?.webId === 'string' ? ctx.meta.webId : '';
+          const endOidcSignIns = () => raiseSignInFence((action, input) => ctx.call(action, input), webId, Date.now());
+          // A new password signs out Solid-OIDC apps. They are signed out before the change, so when that fails
+          // the password stays and the owner is told, but only once the current password is proven right.
+          if (params.newPassword && webId && await currentPasswordMatches(ctx, webId, params.currentPassword)) {
             try {
-              await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: ctx.meta.webId });
+              await endOidcSignIns();
+            } catch (error) {
+              logger?.warn?.(`[AccountRouteGuards] could not sign out OIDC apps for a password change: ${(error as Error)?.message}`);
+              throw new MoleculerError('The password could not be changed right now; try again in a few minutes',
+                503, 'ACCOUNT_SETTINGS_UNAVAILABLE', { retryable: true });
+            }
+          }
+          const result = withoutSecrets(await next(ctx));
+          // Again now that the old password is dead, for a sign-in made with it in between, and ATProto apps too
+          // (their sessions live in the sidecar). The change has already happened, so a failure is logged
+          // rather than undoing it.
+          if (params.newPassword && webId) {
+            try {
+              await endOidcSignIns();
+            } catch (error) {
+              logger?.warn?.(`[AccountRouteGuards] could not sign out OIDC apps after a password change: ${(error as Error)?.message}`);
+            }
+            try {
+              await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId });
             } catch (error) {
               logger?.warn?.(`[AccountRouteGuards] could not sign out ATProto apps after a password change: ${(error as Error)?.message}`);
             }

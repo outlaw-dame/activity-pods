@@ -16,7 +16,8 @@ async function prepareHostedSaiProof({ appUri, returnUri, owner, query }) {
   assert.equal(process.env.G1_E2E_ALLOW_PRIVATE_CLIENT_HOST, 'app-e2e.test');
   assert.equal(appUri, 'https://app-e2e.test:3443/app');
   assert.equal(returnUri, 'https://app-e2e.test:3443/callback');
-  assert.match(owner, /^https:\/\/paper-e2e\.test:3443\/p8ms[0-9]{16}$/u);
+  assert.equal(new URL(owner).origin, require('./fixtures/g1-provider-origin.cjs').providerOrigin());
+  assert.match(new URL(owner).pathname, /^\/p8ms[0-9]{16}$/u);
   assert.equal(typeof query, 'function');
   const dataset = new URL(owner).pathname.slice(1);
   const { createHostedRequirementsResolver } = await import('../candidates/hosted-sai-document-resolver.mts');

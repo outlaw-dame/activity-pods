@@ -125,6 +125,7 @@ jobs:
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/glob-brace-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-rdfa-xml-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/image-upload-email-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/html-parse5-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs");for(const p of ["node_modules/@mapbox/node-pre-gyp","node_modules/tar"])if(fs.existsSync(p))throw Error("obsolete bcrypt installation tooling: "+p)'
           docker image inspect --format '{{.Size}}' pod-backend-candidate:proof
@@ -167,6 +168,9 @@ jobs:
           only-fixed: false
           fail-build: false
           cache-db: false
+      - name: Print candidate high and critical findings
+        if: always()
+        run: .github/scripts/print-grype-findings.sh "$RUNNER_TEMP/backend-scan.json" "$RUNNER_TEMP/frontend-scan.json"
       - name: Retain candidate scan reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -301,6 +305,10 @@ jobs:
           - component: frontend
             image: ${{ needs.build.outputs.frontend }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Pull exact candidate digest
         env:
           IMAGE: ${{ matrix.image }}
@@ -335,6 +343,9 @@ jobs:
           only-fixed: true
           fail-build: true
           cache-db: false
+      - name: Print high and critical findings on the published artifact
+        if: always()
+        run: .github/scripts/print-grype-findings.sh "$RUNNER_TEMP/qualified-scan.json" "$RUNNER_TEMP/qualified-scan-all.json"
       - name: Retain exact-digest vulnerability report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

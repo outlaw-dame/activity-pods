@@ -2,7 +2,7 @@
 
 const {
   resolvePhase6ObservationConfig
-} = require('../lib/activitypub-phase6-observation-config');
+} = require('../lib/activitypub-phase6-observation-config.mts');
 
 function nativeConfig(overrides = {}) {
   return {

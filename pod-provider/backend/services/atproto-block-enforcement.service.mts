@@ -17,12 +17,16 @@
 //    (app.bsky.graph.listblock records in the owner's repo). A subscription blocks every member of the moderation
 //    list, mutually, like a block; the sidecar reads the members from the list owner's repo and folds them into
 //    its relationships answer, so the checks here cover list blocks unchanged.
-//  - getPreferences / setLabelers: the owner's ATProto preferences, kept by the sidecar for accounts hosted
-//    there (app.bsky.actor.getPreferences), and the labelers chosen in Settings.
+//  - getPreferences / setLabelers / setModerationPreferences / setMutedWords: the owner's ATProto preferences, kept by the sidecar
+//    for accounts hosted there (app.bsky.actor.getPreferences), the labelers chosen in Settings, and the label
+//    preferences (contentLabelPref, adultContentPref) set in Settings.
 //  - POST /api/internal/atproto-blocks/notify: the sidecar's notice of a block record change, a block-list
 //    subscription change, a change of a subscribed list's members, or a preferences change.
 //  - POST /api/internal/atproto-moderation/mutes[/add|/remove]: the sidecar serves app.bsky.graph.muteActor,
-//    unmuteActor and getMutes from the owner's private Settings mutes (one-directional, never a repo record).
+//    unmuteActor and getMutes from the owner's private Settings mutes (one-directional, never a repo record); the
+//    /mutes answer also names the muted Bluesky lists (`lists`), and /mutes/lists/add|remove serve muteActorList
+//    and unmuteActorList (Settings mutes entries with subjectProtocol atproto-list).
+//  - listMembers: the members of any Bluesky moderation list, for the lists an owner subscribes to.
 //
 // On by default; POD_BLOCK_ENFORCEMENT=false turns enforcement, record writes and linking off. Fails open: when
 // a check cannot run, the interaction goes through and a warning is logged.
@@ -101,6 +105,10 @@ interface AtprotoBlockEnforcementParams extends Record<string, unknown> {
   list: string;
   labelers: string[];
   canonicalAccountId?: unknown;
+  type?: string;
+  value?: string;
+  pinned?: boolean;
+  remove?: boolean;
 }
 /** The parts of a Moleculer Context the route hooks, the actions, the event handler and the methods use. */
 interface AtprotoBlockEnforcementContext {
@@ -139,7 +147,7 @@ interface AtprotoBlockEnforcementServiceThis {
     ctx: AtprotoBlockEnforcementContext,
     ownerUri: string,
     did: string,
-    options?: { fresh?: boolean }
+    options?: { fresh?: boolean; complete?: boolean }
   ) => Promise<Relationship>;
   blockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
   unblockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
@@ -254,7 +262,9 @@ export const AtprotoBlockEnforcementService = {
         aliases: {
           'POST /mutes': 'atproto.block-enforcement.sidecarListMutes',
           'POST /mutes/add': 'atproto.block-enforcement.sidecarAddMute',
-          'POST /mutes/remove': 'atproto.block-enforcement.sidecarRemoveMute'
+          'POST /mutes/remove': 'atproto.block-enforcement.sidecarRemoveMute',
+          'POST /mutes/lists/add': 'atproto.block-enforcement.sidecarAddMuteList',
+          'POST /mutes/lists/remove': 'atproto.block-enforcement.sidecarRemoveMuteList'
         }
       },
       toBottom: false
@@ -266,11 +276,39 @@ export const AtprotoBlockEnforcementService = {
       params: {
         ownerUri: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 },
-        fresh: { type: 'boolean', optional: true }
+        fresh: { type: 'boolean', optional: true },
+        // Throw rather than answer from part of the sources (for a caller that must not fail open).
+        complete: { type: 'boolean', optional: true }
       },
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
-        const { ownerUri, did, fresh } = ctx.params;
-        return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true });
+        const { ownerUri, did, fresh, complete } = ctx.params;
+        return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true, complete: complete === true });
+      }
+    },
+    /** relationship for many DIDs of one owner (at most 100): { [did]: { blocking, blockedBy } }. */
+    relationships: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        dids: { type: 'array', items: 'string', max: 100 },
+        fresh: { type: 'boolean', optional: true },
+        complete: { type: 'boolean', optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const { ownerUri, dids, fresh, complete } = ctx.params as unknown as {
+          ownerUri: string;
+          dids: string[];
+          fresh?: boolean;
+          complete?: boolean;
+        };
+        const answers: Record<string, Relationship> = {};
+        for (const did of [...new Set(dids)]) {
+          answers[did] = await this.relationshipOf(ctx, ownerUri, did, {
+            fresh: fresh === true,
+            complete: complete === true
+          });
+        }
+        return answers;
       }
     },
     filterRecipients: {
@@ -412,6 +450,35 @@ export const AtprotoBlockEnforcementService = {
         );
       }
     },
+    getSavedFeeds: {
+      visibility: 'public',
+      params: { ownerUri: { type: 'string', min: 1 } },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest(
+          'GET',
+          `/api/internal/atproto/preferences/saved-feeds?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
+        );
+      }
+    },
+    updateSavedFeed: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        type: { type: 'enum', values: ['feed', 'list', 'timeline'] },
+        value: { type: 'string', min: 1, max: 2048 },
+        pinned: { type: 'boolean', optional: true },
+        remove: { type: 'boolean', optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const { ownerUri, type, value, pinned, remove } = ctx.params;
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/saved-feeds', {
+          canonicalAccountId: ownerUri,
+          type,
+          value,
+          ...(remove === true ? { remove: true } : { pinned })
+        });
+      }
+    },
     setLabelers: {
       visibility: 'public',
       params: {
@@ -422,6 +489,42 @@ export const AtprotoBlockEnforcementService = {
         return this.sidecarRequest('POST', '/api/internal/atproto/preferences/labelers', {
           canonicalAccountId: ctx.params.ownerUri,
           labelers: ctx.params.labelers
+        });
+      }
+    },
+    /**
+     * The keyword filters the owner shares with other apps, as Bluesky muted words: the sidecar replaces the
+     * account's mutedWordsPref with these ([] removes it), keeping every other preference (not announced back).
+     */
+    setMutedWords: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        items: { type: 'array', items: 'object', max: 1000 }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/muted-words', {
+          canonicalAccountId: ctx.params.ownerUri,
+          items: ctx.params.items
+        });
+      }
+    },
+    /**
+     * The owner's label preferences from Settings: the sidecar replaces the account's contentLabelPref items and its
+     * adultContentPref with these, keeping every other preference (not announced back: the Pod is the origin).
+     */
+    setModerationPreferences: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        contentLabelPrefs: { type: 'array', items: 'object', max: 200 },
+        adultContentEnabled: { type: 'boolean' }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/moderation', {
+          canonicalAccountId: ctx.params.ownerUri,
+          contentLabelPrefs: ctx.params.contentLabelPrefs,
+          adultContentEnabled: ctx.params.adultContentEnabled
         });
       }
     },
@@ -461,6 +564,52 @@ export const AtprotoBlockEnforcementService = {
           }
           throw error;
         }
+      }
+    },
+    /**
+     * Mute lists (app.bsky.graph.muteActorList / unmuteActorList): a Settings mutes entry naming a Bluesky list
+     * (subjectProtocol atproto-list). The sidecar has resolved the list to its at:// URI and, to mute, checked that
+     * it is a moderation list.
+     */
+    sidecarAddMuteList: {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const webId = this.requireOwnerParam(ctx);
+        const listUri = listUriOf(ctx.params && ctx.params.list);
+        if (!webId || !listUri) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'canonicalAccountId and list (an at:// list URI) are required' };
+        }
+        return ctx.call('user-settings-api.addAtprotoMuteList', { webId, list: listUri });
+      }
+    },
+    sidecarRemoveMuteList: {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const webId = this.requireOwnerParam(ctx);
+        const listUri = listUriOf(ctx.params && ctx.params.list);
+        if (!webId || !listUri) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'canonicalAccountId and list (an at:// list URI) are required' };
+        }
+        return ctx.call('user-settings-api.removeAtprotoMuteList', { webId, list: listUri });
+      }
+    },
+    /**
+     * The members of any Bluesky list (an at:// URI or a bsky.app list link), read by the sidecar from the list
+     * owner's repo: { listUri, name, purpose, members: DID[], memberCount, complete }. Only a moderation list has
+     * members (any other answers none). For the moderation lists an owner subscribes to (services/moderation-lists).
+     */
+    listMembers: {
+      visibility: 'public',
+      params: {
+        list: { type: 'string', min: 1, max: 2048 },
+        limit: { type: 'number', integer: true, positive: true, max: 5000, optional: true }
+      },
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        const limit = ctx.params.limit as number | undefined;
+        return this.sidecarRequest('POST', '/api/internal/atproto/lists/members', {
+          list: ctx.params.list.trim(),
+          ...(limit ? { limit } : {})
+        });
       }
     },
     invalidate: {
@@ -609,7 +758,7 @@ export const AtprotoBlockEnforcementService = {
       ctx: AtprotoBlockEnforcementContext,
       ownerUri: string,
       did: string,
-      { fresh = false }: { fresh?: boolean } = {}
+      { fresh = false, complete = false }: { fresh?: boolean; complete?: boolean } = {}
     ) {
       const none: Relationship = { blocking: false, blockedBy: false };
       if (!isHttpUri(ownerUri) || !isDid(did)) return none;
@@ -643,6 +792,7 @@ export const AtprotoBlockEnforcementService = {
         else failure = error;
       }
       if (!remote && !listedKnown) throw failure;
+      if (complete && failure) throw failure;
 
       const value = {
         blocking: listed || Boolean(remote && remote.blocking),

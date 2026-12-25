@@ -13,7 +13,12 @@
  * parent. Each group runs with bounded concurrency. As before, a container that
  * fails is logged and the others carry on.
  *
- * Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false restores the original handler.
+ * A container registered with `createOnFirstUse: true` is not created here: the service that owns it makes it the
+ * first time it is needed (the starter packs' containers: most accounts never make or join a pack, and each
+ * container is a few writes per sign-up). Its ancestors are created only if another container needs them.
+ *
+ * Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false restores the original handler (which creates every container,
+ * the ones made on first use included; harmless, only slower).
  */
 import urlJoin from 'url-join';
 
@@ -46,6 +51,7 @@ export function relativePath(path: string): string {
 export function containerLevels(registered: ContainerOptions[]): ContainerOptions[][] {
   const byPath = new Map<string, ContainerOptions>();
   for (const options of registered) {
+    if (options.createOnFirstUse === true) continue;
     const rel = relativePath(options.path);
     const parts = rel ? rel.split('/') : [];
     for (let i = 1; i < parts.length; i++) {

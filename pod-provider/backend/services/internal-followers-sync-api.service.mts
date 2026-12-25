@@ -65,6 +65,7 @@ import moleculerWeb from 'moleculer-web';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -339,8 +340,7 @@ export const InternalFollowersSyncApiService = {
               try {
                 // Skip non-local actors (the SPARQL result may include remote ones
                 // if their data is cached in the triplestore)
-                const isLocal = await ctx.call('activitypub.actor.isLocal', { actorUri });
-                if (!isLocal) return null;
+                if (!isOnThisProvider(actorUri, providerBaseUrl())) return null;
 
                 const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', {
                   webId: actorUri

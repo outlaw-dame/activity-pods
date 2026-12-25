@@ -10,18 +10,19 @@ build:
 start:
 	$(DOCKER_COMPOSE_DEV) up -d
 
-# Fuseki 6: pre-create required datasets before the backend can start.
-# Run once after 'make start' on a fresh volume, or after any 'make stop'
-# that cleared the Fuseki data directory.
+# Pre-create the datasets the backend needs before it can start. The store is Oxigraph by
+# default (Fuseki only with 'docker compose --profile fuseki'); both take the same admin API.
+# Run once after 'make start' on a fresh volume, or after any 'make stop' that cleared its data.
 fuseki-bootstrap:
 	./scripts/fuseki-bootstrap.sh
 
-# Convenience: start infrastructure and immediately bootstrap Fuseki.
+# Convenience: start infrastructure and immediately bootstrap the store.
 start-bootstrap: start fuseki-bootstrap
 
 stop:
 	$(DOCKER_COMPOSE_DEV) down
 
+# Legacy Fuseki only: its TDB2 files grow with every write until compacted. Oxigraph compacts itself.
 compact-datasets:
 	$(DOCKER_COMPOSE_DEV) down
 	docker run --volume=./data/fuseki:/fuseki --entrypoint=/docker-compact-entrypoint.sh semapps/jena-fuseki-webacl

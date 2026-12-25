@@ -1,14 +1,19 @@
 /**
  * ActivityPods Outbox Event Emitter Service
  */
-import { createRequire } from 'node:module';
 import { ulid } from 'ulid';
 import { retryWithBackoff } from '../utils/backoff.mts';
 import { validateDeliveryPlanV1 } from '../utils/activitypub-delivery-plan.mts';
 import type { DeliveryPlanV1, DeliveryVisibility } from '../utils/activitypub-delivery-plan.mts';
 import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
 import type { PublicSearchConsent } from '../utils/search-consent.mts';
+import { BACKGROUND_ATTEMPT_TIMEOUT_MS, readSearchConsentActor } from '../utils/search-consent-actor.mts';
 import { extractHashtagsFromText } from '../utils/hashtags.mts';
+import { resolvePhase6ObservationConfig } from '../lib/activitypub-phase6-observation-config.mts';
+import { embedSelfActor } from '../utils/embed-self-actor.mts';
+
+// Embed the actor in its own profile Update when handing it on (off switch: SEMAPPS_ACTOR_PROFILE_UPDATE=false).
+const EMBED_SELF_ACTOR = process.env.SEMAPPS_ACTOR_PROFILE_UPDATE !== 'false';
 
 /** The observation settings, as resolvePhase6ObservationConfig answers them. */
 interface ObservationConfig {
@@ -18,12 +23,6 @@ interface ObservationConfig {
   observationWebhookRetries: number;
   observationWebhookTimeoutMs: number;
 }
-
-const require = createRequire(import.meta.url);
-// lib/activitypub-phase6-observation-config.js is still CommonJS.
-const { resolvePhase6ObservationConfig } = require('../lib/activitypub-phase6-observation-config.js') as {
-  resolvePhase6ObservationConfig: (input: Record<string, unknown>) => ObservationConfig;
-};
 
 const observationConfig = resolvePhase6ObservationConfig({
   remoteDeliveryMode: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
@@ -35,7 +34,7 @@ const observationConfig = resolvePhase6ObservationConfig({
   sidecarToken: process.env.SIDECAR_TOKEN || (process.env.NODE_ENV === 'test' ? 'apdm-test-sidecar-token' : ''),
   observationWebhookRetries: process.env.OBSERVATION_WEBHOOK_RETRIES,
   observationWebhookTimeoutMs: process.env.OBSERVATION_WEBHOOK_TIMEOUT_MS
-});
+}) as ObservationConfig;
 
 /** An activity or object, as the handlers and the methods read them (JSON-LD). */
 type Activity = Record<string, unknown> & {
@@ -72,14 +71,15 @@ interface CommittedEventInput {
   isPublicActivity: boolean;
   searchConsent: PublicSearchConsent;
   deliveryPlanIntentId?: string;
+  protocolBridge?: Record<string, unknown> | undefined;
 }
 /** An error of the observation webhook, with whether to retry it. */
 type WebhookError = Error & { retryable?: boolean };
 /** The parts of a Moleculer Context the handlers and the methods use. */
 interface EmitterContext {
   params: { activity: Activity; deliveryPlan: DeliveryPlanV1 };
-  meta?: { podDataset?: unknown };
-  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+  meta?: { podDataset?: unknown; protocolBridge?: unknown };
+  call: (action: string, params: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>;
   emit: (event: string, payload: CommittedEvent) => void;
 }
 /** The parts of the service the handlers and the methods use. */
@@ -97,6 +97,18 @@ interface EmitterServiceThis {
   determineVisibility: (activity: Activity) => string;
   buildSearchConsent: (ctx: EmitterContext, activity: Activity, actorUri: string | null) => Promise<PublicSearchConsent>;
   extractMetadataHashtags: (activity: Activity) => string[];
+}
+
+/**
+ * The mark atproto-post-receiver puts on a post that was written in an ATProto app, so that the sidecar does not
+ * write it to ATProto again. Only for the activity it was put on: another one that this post sets off in the same
+ * call (a request to quote, for one) shares its meta but is not that post.
+ */
+function bridgeOf(ctx: EmitterContext, activity: Activity): Record<string, unknown> | undefined {
+  const bridge = ctx.meta?.protocolBridge;
+  if (!bridge || typeof bridge !== 'object' || Array.isArray(bridge)) return undefined;
+  const { activityType, ...mark } = bridge as Record<string, unknown>;
+  return activityType === (activity.type || activity['@type']) ? mark : undefined;
 }
 
 export const OutboxEmitterService = {
@@ -121,7 +133,8 @@ export const OutboxEmitterService = {
           deliveryTargets: [],
           visibility,
           isPublicActivity,
-          searchConsent
+          searchConsent,
+          protocolBridge: bridgeOf(ctx, activity)
         });
         ctx.emit('outbox.event.ready', event);
         await this.deliverObservationToSidecar(event);
@@ -161,8 +174,12 @@ export const OutboxEmitterService = {
     async buildCommittedEvent(
       this: EmitterServiceThis,
       ctx: EmitterContext,
-      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId }: CommittedEventInput
+      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId, protocolBridge }: CommittedEventInput
     ): Promise<CommittedEvent> {
+      const objectId = this.extractObjectId(activity);
+      if (EMBED_SELF_ACTOR) {
+        activity = await embedSelfActor(activity, actorUri, typeof ctx?.call === 'function' ? ctx.call.bind(ctx) : undefined);
+      }
       return {
         schema: 'ap.outbox.committed.v1',
         eventId: ulid(),
@@ -170,18 +187,20 @@ export const OutboxEmitterService = {
         actorUri,
         podDataset: ctx.meta?.podDataset,
         activityId: activity.id || activity['@id'],
-        objectId: this.extractObjectId(activity),
+        objectId,
         activityType: activity.type || activity['@type'],
         activity,
         deliveryTargets,
         meta: {
           isPublicActivity,
-          isPublicIndexable: isPublicActivity && searchConsent.isPublic,
+          isPublicIndexable: visibility === 'public' && searchConsent.isPublic &&
+            searchConsent.explicitlySet && searchConsent.policyOptOut !== true,
           isDeleteOrTombstone: this.isDeleteOrTombstone(activity),
           visibility,
           searchConsent,
           hashtags: this.extractMetadataHashtags(activity),
-          ...(deliveryPlanIntentId ? { deliveryPlanIntentId } : {})
+          ...(deliveryPlanIntentId ? { deliveryPlanIntentId } : {}),
+          ...(protocolBridge ? { protocolBridge } : {})
         }
       };
     },
@@ -266,14 +285,21 @@ export const OutboxEmitterService = {
     },
     async buildSearchConsent(this: EmitterServiceThis, ctx: EmitterContext, activity: Activity, actorUri: string | null) {
       const obj = activity.object && typeof activity.object === 'object' ? activity.object : activity;
-      let attributedToActor: unknown = null;
-      if (actorUri && typeof ctx.call === 'function') {
-        attributedToActor = await Promise.resolve(ctx.call('activitypub.actor.get', { actorUri, webId: 'system' })).catch(error => {
-          this.logger.warn('Failed to resolve actor search consent for outbox event', { actorUri, error: (error as Error).message });
-          return null;
-        });
+      if (!actorUri || typeof ctx.call !== 'function') {
+        return resolvePublicSearchConsent(obj, { attributedToActor: null, localActor: true });
       }
-      return resolvePublicSearchConsent(obj, { attributedToActor });
+      // Local profile consent must come from the exact provider actor. Ordinary delivery is independent.
+      const { actor, unavailable } = await readSearchConsentActor(
+        (action, params, options) => ctx.call(action, params, options),
+        actorUri,
+        error =>
+          this.logger.warn('Failed to resolve actor search consent for outbox event', {
+            actorUri,
+            error: (error as Error).message
+          }),
+        BACKGROUND_ATTEMPT_TIMEOUT_MS
+      );
+      return resolvePublicSearchConsent(obj, { attributedToActor: actor, localActor: true, actorUnavailable: unavailable });
     },
     extractMetadataHashtags(activity: Activity) {
       const obj = (activity.object && typeof activity.object === 'object' ? activity.object : activity) as Activity;

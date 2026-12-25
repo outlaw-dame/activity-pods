@@ -21,3 +21,7 @@ federation sidecar
 ```
 
 The ActivityPods side must not add a second Stream1 aggregator or reconstruct recipients in `outbox-emitter`. The durable Delivery Plan remains the one external-mode handoff authority.
+
+## Public index consent observation
+
+Fresh committed external-mode plans now capture normalized provider-owned consent for explicitly public Note/Article/Page Create and Update events using the existing search consent resolver. The actor must match the committed object's author, object and activity must be explicitly public, and the provider actor record must be exact. Lookup is bounded and missing/error/opt-out conditions retain ordinary observation/delivery but deny index eligibility. Zero remote recipients remain valid. The existing durable handoff sends this observation metadata together with the plan; no extra aggregator or second publication. Historical reconciliation does not recompute a positive consent snapshot from a new actor state; original queued plan identity/recipient semantics are unchanged. Current source revision/consent checks, stale replay and historical index reconciliation remain separate acceptance requirements. Do not treat this observation as irrevocable permission.

@@ -7,7 +7,7 @@ const {
   queryShape,
   compareResults
 } = require('../utils/triplestore-mirror.mts');
-const { createMirror, parseStoreUrl } = require('../mixins/triplestore-mirror');
+const { createMirror, parseStoreUrl } = require('../mixins/triplestore-mirror.mts');
 const { resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config.mts');
 
 const fp = text => fingerprint(parseNQuads(text));

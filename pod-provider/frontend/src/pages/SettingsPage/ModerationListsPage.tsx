@@ -38,6 +38,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useNotify } from 'react-admin';
 import { useNavigate } from 'react-router-dom';
 import { dashboardApi } from './dashboardApi';
+import NamedModerationListsPanel from './NamedModerationListsPanel';
 
 type ListKind = 'mutes' | 'blocks';
 type SubjectProtocol = 'ap' | 'atproto' | 'atproto-list';
@@ -74,11 +75,15 @@ const BLOCK_PROTOCOL_OPTIONS: Array<{ value: SubjectProtocol; label: string }> =
   { value: 'atproto-list', label: 'Bluesky block list' }
 ];
 
-const PROTOCOL_LABELS: Record<string, string> = Object.fromEntries(
-  BLOCK_PROTOCOL_OPTIONS.map(option => [option.value, option.label])
-);
+const PROTOCOL_LABELS: Record<string, string> = {
+  ...Object.fromEntries(BLOCK_PROTOCOL_OPTIONS.map(option => [option.value, option.label])),
+  // A subscription to a list (made from the Lists tab): every account on it is muted or blocked.
+  'atproto-list': 'Bluesky list',
+  'activitypub-list': 'ActivityPub list'
+};
 
-const protocolLabel = (protocol: string): string => PROTOCOL_LABELS[protocol] || 'ActivityPub';
+const protocolLabel = (protocol: string): string =>
+  (Object.prototype.hasOwnProperty.call(PROTOCOL_LABELS, protocol) && PROTOCOL_LABELS[protocol]) || 'ActivityPub';
 
 const LIST_META: Record<
   ListKind,
@@ -542,7 +547,8 @@ const ModerationListsPage = () => {
                   <ListItemText
                     primary={
                       <Typography fontFamily="monospace" variant="body2">
-                        {item.subjectProtocol === 'atproto-list' && item.name
+                        {(item.subjectProtocol === 'atproto-list' || item.subjectProtocol === 'activitypub-list') &&
+                        item.name
                           ? `${item.name} (${item.subjectCanonicalId})`
                           : item.subjectCanonicalId}
                       </Typography>
@@ -586,6 +592,7 @@ const ModerationListsPage = () => {
   };
 
   const activeKind: ListKind = activeTab === 0 ? 'mutes' : 'blocks';
+  const listsTab = activeTab === 2;
   const dialogKind: ListKind = pendingVisibilityAction?.kind || activeKind;
   const dialogMeta = LIST_META[dialogKind];
 
@@ -603,8 +610,9 @@ const ModerationListsPage = () => {
             Moderation Lists
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            A Bluesky-style, list-first view for your muted and blocked accounts. These lists are still pod-wide
-            settings shared with compatible apps.
+            A Bluesky-style, list-first view for your muted and blocked accounts, and your named moderation lists: make
+            lists, mute or block them, and subscribe to other people&apos;s lists on Bluesky and ActivityPub. All of it
+            is pod-wide, shared with the apps you allow.
           </Typography>
         </Box>
         <Button variant="outlined" startIcon={<SettingsIcon />} onClick={() => navigate('/settings/moderation/rules')}>
@@ -627,10 +635,11 @@ const ModerationListsPage = () => {
         >
           <Tab label="Muted accounts" />
           <Tab label="Blocked accounts" />
+          <Tab label="Lists" />
         </Tabs>
         <Divider />
         <Box px={2.5} pb={2.5}>
-          {renderListPanel(activeKind)}
+          {listsTab ? <NamedModerationListsPanel /> : renderListPanel(activeKind)}
         </Box>
       </Paper>
 

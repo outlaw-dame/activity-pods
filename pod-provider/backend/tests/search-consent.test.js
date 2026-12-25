@@ -6,6 +6,29 @@ const {
   resolvePublicSearchConsent
 } = require('../utils/search-consent.mts');
 
+describe('posts found by hashtag when account search is off', () => {
+  const alice = extra => ({ id: 'https://pod.example/alice', type: 'Person', ...extra });
+  const post = extra => ({ type: 'Note', to: [AS_PUBLIC], content: 'My #cats', ...extra });
+  const allowed = (object, actor, extra) =>
+    resolvePublicSearchConsent(object, { attributedToActor: actor, localActor: true, ...extra }).hashtagDiscoverable;
+
+  test('account search off still allows hashtags', () => {
+    for (const settings of [{ discoverable: false, indexable: false }, { indexable: false }]) {
+      const consent = resolvePublicSearchConsent(post(), { attributedToActor: alice(settings), localActor: true });
+      expect(consent).toMatchObject({ isPublic: false, policyOptOut: true, hashtagDiscoverable: true });
+    }
+  });
+
+  test('opt-out tags, noindex, a narrower choice on the post and an unread profile do not', () => {
+    const off = { indexable: false };
+    expect(allowed(post({ content: '#cats #NoIndex' }), alice(off))).toBeUndefined();
+    expect(allowed(post(), alice({ ...off, summary: 'Hi #NoAI' }))).toBeUndefined();
+    expect(allowed(post(), alice({ ...off, noindex: true }))).toBeUndefined();
+    expect(allowed(post({ searchableBy: 'https://pod.example/alice/followers' }), alice(off))).toBeUndefined();
+    expect(allowed(post(), null, { actorUnavailable: true })).toBeUndefined();
+  });
+});
+
 describe('search consent utilities', () => {
   test('treats empty searchableBy arrays as semantically undefined', () => {
     expect(getSearchableBy({ searchableBy: [] })).toEqual([]);
@@ -77,6 +100,53 @@ describe('search consent utilities', () => {
     expect(consent.source).toBe('none');
     expect(consent.isPublic).toBe(false);
     expect(consent.explicitlySet).toBe(false);
+  });
+
+  test('global search honors account opt-out tags even when a post grants public search', () => {
+    for (const actor of [
+      { indexable: true, noindex: true },
+      { indexable: false, summary: 'Writer #NoAI' },
+      { indexable: true, summary: '<p>#NoIndex</p>' },
+      { indexable: true, tag: [{ type: 'Hashtag', name: '#NoBots' }] },
+      { indexable: true, summary: '#NoSearch #NoScrape' },
+    ]) {
+      expect(resolvePublicSearchConsent({ to: [AS_PUBLIC], searchableBy: AS_PUBLIC }, { attributedToActor: actor }))
+        .toMatchObject({ isPublic: false, explicitlySet: true, policyOptOut: true });
+    }
+  });
+
+  test("a post's own searchableBy goes before its author's account setting (FEP-268d)", () => {
+    const post = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
+    for (const actor of [{ indexable: false }, { 'toot:indexable': false }, { indexable: false, discoverable: false }]) {
+      for (const localActor of [true, false]) {
+        const opts = { attributedToActor: actor, localActor };
+        expect(resolvePublicSearchConsent(post, opts)).toMatchObject({ isPublic: true, explicitlySet: true, source: 'object_searchableBy' });
+        // Without a choice of its own, or with a narrower one, the post stays out.
+        expect(resolvePublicSearchConsent({ to: [AS_PUBLIC] }, opts).isPublic).toBe(false);
+        expect(resolvePublicSearchConsent({ ...post, searchableBy: 'https://example.com/users/alice' }, opts).isPublic).toBe(false);
+        expect(resolvePublicSearchConsent({ ...post, content: '#NoIndex' }, opts)).toMatchObject({ isPublic: false, policyOptOut: true });
+      }
+    }
+  });
+
+  test('a failed local lookup is unknown, and only an opt-out is a refusal', () => {
+    const post = { to: [AS_PUBLIC] };
+    const failed = { localActor: true, actorUnavailable: true };
+    expect(resolvePublicSearchConsent(post, failed)).toMatchObject({ isPublic: false, explicitlySet: false, unresolved: true });
+    expect(resolvePublicSearchConsent({ ...post, content: '#NoIndex' }, failed)).toMatchObject({ policyOptOut: true });
+    expect(resolvePublicSearchConsent({ ...post, content: '#NoIndex' }, failed).unresolved).toBeUndefined();
+    expect(resolvePublicSearchConsent(post, { localActor: true }).unresolved).toBeUndefined();
+  });
+
+  test('requires a current local actor lookup and honors its provider discovery switch', () => {
+    const object = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
+    expect(resolvePublicSearchConsent(object, { localActor: true })).toMatchObject({ isPublic: false, explicitlySet: false });
+    expect(resolvePublicSearchConsent({ to: [AS_PUBLIC] }, { localActor: true, attributedToActor: { indexable: true, discoverable: false } }))
+      .toMatchObject({ isPublic: false, actorDiscoverable: false, policyOptOut: true });
+    expect(resolvePublicSearchConsent(object, { attributedToActor: { indexable: true, discoverable: false } }))
+      .toMatchObject({ isPublic: true, actorDiscoverable: false });
+    expect(resolvePublicSearchConsent(object, { localActor: true, attributedToActor: { indexable: true, summary: '#NoIndexingExample' } }))
+      .toMatchObject({ isPublic: true, explicitlySet: true });
   });
 
   test('normalizes remote actor output and defaults missing consent to indexable false', () => {

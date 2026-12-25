@@ -713,7 +713,12 @@ export function compileScopedRegistryReplacement(items:AccessGrantItems,grantedA
 export function compileReviewedScopedGrantPublication(items:AccessGrantItems,grantedAt:string,
   registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
   const {replacement,envelope}=registryReplacementParts(items,grantedAt,registration,previous,true);
-  return Object.freeze({...replacement,dataGrantUris:envelope.dataGrantUris});
+  const grant=term(envelope.accessGrantUri);
+  // A subject with other triples but no timestamp is occupied, not absent.
+  // DISTINCT avoids multiplying rows by the number of immutable predicates.
+  const timestampQuery='SELECT DISTINCT ?timestamp WHERE { '+graph(envelopeGraph,
+    grant+' ?p ?o . OPTIONAL { '+grant+' '+term(interop+'grantedAt')+' ?timestamp . }')+' } LIMIT 2';
+  return Object.freeze({...replacement,dataGrantUris:envelope.dataGrantUris,timestampQuery});
 }
 /** Reconstruct the exact selection receipt from provider-admitted grant
  * evidence and the authoritative predecessor. No external caller supplies

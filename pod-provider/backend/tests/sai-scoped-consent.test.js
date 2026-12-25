@@ -15,6 +15,12 @@ function fixture(){
   let epoch=token;
   const call=jest.fn(async(action,params)=>{
     if(action==='auth.account.findByWebId')return {webId:owner,username:owner.split('/').pop()};
+    if(action==='solid-storage.getUrl')return root;
+    if(action==='registry-set.getResourceUri')return root+'/set';
+    if(action==='agent-registry.getResourceUri')return root+'/agent-registry';
+    if(action==='triplestore.query'&&params.query.includes('scoped-registry-selections:v1')&&params.query.startsWith('SELECT ?p ?o'))return [];
+    if(action==='triplestore.query'&&params.query.startsWith('SELECT DISTINCT ?timestamp'))return [{timestamp:lit('2026-12-12T00:00:00Z','dateTime')}];
+    if(action==='triplestore.query'&&params.query.startsWith('SELECT ?admitted'))return [{admitted:lit(true,'boolean'),recorded:lit(true,'boolean'),absent:lit(false,'boolean')}];
     if(action==='app-registrations.getForAgent')return {id:root+'/registration-app','interop:registeredBy':owner,'interop:registeredAgent':app};
     if(action==='data-registrations.prepareResourceMutationEvidence')return {owner,storageRoot:root,resourceUri:resource,
       shapeTreeUri:tree,registrySetUri:root+'/set',registryUri:root+'/registry',dataRegistrationUri:root+'/registration'};
@@ -67,5 +73,50 @@ test('review rejects mode expansion and a lifecycle change during remote I/O',as
     await expect(makeNativeScopedConsentFlow(async()=>manifest).review(ctx,selection)).rejects.toThrow();
     ctx.params.authorizations[0].accessModes=['acl:Read'];
     await expect(makeNativeScopedConsentFlow(async()=>{changeEpoch();return manifest;}).review(ctx,selection)).rejects.toThrow();
+  }finally{for(const [key,value] of Object.entries(old)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
+});
+
+test('provider consent publication binds the original registry predecessor and distinguishes permission from publication',async()=>{
+  const old=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+  try{
+    const {ctx,call}=fixture();
+    const flow=makeNativeScopedConsentFlow(async()=>JSON.parse(JSON.stringify(manifest)));
+    const review=await flow.reviewPublication(ctx,selection);
+    expect(review.previous).toEqual({revision:0,accessGrantUri:null});
+    expect(review.reviewDigest).not.toBe((await flow.review(ctx,selection)).reviewDigest);
+    expect(call.mock.calls.some(([action])=>action==='triplestore.update')).toBe(false);
+    await expect(flow.commitPublication(ctx,selection,review.reviewDigest,{revision:1,accessGrantUri:null},false)).rejects.toMatchObject({code:403});
+    const committed=await flow.commitPublication(ctx,selection,review.reviewDigest,review.previous,false);
+    expect(committed.permission).toMatchObject({outcome:'committed-current',revision:1});
+    expect(committed.publication).toMatchObject({outcome:'recorded-current',revision:1});
+    expect(call.mock.calls.some(([action,p])=>action==='triplestore.query'&&p.query.startsWith('SELECT ?admitted')&&p.query.includes(review.reviewDigest))).toBe(true);
+    expect(call.mock.calls.some(([action])=>action==='triplestore.update')).toBe(false);
+    const original=call.getMockImplementation();
+    call.mockImplementation(async(action,p)=>action==='triplestore.query'&&p.query.startsWith('SELECT ?admitted')?
+      [{admitted:lit(false,'boolean'),recorded:lit(false,'boolean'),absent:lit(true,'boolean')}]:original(action,p));
+    const partial=await flow.commitPublication(ctx,selection,review.reviewDigest,review.previous,false);
+    expect(partial.permission.outcome).toBe('committed-current');
+    expect(partial.publication.outcome).toBe('not-admitted');
+    expect(ctx.meta.$statusCode).toBe(503);
+  }finally{for(const [key,value] of Object.entries(old)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
+});
+
+test('changed registry predecessor cannot trigger a fresh publication or permission write',async()=>{
+  const old=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+  try{
+    const {ctx,call}=fixture(),flow=makeNativeScopedConsentFlow(async()=>JSON.parse(JSON.stringify(manifest)));
+    const review=await flow.reviewPublication(ctx,selection);
+    const ns='urn:apods:sai:mutation:v1:',original=call.getMockImplementation();
+    const fields={owner,storageRoot:root,registrySetUri:root+'/set',agentRegistryUri:root+'/agent-registry',
+      appRegistrationUri:root+'/registration-app',grantee:app,accessNeedGroup:selection.groupUri};
+    call.mockImplementation(async(action,p)=>{
+      if(action==='triplestore.query'&&p.query.startsWith('SELECT ?p ?o')&&p.query.includes('scoped-registry-selections:v1'))
+        return [...Object.entries(fields).map(([k,v])=>({p:uri(ns+k),o:uri(v)})),
+          {p:uri(ns+'revision'),o:lit(1,'integer')},{p:uri(ns+'selectionStatus'),o:lit('withdrawn','string')}];
+      if(action==='triplestore.query'&&p.query.startsWith('SELECT DISTINCT ?timestamp'))return [];
+      return original(action,p);
+    });
+    await expect(flow.commitPublication(ctx,selection,review.reviewDigest,review.previous,false)).rejects.toMatchObject({code:403});
+    expect(call.mock.calls.some(([action])=>action==='triplestore.update')).toBe(false);
   }finally{for(const [key,value] of Object.entries(old)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
 });

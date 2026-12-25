@@ -29,7 +29,18 @@ interface ResolverOptions {
   allowedShapeOrigins: readonly string[];
   allowedSpecialRights: readonly string[];
   trustedContexts: Record<string, unknown>;
+  /** Provider-pinned compatibility aliases for exact shape document URIs.
+   * Never inferred from remote content or accepted for an application/Need. */
+  shapeSubjectAliases?: Readonly<Record<string, string>>;
 }
+
+// The ActivityPods Shape Repository serializes these two Profile documents
+// with the root-level RDF subject /Profile. Bind the exception to exact
+// configured document URLs, separately from application identities.
+export const activityPodsProfileShapeSubjectAliases = Object.freeze({
+  'https://shapes.activitypods.org/shapetrees/as/Profile': 'https://shapes.activitypods.org/Profile',
+  'https://shapes.activitypods.org/shapes/as/Profile': 'https://shapes.activitypods.org/Profile',
+});
 function refuse(): never {
   throw Object.assign(new Error('Hosted SAI document resolution refused'), {
     code: 'ENROLLMENT_REQUIREMENTS_INVALID', retryable: false
@@ -159,6 +170,16 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
     if (new URL(uri(v + '/')).origin !== v) refuse();
     return v;
   }));
+  const aliases = new Map<string, string>();
+  const aliasEntries = Object.entries(options.shapeSubjectAliases ?? {});
+  if (aliasEntries.length > 16) refuse();
+  for (const [rawDocument, rawSubject] of aliasEntries) {
+    const document = uri(rawDocument, true), subject = uri(rawSubject, true);
+    const documentOrigin = new URL(document).origin;
+    if (!shapeOrigins.has(documentOrigin) || new URL(subject).origin !== documentOrigin ||
+        document === subject || new URL(document).search || new URL(subject).search) refuse();
+    aliases.set(document, subject);
+  }
   const allowedRights = new Set(options.allowedSpecialRights);
   const contexts = structuredClone(options.trustedContexts);
   if (Object.keys(contexts).length > 32) refuse();
@@ -187,11 +208,39 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
       cached.set(key, result);
       return result;
     }
-    async function node(address: string, allowedOrigins: Set<string>) {
+    async function subjectRows(address: string, allowedOrigins: Set<string>): Promise<Row[]> {
       if (!allowedOrigins.has(new URL(uri(address, true)).origin)) refuse();
       const graph = await document(address, 'application');
       if (!Array.isArray(graph) || graph.length > 128) refuse();
-      return one(graph.map(object).filter(row => row['@id'] === address));
+      return graph.map(object).filter(row => row['@id'] === address);
+    }
+    async function node(address: string, allowedOrigins: Set<string>) {
+      return one(await subjectRows(address, allowedOrigins));
+    }
+    // RDF shape repositories may serialize one subject as several node
+    // fragments (e.g. one sh:property per fragment). This resolver only
+    // consumes the target-class assertion, not arbitrary SHACL execution.
+    // Require exactly one targetClass assertion across all fragments; keep
+    // strict single-node semantics for application, Need and group documents.
+    async function shapeAssertion(address: string, predicate: string): Promise<string> {
+      const rows = await subjectRows(address, shapeOrigins);
+      const alias = aliases.get(address);
+      if (!alias) {
+        if (!rows.length) refuse();
+        return one(rows.flatMap(row => ids(row, predicate)));
+      }
+      // Do not fetch the alias or treat it as a new document URI. Only
+      // inspect the response of the exact configured document, with the
+      // same bounded parser and origin guard. Conflicting representations
+      // are refused rather than guessed at.
+      const graph = await document(address, 'application');
+      if (!Array.isArray(graph) || graph.length > 128) refuse();
+      const aliasRows = graph.map(object).filter(row => row['@id'] === alias);
+      if (rows.length && aliasRows.length) refuse();
+      if (rows.length) return one(rows.flatMap(row => ids(row, predicate)));
+      const type = predicate === ST + 'shape' ? ST + 'ShapeTree' : SH + 'NodeShape';
+      if (!aliasRows.some(row => Array.isArray(row['@type']) && row['@type'].includes(type))) refuse();
+      return one(aliasRows.flatMap(row => ids(row, predicate)));
     }
     const appOrigins = new Set([origin]);
     const profile = await node(app, appOrigins);
@@ -224,10 +273,8 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
         optionalEnum(need, 'accessNecessity', necessity);
         optionalEnum(need, 'scopeOfAuthorization', 'interop:All');
         const shapeTreeUri = one(ids(need, I + 'registeredShapeTree'));
-        const tree = await node(shapeTreeUri, shapeOrigins);
-        const shapeUri = one(ids(tree, ST + 'shape'));
-        const shape = await node(shapeUri, shapeOrigins);
-        const classUri = one(ids(shape, SH + 'targetClass'));
+        const shapeUri = await shapeAssertion(shapeTreeUri, ST + 'shape');
+        const classUri = await shapeAssertion(shapeUri, SH + 'targetClass');
         needs.push({ uri: needUri, shapeTreeUri, shapeUri, classUri,
           accessModes: enums(need, I + 'accessMode', ACL, 'acl:'), scope: 'interop:All' });
       }

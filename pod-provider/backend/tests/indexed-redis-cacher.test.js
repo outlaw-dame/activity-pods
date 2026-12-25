@@ -63,7 +63,7 @@ describe('indexed redis cacher against real Redis', () => {
   async function remainingKeys(cacher) {
     const keys = await cacher.client.keys(`${cacher.prefix}*`);
     return keys
-      .filter(key => !key.includes('__lexidx__') && !key.includes('__expidx__'))
+      .filter(key => !key.includes('__lexidx__') && !key.includes('__expidx__') && !key.includes('__gen__'))
       .map(key => key.slice(cacher.prefix.length))
       .sort();
   }
@@ -427,5 +427,154 @@ describe('indexed redis cacher against real Redis', () => {
       await indexed.clean('**');
       await broker.stop();
     }
+  });
+
+  describe('read guard: a slow cache miss never stores a copy older than the last clean', () => {
+    const URI = 'https://pod.example/alice';
+    const settle = () => new Promise(resolve => setTimeout(resolve, 100));
+
+    // A store and a cached reader shaped like ldp.resource.get: the reader takes the value, then may be held
+    // (as a slow read is), then returns what it took. patch writes, then cleans as SemApps' ldp.cache does.
+    async function makeStoreBroker(cacher) {
+      const state = { data: { [URI]: 'v1' }, gate: null, reads: 0 };
+      const broker = new ServiceBroker({ logger: false, cacher });
+      broker.createService({
+        name: 'store',
+        actions: {
+          get: {
+            cache: { keys: ['resourceUri', 'accept'] },
+            async handler(ctx) {
+              state.reads += 1;
+              const value = state.data[ctx.params.resourceUri];
+              if (state.gate) await state.gate;
+              return { value };
+            }
+          },
+          async patch(ctx) {
+            state.data[ctx.params.resourceUri] = ctx.params.value;
+            const { cacher: c } = this.broker;
+            if (typeof c.cleanByUri === 'function') await c.cleanByUri('store.get', ctx.params.resourceUri);
+            else await c.clean([`store.get:${ctx.params.resourceUri}`, `store.get:${ctx.params.resourceUri}|**`]);
+          }
+        }
+      });
+      await broker.start();
+      await cacher.ready;
+      return { broker, state };
+    }
+
+    // Starts a read, lets the write and its clean land while the read is held, then releases the read.
+    async function raceReadAgainst(broker, state, write) {
+      let release;
+      state.gate = new Promise(resolve => {
+        release = resolve;
+      });
+      const slowRead = broker.call('store.get', { resourceUri: URI, accept: 'json' });
+      while (state.reads === 0) await new Promise(resolve => setImmediate(resolve));
+      await write();
+      state.gate = null;
+      release();
+      const inFlight = await slowRead;
+      await settle();
+      return inFlight;
+    }
+
+    test('without the guard the race caches the old copy (the test reproduces the bug)', async () => {
+      if (!available) return;
+      const cacher = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-guard-off', ttl: 60, readGuard: false });
+      const { broker, state } = await makeStoreBroker(cacher);
+      try {
+        const inFlight = await raceReadAgainst(broker, state, () =>
+          broker.call('store.patch', { resourceUri: URI, value: 'v2' })
+        );
+        expect(inFlight).toEqual({ value: 'v1' });
+        // The old copy was stored after the clean and is served from now on.
+        await expect(broker.call('store.get', { resourceUri: URI, accept: 'json' })).resolves.toEqual({ value: 'v1' });
+      } finally {
+        await cacher.clean('**');
+        await broker.stop();
+      }
+    });
+
+    test('with the guard the stale result is served to its caller but never cached', async () => {
+      if (!available) return;
+      const cacher = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-guard-uri', ttl: 60 });
+      const { broker, state } = await makeStoreBroker(cacher);
+      try {
+        const inFlight = await raceReadAgainst(broker, state, () =>
+          broker.call('store.patch', { resourceUri: URI, value: 'v2' })
+        );
+        expect(inFlight).toEqual({ value: 'v1' });
+        const readsBefore = state.reads;
+        await expect(broker.call('store.get', { resourceUri: URI, accept: 'json' })).resolves.toEqual({ value: 'v2' });
+        expect(state.reads).toBe(readsBefore + 1);
+      } finally {
+        await cacher.clean('**');
+        await broker.stop();
+      }
+    });
+
+    test('a clean by pattern or a whole-cache clean also refuses reads that started before it', async () => {
+      if (!available) return;
+      const cacher = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-guard-pattern', ttl: 60 });
+      const { broker, state } = await makeStoreBroker(cacher);
+      try {
+        for (const clean of [() => cacher.clean('store.get:**'), () => cacher.clean('**')]) {
+          state.data[URI] = 'old';
+          state.reads = 0;
+          await cacher.clean('store.get:**');
+          await raceReadAgainst(broker, state, async () => {
+            state.data[URI] = 'new';
+            await clean();
+          });
+          await expect(broker.call('store.get', { resourceUri: URI, accept: 'json' })).resolves.toEqual({ value: 'new' });
+        }
+      } finally {
+        await cacher.clean('**');
+        await broker.stop();
+      }
+    });
+
+    test('ordinary misses are still cached, and the clean by URI removes every variant', async () => {
+      if (!available) return;
+      const cacher = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-guard-hit', ttl: 60 });
+      const { broker, state } = await makeStoreBroker(cacher);
+      try {
+        await broker.call('store.get', { resourceUri: URI, accept: 'json' });
+        await broker.call('store.get', { resourceUri: URI, accept: 'turtle' });
+        await settle();
+        await broker.call('store.get', { resourceUri: URI, accept: 'json' });
+        await broker.call('store.get', { resourceUri: URI, accept: 'turtle' });
+        expect(state.reads).toBe(2);
+        // Kept in webacl's per-URI key set too, for nodes that clean through webacl's cleanByUri.
+        const listed = await cacher.client.smembers(`${cacher.prefix}index:store.get:${URI}`);
+        expect(listed.sort()).toEqual([`store.get:${URI}|json`, `store.get:${URI}|turtle`]);
+        await broker.call('store.patch', { resourceUri: URI, value: 'v2' });
+        expect(await remainingKeys(cacher)).toEqual([]);
+        await expect(broker.call('store.get', { resourceUri: URI, accept: 'turtle' })).resolves.toEqual({ value: 'v2' });
+        expect(state.reads).toBe(3);
+      } finally {
+        await cacher.clean('**');
+        await broker.stop();
+      }
+    });
+
+    test('takes over the cleanByUri that webacl defines before calling middleware()', async () => {
+      if (!available) return;
+      const cacher = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-guard-webacl', ttl: 60 });
+      const webaclClean = jest.fn();
+      cacher.cleanByUri = webaclClean;
+      const broker = new ServiceBroker({ logger: false, cacher });
+      try {
+        await broker.start();
+        expect(cacher.cleanByUri).not.toBe(webaclClean);
+        const off = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-guard-webacl-off', readGuard: false });
+        off.cleanByUri = webaclClean;
+        off.middleware();
+        expect(off.cleanByUri).toBe(webaclClean);
+      } finally {
+        await broker.stop();
+      }
+    });
   });
 });

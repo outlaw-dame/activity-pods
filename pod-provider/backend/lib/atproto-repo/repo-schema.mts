@@ -17,7 +17,10 @@ export interface RepoMigration {
   sql: string;
 }
 
-/** Schema version 1 (plan v2 §2.2). Table shapes follow the reference PDS's actor store, plus outbox and receipts. */
+/**
+ * Schema version 1 (plan v2 §2.2). Table shapes follow the reference PDS's actor store, plus outbox and receipts.
+ * Version 2: permissioned spaces (member side). Version 3: permissioned spaces (authority side).
+ */
 export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
   {
     version: 1,
@@ -75,6 +78,101 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
         value TEXT NOT NULL
       );
     `
+  },
+  {
+    // Permissioned spaces, member side (space-repo.mts): the account's repos in spaces, as the reference PDS's actor
+    // store keeps them (space, space_repo, space_record, space_record_oplog).
+    version: 2,
+    sql: `
+      CREATE TABLE IF NOT EXISTS space (
+        uri TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS space_type_idx ON space (type, uri);
+      CREATE TABLE IF NOT EXISTS space_repo (
+        space TEXT PRIMARY KEY REFERENCES space (uri),
+        set_hash BLOB,
+        rev TEXT
+      );
+      CREATE TABLE IF NOT EXISTS space_record (
+        uri TEXT PRIMARY KEY,
+        space TEXT NOT NULL REFERENCES space (uri),
+        collection TEXT NOT NULL,
+        rkey TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        value BLOB NOT NULL,
+        repo_rev TEXT NOT NULL,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS space_record_path_idx ON space_record (space, collection, rkey);
+      CREATE TABLE IF NOT EXISTS space_record_oplog (
+        space TEXT NOT NULL REFERENCES space (uri),
+        rev TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        collection TEXT NOT NULL,
+        rkey TEXT NOT NULL,
+        cid TEXT,
+        prev TEXT,
+        PRIMARY KEY (space, rev, idx)
+      );
+    `
+  },
+  {
+    // Permissioned spaces, authority side (space-authority.mts): the spaces this account governs, as the reference
+    // PDS's actor store keeps them (space_policy, memberspace_member, space_writer, space_notify_registration).
+    version: 3,
+    sql: `
+      CREATE TABLE IF NOT EXISTS space_policy (
+        uri TEXT PRIMARY KEY REFERENCES space (uri),
+        policy_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS memberspace_member (
+        space TEXT NOT NULL REFERENCES space (uri),
+        did TEXT NOT NULL,
+        read INTEGER NOT NULL,
+        write INTEGER NOT NULL,
+        PRIMARY KEY (space, did)
+      );
+      CREATE TABLE IF NOT EXISTS space_writer (
+        space TEXT NOT NULL REFERENCES space (uri),
+        did TEXT NOT NULL,
+        space_rev TEXT NOT NULL,
+        repo_rev TEXT NOT NULL,
+        data BLOB NOT NULL,
+        removed_at TEXT,
+        PRIMARY KEY (space, did)
+      );
+      CREATE INDEX IF NOT EXISTS space_writer_space_rev_idx ON space_writer (space, space_rev);
+      CREATE TABLE IF NOT EXISTS space_notify_registration (
+        space TEXT NOT NULL REFERENCES space (uri),
+        endpoint TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        expiry_notified INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (space, endpoint, token)
+      );
+    `
+  },
+  {
+    // Blobs in spaces (space-repo.mts): which blob each space record references, as the reference PDS's actor store
+    // keeps space_record_blob. A space blob is served only to readers of a space whose records reference it.
+    version: 4,
+    sql: `
+      CREATE TABLE IF NOT EXISTS space_record_blob (
+        record_uri TEXT NOT NULL,
+        blob_cid TEXT NOT NULL,
+        PRIMARY KEY (record_uri, blob_cid)
+      );
+      CREATE INDEX IF NOT EXISTS space_record_blob_cid_idx ON space_record_blob (blob_cid, record_uri);
+    `
+  },
+  {
+    // A space this account governs, hidden by the provider's moderators (reversible): nobody but its authority reads
+    // or writes it while hidden_at is set.
+    version: 5,
+    sql: `ALTER TABLE space ADD COLUMN hidden_at TEXT;`
   }
 ]);
 

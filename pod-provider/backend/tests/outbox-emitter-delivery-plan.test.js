@@ -122,6 +122,36 @@ describe('APDM Phase 6 outbox routing authority', () => {
     expect(service.deliverObservationToSidecar).toHaveBeenCalledWith(committed);
   });
 
+  test('native provider observation keeps opt-outs and unlisted posts out of global indexing', async () => {
+    // The last value: the post marks itself searchable, which goes before the account's setting (FEP-268d).
+    for (const [actor, visibility, expected, marked = true] of [
+      [{ id: 'https://pods.example/alice', indexable: true }, 'public', true],
+      [{ id: 'https://pods.example/alice', indexable: true, summary: '#NoSearch' }, 'public', false],
+      [{ id: 'https://pods.example/alice', indexable: false }, 'public', false, false],
+      [{ id: 'https://pods.example/alice', indexable: false }, 'public', true],
+      [{ id: 'https://pods.example/alice', indexable: false, discoverable: false }, 'public', false, false],
+      [{ id: 'https://pods.example/alice', indexable: false, discoverable: false }, 'public', true],
+      [{ id: 'https://pods.example/bob', indexable: true }, 'public', false],
+      [null, 'public', false],
+      [{ id: 'https://pods.example/alice', indexable: true }, 'unlisted', false],
+    ]) {
+      const service = createService('native');
+      service.buildSearchConsent = emitterSchema.methods.buildSearchConsent;
+      const activity = createActivity();
+      if (marked) activity.object.searchableBy = 'https://www.w3.org/ns/activitystreams#Public';
+      if (visibility === 'unlisted') {
+        activity.to = ['https://pods.example/alice/followers'];
+        activity.cc = ['https://www.w3.org/ns/activitystreams#Public'];
+      }
+      const ctx = { params: { activity }, call: jest.fn(async () => actor), emit: jest.fn() };
+      await emitterSchema.events['activitypub.outbox.posted'].handler.call(service, ctx);
+      const [, committed] = ctx.emit.mock.calls[0];
+      expect(committed.meta.isPublicActivity).toBe(true);
+      expect(committed.meta.isPublicIndexable).toBe(expected);
+      expect(service.deliverObservationToSidecar).toHaveBeenCalledWith(committed);
+    }
+  });
+
   test('external post-durable event consumes only validated concrete remote targets', async () => {
     const service = createService('external');
     const activity = createActivity();

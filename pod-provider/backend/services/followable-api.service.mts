@@ -1,5 +1,6 @@
 import moleculer from 'moleculer';
 import { FOLLOWABLE_ERRORS } from '../utils/followable.mts';
+import { resolveActingAccount, type ActingAccountContext } from '../utils/app-acting-account.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -19,14 +20,19 @@ interface FollowableApiParams {
 /** The parts of a Moleculer Context the actions use. */
 interface FollowableApiContext {
   params: FollowableApiParams;
-  meta: { webId?: string; $statusCode?: number };
-  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+  meta: { webId?: string; impersonatedUser?: string; $statusCode?: number };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
 }
 /** The parts of the service the actions and started() use. */
 interface FollowableApiServiceThis {
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: { info: (message: string) => void };
   toApiError: (error: unknown) => InstanceType<typeof MoleculerError>;
+}
+
+/** The local account a followable request acts for (see utils/app-acting-account.mts). */
+function actingAccount(ctx: FollowableApiContext): Promise<string> {
+  return resolveActingAccount(ctx as unknown as ActingAccountContext, String(process.env.SEMAPPS_HOME_URL || ''));
 }
 
 export const FollowableApiService = {
@@ -66,7 +72,8 @@ export const FollowableApiService = {
             object: ctx.params.object,
             recursionLimit: ctx.params.recursionLimit,
             requireFollowersCollection: ctx.params.requireFollowersCollection,
-            webId: ctx.meta.webId
+            // An app's lookup is made as the user behind its token; anyone else's as themselves.
+            webId: ctx.meta.impersonatedUser ? await actingAccount(ctx) : ctx.meta.webId
           });
         } catch (error) {
           throw this.toApiError(error);
@@ -82,9 +89,14 @@ export const FollowableApiService = {
         requireFollowersCollection: { type: 'boolean', optional: true }
       },
       async handler(this: FollowableApiServiceThis, ctx: FollowableApiContext) {
-        const followerActorUri = ctx.meta.webId;
-        if (!followerActorUri || followerActorUri === 'anon') {
-          throw new MoleculerError('Authentication required to follow objects', 401, 'UNAUTHORIZED');
+        // The account that follows: the caller, or the user behind an app's token (never the app itself).
+        let followerActorUri: string;
+        try {
+          followerActorUri = await actingAccount(ctx);
+        } catch (error) {
+          const code = (error as { code?: unknown }).code;
+          if (code === 401) throw new MoleculerError('Authentication required to follow objects', 401, 'UNAUTHORIZED');
+          throw error;
         }
 
         try {

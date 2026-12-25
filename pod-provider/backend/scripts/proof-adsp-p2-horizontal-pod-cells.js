@@ -1,7 +1,7 @@
 'use strict';
 
 const { ServiceBroker } = require('moleculer');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 
 const redisUrl = process.env.SEMAPPS_REDIS_TRANSPORTER_URL || 'redis://redis:6379/12';
 const namespace = process.env.SEMAPPS_MOLECULER_NAMESPACE || process.env.ADSP_P2_NAMESPACE;

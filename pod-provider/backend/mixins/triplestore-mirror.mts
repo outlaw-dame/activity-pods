@@ -5,7 +5,7 @@
 // - a sample of reads is run on both stores off the request path, and any difference is logged and counted;
 // - a Pod whose mirrored write fails, or whose copy does not match, is copied again by a periodic sweep;
 // - a dataset the second store itself cannot use any more (left half-made by a restart during its creation) is deleted
-//   there and made again. Nothing here ever deletes on the primary store.
+//   there and made again, once a new dataset there has been shown to hold the Pod's data. Nothing here ever deletes on the primary store.
 //
 // It is a mixin for the SemApps `triplestore` service: it wraps the service's `fetch` method, through which SemApps
 // sends every query and update to the store, and adds a `triplestore.mirror` service (copy, status, and the hooks for
@@ -30,7 +30,7 @@ import {
   hashOf,
   ACCEPT
 } from '../utils/triplestore-mirror.mts';
-import type { StoreClient, StoreClientOptions } from '../utils/triplestore-mirror.mts';
+import type { Fingerprint, StoreClient, StoreClientOptions } from '../utils/triplestore-mirror.mts';
 
 /** The mirror's settings (settings.mirror of the triplestore service; config/config.js builds them). */
 export interface MirrorSettings {
@@ -98,13 +98,14 @@ const PENDING: MirrorState = 'pending';
 // A mirrored write failed or a copy did not match: copied again by the sweep
 const RECOPY: MirrorState = 'recopy';
 
-// Copies of one Pod that the mirror store must fail with a 500 before its dataset there is deleted and made again
+// Copies of one Pod that the mirror store must fail with a 500 before its dataset there may be deleted and made again
 export const RECREATE_AFTER = 3;
 
-// The mirror store answered, and could not use the dataset: "No known block type for 0" from Fuseki, for a dataset
-// whose creation a restart cut short. No answer at all (no status), a refused request (4xx) and a store or proxy that
-// is not ready (502, 503, 504) say nothing about the dataset.
-const isBrokenDataset = (error: unknown) =>
+// The mirror store answered, and failed: "No known block type for 0" from Fuseki, for a dataset whose creation a restart
+// cut short. No answer at all (no status), a refused request (4xx) and a store or proxy that is not ready (502, 503,
+// 504) say nothing about the dataset. A 500 does not prove it broken either (a full disk, data the store cannot load):
+// a trial on another dataset has to rule those out before anything is deleted.
+const mayBeBroken = (error: unknown) =>
   (error as CopyError).name === 'MirrorStoreError' && (error as CopyError).status === 500;
 
 export const createMirror = ({
@@ -154,17 +155,26 @@ export const createMirror = ({
   // blank nodes. A URL check can't see two names for one store, so a probe dataset made on the mirror must not show
   // on the primary. Checked once, before any Pod is put in sync; a store that did not answer is checked again later.
   let distinct: Promise<boolean> | null = null;
+  // Makes a temporary dataset on the mirror, runs the check on it, and always removes it
+  const activeProbes = new Set<string>();
+  const withProbe = async <T,>(check: (probe: string) => Promise<T>): Promise<T> => {
+    const probe = `mirror-probe-${randomBytes(6).toString('hex')}`;
+    activeProbes.add(probe);
+    try {
+      // Creation too: one that did not answer in time may still have made the dataset
+      try {
+        await store.create(probe);
+        return await check(probe);
+      } finally {
+        await store.delete(probe);
+      }
+    } finally {
+      activeProbes.delete(probe);
+    }
+  };
   const checkDistinct = async () => {
     if (distinct === null) {
-      distinct = (async () => {
-        const probe = `mirror-probe-${randomBytes(6).toString('hex')}`;
-        await store.create(probe);
-        try {
-          return !(await primary.exists(probe));
-        } finally {
-          await store.delete(probe);
-        }
-      })().then(
+      distinct = withProbe(async probe => !(await primary.exists(probe))).then(
         same => same,
         error => {
           distinct = null;
@@ -284,26 +294,42 @@ export const createMirror = ({
 
   // --- Copies -------------------------------------------------------------------------------------------------
 
-  // Deletes a dataset the mirror store cannot use, and makes it again, empty. Called under the Pod's lock, with the
-  // primary's content already read. The primary has this dataset too, so the check that the mirror is another store is
-  // made again right before the deletion, not taken from when the mirror started.
-  const recreate = async (dataset: string, failures: number) => {
-    distinct = null;
-    await checkDistinct();
-    await store.delete(dataset);
-    await store.create(dataset);
-    counters.recreated += 1;
-    logger.warn(`triplestore mirror dataset recreated ${JSON.stringify({ dataset, failures })}`);
+  // Loads the Pod's content into its dataset on the mirror, unless it is there already, and reads it back
+  const load = async (dataset: string, source: string, expected: Fingerprint) => {
+    await store.ensure(dataset);
+    // Already the same (a restart of a mirror that was in sync): nothing to load
+    const present = fingerprint(parseNQuads(await store.dump(dataset)));
+    if (sameFingerprint(expected, present)) return { loaded: false, same: true };
+    await store.replace(dataset, source);
+    const copied = fingerprint(parseNQuads(await store.dump(dataset)));
+    return { loaded: true, same: sameFingerprint(expected, copied) };
+  };
+
+  // Whether the Pod's dataset itself is what the mirror fails on: a new dataset there takes the same content and gives
+  // it back. If not, the whole store or this content is the problem, and deleting the Pod's dataset would only lose
+  // the copy it may still hold. The primary has the Pod's dataset too, so the check that the mirror is another store
+  // is also made again, not taken from when the mirror started.
+  const onlyDatasetBroken = async (dataset: string, source: string, expected: Fingerprint) => {
+    try {
+      distinct = null;
+      await checkDistinct();
+      const { same } = await withProbe(probe => load(probe, source, expected));
+      if (!same) throw new Error('a new dataset does not give the same data back');
+      return true;
+    } catch (error) {
+      logger.warn(
+        `triplestore mirror dataset kept ${JSON.stringify({ dataset, reason: (error as Error).message })}`
+      );
+      return false;
+    }
   };
 
   // Copies one Pod with no write to it in between, then reads both back and compares them
   const copy = (dataset: string) =>
     lock.run(dataset, async (): Promise<CopyResult> => {
       const started = Date.now();
-      // Failures in a row that say the dataset on the mirror is broken
+      // Copies the mirror failed with a 500 since the last one that worked
       let broken = retry.get(dataset)?.broken || 0;
-      // Only while the mirror's dataset is read or loaded: the primary's errors look the same
-      let usingMirror = false;
       try {
         await checkDistinct();
         if (!(await primary.exists(dataset))) {
@@ -317,26 +343,24 @@ export const createMirror = ({
         setState(dataset, RECOPY);
         const source = await primary.dump(dataset);
         const expected = fingerprint(parseNQuads(source));
-        if (broken >= RECREATE_AFTER) {
-          await recreate(dataset, broken);
+        let outcome;
+        try {
+          outcome = await load(dataset, source, expected);
+        } catch (error) {
+          // Only the mirror's errors get here: the primary's look the same
+          if (!mayBeBroken(error)) throw error;
+          broken += 1;
+          if (broken < RECREATE_AFTER || !(await onlyDatasetBroken(dataset, source, expected))) throw error;
+          await store.delete(dataset);
+          await store.create(dataset);
+          counters.recreated += 1;
+          logger.warn(`triplestore mirror dataset recreated ${JSON.stringify({ dataset, failures: broken })}`);
           // If that did not help, as many failures again, further and further apart, come before the next time
           broken = 0;
-        } else {
-          await store.ensure(dataset);
+          outcome = await load(dataset, source, expected);
         }
-        usingMirror = true;
-        // Already the same (a restart of a mirror that was in sync): nothing to load
-        let copied = fingerprint(parseNQuads(await store.dump(dataset)));
-        let loaded = false;
-        if (!sameFingerprint(expected, copied)) {
-          await store.replace(dataset, source);
-          copied = fingerprint(parseNQuads(await store.dump(dataset)));
-          loaded = true;
-        }
-        usingMirror = false;
-        // The mirror read and loaded the dataset, whatever the comparison says
         broken = 0;
-        const same = sameFingerprint(expected, copied);
+        const { loaded, same } = outcome;
         const line = { dataset, quads: expected.total, loaded, same, ms: Date.now() - started };
         if (same) {
           counters.copies += 1;
@@ -357,7 +381,6 @@ export const createMirror = ({
         const unreachable =
           (error as CopyError).name === 'MirrorStoreError' && (error as CopyError).status === undefined;
         const delayMs = unreachable ? 0 : Math.min(30, 2 ** (attempts - 1)) * 60000;
-        if (usingMirror && isBrokenDataset(error)) broken += 1;
         retry.set(dataset, { attempts, nextAt: Date.now() + delayMs, broken });
         setState(dataset, RECOPY);
         logger.warn(
@@ -397,13 +420,14 @@ export const createMirror = ({
       return exists;
     });
 
+  // Temporary datasets of a check cut short, which can hold a Pod's data, go the same way.
   const runCopyAll = async ({ force = false, due = false }: { force?: boolean; due?: boolean } = {}) => {
     await checkDistinct();
     const onMirror = await store.list();
     const listed = await primary.list();
     const known = new Set(listed);
     const orphans = [...new Set([...onMirror, ...states.keys()])].filter(
-      dataset => !known.has(dataset) && !dataset.startsWith('mirror-probe-')
+      dataset => !known.has(dataset) && !activeProbes.has(dataset)
     );
     const removed = (await runPool(orphans, options.copyConcurrency, removeOrphan)).filter(Boolean).length;
     const now = Date.now();

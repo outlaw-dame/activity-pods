@@ -43,3 +43,17 @@ export function actorListCollectionOwner(uri: unknown, list: 'muted' | 'blocked'
   const match = new RegExp(`^(${ACTOR_NAME})/${list}$`).exec(parsed.pathname.slice(prefix.length));
   return match && match[1] !== USERS_SEGMENT ? owner : null;
 }
+
+/**
+ * Whether a collection address taken from an actor's profile is under that actor's own address. The owner can edit
+ * the profile, so a link in it to another Pod's collection must not be read or written on the actor's behalf.
+ */
+export function isActorOwnCollection(uri: unknown, actorUri: unknown): uri is string {
+  if (typeof uri !== 'string' || typeof actorUri !== 'string' || !actorUri) return false;
+  try {
+    // An unnormalized address (`/alice/../bob/blocks`) could name something else once resolved
+    return new URL(uri).href === uri && uri.startsWith(`${actorUri.replace(/\/+$/, '')}/`);
+  } catch {
+    return false;
+  }
+}

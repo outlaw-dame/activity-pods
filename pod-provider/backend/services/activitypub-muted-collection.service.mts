@@ -570,12 +570,12 @@ export const ActivityPubMutedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return null;
 
-      return (
+      const mutedCollectionUri =
         normalizeResourceUri(actor.muted) ||
         normalizeResourceUri(actor['apods:muted']) ||
-        normalizeResourceUri(actor[MUTED_PREDICATE]) ||
-        null
-      );
+        normalizeResourceUri(actor[MUTED_PREDICATE]);
+      // The link is in a profile its owner can edit: never follow it to someone else's list
+      return mutedCollectionUri === `${actorUri}/muted` ? mutedCollectionUri : null;
     },
     async ensureCollectionsForActor(this: MutedCollectionServiceThis, ctx: Caller, actorUri: string) {
       const dataset = await this.resolveActorDataset(ctx, actorUri);
@@ -856,12 +856,14 @@ export const ActivityPubMutedCollectionService = {
       const mutedCollectionUri = (await this.resolveMutedCollectionUri(ctx, actorUri)) || `${actorUri}/muted`;
       if (isPublic) {
         await this.ensureMutedFollowersCollection(ctx, mutedCollectionUri, actorUri);
+        await this.setMutedCollectionPublicFlag(ctx, mutedCollectionUri, true);
+        await this.ensurePublicReadOnMutedCollection(ctx, mutedCollectionUri, actorUri, true);
       } else {
+        // Take the public read right away first: if a later step fails, the list is already closed
+        await this.ensurePublicReadOnMutedCollection(ctx, mutedCollectionUri, actorUri, false);
+        await this.setMutedCollectionPublicFlag(ctx, mutedCollectionUri, false);
         await this.detachMutedFollowersCollection(ctx, mutedCollectionUri);
       }
-
-      await this.setMutedCollectionPublicFlag(ctx, mutedCollectionUri, isPublic);
-      await this.ensurePublicReadOnMutedCollection(ctx, mutedCollectionUri, actorUri, isPublic);
 
       return this.getMutedCollectionSharingStateByCollectionUri(ctx, mutedCollectionUri);
     }

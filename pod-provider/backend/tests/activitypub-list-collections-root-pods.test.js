@@ -15,7 +15,8 @@ const { ActivityPubMutedCollectionService } = require('../services/activitypub-m
 const { ActivityPubBlockedCollectionService } = require('../services/activitypub-blocked-collection.service.mts');
 const { MutedCollectionSharingApiService } = require('../services/muted-collection-sharing-api.service.mts');
 const { BlockedCollectionSharingApiService } = require('../services/blocked-collection-sharing-api.service.mts');
-const { actorListCollectionOwner } = require('../utils/actor-list-collection-uri.mts');
+const { InternalFollowersSyncApiService } = require('../services/internal-followers-sync-api.service.mts');
+const { actorListCollectionOwner, isActorOwnCollection } = require('../utils/actor-list-collection-uri.mts');
 
 const BASE = 'http://localhost:3000/';
 const ALICE = 'http://localhost:3000/alice';
@@ -74,7 +75,7 @@ describe.each([
   const flagPredicate = `http://activitypods.org/ns/core#public${Name}Collection`;
 
   /** The service over a small store: the list's triples and its anonymous read right. */
-  function setup({ isPublic = false } = {}) {
+  function setup({ isPublic = false, link = collectionUri, failOn = null } = {}) {
     const state = { triples: new Map(), anonRead: false, calls: [] };
     if (isPublic) {
       state.triples.set(flagPredicate, 'true');
@@ -97,11 +98,12 @@ describe.each([
       meta: { webId: ALICE },
       async call(action, params, options) {
         state.calls.push({ action, params, options });
+        if (failOn === action) throw new Error('store unavailable');
         switch (action) {
           case 'auth.account.findByWebId':
             return params.webId === ALICE ? { webId: ALICE, username: 'alice' } : null;
           case 'activitypub.actor.get':
-            return { id: ALICE, outbox: `${ALICE}/outbox`, [list]: collectionUri };
+            return { id: ALICE, outbox: `${ALICE}/outbox`, [list]: link };
           case 'triplestore.query': {
             expect(params.dataset).toBe('alice');
             const row = {};
@@ -221,11 +223,71 @@ describe.each([
     expect(await matches(`https://remote.example/users/${list}`)).toEqual([true, true]);
   });
 
+  test('unsharing takes public read away first, so a later failure leaves the list closed', async () => {
+    const { request, service, ctx, state } = setup({ isPublic: true, failOn: 'ldp.resource.patch' });
+    service.ensureCollectionsForActor = async () => {};
+    ctx.params = { public: false };
+    await expect(request('setVisibility', { public: false })).rejects.toThrow('store unavailable');
+    expect(state.anonRead).toBe(false);
+  });
+
+  test.each([`http://localhost:3000/bob/${list}`, `https://remote.example/users/bob/${list}`, `${ALICE}/../bob/${list}`])(
+    "a profile link to someone else's list (%s) is not followed",
+    async link => {
+      const { request, state } = setup({ link });
+      expect((await request('getVisibility')).collectionUri).toBe(collectionUri);
+      expect((await request('setVisibility', { public: true })).collectionUri).toBe(collectionUri);
+      expect(JSON.stringify(state.calls.map(c => c.params))).not.toContain('bob');
+
+      const actor = { id: ALICE, [list]: link };
+      expect(InternalFollowersSyncApiService.methods[`resolve${Name}CollectionUriFromActor`](actor)).toBeNull();
+    }
+  );
+
   test("a list address with no account behind it, or someone else's, is refused", async () => {
     const { service, ctx } = setup();
     const read = uri => service[`get${Name}CollectionSharingStateByCollectionUri`](ctx, uri);
     await expect(read(`http://localhost:3000/nobody/${list}`)).rejects.toThrow('Unable to resolve dataset');
     await expect(read(`https://remote.example/alice/${list}`)).rejects.toThrow('Unable to resolve dataset owner');
     await expect(read(`${ALICE}/data/${list}`)).rejects.toThrow('Unable to resolve dataset owner');
+  });
+});
+
+describe('links from an actor profile', () => {
+  test.each([
+    [`${ALICE}/blocks`, true],
+    ['http://localhost:3000/alice2/blocks', false],
+    [`${ALICE}/../bob/blocks`, false],
+    [ALICE, false],
+    [undefined, false]
+  ])('%s is the own collection of alice: %s', (uri, own) => {
+    expect(isActorOwnCollection(uri, ALICE)).toBe(own);
+  });
+
+  test("blocks are never recorded in another Pod's collections, and a missing link is not confused", async () => {
+    const service = {
+      ...ActivityPubBlockedCollectionService.methods,
+      settings: { ...ActivityPubBlockedCollectionService.settings, baseUrl: BASE },
+      ensureCollectionMetadata: jest.fn(),
+      getBlockedCollectionSharingStateByCollectionUri: jest.fn(async () => ({ public: false }))
+    };
+    const ctx = {
+      call: jest.fn(async action => {
+        if (action === 'auth.account.findByWebId') return { username: 'alice' };
+        if (action === 'activitypub.actor.get') {
+          return { id: ALICE, blocked: 'http://localhost:3000/bob/blocked', blocks: `${ALICE}/blocks` };
+        }
+        return undefined;
+      })
+    };
+    await service.mutateBlockCollections(ctx, ALICE, `${ALICE}/data/1`, 'add');
+    const adds = ctx.call.mock.calls.filter(([action]) => action === 'activitypub.collection.add');
+    expect(adds.map(([, params]) => params.collectionUri)).toEqual([`${ALICE}/blocks`]);
+
+    await service.ensureCollectionsForActor(ctx, ALICE);
+    expect(service.ensureCollectionMetadata.mock.calls.map(args => args[1])).toEqual([
+      `${ALICE}/blocked`,
+      `${ALICE}/blocks`
+    ]);
   });
 });

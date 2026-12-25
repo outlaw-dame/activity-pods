@@ -2,7 +2,7 @@ import { ActivitiesHandlerMixin, ACTIVITY_TYPES, ACTOR_TYPES, matchActivity } fr
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { providerBaseUrl } from '../lib/local-account.mts';
-import { actorListCollectionOwner } from '../utils/actor-list-collection-uri.mts';
+import { actorListCollectionOwner, isActorOwnCollection } from '../utils/actor-list-collection-uri.mts';
 
 /** An RDF/JS term, as the local term factories make them. */
 interface Term {
@@ -643,7 +643,12 @@ export const ActivityPubBlockedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return null;
 
-      return toResourceUris(actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE])[0] || null;
+      // The link is in a profile its owner can edit: never follow it to someone else's list
+      return (
+        toResourceUris(actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE]).find(
+          uri => uri === `${actorUri}/blocked`
+        ) || null
+      );
     },
     async resolveBlocksCollectionUri(
       this: BlockedCollectionServiceThis,
@@ -654,7 +659,11 @@ export const ActivityPubBlockedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return null;
 
-      return toResourceUris(actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE])[0] || null;
+      return (
+        toResourceUris(actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE]).find(uri =>
+          isActorOwnCollection(uri, actorUri)
+        ) || null
+      );
     },
     async resolveBlockCollectionUris(
       this: BlockedCollectionServiceThis,
@@ -670,7 +679,7 @@ export const ActivityPubBlockedCollectionService = {
       return [
         ...toResourceUris(actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE]),
         ...toResourceUris(actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE])
-      ];
+      ].filter(uri => isActorOwnCollection(uri, actorUri)); // Only the actor's own, whatever their profile links to
     },
     async ensureCollectionsForActor(this: BlockedCollectionServiceThis, ctx: Caller, actorUri: string) {
       const dataset = await this.resolveActorDataset(ctx, actorUri);
@@ -692,8 +701,9 @@ export const ActivityPubBlockedCollectionService = {
         { meta: { webId: actorUri, dataset } }
       );
 
-      const [blockedCollectionUri = `${actorUri}/blocked`, blocksCollectionUri = `${actorUri}/blocks`] =
-        await this.resolveBlockCollectionUris(ctx, actorUri, dataset);
+      const collectionUris = await this.resolveBlockCollectionUris(ctx, actorUri, dataset);
+      const blockedCollectionUri = `${actorUri}/blocked`;
+      const blocksCollectionUri = collectionUris.find(uri => uri !== blockedCollectionUri) || `${actorUri}/blocks`;
 
       await this.ensureCollectionMetadata(ctx, blockedCollectionUri, actorUri, BLOCKED_OF_PREDICATE, dataset);
       await this.ensureCollectionMetadata(ctx, blocksCollectionUri, actorUri, BLOCKS_OF_PREDICATE, dataset);
@@ -962,12 +972,14 @@ export const ActivityPubBlockedCollectionService = {
       const blockedCollectionUri = (await this.resolveBlockedCollectionUri(ctx, actorUri)) || `${actorUri}/blocked`;
       if (isPublic) {
         await this.ensureBlockedFollowersCollection(ctx, blockedCollectionUri, actorUri);
+        await this.setBlockedCollectionPublicFlag(ctx, blockedCollectionUri, true);
+        await this.ensurePublicReadOnBlockedCollection(ctx, blockedCollectionUri, actorUri, true);
       } else {
+        // Take the public read right away first: if a later step fails, the list is already closed
+        await this.ensurePublicReadOnBlockedCollection(ctx, blockedCollectionUri, actorUri, false);
+        await this.setBlockedCollectionPublicFlag(ctx, blockedCollectionUri, false);
         await this.detachBlockedFollowersCollection(ctx, blockedCollectionUri);
       }
-
-      await this.setBlockedCollectionPublicFlag(ctx, blockedCollectionUri, isPublic);
-      await this.ensurePublicReadOnBlockedCollection(ctx, blockedCollectionUri, actorUri, isPublic);
 
       return this.getBlockedCollectionSharingStateByCollectionUri(ctx, blockedCollectionUri);
     },

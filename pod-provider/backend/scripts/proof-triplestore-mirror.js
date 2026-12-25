@@ -9,13 +9,16 @@
  * 3. The mirror starts: it copies those Pods while traffic keeps writing to them, mirrors every write to a Pod it has
  *    copied, compares a sample of reads, and takes Pods created and deleted during the run. If MIRROR_CONTAINER is
  *    set, that container is restarted mid-run, so mirrored writes fail and the sweep has to repair the Pods.
+ *    With MIRROR_BREAK_DATA (the container's data folder, Fuseki only), the storage of one Pod's dataset is zeroed while
+ *    that container is down, which leaves a dataset Fuseki lists but cannot use, as a restart during its creation does.
+ *    The mirror has to delete it there and make it again.
  * 4. With traffic stopped, every Pod is read back from both stores and compared quad for quad.
  *
  * Fails unless every Pod is identical on both stores, no compared read differed, and the Pods deleted during the run
  * are gone from the mirror.
  *
  * Usage: PRIMARY_URL=http://127.0.0.1:3040/ PRIMARY_PASSWORD=... MIRROR_URL=http://127.0.0.1:3041/
- *        MIRROR_PASSWORD=... [PODS=60] [SECONDS=60] [WORKERS=16] [MIRROR_CONTAINER=name] [OUT=file.json]
+ *        MIRROR_PASSWORD=... [PODS=60] [SECONDS=60] [WORKERS=16] [MIRROR_CONTAINER=name [MIRROR_BREAK_DATA=/fuseki]] [OUT=file.json]
  *        node scripts/proof-triplestore-mirror.js
  */
 const { execFile } = require('child_process');
@@ -37,6 +40,7 @@ const PODS = Number(process.env.PODS || 60);
 const SECONDS = Number(process.env.SECONDS || 60);
 const WORKERS = Number(process.env.WORKERS || 16);
 const MIRROR_CONTAINER = process.env.MIRROR_CONTAINER;
+const MIRROR_BREAK_DATA = process.env.MIRROR_BREAK_DATA || '';
 
 const BASE = 'http://localhost:3000';
 const WEBACL = 'http://semapps.org/webacl';
@@ -148,6 +152,22 @@ const reads = [
 // --- Pods ------------------------------------------------------------------------------------------------------
 
 const podNames = Array.from({ length: PODS }, (_, i) => `mirror-p${i}`);
+// The Pod whose dataset is broken on the mirror. Left out of the traffic, which could delete it.
+const BROKEN_POD = 'mirror-broken';
+// From another container on the stopped one's volumes: Fuseki must not have the files open
+const breakMirrorDataset = async () => {
+  const { stdout } = await docker('inspect', '--format', '{{.Config.Image}}', MIRROR_CONTAINER);
+  const script = [
+    `cd "${MIRROR_BREAK_DATA}/databases/${BROKEN_POD}/Data-0001"`,
+    'for f in *.idn *.dat; do n=$(wc -c < "$f"); truncate -s 0 "$f"; truncate -s "$n" "$f"; done',
+    'ls -ln'
+  ].join(' && ');
+  await docker(
+    ...['run', '--rm', '--user', '0', '--volumes-from', MIRROR_CONTAINER, '--entrypoint', 'sh'],
+    ...[stdout.trim(), '-c', script]
+  );
+  console.log(`zeroed the storage of ${BROKEN_POD} on ${MIRROR_CONTAINER}`);
+};
 const createPrimaryPod = async name => {
   await primaryStore.delete(name);
   await primaryStore.create(name);
@@ -270,9 +290,10 @@ const main = async () => {
   // 1. Pods that predate the mirror, filled on the primary only
   for (const name of await primaryStore.list()) if (name.startsWith('mirror-')) await primaryStore.delete(name);
   for (const name of await mirrorStore.list()) if (name.startsWith('mirror-')) await mirrorStore.delete(name);
-  for (const name of podNames) await createPrimaryPod(name);
+  const initialPods = MIRROR_BREAK_DATA ? [...podNames, BROKEN_POD] : podNames;
+  for (const name of initialPods) await createPrimaryPod(name);
   const off = await startBroker(false);
-  for (const name of podNames) {
+  for (const name of initialPods) {
     await bootstrap(off, name);
     for (let i = 0; i < 20; i++) await writes.insert(off, name);
   }
@@ -298,6 +319,11 @@ const main = async () => {
         restartTask = (async () => {
           console.log(`stopping ${MIRROR_CONTAINER} for 5 s mid-run`);
           await docker('stop', '--timeout', '1', MIRROR_CONTAINER);
+          if (MIRROR_BREAK_DATA) {
+            await breakMirrorDataset();
+            // Fails on the mirror, which is down, so the mirror copies the Pod again once it is back
+            await writes.insert(broker, BROKEN_POD);
+          }
           await sleep(5000);
           await docker('start', MIRROR_CONTAINER);
           console.log(`${MIRROR_CONTAINER} started again`);
@@ -352,6 +378,7 @@ const main = async () => {
   if (MIRROR_CONTAINER && !restarted) failures.push('the mirror was not restarted');
   // The restart must have made mirrored writes fail, or the repair path went untested
   if (MIRROR_CONTAINER && !status.writesFailed) failures.push('no mirrored write failed while the mirror was down');
+  if (MIRROR_BREAK_DATA && !status.recreated) failures.push('the broken dataset was not made again on the mirror');
   if (failures.length) {
     console.error(`FAILED: ${failures.join('; ')}`);
     process.exit(1);

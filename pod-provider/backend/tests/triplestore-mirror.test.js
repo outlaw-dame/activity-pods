@@ -1,4 +1,5 @@
 const {
+  createStoreClient,
   createKeyedLock,
   parseNQuads,
   fingerprint,
@@ -7,7 +8,7 @@ const {
   queryShape,
   compareResults
 } = require('../utils/triplestore-mirror.mts');
-const { createMirror, parseStoreUrl } = require('../mixins/triplestore-mirror.mts');
+const { createMirror, parseStoreUrl, RECREATE_AFTER } = require('../mixins/triplestore-mirror.mts');
 const { resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config.mts');
 
 const fp = text => fingerprint(parseNQuads(text));
@@ -15,7 +16,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 // An in-memory stand-in for a store's HTTP API: datasets hold N-Quads text, updates are recorded
 const fakeStore = () => {
-  const store = { failUpdates: false };
+  // broken: datasets whose loads fail as Fuseki's do after an interrupted creation, until they are deleted
+  const store = { failUpdates: false, broken: new Set(), loadStatus: null, deletes: [] };
   const datasets = new Map();
   const updates = [];
   const respond = (status, body = '') => ({ ok: status < 300, status, text: async () => body });
@@ -34,7 +36,11 @@ const fakeStore = () => {
     const admin = /^\$\/datasets\/(.+)$/.exec(path);
     if (admin) {
       if (!datasets.has(admin[1])) return respond(404);
-      if (method === 'DELETE') datasets.delete(admin[1]);
+      if (method === 'DELETE') {
+        store.deletes.push(admin[1]);
+        datasets.delete(admin[1]);
+        store.broken.delete(admin[1]);
+      }
       return respond(200);
     }
     const [dataset, operation] = path.split('/');
@@ -47,6 +53,8 @@ const fakeStore = () => {
     }
     if (operation === 'data' && method === 'GET') return respond(200, datasets.get(dataset));
     if (operation === 'data') {
+      if (store.loadStatus) return respond(store.loadStatus, 'not now');
+      if (store.broken.has(dataset)) return respond(500, 'No known block type for 0\n');
       datasets.set(dataset, body);
       return respond(200);
     }
@@ -370,6 +378,124 @@ describe('the mirror', () => {
     // The sweep only copies Pods whose retry time has come
     expect(await mirror.sweep()).toMatchObject({ copied: 1, failed: 0 });
     expect(mirror.status().byState).toEqual({ synced: 1 });
+  });
+});
+
+describe('a dataset the mirror store cannot use', () => {
+  const DATA = '<http://x/a> <http://x/p> "1" .\n';
+  const podDeletes = store => store.deletes.filter(d => !d.startsWith('mirror-probe-'));
+  const fail = async (mirror, dataset, times) => {
+    for (let i = 0; i < times; i++) expect(await mirror.copy(dataset)).toMatchObject({ result: 'failed' });
+  };
+
+  // Both stores behind the real HTTP client, so that a deletion sent to the primary would be seen
+  const twoStores = () => {
+    const primaryStore = fakeStore();
+    const mirrorStore = fakeStore();
+    const requests = [];
+    const primary = createStoreClient({
+      url: 'http://primary.test/',
+      fetchImpl: (url, init) => {
+        requests.push({ method: init.method, path: new URL(url).pathname });
+        return primaryStore.fetchImpl(url, init);
+      }
+    });
+    const mirror = createMirror({
+      settings: { url: 'http://mirror.test/', readSample: 0, fetchImpl: mirrorStore.fetchImpl },
+      primary,
+      logger
+    });
+    return { mirror, primaryStore, mirrorStore, requests };
+  };
+
+  test('is deleted and made again there after repeated failures, and the primary is only read', async () => {
+    const { mirror, primaryStore, mirrorStore, requests } = twoStores();
+    primaryStore.datasets.set('new9000', DATA);
+    // What the restart left: a dataset that exists, reads as empty and cannot be loaded
+    mirrorStore.datasets.set('new9000', '');
+    mirrorStore.broken.add('new9000');
+
+    await fail(mirror, 'new9000', RECREATE_AFTER);
+    expect(podDeletes(mirrorStore)).toEqual([]);
+    expect(await mirror.copy('new9000')).toMatchObject({ result: 'synced', loaded: true });
+
+    expect(podDeletes(mirrorStore)).toEqual(['new9000']);
+    expect(mirrorStore.datasets.get('new9000')).toBe(DATA);
+    expect(mirror.status()).toMatchObject({ recreated: 1, byState: { synced: 1 } });
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.filter(r => r.method !== 'GET')).toEqual([]);
+    expect(primaryStore.deletes).toEqual([]);
+    expect(primaryStore.datasets.get('new9000')).toBe(DATA);
+  });
+
+  test('recovers through the sweep alone, with its back-off', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { ivan: DATA } });
+    mirrorStore.datasets.set('ivan', '');
+    mirrorStore.broken.add('ivan');
+    let now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      for (const minutes of [1, 2, 4]) {
+        expect(await mirror.sweep()).toMatchObject({ failed: 1 });
+        now += minutes * 60000 - 1;
+        expect(await mirror.sweep()).toMatchObject({ failed: 0, copied: 0 });
+        now += 1;
+      }
+      expect(await mirror.sweep()).toMatchObject({ copied: 1, failed: 0 });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(podDeletes(mirrorStore)).toEqual(['ivan']);
+  });
+
+  test('is not deleted because the mirror is unreachable, not ready or refuses the load', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { judy: DATA } });
+    mirrorStore.datasets.set('judy', '');
+    for (const status of [400, 401, 502, 503, 504]) {
+      mirrorStore.loadStatus = status;
+      await fail(mirror, 'judy', RECREATE_AFTER + 1);
+    }
+    mirrorStore.loadStatus = null;
+    mirrorStore.down = true;
+    await fail(mirror, 'judy', RECREATE_AFTER + 1);
+    mirrorStore.down = false;
+    expect(await mirror.copy('judy')).toMatchObject({ result: 'synced' });
+    expect(podDeletes(mirrorStore)).toEqual([]);
+    expect(mirror.status().recreated).toBe(0);
+  });
+
+  test('is not deleted because the primary fails with a 500', async () => {
+    const { mirror, primaryStore, mirrorStore } = twoStores();
+    primaryStore.datasets.set('kim', DATA);
+    await mirror.copy('kim');
+    const { fetchImpl } = primaryStore;
+    primaryStore.fetchImpl = async (url, init) =>
+      url.endsWith('/data') ? { ok: false, status: 500, text: async () => 'broken' } : fetchImpl(url, init);
+    await fail(mirror, 'kim', RECREATE_AFTER + 1);
+    expect(podDeletes(mirrorStore)).toEqual([]);
+    expect(mirrorStore.datasets.get('kim')).toBe(DATA);
+  });
+
+  test('is not deleted once the mirror URL has come to lead to the primary', async () => {
+    const { mirror, primaryStore, mirrorStore } = twoStores();
+    primaryStore.datasets.set('lea', DATA);
+    mirrorStore.datasets.set('lea', '');
+    mirrorStore.broken.add('lea');
+    await fail(mirror, 'lea', RECREATE_AFTER);
+    // From here on the primary client reaches the same store as the mirror's
+    primaryStore.fetchImpl = async (url, init) =>
+      url.endsWith('/data') ? { ok: true, status: 200, text: async () => DATA } : mirrorStore.fetchImpl(url, init);
+    expect(await mirror.copy('lea')).toMatchObject({ reason: expect.stringMatching(/leads to the primary store/) });
+    expect(podDeletes(mirrorStore)).toEqual([]);
+  });
+
+  test('is not deleted at every copy when making it again did not help', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { mia: DATA } });
+    mirrorStore.loadStatus = 500;
+    await fail(mirror, 'mia', 2 * RECREATE_AFTER);
+    expect(podDeletes(mirrorStore)).toEqual(['mia']);
+    await fail(mirror, 'mia', 1);
+    expect(podDeletes(mirrorStore)).toEqual(['mia', 'mia']);
   });
 });
 

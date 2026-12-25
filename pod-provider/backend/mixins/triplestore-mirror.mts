@@ -3,7 +3,9 @@
 // - every Pod is copied to the second store, checked quad for quad, and recorded in the log as a ledger line;
 // - every write to a copied Pod is sent to the second store too, in the same order, after the primary has answered;
 // - a sample of reads is run on both stores off the request path, and any difference is logged and counted;
-// - a Pod whose mirrored write fails, or whose copy does not match, is copied again by a periodic sweep.
+// - a Pod whose mirrored write fails, or whose copy does not match, is copied again by a periodic sweep;
+// - a dataset the second store itself cannot use any more (left half-made by a restart during its creation) is deleted
+//   there and made again. Nothing here ever deletes on the primary store.
 //
 // It is a mixin for the SemApps `triplestore` service: it wraps the service's `fetch` method, through which SemApps
 // sends every query and update to the store, and adds a `triplestore.mirror` service (copy, status, and the hooks for
@@ -96,6 +98,15 @@ const PENDING: MirrorState = 'pending';
 // A mirrored write failed or a copy did not match: copied again by the sweep
 const RECOPY: MirrorState = 'recopy';
 
+// Copies of one Pod that the mirror store must fail with a 500 before its dataset there is deleted and made again
+export const RECREATE_AFTER = 3;
+
+// The mirror store answered, and could not use the dataset: "No known block type for 0" from Fuseki, for a dataset
+// whose creation a restart cut short. No answer at all (no status), a refused request (4xx) and a store or proxy that
+// is not ready (502, 503, 504) say nothing about the dataset.
+const isBrokenDataset = (error: unknown) =>
+  (error as CopyError).name === 'MirrorStoreError' && (error as CopyError).status === 500;
+
 export const createMirror = ({
   settings,
   primary,
@@ -116,7 +127,7 @@ export const createMirror = ({
   const lock = createKeyedLock();
   const states = new Map<string, MirrorState>();
   const versions = new Map<string, number>();
-  const retry = new Map<string, { attempts: number; nextAt: number }>();
+  const retry = new Map<string, { attempts: number; nextAt: number; broken: number }>();
   const counters = {
     writesMirrored: 0,
     writesFailed: 0,
@@ -130,6 +141,8 @@ export const createMirror = ({
     readsSkipped: { notSynced: 0, busy: 0, raced: 0, error: 0 },
     copies: 0,
     copiesFailed: 0,
+    // Datasets deleted and made again on the mirror, because it could not use them
+    recreated: 0,
     differences: {} as Record<string, number>
   };
   let readChecks = 0;
@@ -271,10 +284,26 @@ export const createMirror = ({
 
   // --- Copies -------------------------------------------------------------------------------------------------
 
+  // Deletes a dataset the mirror store cannot use, and makes it again, empty. Called under the Pod's lock, with the
+  // primary's content already read. The primary has this dataset too, so the check that the mirror is another store is
+  // made again right before the deletion, not taken from when the mirror started.
+  const recreate = async (dataset: string, failures: number) => {
+    distinct = null;
+    await checkDistinct();
+    await store.delete(dataset);
+    await store.create(dataset);
+    counters.recreated += 1;
+    logger.warn(`triplestore mirror dataset recreated ${JSON.stringify({ dataset, failures })}`);
+  };
+
   // Copies one Pod with no write to it in between, then reads both back and compares them
   const copy = (dataset: string) =>
     lock.run(dataset, async (): Promise<CopyResult> => {
       const started = Date.now();
+      // Failures in a row that say the dataset on the mirror is broken
+      let broken = retry.get(dataset)?.broken || 0;
+      // Only while the mirror's dataset is read or loaded: the primary's errors look the same
+      let usingMirror = false;
       try {
         await checkDistinct();
         if (!(await primary.exists(dataset))) {
@@ -288,7 +317,14 @@ export const createMirror = ({
         setState(dataset, RECOPY);
         const source = await primary.dump(dataset);
         const expected = fingerprint(parseNQuads(source));
-        await store.ensure(dataset);
+        if (broken >= RECREATE_AFTER) {
+          await recreate(dataset, broken);
+          // If that did not help, as many failures again, further and further apart, come before the next time
+          broken = 0;
+        } else {
+          await store.ensure(dataset);
+        }
+        usingMirror = true;
         // Already the same (a restart of a mirror that was in sync): nothing to load
         let copied = fingerprint(parseNQuads(await store.dump(dataset)));
         let loaded = false;
@@ -297,6 +333,9 @@ export const createMirror = ({
           copied = fingerprint(parseNQuads(await store.dump(dataset)));
           loaded = true;
         }
+        usingMirror = false;
+        // The mirror read and loaded the dataset, whatever the comparison says
+        broken = 0;
         const same = sameFingerprint(expected, copied);
         const line = { dataset, quads: expected.total, loaded, same, ms: Date.now() - started };
         if (same) {
@@ -318,7 +357,8 @@ export const createMirror = ({
         const unreachable =
           (error as CopyError).name === 'MirrorStoreError' && (error as CopyError).status === undefined;
         const delayMs = unreachable ? 0 : Math.min(30, 2 ** (attempts - 1)) * 60000;
-        retry.set(dataset, { attempts, nextAt: Date.now() + delayMs });
+        if (usingMirror && isBrokenDataset(error)) broken += 1;
+        retry.set(dataset, { attempts, nextAt: Date.now() + delayMs, broken });
         setState(dataset, RECOPY);
         logger.warn(
           `triplestore mirror copy failed ${JSON.stringify({ dataset, attempts, reason: (error as CopyError).message })}`

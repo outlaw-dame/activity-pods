@@ -194,7 +194,9 @@ jobs:
     # Oxigraph container is restarted mid-run so that mirrored writes fail and the sweep has to repair them. Fails
     # unless every Pod is identical on both stores at the end and no compared read differed.
     # The second direction is the staging cutover: our Oxigraph becomes the primary and Fuseki keeps every write as
-    # the mirror, so switching back is one setting. Same traffic, same restart of the mirror mid-run, same checks.
+    # the mirror, so switching back is one setting. Same traffic, same restart of the mirror mid-run, same checks. There
+    # one dataset's storage is also zeroed while Fuseki is down, as a restart during its creation can leave it, and the
+    # mirror has to delete it on Fuseki and make it again. (Our Oxigraph never publishes a half-made dataset.)
     name: Mirror from ${{ matrix.direction.primary }} to ${{ matrix.direction.mirror }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -214,6 +216,7 @@ jobs:
             primary_data: /data
             mirror_image: semapps/jena-fuseki-webacl
             mirror_data: /fuseki
+            mirror_break_data: /fuseki
     env:
       PRIMARY_URL: http://127.0.0.1:3040/
       MIRROR_URL: http://127.0.0.1:3041/
@@ -299,6 +302,7 @@ jobs:
           SECONDS: '120'
           WORKERS: '16'
           MIRROR_CONTAINER: mirror-target
+          MIRROR_BREAK_DATA: ${{ matrix.direction.mirror_break_data }}
           DIRECTION: ${{ matrix.direction.primary }} to ${{ matrix.direction.mirror }}
           OUT: ${{ runner.temp }}/mirror.json
         run: |

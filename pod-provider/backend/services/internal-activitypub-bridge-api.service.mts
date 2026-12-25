@@ -19,6 +19,10 @@ interface WebErrorsUsed {
 }
 
 const { MoleculerError } = moleculer.Errors;
+// What resolve-activity answers: the activities an Undo can take back, and the fields the bridge reads from them
+// (the reaction's content and emoji tag for an EmojiReact).
+const UNDOABLE_TYPES = new Set(['Like', 'EmojiReact', 'Announce', 'Follow']);
+const UNDO_TARGET_FIELDS = ['@context', 'type', 'actor', 'object', 'content', 'tag', 'published'] as const;
 const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 // Most inboxes one batched inbound delivery may name (apdm.inbound-batch accepts up to 2,000).
@@ -611,15 +615,17 @@ export const InternalActivityPubBridgeApiService = {
 
     /**
      * The activity an Undo names by its id only, so the bridge can carry the undo to ATProto (the sidecar's
-     * ActivityPubBridgeActivityResolverClient). Only activities stored on this provider are read; any other
-     * id, a missing one, or one by another actor than expectedActorUri answers 404, which the bridge treats
-     * as "not resolvable" and skips.
+     * ActivityPubBridgeActivityResolverClient). It answers only what an undo can take back (a Like, EmojiReact,
+     * Announce or Follow) stored on this provider by the undoing actor, and only the fields the bridge reads,
+     * so the route can't be used to read anyone's posts or private activities. Anything else answers 404, which
+     * the bridge treats as "not resolvable" and skips.
      */
     resolveActivity: {
       async handler(this: BridgeServiceThis, ctx: BridgeContext) {
         const activityId = this.normalizeAbsoluteUrl(ctx.params?.activityId, 'activityId');
         const expectedActorUri = this.normalizeAbsoluteUrl(ctx.params?.expectedActorUri, 'expectedActorUri');
         if (!activityId) throw new MoleculerError('Missing activityId', 400, 'INVALID_INPUT');
+        if (!expectedActorUri) throw new MoleculerError('Missing expectedActorUri', 400, 'INVALID_INPUT');
         const notFound = () => {
           ctx.meta.$statusCode = 404;
           return { error: 'not_found', message: 'Activity could not be resolved.' };
@@ -639,11 +645,13 @@ export const InternalActivityPubBridgeApiService = {
           throw err;
         }
         if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return notFound();
-        if (typeof activity.type !== 'string' || !activity.type.trim()) return notFound();
+        if (typeof activity.type !== 'string' || !UNDOABLE_TYPES.has(activity.type)) return notFound();
         const actor = activity.actor;
         const actorId = typeof actor === 'string' ? actor : (actor as { id?: unknown } | null)?.id;
-        if (expectedActorUri && actorId !== expectedActorUri) return notFound();
-        return { activityId, activity: { ...activity, id: activityId }, resolvedAt: new Date().toISOString() };
+        if (actorId !== expectedActorUri) return notFound();
+        const answer: Record<string, unknown> = { id: activityId };
+        for (const field of UNDO_TARGET_FIELDS) if (activity[field] !== undefined) answer[field] = activity[field];
+        return { activityId, activity: answer, resolvedAt: new Date().toISOString() };
       }
     },
 

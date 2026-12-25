@@ -320,20 +320,21 @@ export const AtprotoBlockEnforcementService = {
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const { did, recipients } = ctx.params;
         const blocked: string[] = [];
+        const unknown: string[] = [];
         for (const ownerUri of [...new Set(recipients)]) {
           try {
-            const relationship = await this.relationshipOf(ctx, ownerUri, did);
+            const relationship = await this.relationshipOf(ctx, ownerUri, did, { complete: true });
             if (relationship.blocking || relationship.blockedBy) blocked.push(ownerUri);
           } catch (error) {
-            // Fail open for this recipient.
-            this.logger.warn('[atproto-block-enforcement] block check failed, delivering normally', {
+            unknown.push(ownerUri);
+            this.logger.warn('[atproto-block-enforcement] block check failed', {
               ownerUri,
               did,
               error: errorMessage(error)
             });
           }
         }
-        return { blocked };
+        return { blocked, unknown };
       }
     },
     blockFromSettings: {
@@ -750,8 +751,9 @@ export const AtprotoBlockEnforcementService = {
     },
 
     /**
-     * { blocking, blockedBy } between the local owner and a DID. Throws only when nothing could be checked (the
-     * caller fails open); a partial answer (Settings only, the sidecar unreachable) is used but not cached.
+     * { blocking, blockedBy } between the local owner and a DID. A partial answer (Settings only, the sidecar
+     * unreachable) is used but not cached; with `complete`, one that found no block throws instead. Without it, only
+     * a check that could read nothing throws.
      */
     async relationshipOf(
       this: AtprotoBlockEnforcementServiceThis,
@@ -810,12 +812,12 @@ export const AtprotoBlockEnforcementService = {
         else failure = error;
       }
       if (!remote && !listedKnown) throw failure;
-      if (complete && failure) throw failure;
 
       const value = {
         blocking: listed || Boolean(remote && remote.blocking),
         blockedBy: Boolean(remote && remote.blockedBy)
       };
+      if (complete && failure && !value.blocking && !value.blockedBy) throw failure;
       if (remote && listedKnown && settled && generation === this.relationCacheGeneration)
         this.cacheSet(ownerUri, did, value);
       if (failure) {

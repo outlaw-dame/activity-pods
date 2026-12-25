@@ -102,6 +102,12 @@ interface BlockEnforcementContext extends Caller {
 interface ListedAnswer {
   lists: number;
   blocked: string[];
+  settled: boolean;
+}
+/** What a check found, and why it could not see everything (null when it did). */
+interface CheckedAmong {
+  blocked: Set<string>;
+  failure: unknown;
 }
 /** The parts of the service the lifecycle handlers, the actions, the handlers and the methods use. */
 interface BlockEnforcementServiceThis {
@@ -132,6 +138,12 @@ interface BlockEnforcementServiceThis {
   listBlockedActors: (ctx: Caller, ownerUri: string, options: { limit: number; offset?: number }) => Promise<string[]>;
   ownerSummary: (ctx: Caller, ownerUri: string) => Promise<OwnerSummary>;
   queryBlockedAmong: (ctx: Caller, ownerUri: string, candidates: string[]) => Promise<Set<string>>;
+  checkAmong: (
+    ctx: Caller,
+    ownerUri: string,
+    candidates: string[] | null | undefined,
+    options?: { fresh?: boolean }
+  ) => Promise<CheckedAmong>;
   blockedAmong: (
     ctx: Caller,
     ownerUri: string,
@@ -141,7 +153,10 @@ interface BlockEnforcementServiceThis {
   namedAmong: (ctx: Caller, ownerUri: string, valid: string[], summary: OwnerSummary | null) => Promise<Set<string>>;
   listedAmong: (ctx: Caller, ownerUri: string, ids: string[], fresh: boolean) => Promise<ListedAnswer>;
   isBlockedBy: (ctx: Caller, ownerUri: string, actorUri: string, options?: { fresh?: boolean }) => Promise<boolean>;
-  filterBlockingRecipients: (ctx: Caller, params: FilterRecipientsParams) => Promise<{ blocked: string[] }>;
+  filterBlockingRecipients: (
+    ctx: Caller,
+    params: FilterRecipientsParams
+  ) => Promise<{ blocked: string[]; unknown: string[] }>;
   authorsOfObject: (ctx: Caller, objectUri: string, ownerUri: string) => Promise<string[]>;
   fetchedObjectAuthors: (object: ApObject, fetchedUri: string, depth: number) => string[];
   innerObjectToDereference: (activity: unknown) => string | null;
@@ -292,7 +307,7 @@ export const ActivityPubBlockEnforcementService = {
     },
     /**
      * Which recipients (local owners) blocked one of actorUris, or the author of objectUri (an Announced
-     * object given by id: fetched only for recipients who block someone). Fails open per recipient.
+     * object given by id: fetched only for recipients who block someone), and which of them could not be checked.
      */
     filterRecipients: {
       visibility: 'public',
@@ -306,7 +321,10 @@ export const ActivityPubBlockEnforcementService = {
         return this.filterBlockingRecipients(ctx, ctx.params);
       }
     },
-    /** Which of actorUris the local actor ownerUri blocked (an empty list for anyone else). */
+    /**
+     * Which of actorUris the local actor ownerUri blocked (an empty list for anyone else), and which of them could
+     * not be checked.
+     */
     blockedByOwner: {
       visibility: 'public',
       params: {
@@ -315,8 +333,11 @@ export const ActivityPubBlockEnforcementService = {
       },
       async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         const { ownerUri, actorUris } = ctx.params;
-        const blocked = await this.blockedAmong(ctx, ownerUri, actorUris);
-        return { blocked: actorUris.filter(uri => blocked.has(uri)) };
+        const { blocked, failure } = await this.checkAmong(ctx, ownerUri, actorUris);
+        return {
+          blocked: actorUris.filter(uri => blocked.has(uri)),
+          unknown: failure ? actorUris.filter(uri => !blocked.has(uri)) : []
+        };
       }
     },
     rejectFollow: {
@@ -620,20 +641,21 @@ export const ActivityPubBlockEnforcementService = {
     },
     /**
      * The subset of candidates the local actor ownerUri blocked: by name (compared as stored and normalised), or
-     * as members of a list they block. Throws when neither check found anyone and one could not run (callers fail
-     * open).
+     * as members of a list they block. `failure` says why the others are not known to be clear, when a check could
+     * not run or a list has not been read yet.
      */
-    async blockedAmong(
+    async checkAmong(
       this: BlockEnforcementServiceThis,
       ctx: Caller,
       ownerUri: string,
       candidates: string[] | null | undefined,
       { fresh = false }: { fresh?: boolean } = {}
-    ) {
+    ): Promise<CheckedAmong> {
+      const none = { blocked: new Set<string>(), failure: null };
       const valid = [...new Set((candidates || []).filter(uri => isHttpUri(uri) && !sameUri(uri, ownerUri)))];
-      if (valid.length === 0 || !isHttpUri(ownerUri)) return new Set<string>();
+      if (valid.length === 0 || !isHttpUri(ownerUri)) return none;
       const summary = fresh ? null : await this.ownerSummary(ctx, ownerUri);
-      if (summary && !summary.exists) return new Set<string>();
+      if (summary && !summary.exists) return none;
       const [named, listed] = await Promise.allSettled([
         this.namedAmong(ctx, ownerUri, valid, summary),
         this.listedAmong(ctx, ownerUri, valid, fresh)
@@ -642,10 +664,22 @@ export const ActivityPubBlockEnforcementService = {
         ...(named.status === 'fulfilled' ? named.value : []),
         ...(listed.status === 'fulfilled' ? listed.value.blocked : [])
       ]);
-      if (blocked.size === 0) {
-        if (named.status === 'rejected') throw named.reason;
-        if (listed.status === 'rejected') throw listed.reason;
-      }
+      let failure: unknown = null;
+      if (named.status === 'rejected') failure = named.reason;
+      else if (listed.status === 'rejected') failure = listed.reason;
+      else if (!listed.value.settled) failure = new Error('A blocked list has not been read yet');
+      return { blocked, failure };
+    },
+    /** checkAmong's blocked actors; throws when it found none and could not see everything. */
+    async blockedAmong(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      ownerUri: string,
+      candidates: string[] | null | undefined,
+      options: { fresh?: boolean } = {}
+    ) {
+      const { blocked, failure } = await this.checkAmong(ctx, ownerUri, candidates, options);
+      if (blocked.size === 0 && failure) throw failure;
       return blocked;
     },
     /** Which of these are on a list the owner blocks (services/blocked-list-members.service.mts). */
@@ -692,7 +726,7 @@ export const ActivityPubBlockEnforcementService = {
     },
     /**
      * Is actorUri in the blocked collection of the local actor ownerUri? Throws when the check cannot run
-     * (the caller decides to fail open).
+     * (the caller decides what to do then).
      */
     async isBlockedBy(
       this: BlockEnforcementServiceThis,
@@ -729,21 +763,19 @@ export const ActivityPubBlockEnforcementService = {
           const authors = await authorsOfObject(ownerUri);
           return authors.length > 0 && (await this.blockedAmong(ctx, ownerUri, authors)).size > 0;
         } catch (error) {
-          // Fail open for this recipient: losing mail is worse than letting one activity through.
-          warnThrottled(
-            this.logger,
-            'filter-recipients',
-            '[block-enforcement] blocked-actor check failed, delivering normally',
-            {
-              ownerUri,
-              actorUri: actors[0],
-              error: errorMessage(error)
-            }
-          );
-          return false;
+          // Neither blocked nor clear: the caller holds the activity for this recipient and asks again.
+          warnThrottled(this.logger, 'filter-recipients', '[block-enforcement] blocked-actor check failed', {
+            ownerUri,
+            actorUri: actors[0],
+            error: errorMessage(error)
+          });
+          return null;
         }
       });
-      return { blocked: owners.filter((_, index) => flags[index]) };
+      return {
+        blocked: owners.filter((_, index) => flags[index]),
+        unknown: owners.filter((_, index) => flags[index] === null)
+      };
     },
     /**
      * The authors of an object given by id (an Announce's), checked as an embedded one is (actorsToCheck):

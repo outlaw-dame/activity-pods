@@ -9,8 +9,9 @@
  *  - An owner's subscriptions are read from their Pod and kept a minute (`forget` drops them at once on every node).
  *  - A list's members come from moderation-lists.membersOf and are kept five minutes, then read again behind the
  *    answer: a list already read is never waited for. The first read of a list is waited for a few seconds at most;
- *    until it answers, `settled` is false, and callers don't keep the answer. A list that can't be read keeps the
- *    members it had: a server that is away doesn't lift a block.
+ *    until it answers, `settled` is false, and callers hold what they are deciding and ask again. That ends two
+ *    minutes after the first try: a list whose server is gone must not hold its owner's mail for good. A list that
+ *    can't be read keeps the members it had: a server that is away doesn't lift a block.
  *  - Someone with an account here is matched by both of their ids, whichever one the list names.
  *  - Never the owner, who can be on a list they block.
  */
@@ -32,6 +33,9 @@ const MEMBERS_TTL_MS = 5 * 60 * 1000;
 const RETRY_MS = 30 * 1000;
 const ALIAS_TTL_MS = 5 * 60 * 1000;
 const FIRST_READ_WAIT_MS = 5 * 1000;
+/** How long a list that has never answered may leave checks unsettled, and how soon it is asked again meanwhile. */
+const UNREAD_HOLD_MS = 2 * 60 * 1000;
+const UNREAD_RETRY_MS = 10 * 1000;
 const MAX_OWNERS = 10000;
 const MAX_ALIASES = 10000;
 /** Members kept over all lists; past it, the lists asked for longest ago go. */
@@ -46,6 +50,8 @@ interface KeptList {
   /** Actor URIs (as named and normalised) and DIDs; null until a read has answered. */
   members: Set<string> | null;
   readAt: number;
+  /** When it was first asked for. */
+  askedAt: number;
   reading: Promise<void> | null;
 }
 interface Answer {
@@ -53,7 +59,7 @@ interface Answer {
   lists: number;
   /** The ids asked about (as given) that are on one of them. */
   blocked: string[];
-  /** False while a list has not been read once. */
+  /** False while a list has not been read once, for UNREAD_HOLD_MS at most. */
   settled: boolean;
 }
 interface Caller {
@@ -65,7 +71,7 @@ interface Ctx extends Caller {
 interface Self {
   broker: Caller & { broadcast: (event: string, payload: object) => unknown };
   logger: { warn: (message: string, detail?: unknown) => void };
-  settings: { firstReadWaitMs: number; membersTtlMs: number; subscriptionsTtlMs: number };
+  settings: { firstReadWaitMs: number; unreadHoldMs: number; membersTtlMs: number; subscriptionsTtlMs: number };
   subscriptions: Map<string, { at: number; value: Subscription[] }>;
   lists: Map<string, KeptList>;
   aliases: Map<string, { at: number; value: string | null }>;
@@ -92,6 +98,7 @@ export const BlockedListMembersService = {
   name: 'blocked-list-members',
   settings: {
     firstReadWaitMs: FIRST_READ_WAIT_MS,
+    unreadHoldMs: UNREAD_HOLD_MS,
     membersTtlMs: MEMBERS_TTL_MS,
     subscriptionsTtlMs: SUBSCRIPTIONS_TTL_MS
   },
@@ -129,7 +136,9 @@ export const BlockedListMembersService = {
           clearTimeout(timer);
         }
         const known = lists.map(list => list.members).filter((members): members is Set<string> => members !== null);
-        const settled = known.length === lists.length;
+        const settled = lists.every(
+          list => list.members !== null || Date.now() - list.askedAt >= this.settings.unreadHoldMs
+        );
         const listed = (id: string) => formsOf(id).some(form => known.some(members => members.has(form)));
 
         const ownIds = new Set(formsOf(ownerUri));
@@ -221,7 +230,7 @@ export const BlockedListMembersService = {
       // A fediverse server may answer each account differently, so its lists are kept per reader.
       const key = `${isAtprotoListProtocol(subscription.protocol) ? '' : ownerUri} ${subscription.uri}`;
       let list = this.lists.get(key);
-      if (!list) list = { uri: subscription.uri, members: null, readAt: 0, reading: null };
+      if (!list) list = { uri: subscription.uri, members: null, readAt: 0, askedAt: Date.now(), reading: null };
       this.lists.delete(key);
       this.lists.set(key, list);
       if (!list.reading && Date.now() - list.readAt >= this.settings.membersTtlMs) {
@@ -255,7 +264,7 @@ export const BlockedListMembersService = {
         }
         list.members = members;
       } catch (error) {
-        dueAt = startedAt - this.settings.membersTtlMs + RETRY_MS;
+        dueAt = startedAt - this.settings.membersTtlMs + (list.members ? RETRY_MS : UNREAD_RETRY_MS);
         // Gone for good (deleted, or no list): it blocks nobody any more.
         if (Number((error as { code?: unknown })?.code) === 404) list.members = new Set();
         else {

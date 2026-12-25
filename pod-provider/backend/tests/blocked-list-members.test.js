@@ -101,8 +101,8 @@ describe('members of a blocked list', () => {
     const { services, ctx } = setup({ members: { [AP_LIST]: [MALLORY] } });
     const filter = actorUri =>
       ap.actions.filterRecipients.handler.call(services.ap, { ...ctx, params: { actorUri, recipients: [ALICE, BOB] } });
-    expect(await filter(MALLORY)).toEqual({ blocked: [ALICE] });
-    expect(await filter(CAROL)).toEqual({ blocked: [] });
+    expect(await filter(MALLORY)).toMatchObject({ blocked: [ALICE] });
+    expect(await filter(CAROL)).toMatchObject({ blocked: [] });
   });
 
   test('the owner’s posts are not delivered to them, and they cannot read the Pod', async () => {
@@ -112,7 +112,7 @@ describe('members of a blocked list', () => {
         ...ctx,
         params: { ownerUri: ALICE, actorUris: [CAROL, MALLORY] }
       })
-    ).toEqual({ blocked: [MALLORY] });
+    ).toEqual({ blocked: [MALLORY], unknown: [] });
     expect(await services.ap.isBlockedBy(ctx, ALICE, MALLORY)).toBe(true);
     expect(await services.ap.isBlockedBy(ctx, ALICE, MALLORY, { fresh: true })).toBe(true);
   });
@@ -122,7 +122,8 @@ describe('members of a blocked list', () => {
     services.ap.authorsOfObject = jest.fn(async () => [MALLORY]);
     const params = { actorUri: CAROL, objectUri: 'https://evil.example/notes/1', recipients: [ALICE, BOB] };
     expect(await ap.actions.filterRecipients.handler.call(services.ap, { ...ctx, params })).toEqual({
-      blocked: [ALICE]
+      blocked: [ALICE],
+      unknown: []
     });
   });
 
@@ -216,6 +217,20 @@ describe('reading blocked lists', () => {
     expect((await among([MALLORY])).blocked).toEqual([MALLORY]);
     expect((await services.at.relationshipOf(ctx, ALICE, MALLORY_DID)).blocking).toBe(true);
     expect(state.reads).toBe(1);
+  });
+
+  test('a list that has never answered holds what it decides, for a limited time only', async () => {
+    const { state, services, ctx } = setup();
+    state.error = new Error('list server gone');
+    const filter = () =>
+      ap.actions.filterRecipients.handler.call(services.ap, {
+        ...ctx,
+        params: { actorUri: CAROL, recipients: [ALICE, BOB] }
+      });
+    expect(await filter()).toEqual({ blocked: [], unknown: [ALICE] });
+    await expect(services.ap.isBlockedBy(ctx, ALICE, CAROL)).rejects.toThrow('has not been read yet');
+    services.lists.settings.unreadHoldMs = 0;
+    expect(await filter()).toEqual({ blocked: [], unknown: [] });
   });
 
   test('blocking or leaving a list, and a change of a list kept here, count at once', async () => {

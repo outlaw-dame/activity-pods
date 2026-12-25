@@ -140,7 +140,7 @@ describe('ATProto block relationships', () => {
       ...ctx,
       params: { did: MALLORY_DID, recipients: [ALICE, BOB, 'https://pod.example/carol'] }
     });
-    expect(result).toEqual({ blocked: [ALICE, BOB] });
+    expect(result).toEqual({ blocked: [ALICE, BOB], unknown: [] });
   });
 
   test('an ATProto entry in Settings blocks even when the sidecar knows no record', async () => {
@@ -172,7 +172,7 @@ describe('ATProto block relationships', () => {
     expect(sidecar.fetch).toHaveBeenCalledTimes(2);
   });
 
-  test('fails open: when nothing can be checked the recipient gets it and a warning is logged', async () => {
+  test('when nothing can be checked the recipient is unknown and a warning is logged', async () => {
     const sidecar = createSidecar();
     sidecar.down = true;
     const service = createService(sidecar);
@@ -181,9 +181,9 @@ describe('ATProto block relationships', () => {
       ...ctx,
       params: { did: MALLORY_DID, recipients: [ALICE] }
     });
-    expect(result).toEqual({ blocked: [] });
+    expect(result).toEqual({ blocked: [], unknown: [ALICE] });
     expect(service.logger.warn).toHaveBeenCalledWith(
-      '[atproto-block-enforcement] block check failed, delivering normally',
+      '[atproto-block-enforcement] block check failed',
       expect.objectContaining({ ownerUri: ALICE, did: MALLORY_DID })
     );
   });
@@ -198,25 +198,42 @@ describe('ATProto block relationships', () => {
     expect(ctx.asks).toBe(2);
   });
 
-  test('splitAtprotoRecipients fails open and honours the off switch', async () => {
+  test('with the sidecar down, a recipient whose Settings say nothing is unknown, not clear', async () => {
+    const sidecar = createSidecar();
+    sidecar.down = true;
+    const service = createService(sidecar);
+    const ctx = createCtx({ settings: { [ALICE]: new Set([ZED_DID]) } });
+    const filter = did =>
+      serviceDefinition.actions.filterRecipients.handler.call(service, {
+        ...ctx,
+        params: { did, recipients: [ALICE] }
+      });
+    expect(await filter(ZED_DID)).toEqual({ blocked: [ALICE], unknown: [] });
+    expect(await filter(MALLORY_DID)).toEqual({ blocked: [], unknown: [ALICE] });
+  });
+
+  test('splitAtprotoRecipients reports who could not be checked, and honours the off switch', async () => {
     const logger = { warn: jest.fn() };
     const failing = { call: jest.fn().mockRejectedValue(new Error('no service')) };
     expect(await splitAtprotoRecipients(failing, logger, { did: MALLORY_DID, recipients: [ALICE] })).toEqual({
-      allowed: [ALICE],
-      blocked: []
+      allowed: [],
+      blocked: [],
+      unknown: [ALICE]
     });
     expect(logger.warn).toHaveBeenCalled();
 
     const blocking = { call: jest.fn().mockResolvedValue({ blocked: [ALICE] }) };
     expect(await splitAtprotoRecipients(blocking, logger, { did: MALLORY_DID, recipients: [ALICE, BOB] })).toEqual({
       allowed: [BOB],
-      blocked: [ALICE]
+      blocked: [ALICE],
+      unknown: []
     });
 
     process.env.POD_BLOCK_ENFORCEMENT = 'false';
     expect(await splitAtprotoRecipients(blocking, logger, { did: MALLORY_DID, recipients: [ALICE] })).toEqual({
       allowed: [ALICE],
-      blocked: []
+      blocked: [],
+      unknown: []
     });
   });
 });

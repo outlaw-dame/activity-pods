@@ -166,13 +166,38 @@ describe('BlockEnforcementMiddleware', () => {
       ]);
     });
 
-    test('when the check fails the activity is processed normally and the failure is logged', async () => {
+    test('when the check fails the activity is held with a 503, for the sender to try again', async () => {
       const harness = createHarness();
       harness.state.queryError = new Error('triplestore down');
       const { next, result } = inboxPost(harness, activityFrom(MALLORY, 'Create', { object: 'x' }));
-      await expect(result).resolves.toBe('stored');
-      expect(next).toHaveBeenCalledTimes(1);
+      await expect(result).rejects.toMatchObject({ code: 503 });
+      expect(next).not.toHaveBeenCalled();
       expect(harness.logger.warn).toHaveBeenCalled();
+      harness.state.queryError = null;
+      const again = inboxPost(harness, activityFrom(CAROL, 'Create', { object: 'x' }));
+      await expect(again.result).resolves.toBe('stored');
+    });
+
+    test('a check that fails once is asked again before anything is held', async () => {
+      const harness = createHarness();
+      harness.state.queryError = new Error('triplestore restarting');
+      const { broker } = harness;
+      const { call } = broker;
+      broker.call = jest.fn(async (...args) => {
+        const answer = await call(...args);
+        harness.state.queryError = null;
+        return answer;
+      });
+      const { next, result } = inboxPost(harness, activityFrom(MALLORY, 'Create', { object: 'x' }));
+      await expect(result).resolves.toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    test('a sender may always take back what they sent, checked or not', async () => {
+      const harness = createHarness();
+      harness.state.queryError = new Error('triplestore down');
+      const { result } = inboxPost(harness, activityFrom(MALLORY, 'Delete', { object: 'https://evil.example/n/1' }));
+      await expect(result).resolves.toBe('stored');
     });
 
     test('an actor that is not the verified poster is left to inbox.post to refuse', async () => {
@@ -482,12 +507,17 @@ describe('BlockEnforcementMiddleware', () => {
       expect(queriesRun(harness)).toBe(0);
     });
 
-    test('when the check fails every inbox is delivered', async () => {
+    test('when the check fails for an inbox, that one is held and the others are delivered', async () => {
       const harness = createHarness();
-      harness.state.queryError = new Error('triplestore down');
+      const { call } = harness.broker;
+      harness.broker.call = jest.fn(async (action, params, opts) => {
+        if (!action.endsWith('.filterRecipients')) return call(action, params, opts);
+        return { blocked: [], unknown: params.recipients.filter(uri => uri === ALICE) };
+      });
       const { next, result } = deliver(harness, activityFrom(MALLORY, 'Create'), [`${ALICE}/inbox`, `${BOB}/inbox`]);
-      await result;
-      expect(next.mock.calls[0][0].params.collectionUris).toEqual([`${ALICE}/inbox`, `${BOB}/inbox`]);
+      const { results } = await result;
+      expect(next.mock.calls[0][0].params.collectionUris).toEqual([`${BOB}/inbox`]);
+      expect(results).toContainEqual(expect.objectContaining({ targetInbox: `${ALICE}/inbox`, status: 503 }));
     });
 
     test('the off switch disables the check', async () => {
@@ -543,6 +573,19 @@ describe('BlockEnforcementMiddleware', () => {
 
       await localPostToRecipient(BOB, activityFrom(LOCAL_MALLORY, 'Like'));
       expect(next).toHaveBeenCalledTimes(1);
+    });
+
+    test('when the check fails the job fails, to run again', async () => {
+      const harness = createHarness({ blockedBy: { [ALICE]: [LOCAL_MALLORY] } });
+      harness.state.queryError = new Error('triplestore down');
+      const next = jest.fn();
+      const post = activityFrom(LOCAL_MALLORY, 'Like');
+      await expect(wrapMethod(harness, 'localPostToRecipient', next)(ALICE, post)).rejects.toMatchObject({ code: 503 });
+      await expect(wrapMethod(harness, 'localPost', next)([ALICE], post)).resolves.toEqual({
+        success: [],
+        failures: [ALICE]
+      });
+      expect(next).not.toHaveBeenCalled();
     });
 
     test('a Delete still reaches everyone', async () => {
@@ -601,11 +644,13 @@ describe('BlockEnforcementMiddleware', () => {
       expect(queriesRun(harness)).toBe(1);
     });
 
-    test('when the filter fails, every recipient is kept', async () => {
+    test('when the filter fails, a public post reaches everyone and any other only those it names', async () => {
       const harness = createHarness();
       harness.state.queryError = new Error('triplestore down');
-      const post = { type: 'Create', actor: ALICE, cc: [`${ALICE}/followers`] };
-      await expect(recipientsOf(harness, post, [MALLORY, CAROL])).resolves.toEqual([MALLORY, CAROL]);
+      const post = { type: 'Create', actor: ALICE, to: [CAROL], cc: [`${ALICE}/followers`] };
+      await expect(recipientsOf(harness, post, [MALLORY, CAROL])).resolves.toEqual([CAROL]);
+      const open = { ...post, to: ['https://www.w3.org/ns/activitystreams#Public'] };
+      await expect(recipientsOf(harness, open, [MALLORY, CAROL])).resolves.toEqual([MALLORY, CAROL]);
     });
 
     test('the off switch keeps every recipient', async () => {
@@ -709,13 +754,12 @@ describe('BlockEnforcementMiddleware', () => {
       expect(next).toHaveBeenCalledTimes(1);
     });
 
-    test('when the check fails the request is served normally and the failure is logged (debug)', async () => {
+    test('when the check fails the request is answered 503 and the failure is logged (debug)', async () => {
       const harness = createHarness();
       harness.state.queryError = new Error('triplestore down');
-      const { next, ctx, result } = get(harness, { webId: MALLORY, httpSignatureActor: MALLORY });
-      await result;
-      expect(next).toHaveBeenCalledTimes(1);
-      expect(ctx.meta.$statusCode).toBeUndefined();
+      const { next, result } = get(harness, { webId: MALLORY, httpSignatureActor: MALLORY });
+      await expect(result).rejects.toMatchObject({ code: 503 });
+      expect(next).not.toHaveBeenCalled();
       // Signed GETs are frequent: their failures are logged at debug level.
       expect(harness.logger.debug).toHaveBeenCalled();
       expect(harness.logger.warn).not.toHaveBeenCalled();

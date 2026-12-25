@@ -490,7 +490,7 @@ describe('activitypub.block-enforcement service', () => {
       await expect(service.isBlockedBy(ctx, ALICE, MALLORY)).resolves.toBe(true);
     });
 
-    test('a failed check throws and is not cached; filterRecipients then lets the recipient have it', async () => {
+    test('a failed check throws and is not cached; filterRecipients says the recipient is unknown', async () => {
       const service = createService();
       const { pod, ctx } = createPod({ blocked: [MALLORY] });
       pod.fake.queryError = new Error('triplestore down');
@@ -498,7 +498,8 @@ describe('activitypub.block-enforcement service', () => {
       await expect(service.isBlockedBy(ctx, ALICE, MALLORY)).rejects.toThrow('triplestore down');
       ctx.params = { actorUri: MALLORY, recipients: [ALICE] };
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: []
+        blocked: [],
+        unknown: [ALICE]
       });
       expect(service.logger.warn).toHaveBeenCalledTimes(1);
       // Logged once per window, not once per call.
@@ -507,7 +508,8 @@ describe('activitypub.block-enforcement service', () => {
 
       pod.fake.queryError = null;
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: [ALICE]
+        blocked: [ALICE],
+        unknown: []
       });
     });
 
@@ -525,7 +527,8 @@ describe('activitypub.block-enforcement service', () => {
       const { ctx } = createPod({ blocked: [MALLORY] });
       ctx.params = { actorUri: CAROL, actorUris: [CAROL, MALLORY], recipients: [ALICE, BOB] };
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: [ALICE]
+        blocked: [ALICE],
+        unknown: []
       });
     });
 
@@ -537,7 +540,8 @@ describe('activitypub.block-enforcement service', () => {
 
       // Nobody blocks anyone: no fetch.
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: []
+        blocked: [],
+        unknown: []
       });
       expect(ctx.call).not.toHaveBeenCalledWith('ldp.remote.get', expect.anything(), expect.anything());
 
@@ -548,7 +552,8 @@ describe('activitypub.block-enforcement service', () => {
       blocking.ctx.params = ctx.params;
       const fresh = createService();
       await expect(serviceDefinition.actions.filterRecipients.handler.call(fresh, blocking.ctx)).resolves.toEqual({
-        blocked: [ALICE]
+        blocked: [ALICE],
+        unknown: []
       });
       expect(blocking.ctx.call).toHaveBeenCalledWith(
         'ldp.remote.get',
@@ -570,10 +575,12 @@ describe('activitypub.block-enforcement service', () => {
       });
       ctx.params = { actorUri: CAROL, recipients: [ALICE], objectUri: create };
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: [ALICE]
+        blocked: [ALICE],
+        unknown: []
       });
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: [ALICE]
+        blocked: [ALICE],
+        unknown: []
       });
       const fetched = ctx.call.mock.calls
         .filter(([action]) => action === 'ldp.remote.get')
@@ -590,7 +597,8 @@ describe('activitypub.block-enforcement service', () => {
       });
       ctx.params = { actorUri: CAROL, recipients: [ALICE], objectUri: create };
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: []
+        blocked: [],
+        unknown: []
       });
       expect(service.cacheGet(`a:${create}`)).toBeUndefined();
     });
@@ -615,7 +623,8 @@ describe('activitypub.block-enforcement service', () => {
       const { ctx } = createPod({ blocked: [MALLORY] });
       ctx.params = { actorUri: CAROL, recipients: [ALICE], objectUri: 'https://evil.example/notes/gone' };
       await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
-        blocked: []
+        blocked: [],
+        unknown: []
       });
     });
 
@@ -643,11 +652,13 @@ describe('activitypub.block-enforcement service', () => {
     const { ctx } = createPod({ blocked: [MALLORY] });
     ctx.params = { ownerUri: ALICE, actorUris: [CAROL, MALLORY, BOB] };
     await expect(serviceDefinition.actions.blockedByOwner.handler.call(service, ctx)).resolves.toEqual({
-      blocked: [MALLORY]
+      blocked: [MALLORY],
+      unknown: []
     });
     ctx.params = { ownerUri: MALLORY, actorUris: [ALICE] };
     await expect(serviceDefinition.actions.blockedByOwner.handler.call(service, ctx)).resolves.toEqual({
-      blocked: []
+      blocked: [],
+      unknown: []
     });
   });
 

@@ -26,22 +26,23 @@ const redisCommand = services.redis.command;
 assert(Array.isArray(redisCommand) && redisCommand.includes('noeviction') &&
        redisCommand.includes('--appendonly') && redisCommand.includes('yes'),
   'Redis persistence and work-queue non-eviction defaults must be explicit');
-const secret = services.fuseki.environment.ADMIN_PASSWORD;
+const secret = services.oxigraph.environment.ADMIN_PASSWORD;
 assert(secret && secret === (process.env.SEMAPPS_TRIPLESTORE_PASSWORD || process.env.SEMAPPS_JENA_PASSWORD) &&
        secret !== 'admin' && Buffer.byteLength(secret, 'utf8') >= 24,
-  'Fuseki admin password must be supplied and sufficiently strong');
-assert.equal(services.oxigraph.environment.ADMIN_PASSWORD, secret,
-  'Oxigraph must use the same supplied admin password as Fuseki');
-assert((services.oxigraph.profiles || []).includes('oxigraph'), 'Oxigraph stays opt-in until the move');
+  'Oxigraph admin password must be supplied and sufficiently strong');
+assert.equal(services.fuseki.environment.ADMIN_PASSWORD, secret,
+  'Legacy Fuseki must use the same supplied admin password as Oxigraph');
+assert(!services.oxigraph.profiles || services.oxigraph.profiles.length === 0, 'Oxigraph is the default store');
+assert((services.fuseki.profiles || []).includes('fuseki'), 'Fuseki starts only with --profile fuseki');
 assert(/^ghcr\.io\/outlaw-dame\/activitypods-oxigraph@sha256:[0-9a-f]{64}$/.test(services.oxigraph.image),
   'Oxigraph must run our image, pinned by digest');
 assert((services.arena.profiles || []).includes('admin'));
 assert((services.tripleadmin.profiles || []).includes('admin'));
 assert.equal(services.tripleadmin.environment.TRIPLEADMIN_HOST,
-  'http://fuseki:3030/');
+  'http://oxigraph:3030/');
 console.log(JSON.stringify({
   success: true,
-  policy: 'private-compose-service-ports-and-explicit-fuseki-secret',
+  policy: 'private-compose-service-ports-and-explicit-triplestore-secret',
   checkedServiceCount: 6,
   adminDashboardsDisabledByDefault: true
 }));

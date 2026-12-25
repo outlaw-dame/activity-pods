@@ -5,6 +5,9 @@ import type { Response } from 'node-fetch';
 import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
 import { guardedWebAgent, requestDeadline } from '../utils/oauth-http.mts';
+import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -16,6 +19,10 @@ interface WebErrorsUsed {
 }
 
 const { MoleculerError } = moleculer.Errors;
+// What resolve-activity answers: the activities an Undo can take back, and the fields the bridge reads from them
+// (the reaction's content and emoji tag for an EmojiReact).
+const UNDOABLE_TYPES = new Set(['Like', 'EmojiReact', 'Announce', 'Follow']);
+const UNDO_TARGET_FIELDS = ['@context', 'type', 'actor', 'object', 'content', 'tag', 'published'] as const;
 const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 // Most inboxes one batched inbound delivery may name (apdm.inbound-batch accepts up to 2,000).
@@ -229,8 +236,12 @@ async function fetchRemoteMediaWith(
     });
     state.response = response;
   } catch (err) {
-    const blocked = (err as ErrorLike | null | undefined)?.code === 'UNSAFE_TARGET' || (err as ErrorLike | null | undefined)?.reason === 'private_address';
-    const e: MediaError = new Error(`Failed to fetch remote ${label}: ${(err as ErrorLike | null | undefined)?.message || String(err)}`);
+    const blocked =
+      (err as ErrorLike | null | undefined)?.code === 'UNSAFE_TARGET' ||
+      (err as ErrorLike | null | undefined)?.reason === 'private_address';
+    const e: MediaError = new Error(
+      `Failed to fetch remote ${label}: ${(err as ErrorLike | null | undefined)?.message || String(err)}`
+    );
     e.code = blocked ? 'resolution_failed' : 'upstream_unavailable';
     e.statusCode = blocked ? 422 : 503;
     throw e;
@@ -344,6 +355,8 @@ interface BridgeParams {
   actorUri?: unknown;
   mediaUrl?: unknown;
   maxBytes?: unknown;
+  activityId?: unknown;
+  expectedActorUri?: unknown;
 }
 /** Options of a Moleculer call, as the service passes them. */
 interface CallOptions {
@@ -461,6 +474,7 @@ export const InternalActivityPubBridgeApiService = {
         },
         aliases: {
           'POST /resolve-outbound': 'internal-activitypub-bridge-api.resolveOutbound',
+          'POST /resolve-activity': 'internal-activitypub-bridge-api.resolveActivity',
           'POST /resolve-media': 'internal-activitypub-bridge-api.resolveMedia',
           'POST /resolve-profile-media': 'internal-activitypub-bridge-api.resolveProfileMedia',
           'POST /inbox/receive': 'internal-activitypub-bridge-api.receiveInbound'
@@ -470,15 +484,22 @@ export const InternalActivityPubBridgeApiService = {
     });
 
     this.logger.info(
-      '[ActivityPubBridgeApi] Internal routes registered under /api/internal/activitypub-bridge: resolve-outbound, resolve-media, resolve-profile-media, inbox/receive'
+      '[ActivityPubBridgeApi] Internal routes registered under /api/internal/activitypub-bridge: resolve-outbound, resolve-activity, resolve-media, resolve-profile-media, inbox/receive'
     );
   },
 
   actions: {
     receiveInbound: {
       async handler(this: BridgeServiceThis, ctx: BridgeContext) {
-        const { targetInbox, targetInboxes, activity, verifiedActorUri, receivedAt, remoteIp, benchmark }: BridgeParams =
-          ctx.params || {};
+        const {
+          targetInbox,
+          targetInboxes,
+          activity,
+          verifiedActorUri,
+          receivedAt,
+          remoteIp,
+          benchmark
+        }: BridgeParams = ctx.params || {};
         const benchmarkMode = this.parseBooleanLike(benchmark);
 
         // A batch (targetInboxes) is one activity delivered to several local inboxes; each inbox gets
@@ -589,6 +610,48 @@ export const InternalActivityPubBridgeApiService = {
           deliveries,
           resolvedAt: new Date().toISOString()
         };
+      }
+    },
+
+    /**
+     * The activity an Undo names by its id only, so the bridge can carry the undo to ATProto (the sidecar's
+     * ActivityPubBridgeActivityResolverClient). It answers only what an undo can take back (a Like, EmojiReact,
+     * Announce or Follow) stored on this provider by the undoing actor, and only the fields the bridge reads,
+     * so the route can't be used to read anyone's posts or private activities. Anything else answers 404, which
+     * the bridge treats as "not resolvable" and skips.
+     */
+    resolveActivity: {
+      async handler(this: BridgeServiceThis, ctx: BridgeContext) {
+        const activityId = this.normalizeAbsoluteUrl(ctx.params?.activityId, 'activityId');
+        const expectedActorUri = this.normalizeAbsoluteUrl(ctx.params?.expectedActorUri, 'expectedActorUri');
+        if (!activityId) throw new MoleculerError('Missing activityId', 400, 'INVALID_INPUT');
+        if (!expectedActorUri) throw new MoleculerError('Missing expectedActorUri', 400, 'INVALID_INPUT');
+        const notFound = () => {
+          ctx.meta.$statusCode = 404;
+          return { error: 'not_found', message: 'Activity could not be resolved.' };
+        };
+        if (!isOnThisProvider(activityId, providerBaseUrl())) return notFound();
+        const dataset = getDatasetFromUri(activityId);
+        if (!dataset) return notFound();
+        let activity: Record<string, unknown> | null = null;
+        try {
+          activity = await ctx.call<Record<string, unknown> | null>(
+            'ldp.resource.get',
+            { resourceUri: activityId, accept: MIME_TYPES.JSON, webId: 'system' },
+            { meta: { webId: 'system', dataset } }
+          );
+        } catch (err) {
+          if ((err as { code?: number })?.code === 404) return notFound();
+          throw err;
+        }
+        if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return notFound();
+        if (typeof activity.type !== 'string' || !UNDOABLE_TYPES.has(activity.type)) return notFound();
+        const actor = activity.actor;
+        const actorId = typeof actor === 'string' ? actor : (actor as { id?: unknown } | null)?.id;
+        if (actorId !== expectedActorUri) return notFound();
+        const answer: Record<string, unknown> = { id: activityId };
+        for (const field of UNDO_TARGET_FIELDS) if (activity[field] !== undefined) answer[field] = activity[field];
+        return { activityId, activity: answer, resolvedAt: new Date().toISOString() };
       }
     },
 
@@ -767,7 +830,11 @@ export const InternalActivityPubBridgeApiService = {
       for (const value of targetInboxes) {
         const normalized = this.normalizeTrustedInboxUrl(value);
         if (normalized && new URL(normalized).pathname === '/inbox')
-          results.push({ targetInbox: String(value), status: 400, error: 'the shared inbox takes one activity per call' });
+          results.push({
+            targetInbox: String(value),
+            status: 400,
+            error: 'the shared inbox takes one activity per call'
+          });
         else if (normalized) trusted.push({ value, normalized });
         else results.push({ targetInbox: String(value), status: 400, error: 'not a trusted local inbox URL' });
       }
@@ -798,8 +865,12 @@ export const InternalActivityPubBridgeApiService = {
             activityId: activity.id,
             inboxes: trusted.length
           });
-          const status = Number((err as ErrorLike).code) >= 400 && Number((err as ErrorLike).code) < 600 ? Number((err as ErrorLike).code) : 500;
-          for (const { value } of trusted) results.push({ targetInbox: value as string, status, error: (err as ErrorLike).message });
+          const status =
+            Number((err as ErrorLike).code) >= 400 && Number((err as ErrorLike).code) < 600
+              ? Number((err as ErrorLike).code)
+              : 500;
+          for (const { value } of trusted)
+            results.push({ targetInbox: value as string, status, error: (err as ErrorLike).message });
         }
       }
       ctx.meta.$statusCode = 200;
@@ -948,8 +1019,8 @@ export const InternalActivityPubBridgeApiService = {
         await Promise.all(
           batch.map(async recipientUri => {
             try {
-              const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: recipientUri });
-              if (isLocal) return;
+              // Local recipients get the activity from the Pod itself, not over the network.
+              if (isOnThisProvider(recipientUri, providerBaseUrl())) return;
 
               const actorDoc = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
                 actorUri: recipientUri

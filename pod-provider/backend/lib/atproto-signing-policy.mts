@@ -1041,17 +1041,34 @@ export function plcTransitionForRequest({
 
 /**
  * Services a Pod's ATProto key may sign an inter-service token for, by bare DID.
- * Bluesky's chat service is the only one by default: our PDS passes chat.bsky.*
- * calls on to it with a token for the caller, the way the reference PDS does.
+ * By default Bluesky's chat service and Bluesky's AppView: our PDS passes chat.bsky.*
+ * calls to the first and the Bluesky app's app.bsky.* reads to the second, with a
+ * token for the caller, the way the reference PDS does.
  * ATPROTO_SERVICE_AUTH_AUDIENCES (comma-separated DIDs) replaces the list.
  */
-export const SERVICE_AUTH_DEFAULT_AUDIENCES: readonly string[] = ['did:web:api.bsky.chat'];
+export const SERVICE_AUTH_CHAT_AUDIENCE = 'did:web:api.bsky.chat';
+export const SERVICE_AUTH_APPVIEW_AUDIENCE = 'did:web:api.bsky.app';
+export const SERVICE_AUTH_DEFAULT_AUDIENCES: readonly string[] = [
+  SERVICE_AUTH_CHAT_AUDIENCE,
+  SERVICE_AUTH_APPVIEW_AUDIENCE
+];
 
 /** How long a token lives, as the reference PDS sets it (createServiceJwt). */
 export const SERVICE_AUTH_TTL_SECONDS = 60;
 
-/** A chat.bsky method NSID: chat.bsky.<group>.<method>. */
-const SERVICE_AUTH_LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+/** A chat.bsky or app.bsky method NSID: <ns>.bsky.<group>.<method>. */
+const SERVICE_AUTH_LXM_RE = /^(chat|app)\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+
+/**
+ * Whether a token for this audience may name this method: Bluesky's chat service only chat.bsky.*, Bluesky's
+ * AppView only app.bsky.*, and another allowlisted service (an operator's own) either.
+ */
+export function serviceAuthMethodAllowed(aud: string, lxm: string): boolean {
+  if (!SERVICE_AUTH_LXM_RE.test(lxm)) return false;
+  if (aud === SERVICE_AUTH_CHAT_AUDIENCE) return lxm.startsWith('chat.bsky.');
+  if (aud === SERVICE_AUTH_APPVIEW_AUDIENCE) return lxm.startsWith('app.bsky.');
+  return true;
+}
 
 /** A bare did:web (host only) or did:plc. A fragment, path or port is refused. */
 const SERVICE_AUTH_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
@@ -1088,7 +1105,7 @@ export function serviceAuthAudiences(env: Record<string, string | undefined> = p
 
 /**
  * The exact bytes to sign for an inter-service token: the signer builds them
- * itself from an allowlisted audience and a chat.bsky method, so the internal
+ * itself from an allowlisted audience and a chat.bsky or app.bsky method, so the internal
  * API never signs a caller's bytes with a Pod's key. Same header and claims as
  * the reference PDS: { typ: JWT, alg: ES256K } and iat, iss, aud, exp, lxm, jti.
  */
@@ -1120,8 +1137,8 @@ export function buildServiceAuthSigningInput({
     if (typeof aud !== 'string' || !audiences.includes(aud)) {
       fail('This host signs service tokens only for its allowlisted services', 'SERVICE_NOT_ALLOWED', 403);
     }
-    if (typeof lxm !== 'string' || !SERVICE_AUTH_LXM_RE.test(lxm)) {
-      fail('A service token is signed only for one chat.bsky method', 'METHOD_NOT_ALLOWED', 403);
+    if (typeof lxm !== 'string' || !serviceAuthMethodAllowed(aud, lxm)) {
+      fail('A service token is signed only for one method this service serves', 'METHOD_NOT_ALLOWED', 403);
     }
   }
   if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');

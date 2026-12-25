@@ -980,7 +980,7 @@ export const SigningService = {
       },
 
       /**
-       * A 60-second inter-service token for one chat.bsky method at one
+       * A 60-second inter-service token for one chat.bsky or app.bsky method at one
        * allowlisted service, signed with the account's ATProto key, for the
        * PDS's atproto-proxy. The signer builds the token itself.
        */

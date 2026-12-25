@@ -1033,7 +1033,7 @@ describe('ATProto interactions across a block do not reach the owner', () => {
     return {
       meta: {},
       call: jest.fn(async action => {
-        if (action === 'activitypub.actor.isLocal') return true;
+        if (action === 'auth.account.findByWebId') return { webId: ALICE };
         if (action === 'internal-identity-projection.getByDid') return null;
         if (action === 'activitypub.actor.get') return { id: ALICE, inbox: `${ALICE}/inbox` };
         if (action === 'activitypub.inbox.post') return undefined;

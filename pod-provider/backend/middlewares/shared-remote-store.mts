@@ -382,6 +382,8 @@ export interface SharedStoreState {
   touched: Map<string, number>;
   ready?: Promise<boolean>;
   logger?: { warn: (...args: unknown[]) => void };
+  /** Posts from other servers the provider's moderators took down, as last read from the shared dataset. */
+  removed?: { uris: Set<string>; loadedAt: number; loading?: Promise<void> };
 }
 
 export interface SharedWrite {
@@ -398,6 +400,91 @@ export const newState = (logger?: SharedStoreState['logger']): SharedStoreState 
 
 /** The process's own state, shared by the middleware and the pruning service (which forgets what it removes). */
 export const defaultState: SharedStoreState = newState();
+
+/**
+ * A post from another server that the provider's moderators took down: kept for good, as Mastodon keeps a moderator's
+ * tombstone, so no Pod here stores, fetches or shows it again.
+ */
+export const REMOVED_BY_MODERATOR = 'http://activitypods.org/ns/core#removedByModerator';
+const REMOVED_REFRESH_MS = 60 * 1000;
+const REMOVED_MAX = 100000;
+
+async function loadRemoved(ctx: MiddlewareContext, state: SharedStoreState): Promise<Set<string>> {
+  const uris = new Set<string>();
+  if (!(await ensureSharedDataset(ctx, state))) return uris;
+  const rows = await ctx.call('triplestore.query', {
+    query: `SELECT ?u WHERE { GRAPH <${META_GRAPH}> { ?u <${REMOVED_BY_MODERATOR}> ?ref } } LIMIT ${REMOVED_MAX}`,
+    accept: MIME_TYPES.JSON,
+    webId: 'system',
+    dataset: SHARED_DATASET
+  });
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const term = isRecord(row) ? row.u : null;
+    const value = isRecord(term) ? term.value : term;
+    if (typeof value === 'string') uris.add(value);
+  }
+  return uris;
+}
+
+/**
+ * The posts taken down by moderators. Read once per process, then again at most every minute in the background, so a
+ * read of a stored post costs a set lookup; a takedown made in this process counts at once.
+ */
+export async function removedPosts(ctx: MiddlewareContext, state: SharedStoreState, now = Date.now()): Promise<Set<string>> {
+  if (!state.removed) {
+    const entry: NonNullable<SharedStoreState['removed']> = { uris: new Set(), loadedAt: 0 };
+    state.removed = entry;
+    entry.loading = loadRemoved(ctx, state)
+      .then(uris => {
+        for (const uri of uris) entry.uris.add(uri);
+      })
+      .catch(error => {
+        state.logger?.warn(`[SharedRemoteStore] Could not read the posts moderators took down: ${(error as Error).message}`);
+      })
+      .finally(() => {
+        entry.loadedAt = now;
+        entry.loading = undefined;
+      });
+  }
+  const entry = state.removed;
+  if (entry.loadedAt === 0 && entry.loading) await entry.loading;
+  else if (now - entry.loadedAt > REMOVED_REFRESH_MS && !entry.loading) {
+    // In the background: another process's takedown counts here within a minute.
+    entry.loading = loadRemoved(ctx, state)
+      .then(uris => {
+        for (const uri of uris) entry.uris.add(uri);
+      })
+      .catch(error => {
+        state.logger?.warn(`[SharedRemoteStore] Could not refresh the posts moderators took down: ${(error as Error).message}`);
+      })
+      .finally(() => {
+        entry.loadedAt = Date.now();
+        entry.loading = undefined;
+      });
+  }
+  return entry.uris;
+}
+
+/** Takes a post from another server down for every Pod here: its shared bodies go, and it is never stored again. */
+export async function removeByModerator(ctx: MiddlewareContext, state: SharedStoreState, uri: string, ref: string): Promise<void> {
+  if (!IRI_BODY.test(uri)) throw new MoleculerError('Not a post URI', 400, 'VALIDATION_ERROR');
+  if (!(await ensureSharedDataset(ctx, state))) {
+    throw new MoleculerError('The shared post store is unavailable', 503, 'SHARED_STORE_UNAVAILABLE');
+  }
+  const literal = JSON.stringify(ref.slice(0, 200));
+  await state.recent.serialize(uri, async () => {
+    await ctx.call('triplestore.update', {
+      query: `${deleteBodiesUpdate(uri)} ;\nINSERT DATA { GRAPH <${META_GRAPH}> { <${uri}> <${REMOVED_BY_MODERATOR}> ${literal} } }`,
+      webId: 'system',
+      dataset: SHARED_DATASET
+    });
+  });
+  forgetPruned(state, [uri]);
+  (await removedPosts(ctx, state)).add(uri);
+}
+
+const removedError = (uri: string) =>
+  new MoleculerError(`${uri} was taken down by this server's moderators`, 410, 'REMOVED_BY_MODERATOR');
 
 /** Records that a post was opened now (at most every TOUCH_EVERY_MS per post and process). */
 export async function touch(ctx: MiddlewareContext, state: SharedStoreState, uri: string, now = Date.now()): Promise<void> {
@@ -569,6 +656,8 @@ async function prepareWrite(ctx: MiddlewareContext, state: SharedStoreState, bas
     if (isRecord(resource)) params.resource = resource;
   }
   if (!isRecord(resource)) return;
+  const uri = idOf(resource);
+  if (uri && (await removedPosts(ctx, state)).has(uri)) throw removedError(uri);
   const stub = isEnabled() && typeof dataset === 'string' ? await shareAndStub(ctx, state, resource, baseUrl) : null;
   if (stub) params.resource = stub;
   else if (hasMarker(resource)) params.resource = withoutMarker(resource); // only this middleware sets the marker
@@ -578,8 +667,10 @@ async function prepareWriteMany(ctx: MiddlewareContext, state: SharedStoreState,
   const items = ctx.params.items;
   if (!Array.isArray(items)) return;
   const dataset = ctx.params.dataset ?? ctx.meta.dataset;
+  const removed = await removedPosts(ctx, state);
+  const kept = items.filter(item => !(isRecord(item) && isRecord(item.resource) && removed.has(idOf(item.resource) ?? '')));
   ctx.params.items = await Promise.all(
-    items.map(async item => {
+    kept.map(async item => {
       if (!isRecord(item) || !isRecord(item.resource)) return item;
       const stub =
         isEnabled() && typeof dataset === 'string' && dataset !== SHARED_DATASET
@@ -597,6 +688,9 @@ export async function completeRead(
   result: unknown,
   state: SharedStoreState = defaultState
 ): Promise<unknown> {
+  // Every stored copy of a post the moderators took down, a stub or a Pod's own full copy, reads as gone.
+  const resultId = isRecord(result) ? idOf(result) : null;
+  if (resultId && (await removedPosts(ctx, state)).has(resultId)) throw notFound(resultId, ctx.meta.dataset);
   if (!hasMarker(result)) return result;
   const stub = result as JsonRecord;
   if (ctx.meta[STUB_ONLY] === true) return withoutMarker(stub);

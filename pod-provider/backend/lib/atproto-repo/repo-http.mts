@@ -36,6 +36,8 @@
  *   POST /internal/atproto/repo/spaceRemoveWriter        JSON {did, space, repo}                 {entry}
  *   POST /internal/atproto/repo/spacePutNotifyRegistration JSON {did, space, endpoint, token, expiresAt?, remove?}
  *   POST /internal/atproto/repo/spaceClaimNotifyTargets  JSON {did, space}                       {active, lapsed}
+ *   POST /internal/atproto/repo/spaceSetHidden           JSON {did, space, hidden}              {space, hidden, changed}
+ *                                                    (the provider's moderators hide a space; getSpace answers hidden)
  *   GET  /internal/atproto/repo/spaceGet           ?did&space
  *   GET  /internal/atproto/repo/spaceListMembers   ?did&space[&limit&cursor]
  *   GET  /internal/atproto/repo/spaceGetMember     ?did&space&member
@@ -77,7 +79,8 @@ type SpaceAuthorityPost =
   | 'spaceRecordWriter'
   | 'spaceRemoveWriter'
   | 'spacePutNotifyRegistration'
-  | 'spaceClaimNotifyTargets';
+  | 'spaceClaimNotifyTargets'
+  | 'spaceSetHidden';
 const SPACE_AUTHORITY_POSTS: ReadonlySet<string> = new Set<SpaceAuthorityPost>([
   'spaceCreate',
   'spaceUpdate',
@@ -87,7 +90,8 @@ const SPACE_AUTHORITY_POSTS: ReadonlySet<string> = new Set<SpaceAuthorityPost>([
   'spaceRecordWriter',
   'spaceRemoveWriter',
   'spacePutNotifyRegistration',
-  'spaceClaimNotifyTargets'
+  'spaceClaimNotifyTargets',
+  'spaceSetHidden'
 ]);
 export const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 

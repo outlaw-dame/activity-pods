@@ -71,7 +71,7 @@ the owner's to make: this repository's automation cannot change them.
 | --- | --- | --- | --- |
 | `pod-backend` (new) | `ghcr.io/outlaw-dame/activitypods-backend@…`, port 3000 | public domain | `/.well-known/nodeinfo` |
 | `pod-frontend` (new) | `ghcr.io/outlaw-dame/activitypods-frontend@…`, port 5001 | public domain | `/` |
-| `fuseki` (exists) | unchanged, heap `JVM_ARGS=-Xmx256m`; volume still 1 GB (about 24 MB per pod, so about 40 pods): grow it in the dashboard before testing at scale | private only | |
+| `oxigraph` | our Oxigraph image, pinned by the digest in `pod-provider/docker-compose.yml`, `MAX_OPEN_DATASETS=100`, 1 GB memory, 5 GB volume on `/data`. The main store since Dec 14; Fuseki was removed from staging on Dec 17 | private only | |
 | `valkey` (new) | `valkey/valkey:9.1.4-alpine@sha256:56729e68…`, databases 0–3 for the pod; see below | private only, no public TCP proxy | |
 | `Redis` (exists, 8.2) | no longer used by the pod; kept until the first deploy on Valkey passes, then removed | private only | |
 
@@ -118,8 +118,8 @@ its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`
 `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The backend refuses to start
 unless `SEMAPPS_COOKIE_SECRET` holds at least 32 characters, so an existing
 empty one must be filled in (`openssl rand -base64 48`) before the deploy;
-changing it later signs everyone out of their login sessions. The pod reads the Fuseki
-password from the Fuseki service (`${{fuseki.ADMIN_PASSWORD}}`). Production
+changing it later signs everyone out of their login sessions. The pod reads the store's
+password from the Oxigraph service (`${{oxigraph.ADMIN_PASSWORD}}`). Production
 has its own token and so its own set; nothing reuses a value from the leaked
 `pod-provider/backend/.env`.
 
@@ -167,7 +167,7 @@ Startup checks, on by default with no off switch:
 ### Key backend variables
 
 `NODE_ENV=production`, `SEMAPPS_HOME_URL` and `SEMAPPS_FRONTEND_URL` (the two
-public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.railway.internal:3030/`,
+public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://oxigraph.railway.internal:3030/`,
 `SEMAPPS_JENA_USER=admin` (or the store-neutral `SEMAPPS_TRIPLESTORE_URL`, `SEMAPPS_TRIPLESTORE_USER` and
 `SEMAPPS_TRIPLESTORE_PASSWORD`, which mean the same; set one name of each pair, not both), `SEMAPPS_REDIS_CACHE_URL` / `SEMAPPS_QUEUE_SERVICE_URL` /
 `SEMAPPS_REDIS_OIDC_PROVIDER_URL` / `REDIS_URL` on Valkey databases 0, 1, 2 and 3,
@@ -197,10 +197,12 @@ stored HTML, SVG or XML file is answered with `Content-Security-Policy: sandbox`
 `/oauth` pages and any response with its own policy excepted), so a file someone uploads to a Pod can neither run
 script nor read the app's sign-in.
 
-## Moving Pods to Oxigraph: the mirror on staging
+## Moving Pods between stores: the mirror
 
-Phase 3 of the move off Jena Fuseki runs Oxigraph beside Fuseki on staging, with Fuseki still serving every
-request. The backend's triplestore mirror (`pod-provider/backend/mixins/triplestore-mirror.js`) does the rest:
+Oxigraph is the default store. A provider still on Fuseki moves its Pods with the backend's triplestore mirror
+(`pod-provider/backend/mixins/triplestore-mirror.js`): Oxigraph runs beside Fuseki, Fuseki keeps serving every
+request, and the mirror does the rest. Staging went this way: Oxigraph became the main store on Dec 14 and
+Fuseki was removed on Dec 17. The mirror also runs the other way, Oxigraph to Fuseki, which CI proves.
 
 - when the backend starts, it copies every Pod (and the `settings` dataset) to Oxigraph, two at a time, while
   Fuseki keeps serving; each copy is read back and compared quad for quad, and logged as a
@@ -224,9 +226,9 @@ To turn it on:
 3. Run the mirror with the triplestore service on one backend node (the default): the per-Pod lock lives in the
    process.
 
-The "Staging remote fetch shadow report" workflow sums the mirror up every 6 hours, as counts only. The plan's bar
-for cutover is a week with no difference. To turn the mirror off, remove `SEMAPPS_TRIPLESTORE_MIRROR_URL`; Fuseki
-never depended on it.
+The "Staging remote fetch shadow report" workflow sums the mirror up every 6 hours, as counts only. Cut over once
+the copies match and no difference is logged, by pointing `SEMAPPS_SPARQL_ENDPOINT` at Oxigraph. To turn the mirror
+off, remove `SEMAPPS_TRIPLESTORE_MIRROR_URL`; the main store never depends on it.
 
 ## Rolling back by hand
 
@@ -245,7 +247,7 @@ Cancelling a run by hand while a service is deploying does not: check
 
 `SEMAPPS_PROVIDER_APPS` on `pod-backend` lists the apps this provider offers on its own Apps page, beside the public activitypods.org directory: comma-separated application URIs. On staging it is Paper's, `https://memory-api-staging-f6128817.up.railway.app/activitypods/app`. The page reads each app's name, picture and address from that document, so the app's server must answer it with CORS open to this provider.
 
-On hosted staging the ordinary ActivityPods backend takes new accounts at `POST /auth/signup`, by invitation only. It counts as hosted staging only when `isHostedStagingProvider()` (`pod-provider/backend/utils/paper-release-mode.js`) verifies, on every request: `NODE_ENV=production`, `PAPER_RELEASE_MODE=hosted-staging`, an owner-only `PAPER_STAGING_AUTHORIZATION_FILE` signed by the reviewed staging operator key and unexpired (at most seven days), matching `RAILWAY_PROJECT_ID`, `RAILWAY_ENVIRONMENT_ID`, `SEMAPPS_HOME_URL`, `SEMAPPS_FRONTEND_URL`, the public PLC directory and the staging handle domain (below), no `*_DISPOSABLE` variable or helper file variable, and no privileged variable other than the provider's own triplestore admin password. That password (`SEMAPPS_JENA_PASSWORD` or `SEMAPPS_TRIPLESTORE_PASSWORD`) is what the provider uses to create each Pod's dataset; when it is set, `SEMAPPS_SPARQL_ENDPOINT` / `SEMAPPS_TRIPLESTORE_URL` must be the authorization's Fuseki. The Oxigraph mirror (`SEMAPPS_TRIPLESTORE_MIRROR_URL` and `SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD`, set together) is allowed beside that password when its URL is another private Railway service (`http://<service>.railway.internal:<port>/`, not the signed Fuseki); the mirror copies every Pod the provider creates. PostgreSQL, issuer and dataset-admin credentials still refuse. When the check passes, these open together and nothing else: the invitation-only `/auth/signup` gate in `services/core/auth.mts`, NodeInfo `openRegistrations` with `metadata.invitationRequired: true` (`services/nodeinfo.mts`, recomputed per request), the ATProto provisioning lock (`atprotoProvisioningReleased()` in `services/core/atproto-provisioning.mts`) and the operator-only retirement of staging DIDs (below). Every other production deployment keeps all of them closed.
+On hosted staging the ordinary ActivityPods backend takes new accounts at `POST /auth/signup`, by invitation only. It counts as hosted staging only when `isHostedStagingProvider()` (`pod-provider/backend/utils/paper-release-mode.js`) verifies, on every request: `NODE_ENV=production`, `PAPER_RELEASE_MODE=hosted-staging`, an owner-only `PAPER_STAGING_AUTHORIZATION_FILE` signed by the reviewed staging operator key and unexpired (at most seven days), matching `RAILWAY_PROJECT_ID`, `RAILWAY_ENVIRONMENT_ID`, `SEMAPPS_HOME_URL`, `SEMAPPS_FRONTEND_URL`, the public PLC directory and the staging handle domain (below), no `*_DISPOSABLE` variable or helper file variable, and no privileged variable other than the provider's own triplestore admin password. That password (`SEMAPPS_JENA_PASSWORD` or `SEMAPPS_TRIPLESTORE_PASSWORD`) is what the provider uses to create each Pod's dataset; when it is set, `SEMAPPS_SPARQL_ENDPOINT` / `SEMAPPS_TRIPLESTORE_URL` must be the authorization's triplestore. The Oxigraph mirror (`SEMAPPS_TRIPLESTORE_MIRROR_URL` and `SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD`, set together) is allowed beside that password when its URL is another private Railway service (`http://<service>.railway.internal:<port>/`, not the signed store); the mirror copies every Pod the provider creates. PostgreSQL, issuer and dataset-admin credentials still refuse. When the check passes, these open together and nothing else: the invitation-only `/auth/signup` gate in `services/core/auth.mts`, NodeInfo `openRegistrations` with `metadata.invitationRequired: true` (`services/nodeinfo.mts`, recomputed per request), the ATProto provisioning lock (`atprotoProvisioningReleased()` in `services/core/atproto-provisioning.mts`) and the operator-only retirement of staging DIDs (below). Every other production deployment keeps all of them closed.
 
 ### Public PLC directory
 

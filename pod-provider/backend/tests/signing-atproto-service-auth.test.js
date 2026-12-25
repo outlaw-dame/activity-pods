@@ -108,6 +108,26 @@ describe('signing.signAtprotoServiceAuth', () => {
     expect(keyReads).toEqual([]);
   });
 
+  test("signs app.bsky reads for Bluesky's AppView, and keeps each Bluesky service to its own methods", async () => {
+    const { token } = await sign({ aud: 'did:web:api.bsky.app', lxm: 'app.bsky.feed.getTimeline' });
+    expect(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())).toMatchObject({
+      iss: DID,
+      aud: 'did:web:api.bsky.app',
+      lxm: 'app.bsky.feed.getTimeline'
+    });
+    const keyReads = [];
+    await expect(
+      sign({ aud: 'did:web:api.bsky.app', lxm: 'chat.bsky.convo.listConvos' }, activeBinding, keyReads)
+    ).rejects.toMatchObject({ code: 403 });
+    await expect(
+      sign({ aud: 'did:web:api.bsky.chat', lxm: 'app.bsky.feed.getTimeline' }, activeBinding, keyReads)
+    ).rejects.toMatchObject({ code: 403 });
+    await expect(
+      sign({ aud: 'did:web:api.bsky.app', lxm: 'com.atproto.server.getSession' }, activeBinding, keyReads)
+    ).rejects.toMatchObject({ code: 403 });
+    expect(keyReads).toEqual([]);
+  });
+
   test('signs com.atproto.space.notifyRepoUpdate for a space host, and nothing else for it', async () => {
     const aud = 'did:plc:zyxwvutsrqponmlkjihgfedc#atproto_pds';
     const { token } = await sign({ aud, lxm: 'com.atproto.space.notifyRepoUpdate' });

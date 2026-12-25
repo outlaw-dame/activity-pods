@@ -82,7 +82,7 @@ Tests: `tests/app-sparql-access.test.js` covers access decisions, scope, result 
 
 `middlewares/collection-read-access.mts` checks the reader's WebACL read right before a collection (or a page or view of it) is served, by the rules used for any other resource: `system` and the Pod owner may read it; anyone else, applications included, needs the read right on it or through its container, or a capability for it. Other readers get 403. So a collection meant to be public must be created with anonymous read; `permissions: {}` makes it private.
 
-Existing Pods can hold public collections that were stored without any rights, such as the `replies` of posts with a reply policy. After deploying, run this once from the backend's REPL. It gives anonymous read to the public kinds (inbox, outbox, followers, following, likes, shares, replies, context, featured, key packages) that have no authorization at all, and leaves every other collection alone:
+Existing Pods can hold public collections that were stored without any rights, such as the `replies` of posts with a reply policy. After deploying, run this once from the backend's REPL. It gives anonymous read to the public kinds (inbox, outbox, followers, following, likes, shares, replies, context, featured, key packages) that have no authorization at all and sit at their usual address under one of the Pod's own actors or posts (`<post>/replies`), and leaves every other collection alone:
 
 ```
 call repair.addMissingCollectionRights --username *

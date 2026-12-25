@@ -43,6 +43,7 @@ const INBOX_APP = 'http://localhost:3002/app';
 const OTHER_APP = 'http://localhost:3003/app';
 const REMOTE = 'https://remote.example/users/carol';
 const MUTED = `${ALICE}/muted`;
+const BLOCKED = `${ALICE}/blocked`; // Private, so stored without any authorization
 const PAGED = `${ALICE}/paged`;
 const CONTAINER = `${ALICE}/data/as/collection`;
 const FORBIDDEN = { code: 403, type: 'ACCESS_DENIED' };
@@ -66,6 +67,7 @@ function aliceData() {
       as:following <${ALICE}/following> .
     <${MUTED}> a as:Collection ; semapps:dereferenceItems false ; as:items <${REMOTE}> ; as:followers <${MUTED}/followers> .
     <${MUTED}/followers> a as:Collection .
+    <${BLOCKED}> a as:Collection .
     <${PAGED}> a as:Collection ; semapps:dereferenceItems false ; semapps:itemsPerPage 1 ; as:items <${REMOTE}>, <${BOB}> .
     <${ALICE}/followers> a as:Collection ; as:items <${BOB}> .
     <${ALICE}/following> a as:Collection .
@@ -297,6 +299,21 @@ describe('other collections', () => {
 });
 
 describe('collections without rights', () => {
+  test.each([
+    ['a stored remote post', 'https://remote.example/n/1'],
+    ['a post of another Pod here', `${BOB}/data/9`],
+    ['a Pod whose WebID starts the same', `${BASE}alicia/data/9`],
+    ["the owner's own post", `${ALICE}/data/1`],
+    ['the owner', ALICE]
+  ])('the repair does not open a private list that %s links as a public one', async (_label, subject) => {
+    const predicates = ['likes', 'shares', 'replies', 'context', 'followers', 'outbox'];
+    const links = predicates.map(name => `<${subject}> as:${name} <${BLOCKED}> .`).join(' ');
+    stores.alice.update(`${PREFIXES} INSERT DATA { <${subject}> a as:Note . ${links} }`);
+    await broker.call('repair.addMissingCollectionRights', { username: '*' });
+    await expect(read(BLOCKED)).rejects.toMatchObject(FORBIDDEN);
+    await expect(read(`${ALICE}/data/1/replies`)).resolves.toMatchObject({ id: `${ALICE}/data/1/replies` });
+  });
+
   test('reply-policies makes replies collections anyone can read', () => {
     expect(ReplyPoliciesService.settings.replyCollectionOptions.permissions).toEqual({ anon: { read: true } });
   });
@@ -308,7 +325,7 @@ describe('collections without rights', () => {
     await expect(read(replies)).resolves.toMatchObject({ id: replies });
     await expect(read(`${ALICE}/inbox`)).resolves.toMatchObject({ id: `${ALICE}/inbox` });
     // Closed by its owner, private by design, and the followers of a private list.
-    for (const uri of [`${ALICE}/following`, MUTED, `${MUTED}/followers`]) {
+    for (const uri of [`${ALICE}/following`, MUTED, BLOCKED, `${MUTED}/followers`]) {
       await expect(read(uri)).rejects.toMatchObject(FORBIDDEN);
     }
   });

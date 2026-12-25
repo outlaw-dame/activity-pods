@@ -53,20 +53,23 @@ const triple = (subject: unknown, predicate: unknown, object: unknown) =>
   dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
-/** What links a collection that is created readable by anyone (an actor's or a post's) to its owner. */
-const PUBLIC_COLLECTION_PREDICATES = [
-  'http://www.w3.org/ns/ldp#inbox',
-  `${AS}outbox`,
-  `${AS}followers`,
-  `${AS}following`,
-  `${AS}liked`,
-  `${AS}likes`,
-  `${AS}shares`,
-  `${AS}replies`,
-  `${AS}context`,
-  'https://w3id.org/fep/f228#contextHistory',
-  'http://joinmastodon.org/ns#featured',
-  'https://purl.archive.org/socialweb/mls#keyPackages'
+/**
+ * The collections that are created readable by anyone: what links each to its actor or post, and where it is made
+ * under that actor's or post's own address.
+ */
+const PUBLIC_COLLECTIONS = [
+  ['http://www.w3.org/ns/ldp#inbox', '/inbox'],
+  [`${AS}outbox`, '/outbox'],
+  [`${AS}followers`, '/followers'],
+  [`${AS}following`, '/following'],
+  [`${AS}liked`, '/liked'],
+  [`${AS}likes`, '/likes'],
+  [`${AS}shares`, '/shares'],
+  [`${AS}replies`, '/replies'],
+  [`${AS}context`, '/context'],
+  ['https://w3id.org/fep/f228#contextHistory', '/context/history'],
+  ['http://joinmastodon.org/ns#featured', '/featured'],
+  ['https://purl.archive.org/socialweb/mls#keyPackages', '/keyPackages']
 ];
 
 /**
@@ -287,6 +290,8 @@ export const RepairService = {
         ctx.meta.dataset = dataset;
         ctx.meta.webId = webId;
 
+        // A link alone proves nothing: the Pod also stores other people's posts, whose links can name any address.
+        // So the collection must be where this Pod's own actor or post has its collection of that kind.
         // The followers of a mute or block list hang from a collection, not an actor, and are private.
         const results = await ctx.call<Pick<CollectionRow, 'collectionUri'>[]>('triplestore.query', {
           query: `
@@ -294,10 +299,11 @@ export const RepairService = {
             PREFIX acl: <http://www.w3.org/ns/auth/acl#>
             SELECT DISTINCT ?collectionUri
             WHERE {
-              VALUES ?predicate { ${PUBLIC_COLLECTION_PREDICATES.map(predicate => `<${predicate}>`).join(' ')} }
+              VALUES (?predicate ?path) { ${PUBLIC_COLLECTIONS.map(([predicate, path]) => `(<${predicate}> "${path}")`).join(' ')} }
               ?objectUri ?predicate ?collectionUri .
               ?collectionUri a as:Collection .
-              FILTER (strstarts(str(?collectionUri), "${webId}/"))
+              FILTER (str(?objectUri) = "${webId}" || strstarts(str(?objectUri), "${webId}/"))
+              FILTER (str(?collectionUri) = concat(str(?objectUri), ?path))
               FILTER NOT EXISTS { ?objectUri a as:Collection }
               FILTER NOT EXISTS { GRAPH <http://semapps.org/webacl> { ?authorization acl:accessTo ?collectionUri } }
             }

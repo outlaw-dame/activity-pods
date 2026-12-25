@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
 import { didOfActorRef, splitAtprotoRecipients } from '../lib/atproto-block-enforcement.mts';
+import { isLocalAccount } from '../lib/local-account.mts';
 import { excerptOf, groupKeyFor } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 
@@ -531,8 +532,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
       const locals: string[] = [];
       for (const actorUri of candidates) {
         try {
-          const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri });
-          if (isLocal) locals.push(actorUri);
+          if (await isLocalAccount(ctx, actorUri, this.settings.baseUrl)) locals.push(actorUri);
         } catch (err) {
           this.logger.warn('[CanonicalNotificationApi] isLocal check failed', {
             actorUri,
@@ -899,8 +899,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
         if (did) owner = await this.resolveWebIdForDid(ctx, did);
       }
       if (!owner) return null;
-      const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: owner }).catch(() => false);
-      return isLocal ? owner : null;
+      return (await isLocalAccount(ctx, owner, this.settings.baseUrl)) ? owner : null;
     },
 
     async resolveWebIdForDid(this: NotificationServiceThis, ctx: NotificationContext, did: string) {

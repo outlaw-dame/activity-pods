@@ -92,6 +92,23 @@ describe('GET /provider/pods', () => {
   });
 });
 
+test('a deleted account is neither listed, counted nor looked up', async () => {
+  // As auth.account.setTombstone leaves it: only these fields, for a year, while its dataset is removed after a day.
+  const deleted = pod('gone', { deletedAt: daysAgo(2) });
+  const { run, queries } = dashboard([pod('alice', { createdAt: daysAgo(1) }), deleted], { gone: daysAgo(3) });
+  const { data, total } = await run('providerListPods');
+  expect([data.map(p => p.username), total]).toEqual([['alice'], 1]);
+  expect((await run('providerStats')).pods).toEqual({ total: 1, newThisWeek: 1, newThisMonth: 1 });
+  expect(queries).toEqual([]);
+});
+
+test('many Pods that cannot be read make one log line', async () => {
+  const down = new Error('store down');
+  const { run, service } = dashboard([pod('bob'), pod('carol'), pod('dave')], { bob: down, carol: down, dave: down });
+  await run('providerListPods');
+  expect(service.logger.warn.mock.calls).toEqual([[expect.stringContaining('not read for 3 Pod(s)')]]);
+});
+
 test('GET /provider/stats counts new Pods from stored and Pod dates', async () => {
   const { run } = dashboard(
     [pod('alice', { createdAt: daysAgo(1) }), pod('bob'), pod('carol'), pod('dave'), pod('unknown')],

@@ -636,7 +636,8 @@ interface PodAccount {
   createdAt?: string;
   'dc:created'?: string;
   created_at?: string;
-  tombstone?: boolean;
+  /** Set when the account was deleted: SemApps keeps the record, so that nobody else takes the name. */
+  deletedAt?: string;
   suspended?: boolean;
   deactivated?: boolean;
 }
@@ -1571,7 +1572,7 @@ export const UserSettingsApiService = {
       let newThisMonth = 0;
 
       try {
-        const accounts = await ctx.call<PodAccount[]>('auth.account.find');
+        const accounts = await this.findCurrentAccounts(ctx);
         totalPods = accounts.length;
 
         for (const created of await this.podCreationDates(ctx, accounts)) {
@@ -1612,14 +1613,13 @@ export const UserSettingsApiService = {
 
       let accounts: PodAccount[] = [];
       try {
-        accounts = await ctx.call<PodAccount[]>('auth.account.find');
+        accounts = await this.findCurrentAccounts(ctx);
       } catch (err) {
         throw new MoleculerError(`Could not fetch pod list: ${(err as Error).message}`, 502, 'UPSTREAM_ERROR');
       }
 
-      const listed = accounts.filter(a => !a.tombstone);
-      const dates = await this.podCreationDates(ctx, listed);
-      const pods = listed
+      const dates = await this.podCreationDates(ctx, accounts);
+      const pods = accounts
         .map((a, index) => ({
           webId: a.webId || a['@id'],
           username: a.username || a.preferredUsername,
@@ -10277,14 +10277,25 @@ export const UserSettingsApiService = {
       }
     },
 
+    /** The provider's accounts, without the deleted ones: their records stay for a year, but their Pods are gone. */
+    async findCurrentAccounts(this: UserSettingsApiServiceThis, ctx: UserSettingsContext): Promise<PodAccount[]> {
+      const accounts = await ctx.call<PodAccount[]>('auth.account.find');
+      return accounts.filter(account => !account.deletedAt);
+    },
+
     /** When each account's Pod was created, in the same order (lib/pod-created-at.mts). */
-    podCreationDates(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, accounts: PodAccount[]) {
-      return podCreationDates(accounts, {
+    async podCreationDates(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, accounts: PodAccount[]) {
+      // One line for all of them: with the store down, every older Pod fails.
+      const failures: string[] = [];
+      const dates = await podCreationDates(accounts, {
         call: (action, params, opts) => ctx.call(action, params, opts),
         cache: this._podDates,
-        onError: (webId, error) =>
-          this.logger.warn(`[Dashboard] No creation date read for ${webId}: ${(error as Error)?.message}`)
+        onError: (webId, error) => failures.push(`${webId}: ${(error as Error)?.message}`)
       });
+      if (failures.length > 0) {
+        this.logger.warn(`[Dashboard] Creation date not read for ${failures.length} Pod(s), first ${failures[0]}`);
+      }
+      return dates;
     },
 
     async runAtprotoAutoSyncSweep(this: UserSettingsApiServiceThis) {

@@ -6,6 +6,8 @@ import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
 import { guardedWebAgent, requestDeadline } from '../utils/oauth-http.mts';
 import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -349,6 +351,8 @@ interface BridgeParams {
   actorUri?: unknown;
   mediaUrl?: unknown;
   maxBytes?: unknown;
+  activityId?: unknown;
+  expectedActorUri?: unknown;
 }
 /** Options of a Moleculer call, as the service passes them. */
 interface CallOptions {
@@ -466,6 +470,7 @@ export const InternalActivityPubBridgeApiService = {
         },
         aliases: {
           'POST /resolve-outbound': 'internal-activitypub-bridge-api.resolveOutbound',
+          'POST /resolve-activity': 'internal-activitypub-bridge-api.resolveActivity',
           'POST /resolve-media': 'internal-activitypub-bridge-api.resolveMedia',
           'POST /resolve-profile-media': 'internal-activitypub-bridge-api.resolveProfileMedia',
           'POST /inbox/receive': 'internal-activitypub-bridge-api.receiveInbound'
@@ -475,7 +480,7 @@ export const InternalActivityPubBridgeApiService = {
     });
 
     this.logger.info(
-      '[ActivityPubBridgeApi] Internal routes registered under /api/internal/activitypub-bridge: resolve-outbound, resolve-media, resolve-profile-media, inbox/receive'
+      '[ActivityPubBridgeApi] Internal routes registered under /api/internal/activitypub-bridge: resolve-outbound, resolve-activity, resolve-media, resolve-profile-media, inbox/receive'
     );
   },
 
@@ -601,6 +606,44 @@ export const InternalActivityPubBridgeApiService = {
           deliveries,
           resolvedAt: new Date().toISOString()
         };
+      }
+    },
+
+    /**
+     * The activity an Undo names by its id only, so the bridge can carry the undo to ATProto (the sidecar's
+     * ActivityPubBridgeActivityResolverClient). Only activities stored on this provider are read; any other
+     * id, a missing one, or one by another actor than expectedActorUri answers 404, which the bridge treats
+     * as "not resolvable" and skips.
+     */
+    resolveActivity: {
+      async handler(this: BridgeServiceThis, ctx: BridgeContext) {
+        const activityId = this.normalizeAbsoluteUrl(ctx.params?.activityId, 'activityId');
+        const expectedActorUri = this.normalizeAbsoluteUrl(ctx.params?.expectedActorUri, 'expectedActorUri');
+        if (!activityId) throw new MoleculerError('Missing activityId', 400, 'INVALID_INPUT');
+        const notFound = () => {
+          ctx.meta.$statusCode = 404;
+          return { error: 'not_found', message: 'Activity could not be resolved.' };
+        };
+        if (!isOnThisProvider(activityId, providerBaseUrl())) return notFound();
+        const dataset = getDatasetFromUri(activityId);
+        if (!dataset) return notFound();
+        let activity: Record<string, unknown> | null = null;
+        try {
+          activity = await ctx.call<Record<string, unknown> | null>(
+            'ldp.resource.get',
+            { resourceUri: activityId, accept: MIME_TYPES.JSON, webId: 'system' },
+            { meta: { webId: 'system', dataset } }
+          );
+        } catch (err) {
+          if ((err as { code?: number })?.code === 404) return notFound();
+          throw err;
+        }
+        if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return notFound();
+        if (typeof activity.type !== 'string' || !activity.type.trim()) return notFound();
+        const actor = activity.actor;
+        const actorId = typeof actor === 'string' ? actor : (actor as { id?: unknown } | null)?.id;
+        if (expectedActorUri && actorId !== expectedActorUri) return notFound();
+        return { activityId, activity: { ...activity, id: activityId }, resolvedAt: new Date().toISOString() };
       }
     },
 

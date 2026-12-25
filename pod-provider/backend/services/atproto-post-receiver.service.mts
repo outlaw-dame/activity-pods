@@ -21,6 +21,7 @@
 import crypto from 'crypto';
 import Redis from 'ioredis';
 import moleculerWeb from 'moleculer-web';
+import { getDatasetFromUri } from '@semapps/ldp';
 import { idOf, isObject, isOnActorPod, listOf, namesOnly, sameIri } from '../lib/actor-binding.mts';
 
 /** moleculer-web's errors, as the route hook uses them (its declarations leave the third parameter out). */
@@ -32,7 +33,8 @@ const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed
 
 type JsonRecord = Record<string, unknown>;
 
-const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
+const AS_PUBLIC = `${AS_NAMESPACE}Public`;
 const INTENT_ID = /^[a-f0-9]{64}$/u;
 const POST_TYPES = new Set(['Note', 'Article']);
 const ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete']);
@@ -114,9 +116,15 @@ function publishedAt(value: unknown): string {
 }
 
 /** The post as the Pod should store it: no ids of ours made up elsewhere, addressed to the account's followers. */
-export function newPost(object: JsonRecord, actorUri: string, followers: string | null): JsonRecord {
+export function newPost(
+  object: JsonRecord,
+  actorUri: string,
+  followers: string | null,
+  context: unknown[]
+): JsonRecord {
   const post = { ...object };
   for (const field of POD_FIELDS) delete post[field];
+  post['@context'] = context;
   post.attributedTo = actorUri;
   post.published = publishedAt(object.published);
   post.to = addresses(object.to, actorUri, followers);
@@ -143,9 +151,13 @@ function tagsStillInText(stored: JsonRecord, object: JsonRecord): unknown[] {
 }
 
 /** The stored post with what the edit changed. */
-export function editedPost(stored: JsonRecord, object: JsonRecord): JsonRecord {
+export function editedPost(stored: JsonRecord, object: JsonRecord, context: unknown[]): JsonRecord {
   const post = { ...stored };
-  for (const field of [...EDITED_FIELDS, ...STALE_AFTER_EDIT]) delete post[field];
+  // A term the Pod's own context lacks (sensitive) is read back as as:sensitive.
+  for (const field of [...EDITED_FIELDS, ...STALE_AFTER_EDIT]) {
+    for (const prefix of ['', 'as:', AS_NAMESPACE]) delete post[`${prefix}${field}`];
+  }
+  post['@context'] = [...new Set([...listOf(stored['@context']), ...context])];
   for (const field of EDITED_FIELDS) if (object[field] !== undefined) post[field] = object[field];
   // The sidecar leaves the media out when the post holds more of it here than on ATProto.
   if (object.attachment !== undefined) post.attachment = object.attachment;
@@ -160,7 +172,7 @@ const isNotFound = (error: ErrorLike) => error?.code === 404 || error?.type === 
 export const AtprotoPostReceiverService = {
   name: 'atproto-post-receiver',
 
-  dependencies: ['api', 'activitypub.outbox', 'activitypub.actor'],
+  dependencies: ['api', 'jsonld.context', 'auth.account', 'activitypub.outbox', 'activitypub.actor'],
 
   settings: {
     bearerToken: process.env.ACTIVITYPODS_TOKEN || '',
@@ -240,9 +252,14 @@ export const AtprotoPostReceiverService = {
         if (type !== 'Create' && (!objectUri || !isOnActorPod(objectUri, actorUri) || sameIri(objectUri, actorUri))) {
           return refuse(400, 'invalid_request', 'The post is not in the account\'s Pod');
         }
-        if (!(await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri }))) {
+        const account = await ctx.call<JsonRecord | null>('auth.account.findByWebId', { webId: actorUri });
+        const dataset = getDatasetFromUri(actorUri);
+        if (!account || account.deletedAt || !dataset) {
           return refuse(403, 'forbidden', 'actorUri is not hosted here');
         }
+        // Every read and write below is in the account's own Pod: without its dataset, SemApps takes the actor for a
+        // remote one and fetches it over HTTP.
+        const meta = { webId: actorUri, dataset };
 
         const key = `${this.settings.keyPrefix}${intentId}`;
         if ((await this.redis.set(key, 'pending', 'EX', PENDING_TTL_SEC, 'NX')) !== 'OK') {
@@ -253,7 +270,11 @@ export const AtprotoPostReceiverService = {
 
         let posted: JsonRecord | null = null;
         try {
-          const actor = await ctx.call<JsonRecord | null>('activitypub.actor.get', { actorUri });
+          const actor = await ctx.call<JsonRecord | null>(
+            'activitypub.actor.get',
+            { actorUri, webId: actorUri },
+            { meta }
+          );
           const outbox = idOf(actor?.outbox);
           const followers = idOf(actor?.followers);
           if (!outbox) {
@@ -261,17 +282,22 @@ export const AtprotoPostReceiverService = {
             return refuse(404, 'not_found', 'The account has no outbox');
           }
 
+          // The Pod's own terms (Hashtag, for one) and those the sidecar wrote the post with: the store drops what it has
+          // no term for.
+          const context = [
+            ...new Set([...listOf(await ctx.call('jsonld.context.get', {})), ...listOf(activity['@context'])])
+          ];
           let params: JsonRecord;
           if (type === 'Create') {
-            const post = newPost(object as JsonRecord, actorUri, followers);
-            params = { type, actor: actorUri, object: post, to: post.to, cc: post.cc };
+            const post = newPost(object as JsonRecord, actorUri, followers, context);
+            params = { '@context': context, type, actor: actorUri, object: post, to: post.to, cc: post.cc };
           } else {
             const stored = await ctx
-              .call<JsonRecord | null>('ldp.resource.get', {
-                resourceUri: objectUri,
-                accept: 'application/ld+json',
-                webId: actorUri
-              })
+              .call<JsonRecord | null>(
+                'ldp.resource.get',
+                { resourceUri: objectUri, accept: 'application/ld+json', webId: actorUri },
+                { meta }
+              )
               .catch((error: ErrorLike) => {
                 if (isNotFound(error)) return null;
                 throw error;
@@ -286,9 +312,10 @@ export const AtprotoPostReceiverService = {
             const to = addresses(stored.to, actorUri, followers);
             const cc = addresses(stored.cc, actorUri, followers);
             params = {
+              '@context': context,
               type,
               actor: actorUri,
-              object: type === 'Update' ? editedPost(stored, object as JsonRecord) : objectUri,
+              object: type === 'Update' ? editedPost(stored, object as JsonRecord, context) : objectUri,
               to: to.length + cc.length > 0 ? to : [AS_PUBLIC],
               cc: to.length + cc.length > 0 ? cc : followers ? [followers] : []
             };
@@ -299,7 +326,7 @@ export const AtprotoPostReceiverService = {
             { collectionUri: outbox, ...params },
             {
               meta: {
-                webId: actorUri,
+                ...meta,
                 protocolBridge: {
                   activityType: type,
                   canonicalIntentId: intentId,

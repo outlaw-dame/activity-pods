@@ -81,9 +81,15 @@ async function start({ stored, post } = {}) {
   broker.createService({
     name: 'activitypub.actor',
     actions: {
-      isLocal: ctx => ctx.params.actorUri.startsWith('http://localhost:3000/'),
-      get: () => ({ id: ALICE, outbox: `${ALICE}/outbox`, followers: `${ALICE}/followers-list` })
+      // As SemApps does: without the Pod's dataset, an actor counts as remote.
+      get: ctx => ctx.meta.dataset === 'alice' &&
+        ({ id: ALICE, outbox: `${ALICE}/outbox`, followers: `${ALICE}/followers-list` })
     }
+  });
+  broker.createService({ name: 'jsonld.context', actions: { get: () => ['as', 'pod'] } });
+  broker.createService({
+    name: 'auth.account',
+    actions: { findByWebId: ctx => (ctx.params.webId === ALICE ? { webId: ALICE, username: 'alice' } : null) }
   });
   broker.createService({
     name: 'ldp.resource',
@@ -129,7 +135,9 @@ test('a new post goes to the outbox with ids and addresses of our own', async ()
   expect(params).toMatchObject({ collectionUri: `${ALICE}/outbox`, type: 'Create', actor: ALICE, to: [PUBLIC] });
   expect(params.cc).toEqual([`${ALICE}/followers-list`, 'https://remote.example/users/bob']);
   expect(params.id).toBeUndefined();
-  expect(params['@context']).toBeUndefined();
+  // The Pod's terms and the sidecar's: the store drops what it has no term for.
+  expect(params['@context']).toEqual(['as', 'pod', 'x']);
+  expect(params.object['@context']).toEqual(['as', 'pod', 'x']);
   for (const field of ['id', 'url', 'context', 'replies']) expect(params.object[field]).toBeUndefined();
   expect(params.object).toMatchObject({ type: 'Note', attributedTo: ALICE, content: '<p>hello</p>', cc: params.cc });
 
@@ -176,7 +184,7 @@ test('a failed post can be tried again; a refused one is final', async () => {
 
 test('an edit changes what readers see and keeps the rest of the stored post', async () => {
   const stored = {
-    id: POST, type: 'Note', attributedTo: ALICE, content: '<p>old</p>', contentMap: { en: '<p>old</p>' }, summary: 'cw',
+    id: POST, type: 'Note', attributedTo: ALICE, content: '<p>old</p>', contentMap: { en: '<p>old</p>' }, summary: 'cw', 'as:sensitive': true,
     inReplyTo: 'https://remote.example/n/1', to: [PUBLIC], cc: [`${ALICE}/followers-list`]
   };
   const { posted, receive } = await start({ stored });
@@ -184,6 +192,7 @@ test('an edit changes what readers see and keeps the rest of the stored post', a
   expect(await receive(body('Update', edit))).toMatchObject({ status: 200, objectId: POST });
   const { object, to, cc } = posted[0].params;
   expect(object).toEqual({
+    '@context': ['as', 'pod', 'x'],
     id: POST, type: 'Note', attributedTo: ALICE, content: '<p>new</p>', updated: '2026-12-25T11:00:00.000Z',
     inReplyTo: 'https://remote.example/n/1', to: [PUBLIC], cc: [`${ALICE}/followers-list`]
   });

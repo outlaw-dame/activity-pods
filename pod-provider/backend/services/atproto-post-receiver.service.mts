@@ -1,5 +1,6 @@
 /**
- * Posts one of our accounts made in an ATProto app (the Bluesky app, for one), published to the fediverse.
+ * What one of our accounts did in an ATProto app (the Bluesky app, for one), done on the fediverse too: posts, likes,
+ * reposts, follows and profile changes.
  *
  * An account here is one identity on both networks. A post written to its Pod goes to ATProto through the sidecar;
  * this is the other direction: the sidecar sees a post commit in the account's own ATProto repository and hands the
@@ -10,8 +11,11 @@
  * Route: POST /api/internal/atproto-bridge/receive (Bearer ACTIVITYPODS_TOKEN, the sidecar's credential)
  * Body:  { actorUri, activity, bridge: { canonicalIntentId, sourceProtocol, provenance, object? } }
  *
- *  - Only a Create, Update or Delete of a Note or Article by a local account, that ATProto is the origin of.
- *  - An Update or a Delete must name a post in that account's own Pod.
+ *  - A Create, Update or Delete of a Note or Article by a local account, that ATProto is the origin of. An Update or a
+ *    Delete must name a post in that account's own Pod.
+ *  - A Like, Announce or Follow, with the target's id as its object, or an Undo of one, with { type, object }. The Pod
+ *    works out who it goes to. An Undo takes back what the account has on that target, whichever app made it.
+ *  - An Update of the account itself, with the profile fields that changed; null takes one away.
  *  - One canonicalIntentId is posted once: a repeat gets the first answer, a repeat while the first is still being
  *    posted gets 503 and is tried again.
  *  - The posted event carries `meta.protocolBridge`, so the sidecar does not write the post to ATProto again.
@@ -22,7 +26,8 @@ import crypto from 'crypto';
 import Redis from 'ioredis';
 import moleculerWeb from 'moleculer-web';
 import { getDatasetFromUri } from '@semapps/ldp';
-import { idOf, isObject, isOnActorPod, listOf, namesOnly, sameIri } from '../lib/actor-binding.mts';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { idOf, isObject, isOnActorPod, isSparqlSafeIri, listOf, namesOnly, sameIri } from '../lib/actor-binding.mts';
 
 /** moleculer-web's errors, as the route hook uses them (its declarations leave the third parameter out). */
 interface WebErrorsUsed {
@@ -37,7 +42,13 @@ const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
 const AS_PUBLIC = `${AS_NAMESPACE}Public`;
 const INTENT_ID = /^[a-f0-9]{64}$/u;
 const POST_TYPES = new Set(['Note', 'Article']);
-const ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete']);
+const ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete', 'Like', 'Announce', 'Follow', 'Undo']);
+/** What an Undo can take back. */
+const ACTION_TYPES = new Set(['Like', 'Announce', 'Follow']);
+/** Profile fields a change in an ATProto app can touch, with the names the store may read them back under. */
+const PROFILE_FIELDS = ['name', 'summary', 'icon', 'image'];
+/** The most of one kind taken back at once: more than one only where several apps repeated it. */
+const MAX_UNDONE = 10;
 /** How long a claimed post may take before a repeat may try it again. */
 const PENDING_TTL_SEC = 600;
 /** The sidecar's own projection record lives as long. */
@@ -61,6 +72,7 @@ interface ReceiverContext {
 }
 interface ReceiverThis {
   settings: { bearerToken: string; redisUrl: string; keyPrefix: string };
+  authorsOf: (ctx: ReceiverContext, postUri: string, actorUri: string, meta: JsonRecord) => Promise<string[]>;
   redis: RedisUsed & { quit: () => Promise<unknown>; disconnect: () => void };
   broker: { call: (action: string, params: JsonRecord) => Promise<unknown> };
   logger: {
@@ -115,6 +127,15 @@ function publishedAt(value: unknown): string {
   return new Date(Number.isNaN(time) ? Date.now() : Math.min(time, Date.now())).toISOString();
 }
 
+/** What a Like, Announce or Follow, or the Undo of one, is about; null for any other activity. */
+function actionOf(type: string, object: unknown): { type: string; target: string } | null {
+  if (type === 'Undo') {
+    const undone = isObject(object) ? object : {};
+    return { type: String(undone.type), target: idOf(undone.object) ?? '' };
+  }
+  return ACTION_TYPES.has(type) ? { type, target: idOf(object) ?? '' } : null;
+}
+
 /** The post as the Pod should store it: no ids of ours made up elsewhere, addressed to the account's followers. */
 export function newPost(
   object: JsonRecord,
@@ -166,6 +187,39 @@ export function editedPost(stored: JsonRecord, object: JsonRecord, context: unkn
   if (object.updated !== undefined) post.updated = object.updated;
   return post;
 }
+
+/** The account's own document with the profile changes made in the app. */
+export function editedProfile(stored: JsonRecord, changes: JsonRecord, context: unknown[]): JsonRecord {
+  const profile = { ...stored, '@context': [...new Set([...listOf(stored['@context']), ...context])] } as JsonRecord;
+  for (const field of PROFILE_FIELDS) {
+    if (changes[field] === undefined) continue;
+    for (const prefix of ['', 'as:', AS_NAMESPACE]) delete profile[`${prefix}${field}`];
+    if (changes[field] !== null) profile[field] = changes[field];
+  }
+  // Other languages of a text that changed.
+  if (changes.name !== undefined) delete profile.nameMap;
+  if (changes.summary !== undefined) delete profile.summaryMap;
+  return profile;
+}
+
+/** The account's activities of this type on the target that it hasn't taken back, the newest first. */
+export const standingActionsQuery = (outbox: string, type: string, target: string): string => sanitizeSparqlQuery`
+  PREFIX as: <${AS_NAMESPACE}>
+  SELECT DISTINCT ?activity ?published
+  WHERE {
+    ?activity as:object <${target}> ;
+              a <${AS_NAMESPACE}${type}> .
+    <${outbox}> as:items ?activity .
+    OPTIONAL { ?activity as:published ?published . }
+    FILTER NOT EXISTS {
+      ?undo as:object ?activity ;
+            a as:Undo .
+      <${outbox}> as:items ?undo .
+    }
+  }
+  ORDER BY DESC(?published)
+  LIMIT ${MAX_UNDONE}
+`;
 
 const isNotFound = (error: ErrorLike) => error?.code === 404 || error?.type === 'NOT_FOUND';
 
@@ -230,26 +284,40 @@ export const AtprotoPostReceiverService = {
         const provenance = isObject(bridge.provenance) ? bridge.provenance : {};
         const intentId = bridge.canonicalIntentId;
         if (typeof type !== 'string' || !ACTIVITY_TYPES.has(type)) {
-          return refuse(400, 'invalid_request', 'Only Create, Update and Delete are accepted');
+          return refuse(400, 'invalid_request', 'This activity type is not accepted');
         }
         if (typeof intentId !== 'string' || !INTENT_ID.test(intentId)) {
           return refuse(400, 'invalid_request', 'bridge.canonicalIntentId is required');
         }
         if (provenance.originProtocol !== 'atproto' || provenance.projectionMode === 'mirrored') {
-          return refuse(400, 'invalid_request', 'Only posts that originate on ATProto are accepted');
+          return refuse(400, 'invalid_request', 'Only what originates on ATProto is accepted');
         }
         if (!sameIri(idOf(activity.actor), actorUri)) {
           return refuse(400, 'actor_mismatch', 'activity.actor does not match actorUri');
         }
         const object = activity.object;
-        if (type !== 'Delete' && !(isObject(object) && POST_TYPES.has(object.type as string))) {
+        const action = actionOf(type, object);
+        const isProfile = type === 'Update' && sameIri(idOf(object), actorUri);
+        if (action) {
+          if (!ACTION_TYPES.has(action.type) || !isSparqlSafeIri(action.target) || !/^https?:/iu.test(action.target)) {
+            return refuse(400, 'invalid_request', 'The object must be the id of what was liked, shared or followed');
+          }
+          if (action.type === 'Follow' && sameIri(action.target, actorUri)) {
+            return refuse(400, 'invalid_request', 'An account can\'t follow itself');
+          }
+        } else if (isProfile) {
+          if (!isObject(object) || !PROFILE_FIELDS.some(field => object[field] !== undefined)) {
+            return refuse(400, 'invalid_request', 'The profile change names no field');
+          }
+        } else if (type !== 'Delete' && !(isObject(object) && POST_TYPES.has(object.type as string))) {
           return refuse(400, 'invalid_request', 'The object must be a Note or an Article');
         }
-        if (type !== 'Delete' && !namesOnly((object as JsonRecord).attributedTo, actorUri)) {
+        const isPost = !action && !isProfile;
+        if (isPost && type !== 'Delete' && !namesOnly((object as JsonRecord).attributedTo, actorUri)) {
           return refuse(400, 'actor_mismatch', 'The object is not by actorUri');
         }
         const objectUri = type === 'Create' ? null : idOf(object);
-        if (type !== 'Create' && (!objectUri || !isOnActorPod(objectUri, actorUri) || sameIri(objectUri, actorUri))) {
+        if (isPost && type !== 'Create' && (!objectUri || !isOnActorPod(objectUri, actorUri) || sameIri(objectUri, actorUri))) {
           return refuse(400, 'invalid_request', 'The post is not in the account\'s Pod');
         }
         const account = await ctx.call<JsonRecord | null>('auth.account.findByWebId', { webId: actorUri });
@@ -269,6 +337,13 @@ export const AtprotoPostReceiverService = {
         }
 
         let posted: JsonRecord | null = null;
+        const done = async (result: ReceiverAnswer) => {
+          // It is out: failing to note it must not make the sidecar send it again.
+          await this.redis.set(key, JSON.stringify(result), 'EX', DONE_TTL_SEC).catch((error: Error) => {
+            this.logger.warn('[atproto-post-receiver] Could not note what was published', { error: error.message });
+          });
+          return answer(200, result);
+        };
         try {
           const actor = await ctx.call<JsonRecord | null>(
             'activitypub.actor.get',
@@ -288,7 +363,65 @@ export const AtprotoPostReceiverService = {
             ...new Set([...listOf(await ctx.call('jsonld.context.get', {})), ...listOf(activity['@context'])])
           ];
           let params: JsonRecord;
-          if (type === 'Create') {
+          let undone: JsonRecord[] = [];
+          if (action) {
+            const rows = await ctx.call<{ activity?: { value?: string } }[] | null>('triplestore.query', {
+              query: standingActionsQuery(outbox, action.type, action.target),
+              accept: 'application/json',
+              dataset,
+              webId: 'system'
+            });
+            const standing = (rows || []).map(row => row.activity?.value).filter((id): id is string => !!id);
+            if (type === 'Undo') {
+              if (standing.length === 0) return await done({ success: true, objectId: action.target, skipped: 'gone' });
+              const to = action.type === 'Follow' ? [action.target] : await this.authorsOf(ctx, action.target, actorUri, meta);
+              const publicly = action.type === 'Announce';
+              undone = standing.map(id => ({
+                '@context': context,
+                type,
+                actor: actorUri,
+                object: { id, type: action.type, actor: actorUri, object: action.target },
+                to: publicly ? [AS_PUBLIC] : to,
+                ...(publicly ? { cc: [...(followers ? [followers] : []), ...to] } : {})
+              }));
+              params = undone.pop() as JsonRecord;
+            } else {
+              // Done on the Pod already, or by another app. A follow is asked again: the first may have been refused.
+              if (standing.length > 0 && type !== 'Follow') {
+                return await done({ success: true, activityId: standing[0], objectId: action.target, skipped: 'already' });
+              }
+              const to = type === 'Follow' ? [action.target] : await this.authorsOf(ctx, action.target, actorUri, meta);
+              params = {
+                '@context': context,
+                type,
+                actor: actorUri,
+                object: action.target,
+                ...(type === 'Announce'
+                  ? { to: [AS_PUBLIC], cc: [...(followers ? [followers] : []), ...to] }
+                  : { to })
+              };
+            }
+          } else if (isProfile) {
+            const stored = await ctx.call<JsonRecord>(
+              'ldp.resource.get',
+              { resourceUri: actorUri, accept: 'application/ld+json', webId: 'system' },
+              { meta: { ...meta, webId: 'system' } }
+            );
+            await ctx.call(
+              'ldp.resource.put',
+              { resource: editedProfile(stored, object as JsonRecord, context), contentType: 'application/ld+json', webId: actorUri },
+              { meta: { ...meta, skipObjectsWatcher: true } }
+            );
+            // By its id, as for a moved account: the document was read as the system, and other servers read the public one.
+            params = {
+              '@context': context,
+              type,
+              actor: actorUri,
+              object: actorUri,
+              to: [AS_PUBLIC],
+              cc: followers ? [followers] : []
+            };
+          } else if (type === 'Create') {
             const post = newPost(object as JsonRecord, actorUri, followers, context);
             params = { '@context': context, type, actor: actorUri, object: post, to: post.to, cc: post.cc };
           } else {
@@ -321,22 +454,25 @@ export const AtprotoPostReceiverService = {
             };
           }
 
-          posted = await ctx.call<JsonRecord>(
-            'activitypub.outbox.post',
-            { collectionUri: outbox, ...params },
-            {
-              meta: {
-                ...meta,
-                protocolBridge: {
-                  activityType: type,
-                  canonicalIntentId: intentId,
-                  sourceProtocol: 'atproto',
-                  provenance: { ...provenance, projectionMode: 'mirrored' },
-                  ...(isObject(bridge.object) ? { object: bridge.object } : {})
+          const post = (activityToPost: JsonRecord) =>
+            ctx.call<JsonRecord>(
+              'activitypub.outbox.post',
+              { collectionUri: outbox, ...activityToPost },
+              {
+                meta: {
+                  ...meta,
+                  protocolBridge: {
+                    activityType: type,
+                    canonicalIntentId: intentId,
+                    sourceProtocol: 'atproto',
+                    provenance: { ...provenance, projectionMode: 'mirrored' },
+                    ...(isObject(bridge.object) ? { object: bridge.object } : {})
+                  }
                 }
               }
-            }
-          );
+            );
+          for (const earlier of undone) await post(earlier);
+          posted = await post(params);
         } catch (error) {
           await this.redis.del(key).catch(() => undefined);
           const code = Number((error as ErrorLike)?.code);
@@ -351,17 +487,24 @@ export const AtprotoPostReceiverService = {
             : refuse(500, 'processing_error', String((error as ErrorLike)?.message));
         }
 
-        const result: ReceiverAnswer = {
+        return done({
           success: true,
           activityId: idOf(posted),
-          objectId: type === 'Create' ? idOf(posted?.object) : objectUri
-        };
-        // The post is out: failing to note it must not make the sidecar send it again.
-        await this.redis.set(key, JSON.stringify(result), 'EX', DONE_TTL_SEC).catch((error: Error) => {
-          this.logger.warn('[atproto-post-receiver] Could not note a published post', { error: error.message });
+          objectId: type === 'Create' ? idOf(posted?.object) : action?.target ?? objectUri
         });
-        return answer(200, result);
       }
+    }
+  },
+
+  methods: {
+    /** Who wrote the post that was liked or shared: the one to tell. */
+    async authorsOf(ctx: ReceiverContext, postUri: string, actorUri: string, meta: JsonRecord): Promise<string[]> {
+      const post = await ctx.call<JsonRecord | null>('activitypub.object.get', { objectUri: postUri, actorUri }, { meta });
+      const authors = listOf(post?.attributedTo ?? post?.actor)
+        .map(idOf)
+        .filter((id): id is string => !!id && /^https?:/iu.test(id));
+      if (authors.length === 0) throw Object.assign(new Error(`No author found for ${postUri}`), { code: 422 });
+      return [...new Set(authors)];
     }
   }
 };

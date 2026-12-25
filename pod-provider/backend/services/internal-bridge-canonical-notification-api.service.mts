@@ -55,6 +55,15 @@ const VALID_PROTOCOLS = new Set(['activitypub', 'atproto']);
 /** The sidecar's durable receipt allows at most this many recipients (its mention bound). */
 const MAX_DURABLE_RECIPIENTS = 64;
 
+/**
+ * How long an interaction is held (503, sent again by the sidecar, which waits for it before the next ones) while the
+ * blocks of one of its recipients can't be read. Past it, that recipient is left out until their blocks answer
+ * again, so that one account's trouble does not stop everyone's notifications.
+ */
+const BLOCK_CHECK_HOLD_MS = 2 * 60 * 1000;
+const BLOCK_CHECK_HELD = 'BLOCKS_UNREADABLE';
+const MAX_HELD_OWNERS = 10000;
+
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 
 // Max actor URI length to accept (prevents excessively large inputs)
@@ -121,6 +130,9 @@ type LogMethod = (message: string, details?: Record<string, unknown>) => void;
 interface NotificationServiceThis {
   settings: { auth: { bearerToken: string }; routePath: string; dedupeMaxEntries: number; baseUrl: string };
   processedIds: Set<string>;
+  /** Accounts whose blocks can't be read now -> since when. */
+  heldSince: Map<string, number>;
+  unblockedRecipients: (did: string, recipients: string[]) => Promise<string[]>;
   broker: { call: (action: string, params?: object, opts?: object) => Promise<unknown> };
   logger: { info: LogMethod; warn: LogMethod; error: LogMethod; debug: LogMethod };
   parseBearerToken: (authHeader: string) => string | null;
@@ -184,6 +196,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
   created(this: NotificationServiceThis) {
     // In-memory idempotency set. Capped at dedupeMaxEntries to prevent unbounded growth.
     this.processedIds = new Set();
+    this.heldSince = new Map();
   },
 
   async started(this: NotificationServiceThis) {
@@ -299,21 +312,19 @@ export const InternalBridgeCanonicalNotificationApiService = {
         try {
           const actorUri = await this.resolveActorUri(ctx, params.actor);
           let localRecipients = await this.resolveLocalRecipients(ctx, params);
+          const resolved = localRecipients.length;
 
           // ATProto blocks are mutual: nothing from an account a recipient blocked, or that blocked the
           // recipient, reaches them (replies, quotes, mentions, likes, reposts, follows, DMs).
           const actorDid = didOfActorRef(params.actor);
           if (actorDid && localRecipients.length > 0) {
-            const { allowed, blocked } = await splitAtprotoRecipients(this.broker, this.logger, {
-              did: actorDid,
-              recipients: localRecipients
-            });
-            if (blocked.length > 0) {
+            const allowed = await this.unblockedRecipients(actorDid, localRecipients);
+            if (allowed.length < resolved) {
               this.logger.info('[CanonicalNotificationApi] Dropped an ATProto interaction across a block', {
                 canonicalIntentId,
                 kind,
                 actorDid,
-                dropped: blocked.length
+                dropped: resolved - allowed.length
               });
             }
             localRecipients = allowed;
@@ -324,6 +335,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
             delivered = deliveredRecipients.length > 0;
           }
         } catch (err) {
+          if ((err as ErrorLike | null | undefined)?.type === BLOCK_CHECK_HELD) throw err;
           // Log but don't fail — the sidecar treats non-2xx as an error and won't commit offset
           this.logger.error('[CanonicalNotificationApi] Delivery error', {
             canonicalIntentId,
@@ -710,6 +722,28 @@ export const InternalBridgeCanonicalNotificationApiService = {
     // Durable notification record
     // ---------------------------------------------------------------------------
 
+    /**
+     * The recipients with no block between them and the ATProto account, either way. Throws a 503 while the blocks
+     * of one can't be read, for BLOCK_CHECK_HOLD_MS per recipient; then leaves that recipient out.
+     */
+    async unblockedRecipients(this: NotificationServiceThis, did: string, recipients: string[]) {
+      const { allowed, blocked, unknown } = await splitAtprotoRecipients(this.broker, this.logger, { did, recipients });
+      for (const owner of [...allowed, ...blocked]) this.heldSince.delete(owner);
+      const now = Date.now();
+      for (const owner of unknown) if (!this.heldSince.has(owner)) this.heldSince.set(owner, now);
+      while (this.heldSince.size > MAX_HELD_OWNERS) this.heldSince.delete(this.heldSince.keys().next().value!);
+      if (unknown.some(owner => now - (this.heldSince.get(owner) ?? now) < BLOCK_CHECK_HOLD_MS)) {
+        throw new MoleculerError('Blocks could not be read, try again later', 503, BLOCK_CHECK_HELD);
+      }
+      if (unknown.length > 0) {
+        this.logger.warn('[CanonicalNotificationApi] Left out recipients whose blocks cannot be read', {
+          actorDid: did,
+          recipients: unknown.length
+        });
+      }
+      return allowed;
+    },
+
     async ingestDurable(
       this: NotificationServiceThis,
       ctx: NotificationContext,
@@ -743,8 +777,8 @@ export const InternalBridgeCanonicalNotificationApiService = {
       }
       const actorDid = didOfActorRef(params.actor);
       if (actorDid && recipients.length > 0) {
-        const { allowed } = await splitAtprotoRecipients(this.broker, this.logger, { did: actorDid, recipients });
-        recipients = allowed;
+        // Throws (503) while a recipient's blocks can't be read, as a failure to record does.
+        recipients = await this.unblockedRecipients(actorDid, recipients);
       }
       // Never notify someone about their own action.
       recipients = recipients.filter(r => r !== actorUri).slice(0, MAX_DURABLE_RECIPIENTS);

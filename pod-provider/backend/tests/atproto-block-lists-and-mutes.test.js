@@ -638,6 +638,7 @@ function enforcementCtx(params = {}) {
     broadcast: jest.fn(async () => undefined),
     call: jest.fn(async action => {
       if (action === 'triplestore.query') return false;
+      if (action === 'blocked-list-members.among') return { lists: 0, blocked: [], settled: true };
       if (action.startsWith('user-settings-api.')) return { ok: true };
       throw new Error(`unexpected call ${action}`);
     })
@@ -695,7 +696,7 @@ describe('atproto.block-enforcement: block lists, preferences and notices', () =
       did: MALLORY_DID,
       recipients: [ALICE, BOB, 'https://pod.example/carol']
     });
-    expect(result).toEqual({ allowed: ['https://pod.example/carol'], blocked: [ALICE, BOB] });
+    expect(result).toEqual({ allowed: ['https://pod.example/carol'], blocked: [ALICE, BOB], unknown: [] });
   });
 
   test('notices: a listblock change updates Settings; a list change drops the answers of subscribers and members', async () => {

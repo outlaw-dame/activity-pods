@@ -42,7 +42,7 @@ export const ProviderPodsPage: React.FC = () => {
   const [locale] = useLocaleState();
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ key: SortKey; order: 'asc' | 'desc' }>({ key: 'createdAt', order: 'desc' });
-  const { data, isLoading, error } = useQuery<{ data?: Pod[] }, Error>(
+  const { data, isLoading, error } = useQuery<{ data?: Pod[]; total?: number }, Error>(
     'providerPods',
     () => dashboardApi.listProviderPods(),
     { retry: false }
@@ -87,6 +87,12 @@ export const ProviderPodsPage: React.FC = () => {
 
       {emptyMessage && <Typography sx={{ py: 4, textAlign: 'center' }}>{emptyMessage}</Typography>}
 
+      {data && (
+        <Typography sx={{ px: 2, mb: 1, fontSize: 13, color: colors.muted }}>
+          {translate('app.dashboard.total_pods')}: {data.total ?? data.data?.length ?? 0}
+        </Typography>
+      )}
+
       {pods.length > 0 && (
         <SurfaceCard sx={{ p: 0, pb: 4 }}>
           <TableContainer>
@@ -95,7 +101,7 @@ export const ProviderPodsPage: React.FC = () => {
                 '& .MuiTableCell-root': { borderColor: colors.dark10, px: 1, whiteSpace: 'nowrap' },
                 '& .MuiTableCell-root:first-of-type': { pl: 2 },
                 '& .MuiTableCell-root:last-of-type': { pr: 2 },
-                '& .MuiTableCell-head': { py: '7px', fontSize: 13, color: colors.dark50 },
+                '& .MuiTableCell-head': { py: '7px', fontSize: 13, color: colors.muted },
                 '& .MuiTableCell-body': { height: 43, py: 0, fontSize: 16, color: colors.text }
               }}
             >

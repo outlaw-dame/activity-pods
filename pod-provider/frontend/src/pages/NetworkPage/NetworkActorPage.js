@@ -105,9 +105,7 @@ const NetworkActorPage = () => {
                   )}
                   {!actor.isLoggedUser && (
                     <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
-                      <Typography sx={{ fontSize: 13, color: colors.dark50 }}>
-                        {translate('app.page.groups')}
-                      </Typography>
+                      <Typography sx={{ fontSize: 13, color: colors.muted }}>{translate('app.page.groups')}</Typography>
                       <TagsListEdit
                         source="id"
                         relationshipPredicate="vcard:hasMember"

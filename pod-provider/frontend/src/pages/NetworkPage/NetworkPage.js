@@ -45,7 +45,7 @@ const ContactCard = ({ record }) => {
           {name}
         </Typography>
         {webfingerId && (
-          <Typography noWrap title={webfingerId} sx={{ fontSize: 13, lineHeight: 1.2, color: colors.dark50 }}>
+          <Typography noWrap title={webfingerId} sx={{ fontSize: 13, lineHeight: 1.2, color: colors.muted }}>
             @{webfingerId.replace(/^@/, '').split('@')[0]}
           </Typography>
         )}

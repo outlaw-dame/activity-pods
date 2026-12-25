@@ -11,7 +11,7 @@ const ActorHeader = ({ actor, publicProfileOnly }) => {
   const translate = useTranslate();
   const notify = useNotify();
   const [locale] = useLocaleState();
-  const created = actor['dc:created'];
+  const created = new Date(actor['dc:created'] ?? NaN);
 
   return (
     <SurfaceCard sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 2 }}>
@@ -41,11 +41,11 @@ const ActorHeader = ({ actor, publicProfileOnly }) => {
             </CopyToClipboard>
           </Box>
         )}
-        {created && (
-          <Typography sx={{ fontSize: 13, lineHeight: 1.3, color: colors.dark50 }}>
+        {!Number.isNaN(created.getTime()) && (
+          <Typography sx={{ fontSize: 13, lineHeight: 1.3, color: colors.muted }}>
             {translate('app.dashboard.account_created')}{' '}
             <Box component="span" sx={{ color: colors.text }}>
-              {new Date(created).toLocaleDateString(locale, { year: 'numeric', month: 'long', day: 'numeric' })}
+              {created.toLocaleDateString(locale, { year: 'numeric', month: 'long', day: 'numeric' })}
             </Box>
           </Typography>
         )}

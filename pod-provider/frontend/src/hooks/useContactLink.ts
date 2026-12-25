@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useDataProvider, useGetIdentity, useGetList } from 'react-admin';
 import { createContactCapability } from '../utils';
+import { findInviteCredential } from '../utils/inviteCredential';
 import { SemanticDataProvider } from '@semapps/semantic-data-provider';
 import { useQueryClient } from 'react-query';
 
@@ -20,7 +21,10 @@ const useContactLink = () => {
   const profileData = identity?.profileData;
   const webIdDoc = identity?.webIdData;
 
-  const { data: credentials, isSuccess: credentialsLoaded } = useGetList('VerifiableCredential');
+  const { data: credentials, isSuccess: credentialsLoaded } = useGetList('VerifiableCredential', {
+    // The default page of 25 could leave the invite link out, and a new one would be created each time.
+    pagination: { page: 1, perPage: 1000 }
+  });
   const queryClient = useQueryClient();
 
   const [contactLink, setContactLink] = useState<string | undefined>(undefined);
@@ -32,9 +36,7 @@ const useContactLink = () => {
   useEffect(() => {
     if (!contactLink && !creatingLink && profileData?.describes && credentials && credentialsLoaded) {
       // Try to find an invite link record in the VCs.
-      const inviteCapability = credentials.find(
-        vc => vc['https://schema.org/name'] ?? vc['schema:name'] ?? vc.name === 'Invite Link'
-      );
+      const inviteCapability = findInviteCredential(credentials);
 
       if (inviteCapability) {
         setContactLink(inviteLinkFromCapUri(inviteCapability.id));

@@ -122,7 +122,7 @@ const AccountRow = () => {
         <Typography noWrap sx={{ fontSize: 15, fontWeight: 500, lineHeight: 1.2, color: colors.dark }}>
           {data?.fullName}
         </Typography>
-        <Typography noWrap sx={{ fontSize: 13, lineHeight: 1.2, color: colors.dark50 }}>
+        <Typography noWrap sx={{ fontSize: 13, lineHeight: 1.2, color: colors.muted }}>
           {shortHandle}
         </Typography>
       </Box>
@@ -196,7 +196,7 @@ const AccountRow = () => {
 
 export const FooterCard = ({ sx }) => (
   <SurfaceCard component="footer" sx={{ display: 'flex', alignItems: 'baseline', gap: 1, ...sx }}>
-    <Typography sx={{ fontSize: 14, color: colors.dark50 }}>©{new Date().getFullYear()}</Typography>
+    <Typography sx={{ fontSize: 14, color: colors.muted }}>©{new Date().getFullYear()}</Typography>
     <Wordmark size={22} color={colors.dark50} sx={{ letterSpacing: '-0.03em' }}>
       memory.
     </Wordmark>

@@ -5,6 +5,8 @@ export const colors = {
   dark: '#373737',
   dark75: '#373737bf',
   dark50: '#37373780',
+  // Small grey text: Figma's 50% has a contrast of 2.8:1, below the 4.5:1 of WCAG 2.1 AA.
+  muted: '#373737b3',
   dark10: '#3737371a',
   dark5: '#3737370d',
   text: '#686868',

@@ -55,15 +55,15 @@ const PageShell = ({ children, titleKey }) => (
 
 const titleSx = { fontSize: 20, fontWeight: 500, lineHeight: 1.2 };
 
-const subtitleSx = { fontSize: 14, lineHeight: 1.4, color: colors.dark50, mb: 3 };
+const subtitleSx = { fontSize: 14, lineHeight: 1.4, color: colors.muted, mb: 3 };
 
-const labelSx = { fontSize: 14, color: colors.dark50, px: '4px', mb: '4px' };
+const labelSx = { fontSize: 14, color: colors.muted, px: '4px', mb: '4px' };
 
 const centeredButtonSx = { display: 'flex', mx: 'auto', mb: 1 };
 
 const linkStyle = { color: colors.dark, fontSize: 14, fontWeight: 500, textDecoration: 'none' };
 
-const mutedLinkStyle = { color: colors.dark50, fontSize: 14 };
+const mutedLinkStyle = { color: colors.muted, fontSize: 14 };
 
 const errorFieldSx = {
   ...fieldSx,
@@ -401,7 +401,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
         {suggestions.length > 0 && (
           <Box sx={{ mb: 2 }}>
-            <Typography sx={{ fontSize: 11, color: colors.dark50, mb: 0.75 }}>Try one of these:</Typography>
+            <Typography sx={{ fontSize: 11, color: colors.muted, mb: 0.75 }}>Try one of these:</Typography>
             <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
               {suggestions.map(s => (
                 <Chip
@@ -453,7 +453,12 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           InputProps={{
             endAdornment: (
               <InputAdornment position="end">
-                <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+                <IconButton
+                  size="small"
+                  onClick={() => setShowPassword(v => !v)}
+                  edge="end"
+                  aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+                >
                   {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
                 </IconButton>
               </InputAdornment>
@@ -529,7 +534,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           {loading ? <CircularProgress size={20} sx={{ color: '#fff' }} /> : 'Sign-Up'}
         </Button>
 
-        <Typography sx={{ fontSize: 14, color: colors.dark50, textAlign: 'center' }}>
+        <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
           Have an account already?{' '}
           <Link to={loginHref} style={linkStyle}>
             Log-In
@@ -700,7 +705,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
             >
               Continue as {podSession.username}
             </Button>
-            <Typography sx={{ fontSize: 14, color: colors.dark50, mb: 2, textAlign: 'center' }}>
+            <Typography sx={{ fontSize: 14, color: colors.muted, mb: 2, textAlign: 'center' }}>
               or use another account
             </Typography>
           </>
@@ -738,7 +743,12 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
           InputProps={{
             endAdornment: (
               <InputAdornment position="end">
-                <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+                <IconButton
+                  size="small"
+                  onClick={() => setShowPassword(v => !v)}
+                  edge="end"
+                  aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+                >
                   {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
                 </IconButton>
               </InputAdornment>
@@ -771,7 +781,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
           </Button>
         </Box>
 
-        <Typography sx={{ fontSize: 14, color: colors.dark50, textAlign: 'center' }}>
+        <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
           New here?{' '}
           <Link to={signupHref} style={linkStyle}>
             Sign-Up
@@ -924,7 +934,12 @@ const NewPasswordForm = ({ token }) => {
   const passwordAdornment = {
     endAdornment: (
       <InputAdornment position="end">
-        <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+        <IconButton
+          size="small"
+          onClick={() => setShowPassword(v => !v)}
+          edge="end"
+          aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+        >
           {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
         </IconButton>
       </InputAdornment>
@@ -993,7 +1008,7 @@ const NewPasswordForm = ({ token }) => {
               <Link to="/login?reset_password=1" style={linkStyle}>
                 Send a new link
               </Link>
-              <Typography sx={{ color: colors.dark50, fontSize: 14 }}>·</Typography>
+              <Typography sx={{ color: colors.muted, fontSize: 14 }}>·</Typography>
             </>
           )}
           <Link to="/login" style={mutedLinkStyle}>

@@ -48,7 +48,7 @@ const ContactField = ({ source, context }) => {
 
   return (
     <Form onSubmit={onSubmit}>
-      {!isOwner && !isContactsLoading && !contacts.includes(record[source]) && (
+      {!isOwner && !isContactsLoading && !contacts?.includes(record[source]) && (
         <Box mb={1}>
           <Alert severity="warning">
             {translate('app.helper.message_profile_show_right', { username: actor.name })}

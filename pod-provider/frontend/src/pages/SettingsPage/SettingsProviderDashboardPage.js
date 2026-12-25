@@ -131,12 +131,12 @@ const SettingsProviderDashboardPage = () => {
             color={moderationSource?.exists ? colors.success : colors.dark}
           >
             {moderationSource?.source && (
-              <Typography noWrap title={moderationSource.source} sx={{ fontSize: 13, color: colors.dark50 }}>
+              <Typography noWrap title={moderationSource.source} sx={{ fontSize: 13, color: colors.muted }}>
                 {moderationSource.source}
               </Typography>
             )}
             {moderationSource && (
-              <Typography sx={{ mt: 0.5, fontSize: 13, lineHeight: 1.3, color: colors.dark50 }}>
+              <Typography sx={{ mt: 0.5, fontSize: 13, lineHeight: 1.3, color: colors.muted }}>
                 {translate('app.dashboard.moderation_service_help')}{' '}
                 {translate(moderationSource.immutable ? 'app.dashboard.immutable' : 'app.dashboard.editable')}
               </Typography>

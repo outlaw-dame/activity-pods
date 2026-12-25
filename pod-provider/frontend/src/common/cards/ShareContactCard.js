@@ -25,7 +25,7 @@ const ShareContactCard = () => {
         <Typography noWrap sx={{ fontSize: 15, fontWeight: 500, lineHeight: 1.2, color: colors.dark }}>
           {translate('app.dashboard.contact_link')}
         </Typography>
-        <Typography noWrap title={contactLink} sx={{ fontSize: 13, lineHeight: 1.2, color: colors.dark50 }}>
+        <Typography noWrap title={contactLink} sx={{ fontSize: 13, lineHeight: 1.2, color: colors.muted }}>
           {translate(status === 'error' ? 'app.message.loading_invite_link_failed' : 'app.dashboard.contact_link_help')}
         </Typography>
       </Box>

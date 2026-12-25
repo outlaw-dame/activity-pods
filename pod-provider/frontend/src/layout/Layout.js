@@ -16,13 +16,14 @@ import { colors } from '../config/tokens';
 const Layout = props => {
   const { children, title } = props;
   const isMobile = useMediaQuery(theme => theme.breakpoints.down('md'), { noSsr: true });
-  const { pathname } = useLocation();
+  const { key: locationKey } = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
   const [titleSlot, setTitleSlot] = useState(null);
   const [actionsSlot, setActionsSlot] = useState(null);
   const slots = useMemo(() => ({ title: titleSlot, actions: actionsSlot }), [titleSlot, actionsSlot]);
 
-  useEffect(() => setMenuOpen(false), [pathname, isMobile]);
+  // The key also changes when the link of the current page is followed.
+  useEffect(() => setMenuOpen(false), [locationKey, isMobile]);
 
   return (
     <BackgroundChecks>

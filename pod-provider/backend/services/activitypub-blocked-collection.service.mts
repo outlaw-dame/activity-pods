@@ -1,6 +1,8 @@
 import { ActivitiesHandlerMixin, ACTIVITY_TYPES, ACTOR_TYPES, matchActivity } from '@semapps/activitypub';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { providerBaseUrl } from '../lib/local-account.mts';
+import { actorListCollectionOwner } from '../utils/actor-list-collection-uri.mts';
 
 /** An RDF/JS term, as the local term factories make them. */
 interface Term {
@@ -48,6 +50,7 @@ interface BlockedCollectionContext extends Caller {
 /** The parts of the service the lifecycle handler, the actions, the activity handlers and the methods use. */
 interface BlockedCollectionServiceThis {
   settings: {
+    baseUrl: string;
     blockedCollectionOptions: Record<string, unknown>;
     blocksCollectionOptions: Record<string, unknown>;
     blockedFollowersCollectionOptions: { path: string; permissions: Record<string, unknown> };
@@ -62,6 +65,7 @@ interface BlockedCollectionServiceThis {
   extractFollowTargetCollectionUri: (activityLike: unknown) => string | null;
   isBlockedCollectionUri: (uri: unknown) => boolean;
   getBlockedCollectionOwnerUri: (collectionUri: string) => string | null;
+  resolveCollectionOwner: (ctx: Caller, collectionUri: string) => Promise<{ actorUri: string; dataset: string }>;
   resolveActorDataset: (ctx: Caller, actorUri: string) => Promise<string>;
   getLocalActor: (ctx: Caller, actorUri: string, dataset?: string) => Promise<ApObject | null>;
   runMatcher: (matcher: Matcher, activity: ApObject, fetcher?: Fetcher) => Promise<MatchResult>;
@@ -117,7 +121,6 @@ const DESC_ORDER = 'http://semapps.org/ns/core#DescOrder';
 const PUBLISHED_PREDICATE = 'https://www.w3.org/ns/activitystreams#published';
 const XSD_BOOLEAN = 'http://www.w3.org/2001/XMLSchema#boolean';
 const PATCHED_PROCESSOR_FLAG = '__activitypodsBlockedCollectionProcessorPatched';
-const BLOCKED_COLLECTION_PATH_RE = /^\/users\/([A-Za-z0-9._-]{1,128})\/blocked$/;
 const BLOCKED_BOOTSTRAP_MARKER = 'urn:activitypods:migration:blocked-collections-v1';
 const DEFAULT_GRAPH = {
   termType: 'DefaultGraph',
@@ -190,6 +193,7 @@ export const ActivityPubBlockedCollectionService = {
   name: 'activitypub.blocked',
   mixins: [ActivitiesHandlerMixin],
   settings: {
+    baseUrl: providerBaseUrl(),
     blockedCollectionOptions: {
       path: '/blocked',
       attachToTypes: Object.values(ACTOR_TYPES),
@@ -492,23 +496,18 @@ export const ActivityPubBlockedCollectionService = {
 
       return null;
     },
-    isBlockedCollectionUri(uri: unknown) {
-      if (typeof uri !== 'string' || uri.length === 0) {
-        return false;
-      }
-
-      try {
-        const parsed = new URL(uri);
-        return BLOCKED_COLLECTION_PATH_RE.test(parsed.pathname);
-      } catch {
-        return false;
-      }
+    isBlockedCollectionUri(this: BlockedCollectionServiceThis, uri: unknown) {
+      return actorListCollectionOwner(uri, 'blocked', this.settings.baseUrl) !== null;
     },
     getBlockedCollectionOwnerUri(this: BlockedCollectionServiceThis, collectionUri: string) {
-      if (!this.isBlockedCollectionUri(collectionUri)) {
-        return null;
+      return actorListCollectionOwner(collectionUri, 'blocked', this.settings.baseUrl);
+    },
+    async resolveCollectionOwner(this: BlockedCollectionServiceThis, ctx: Caller, collectionUri: string) {
+      const actorUri = this.getBlockedCollectionOwnerUri(collectionUri);
+      if (!actorUri) {
+        throw new Error(`[activitypub.blocked] Unable to resolve dataset owner for collection ${collectionUri}`);
       }
-      return collectionUri.replace(/\/blocked$/, '');
+      return { actorUri, dataset: await this.resolveActorDataset(ctx, actorUri) };
     },
     async resolveActorDataset(ctx: Caller, actorUri: string) {
       const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId: actorUri });
@@ -808,7 +807,12 @@ export const ActivityPubBlockedCollectionService = {
       ctx: Caller,
       blockedCollectionUri: string
     ) {
-      const state = await this.getBlockedCollectionSharingStateByCollectionUri(ctx, blockedCollectionUri);
+      const owner = await this.resolveCollectionOwner(ctx, blockedCollectionUri);
+      const state = await this.getBlockedCollectionSharingStateByCollectionUri(
+        ctx,
+        blockedCollectionUri,
+        owner.dataset
+      );
       if (!state.followersCollectionUri) {
         return null;
       }
@@ -817,6 +821,7 @@ export const ActivityPubBlockedCollectionService = {
         'ldp.resource.patch',
         {
           resourceUri: blockedCollectionUri,
+          webId: owner.actorUri,
           triplesToRemove: [
             quad(
               namedNode(blockedCollectionUri),
@@ -827,6 +832,7 @@ export const ActivityPubBlockedCollectionService = {
         },
         {
           meta: {
+            dataset: owner.dataset,
             skipObjectsWatcher: true
           }
         }
@@ -834,10 +840,17 @@ export const ActivityPubBlockedCollectionService = {
 
       return state.followersCollectionUri;
     },
-    async setBlockedCollectionPublicFlag(ctx: Caller, blockedCollectionUri: string, isPublic: boolean) {
+    async setBlockedCollectionPublicFlag(
+      this: BlockedCollectionServiceThis,
+      ctx: Caller,
+      blockedCollectionUri: string,
+      isPublic: boolean
+    ) {
+      const owner = await this.resolveCollectionOwner(ctx, blockedCollectionUri);
       const trueLiteral = literal('true', namedNode(XSD_BOOLEAN));
       const patch: Record<string, unknown> = {
         resourceUri: blockedCollectionUri,
+        webId: owner.actorUri,
         triplesToRemove: [
           quad(namedNode(blockedCollectionUri), namedNode(APODS_PUBLIC_BLOCKED_COLLECTION), trueLiteral)
         ]
@@ -851,6 +864,7 @@ export const ActivityPubBlockedCollectionService = {
 
       await ctx.call('ldp.resource.patch', patch, {
         meta: {
+          dataset: owner.dataset,
           skipObjectsWatcher: true
         }
       });

@@ -8,7 +8,7 @@
 import crypto from 'node:crypto';
 import fetch from 'node-fetch';
 import { assertSafeTarget, guardedAgent, requestDeadline } from './oauth-http.mts';
-import { encryptPushPayload, fromB64url, MAX_PLAINTEXT, vapidAuthorization } from './web-push.mts';
+import { cachedVapidAuthorization, encryptPushPayload, fromB64url, MAX_PLAINTEXT } from './web-push.mts';
 import type { VapidKeys } from './web-push.mts';
 import type { CreatedNotification } from './notifications-store.mts';
 import type { NotificationKind } from './notifications-classifier.mts';
@@ -19,6 +19,14 @@ export const PUSH_TTL_SECONDS = 48 * 3600;
 export const MAX_ENDPOINT_LENGTH = 2048;
 
 export type PushOutcome = 'sent' | 'gone' | 'failed';
+/** Why a push wasn't sent, for the log: the push service's status and its reason, or the error before it. */
+export interface PushFailure {
+  outcome: Exclude<PushOutcome, 'sent'>;
+  host: string;
+  status?: number;
+  reason?: string;
+  error?: string;
+}
 
 /** Checks an endpoint an app gives: https, no credentials, a public host. Throws with a reason otherwise. */
 export async function assertPushEndpoint(endpoint: unknown): Promise<string> {
@@ -44,7 +52,8 @@ export async function sendPush(
   },
   keys: VapidKeys,
   subject: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  report?: (failure: PushFailure) => void
 ): Promise<PushOutcome> {
   const deadline = requestDeadline(PUSH_TIMEOUT_MS);
   let response: Awaited<ReturnType<typeof fetch>> | null = null;
@@ -52,7 +61,7 @@ export async function sendPush(
     await assertSafeTarget(message.endpoint, false);
     const body = encryptPushPayload(message.payload, fromB64url(message.p256dh), fromB64url(message.auth));
     const headers: Record<string, string> = {
-      Authorization: vapidAuthorization(message.endpoint, keys, subject),
+      Authorization: cachedVapidAuthorization(message.endpoint, keys, subject),
       'Content-Encoding': 'aes128gcm',
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(body.length),
@@ -69,12 +78,46 @@ export async function sendPush(
       signal: deadline.signal as never
     });
     if (response.status >= 200 && response.status < 300) return 'sent';
-    if (response.status === 404 || response.status === 410) return 'gone';
-    return 'failed';
-  } catch {
+    const outcome = response.status === 404 || response.status === 410 ? 'gone' : 'failed';
+    if (report)
+      report({ outcome, host: hostOf(message.endpoint), status: response.status, reason: await reasonOf(response) });
+    return outcome;
+  } catch (error) {
+    if (report)
+      report({
+        outcome: 'failed',
+        host: hostOf(message.endpoint),
+        error: String((error as Error)?.message ?? error).slice(0, 200)
+      });
     return 'failed';
   } finally {
     deadline.release(response as never);
+  }
+}
+
+/** The push service's host only: the endpoint's path is the device's address and stays out of logs. */
+function hostOf(endpoint: string): string {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return 'invalid';
+  }
+}
+
+/** The reason a push service gives (Apple and Mozilla answer JSON with `reason`), at most 120 characters. */
+async function reasonOf(response: { text: () => Promise<string> }): Promise<string | undefined> {
+  try {
+    const text = (await response.text()).slice(0, 2048);
+    try {
+      const parsed = JSON.parse(text) as { reason?: unknown; error?: unknown; message?: unknown };
+      const value = parsed.reason ?? parsed.error ?? parsed.message;
+      if (typeof value === 'string') return value.slice(0, 120);
+    } catch {
+      // not JSON
+    }
+    return text.replace(/\s+/g, ' ').trim().slice(0, 120) || undefined;
+  } catch {
+    return undefined;
   }
 }
 

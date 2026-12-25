@@ -16,6 +16,8 @@ const {
   parseAuthSecret,
   parseUaPublic,
   vapidAuthorization,
+  cachedVapidAuthorization,
+  VAPID_REUSE_MS,
   vapidKeysMatch,
   MAX_PLAINTEXT
 } = require('../utils/web-push.mts');
@@ -243,6 +245,49 @@ describe('sending to a push service', () => {
       throw new Error('reset');
     });
     expect(await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', throws)).toBe('failed');
+  });
+
+  test("a refused push is reported with the push service's status and reason, without the device's path", async () => {
+    const reports = [];
+    const apple = jest.fn(async () => ({ status: 403, text: async () => JSON.stringify({ reason: 'BadJwtToken' }) }));
+    expect(
+      await sendPush(message('https://93.184.216.34/QGz/secret-device'), keys, 'https://pod.example', apple, r =>
+        reports.push(r)
+      )
+    ).toBe('failed');
+    expect(reports).toEqual([{ outcome: 'failed', host: '93.184.216.34', status: 403, reason: 'BadJwtToken' }]);
+    const gone = jest.fn(async () => ({ status: 410, text: async () => '' }));
+    await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', gone, r => reports.push(r));
+    expect(reports[1]).toMatchObject({ outcome: 'gone', status: 410 });
+    const throws = jest.fn(async () => {
+      throw new Error('reset');
+    });
+    await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', throws, r => reports.push(r));
+    expect(reports[2]).toMatchObject({ outcome: 'failed', error: 'reset' });
+    expect(JSON.stringify(reports)).not.toContain('secret-device');
+    const ok = jest.fn(async () => ({ status: 201 }));
+    await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', ok, r => reports.push(r));
+    expect(reports).toHaveLength(3);
+  });
+
+  test('one VAPID header is reused for a push service for under an hour, as Apple asks', () => {
+    const t0 = 1_800_000_000_000;
+    const first = cachedVapidAuthorization('https://web.push.apple.com/a', keys, 'https://pod.example', t0);
+    expect(cachedVapidAuthorization('https://web.push.apple.com/b', keys, 'https://pod.example', t0 + 60_000)).toBe(
+      first
+    );
+    expect(cachedVapidAuthorization('https://fcm.googleapis.com/a', keys, 'https://pod.example', t0 + 60_000)).not.toBe(
+      first
+    );
+    const later = cachedVapidAuthorization(
+      'https://web.push.apple.com/a',
+      keys,
+      'https://pod.example',
+      t0 + VAPID_REUSE_MS
+    );
+    expect(later).not.toBe(first);
+    const claims = JSON.parse(Buffer.from(later.split(' ')[1].slice(2).split('.')[1], 'base64url').toString());
+    expect(claims.exp - Math.floor((t0 + VAPID_REUSE_MS) / 1000)).toBe(12 * 3600);
   });
 
   test('never reaches a private address or plain http', async () => {

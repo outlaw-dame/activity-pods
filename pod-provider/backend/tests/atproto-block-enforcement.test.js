@@ -94,6 +94,7 @@ function createCtx({ settings = {}, actors = {}, queryError = null } = {}) {
     asks: 0,
     broadcast: jest.fn(async () => undefined),
     call: jest.fn(async (action, params) => {
+      if (action === 'blocked-list-members.among') return { lists: 0, blocked: [], settled: true };
       if (action === 'triplestore.query') {
         if (queryError) throw queryError;
         ctx.asks += 1;
@@ -139,7 +140,7 @@ describe('ATProto block relationships', () => {
       ...ctx,
       params: { did: MALLORY_DID, recipients: [ALICE, BOB, 'https://pod.example/carol'] }
     });
-    expect(result).toEqual({ blocked: [ALICE, BOB] });
+    expect(result).toEqual({ blocked: [ALICE, BOB], unknown: [] });
   });
 
   test('an ATProto entry in Settings blocks even when the sidecar knows no record', async () => {
@@ -171,7 +172,7 @@ describe('ATProto block relationships', () => {
     expect(sidecar.fetch).toHaveBeenCalledTimes(2);
   });
 
-  test('fails open: when nothing can be checked the recipient gets it and a warning is logged', async () => {
+  test('when nothing can be checked the recipient is unknown and a warning is logged', async () => {
     const sidecar = createSidecar();
     sidecar.down = true;
     const service = createService(sidecar);
@@ -180,9 +181,9 @@ describe('ATProto block relationships', () => {
       ...ctx,
       params: { did: MALLORY_DID, recipients: [ALICE] }
     });
-    expect(result).toEqual({ blocked: [] });
+    expect(result).toEqual({ blocked: [], unknown: [ALICE] });
     expect(service.logger.warn).toHaveBeenCalledWith(
-      '[atproto-block-enforcement] block check failed, delivering normally',
+      '[atproto-block-enforcement] block check failed',
       expect.objectContaining({ ownerUri: ALICE, did: MALLORY_DID })
     );
   });
@@ -197,25 +198,42 @@ describe('ATProto block relationships', () => {
     expect(ctx.asks).toBe(2);
   });
 
-  test('splitAtprotoRecipients fails open and honours the off switch', async () => {
+  test('with the sidecar down, a recipient whose Settings say nothing is unknown, not clear', async () => {
+    const sidecar = createSidecar();
+    sidecar.down = true;
+    const service = createService(sidecar);
+    const ctx = createCtx({ settings: { [ALICE]: new Set([ZED_DID]) } });
+    const filter = did =>
+      serviceDefinition.actions.filterRecipients.handler.call(service, {
+        ...ctx,
+        params: { did, recipients: [ALICE] }
+      });
+    expect(await filter(ZED_DID)).toEqual({ blocked: [ALICE], unknown: [] });
+    expect(await filter(MALLORY_DID)).toEqual({ blocked: [], unknown: [ALICE] });
+  });
+
+  test('splitAtprotoRecipients reports who could not be checked, and honours the off switch', async () => {
     const logger = { warn: jest.fn() };
     const failing = { call: jest.fn().mockRejectedValue(new Error('no service')) };
     expect(await splitAtprotoRecipients(failing, logger, { did: MALLORY_DID, recipients: [ALICE] })).toEqual({
-      allowed: [ALICE],
-      blocked: []
+      allowed: [],
+      blocked: [],
+      unknown: [ALICE]
     });
     expect(logger.warn).toHaveBeenCalled();
 
     const blocking = { call: jest.fn().mockResolvedValue({ blocked: [ALICE] }) };
     expect(await splitAtprotoRecipients(blocking, logger, { did: MALLORY_DID, recipients: [ALICE, BOB] })).toEqual({
       allowed: [BOB],
-      blocked: [ALICE]
+      blocked: [ALICE],
+      unknown: []
     });
 
     process.env.POD_BLOCK_ENFORCEMENT = 'false';
     expect(await splitAtprotoRecipients(blocking, logger, { did: MALLORY_DID, recipients: [ALICE] })).toEqual({
       allowed: [ALICE],
-      blocked: []
+      blocked: [],
+      unknown: []
     });
   });
 });
@@ -577,5 +595,71 @@ describe('notices from the sidecar', () => {
     expect(service.safeTokenEquals('internal-token', service.parseBearerToken('Bearer internal-token'))).toBe(true);
     expect(service.safeTokenEquals('internal-token', service.parseBearerToken('Bearer other'))).toBe(false);
     expect(service.safeTokenEquals('', service.parseBearerToken('Bearer '))).toBe(false);
+  });
+});
+
+describe('telling apps whose blocks changed', () => {
+  const ORIGINAL = process.env.POD_BLOCK_ENFORCEMENT;
+  const PATH = '/api/internal/atproto/blocks/changed';
+  beforeEach(() => {
+    delete process.env.POD_BLOCK_ENFORCEMENT;
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    if (ORIGINAL !== undefined) process.env.POD_BLOCK_ENFORCEMENT = ORIGINAL;
+  });
+  function start(answers = []) {
+    const service = createService(createSidecar());
+    const told = [];
+    service.fetchImpl = jest.fn(async (url, init) => {
+      told.push([new URL(url).pathname, JSON.parse(init.body).canonicalAccountIds]);
+      return jsonResponse(answers.shift() || 200, {});
+    });
+    const changed = (event, ownerUri) => serviceDefinition.events[event].call(service, { params: { ownerUri } });
+    return { service, told, changed };
+  }
+
+  test('one notice for the changes of a moment, on either protocol, naming only the owners', async () => {
+    const { service, told, changed } = start();
+    changed(INVALIDATE_EVENT, ALICE);
+    changed(INVALIDATE_EVENT, ALICE);
+    changed('activitypub.block-enforcement.invalidate', BOB);
+    changed(INVALIDATE_EVENT, null);
+    expect(told).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(told).toEqual([[PATH, [ALICE, BOB]]]);
+    serviceDefinition.actions.noteChanged.handler.call(service, { params: { ownerUris: [BOB] } });
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(told[1]).toEqual([PATH, [BOB]]);
+    await jest.advanceTimersByTimeAsync(120000);
+    expect(told).toHaveLength(2);
+  });
+
+  test('a notice that fails is tried again, a few times at most', async () => {
+    const once = start([502]);
+    once.changed(INVALIDATE_EVENT, ALICE);
+    await jest.advanceTimersByTimeAsync(1000);
+    once.changed(INVALIDATE_EVENT, BOB);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(
+      once.told
+        .slice(1)
+        .flatMap(([, owners]) => owners)
+        .sort()
+    ).toEqual([ALICE, BOB]);
+
+    const never = start(Array(20).fill(503));
+    never.changed(INVALIDATE_EVENT, ALICE);
+    await jest.advanceTimersByTimeAsync(300000);
+    expect(never.told).toHaveLength(4);
+    expect(never.service.logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  test('a sidecar that does not know the notice is not asked again', async () => {
+    const { told, changed } = start([404]);
+    changed(INVALIDATE_EVENT, ALICE);
+    await jest.advanceTimersByTimeAsync(120000);
+    expect(told).toHaveLength(1);
   });
 });

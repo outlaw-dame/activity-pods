@@ -11,8 +11,10 @@
  *   3. Fetch that URI with an Accept: application/activity+json header and
  *      return the resulting object.
  *
- * The resolved object URI may also be added to the actor's alsoKnownAs so
- * the domain acts as a verified alias per the FEP discussion notes.
+ * It only resolves. It used to offer actions that wrote the domain into an
+ * actor's alsoKnownAs, but nothing called them, they called an actor update
+ * action SemApps doesn't have (so they always failed), and alsoKnownAs holds
+ * account URIs that other servers check for Move, not bare domains.
  *
  * @see https://codeberg.org/fediverse/fep/src/branch/main/fep/612d/fep-612d.md
  */
@@ -30,18 +32,15 @@ export function isBaredomain(str: unknown): boolean {
   return typeof str === 'string' && BARE_DOMAIN_RE.test(str);
 }
 
-/** An ActivityPub object, as activitypub.actor.get or a direct fetch answers. */
-type ApObject = Record<string, unknown> & { id?: string; '@id'?: string; alsoKnownAs?: unknown };
 /** The parts of a Moleculer Context the actions use. */
 interface Fep612dContext {
-  params: { domain?: string; actorId?: string };
+  params: { domain?: string };
   call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
 }
 /** The settings of the service. */
 interface Fep612dSettings {
   txtPrefix: string;
   dnsTimeoutMs: number;
-  addToAlsoKnownAs: boolean;
 }
 /** The parts of the service the actions and the methods use. */
 interface Fep612dServiceThis {
@@ -64,10 +63,7 @@ export const Fep612dDnsResolverService = {
     txtPrefix: '_apobjid',
 
     // Timeout in ms for DNS queries
-    dnsTimeoutMs: 5000,
-
-    // Whether to add the resolved domain to the actor's alsoKnownAs
-    addToAlsoKnownAs: true
+    dnsTimeoutMs: 5000
   },
 
   actions: {
@@ -114,109 +110,6 @@ export const Fep612dDnsResolverService = {
       this.logger.info(`[FEP-612d] ${this.settings.txtPrefix}.${domain} → ${objectUri}`);
 
       return this.fetchActivityPubObject(objectUri);
-    },
-
-    /**
-     * Resolve a bare domain to an ActivityPub object and, if addToAlsoKnownAs
-     * is enabled, add the domain to the resolved actor's alsoKnownAs list.
-     *
-     * @param {string} domain  - Bare domain name
-     * @param {string} actorId - (optional) actor URI to update; if omitted the
-     *                           id of the resolved object is used
-     * @returns {object} { object, alsoKnownAsUpdated }
-     */
-    async resolveAndLink(this: Fep612dServiceThis, ctx: Fep612dContext) {
-      const { domain, actorId } = ctx.params;
-
-      const object = await ctx.call<ApObject>('fep-612d-dns-resolver.resolveByDomain', {
-        domain
-      });
-
-      const targetId = actorId || object.id || object['@id'];
-      let alsoKnownAsUpdated = false;
-
-      if (this.settings.addToAlsoKnownAs && targetId) {
-        try {
-          await ctx.call('fep-612d-dns-resolver.addDomainToAlsoKnownAs', {
-            actorId: targetId,
-            domain
-          });
-          alsoKnownAsUpdated = true;
-        } catch (err) {
-          this.logger.warn(`[FEP-612d] Could not add domain "${domain}" to alsoKnownAs of ${targetId}: ${(err as Error).message}`);
-        }
-      }
-
-      return { object, alsoKnownAsUpdated };
-    },
-
-    /**
-     * Add a domain name to an actor's alsoKnownAs array.
-     *
-     * The domain is stored as a plain string (not a URI) because FEP-612d
-     * identifies objects by domain name, not by a URI scheme.  Consumers
-     * that need the full ActivityPub URI should call resolveByDomain first.
-     *
-     * @param {string} actorId - The actor's HTTP(S) URI
-     * @param {string} domain  - The bare domain name to record
-     * @returns {{ success: boolean, alsoKnownAs: string[] }}
-     */
-    async addDomainToAlsoKnownAs(this: Fep612dServiceThis, ctx: Fep612dContext) {
-      const { actorId, domain } = ctx.params;
-
-      if (!actorId || !domain) {
-        throw new Error('actorId and domain are required');
-      }
-
-      const actor = await ctx.call<ApObject>('activitypub.actor.get', { id: actorId });
-
-      let alsoKnownAs = (actor.alsoKnownAs || []) as unknown[];
-      if (!Array.isArray(alsoKnownAs)) {
-        alsoKnownAs = [alsoKnownAs];
-      }
-
-      if (!alsoKnownAs.includes(domain)) {
-        alsoKnownAs = [...alsoKnownAs, domain];
-
-        await ctx.call('activitypub.actor.update', {
-          id: actorId,
-          data: { ...actor, alsoKnownAs }
-        });
-
-        this.logger.info(`[FEP-612d] Added domain "${domain}" to alsoKnownAs of ${actorId}`);
-      }
-
-      return { success: true, alsoKnownAs };
-    },
-
-    /**
-     * Remove a domain name from an actor's alsoKnownAs array.
-     *
-     * @param {string} actorId - The actor's HTTP(S) URI
-     * @param {string} domain  - The bare domain name to remove
-     */
-    async removeDomainFromAlsoKnownAs(ctx: Fep612dContext) {
-      const { actorId, domain } = ctx.params;
-
-      if (!actorId || !domain) {
-        throw new Error('actorId and domain are required');
-      }
-
-      const actor = await ctx.call<ApObject>('activitypub.actor.get', { id: actorId });
-
-      let alsoKnownAs = (actor.alsoKnownAs || []) as unknown[];
-      if (!Array.isArray(alsoKnownAs)) {
-        alsoKnownAs = [alsoKnownAs];
-      }
-
-      alsoKnownAs = alsoKnownAs.filter(a => a !== domain);
-
-      await ctx.call('activitypub.actor.update', {
-        id: actorId,
-        data: { ...actor, alsoKnownAs }
-      });
-
-      return { success: true, alsoKnownAs };
     }
   },
 

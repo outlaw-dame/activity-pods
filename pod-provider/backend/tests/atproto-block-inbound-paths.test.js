@@ -31,7 +31,7 @@ const ORIGINAL_SWITCH = process.env.POD_BLOCK_ENFORCEMENT;
  * atprotoBlocked: owners in a block relationship with MALLORY_DID on ATProto (either direction).
  * apBlocked: owners whose ActivityPub blocked collection lists MALLORY_BRIDGED.
  */
-async function createPodBroker({ atprotoBlocked = [], apBlocked = [] } = {}) {
+async function createPodBroker({ atprotoBlocked = [], apBlocked = [], unreadable = [] } = {}) {
   const broker = new ServiceBroker({ logger: false, middlewares: [BlockEnforcementMiddleware()] });
   const delivered = [];
   const checks = { atproto: 0, activitypub: 0, rejects: 0 };
@@ -48,8 +48,14 @@ async function createPodBroker({ atprotoBlocked = [], apBlocked = [] } = {}) {
   broker.createService({
     name: 'activitypub.actor',
     actions: {
-      get: ctx => ({ id: ctx.params.actorUri, inbox: `${ctx.params.actorUri}/inbox` }),
-      isLocal: ctx => ctx.params.actorUri.startsWith('https://pod.example/')
+      get: ctx => ({ id: ctx.params.actorUri, inbox: `${ctx.params.actorUri}/inbox` })
+    }
+  });
+  // The Pod's accounts (SemApps' actor service has no isLocal action).
+  broker.createService({
+    name: 'auth.account',
+    actions: {
+      findByWebId: ctx => (ctx.params.webId.startsWith('https://pod.example/') ? { webId: ctx.params.webId } : null)
     }
   });
   broker.createService({
@@ -62,7 +68,10 @@ async function createPodBroker({ atprotoBlocked = [], apBlocked = [] } = {}) {
       filterRecipients(ctx) {
         checks.atproto += 1;
         expect(ctx.params.did).toBe(MALLORY_DID);
-        return { blocked: ctx.params.recipients.filter(uri => atprotoBlocked.includes(uri)) };
+        return {
+          blocked: ctx.params.recipients.filter(uri => atprotoBlocked.includes(uri)),
+          unknown: ctx.params.recipients.filter(uri => unreadable.includes(uri))
+        };
       }
     }
   });
@@ -128,6 +137,26 @@ describe('an ATProto interaction meets the ATProto check and the ActivityPub inb
     await pod.broker.call('internal-bridge-canonical-notification-api.ingest', follow('i-3'));
     expect(pod.delivered).toEqual([]);
     expect(pod.checks).toMatchObject({ atproto: 1, activitypub: 1, rejects: 1 });
+  });
+
+  test('while the blocks cannot be read it is held (503) and can be sent again; after two minutes left out', async () => {
+    const unreadable = [ALICE];
+    pod = await createPodBroker({ unreadable });
+    const ingest = id => pod.broker.call('internal-bridge-canonical-notification-api.ingest', follow(id));
+    await expect(ingest('i-5')).rejects.toMatchObject({ code: 503 });
+    expect(pod.delivered).toEqual([]);
+    unreadable.length = 0;
+    expect(await ingest('i-5')).toMatchObject({ delivered: true });
+
+    unreadable.push(ALICE);
+    await expect(ingest('i-6')).rejects.toMatchObject({ code: 503 });
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 121000);
+    try {
+      expect(await ingest('i-6')).toMatchObject({ delivered: false });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(pod.delivered).toHaveLength(1);
   });
 
   test('POD_BLOCK_ENFORCEMENT=false turns both checks off', async () => {

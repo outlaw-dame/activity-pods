@@ -255,6 +255,15 @@ export class SqliteRepoStore implements RepoStore {
     return db;
   }
 
+  /**
+   * Copy the shard index to `destination` with SQLite's online backup. The index is held in exclusive locking mode,
+   * so this connection is the only one that can read it (the backup service copies it through here).
+   */
+  async backupShardIndex(destination: string): Promise<void> {
+    this.assertOpen();
+    await this.shardDb.backup(destination);
+  }
+
   exists(did: string): boolean {
     return fs.existsSync(path.join(repoDirFor(this.dir, did), 'repo.sqlite'));
   }

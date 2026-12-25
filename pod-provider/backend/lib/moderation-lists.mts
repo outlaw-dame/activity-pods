@@ -82,7 +82,7 @@ export const DESCRIPTION_MAX_GRAPHEMES = 300;
 export const MEMBERS_MAX = 1000;
 export const MEMBERS_PER_REQUEST_MAX = 100;
 /** Members read from a list elsewhere (the sidecar's members route answers at most as many). */
-export const SUBSCRIBED_MEMBERS_MAX = 5000;
+export const SUBSCRIBED_MEMBERS_MAX = 20000;
 /** Pages of a Collection elsewhere read for one subscription. */
 export const SUBSCRIBED_PAGES_MAX = 50;
 export const MAX_LIST_ADDRESS = 2048;
@@ -268,11 +268,13 @@ export function membersInput(params: JsonObject): unknown[] {
 
 /** Deduplicate members by id (the same IRI, or the same DID). */
 export function uniqueMembers<T extends MemberRef>(members: readonly T[]): T[] {
-  const out: T[] = [];
+  // By the form sameMember compares, so that a list of thousands is one pass.
+  const out = new Map<string, T>();
   for (const member of members) {
-    if (!out.some(existing => sameMember(existing.subjectCanonicalId, member.subjectCanonicalId))) out.push(member);
+    const key = parseHttpUri(member.subjectCanonicalId)?.href ?? member.subjectCanonicalId;
+    if (!out.has(key)) out.set(key, member);
   }
-  return out;
+  return [...out.values()];
 }
 
 export const sameMember = (a: string, b: string): boolean => a === b || sameIri(a, b);
@@ -613,13 +615,13 @@ export function parseListCollection(body: unknown): ParsedListPage {
   const types = shortTypes(doc);
   const isCollection = types.some(type => COLLECTION_TYPES.has(type));
   const isPage = types.some(type => PAGE_TYPES.has(type));
-  const actors: string[] = [];
-  const dids: string[] = [];
+  const actors = new Set<string>();
+  const dids = new Set<string>();
   const addItems = (from: JsonObject) => {
     for (const item of [...property(from, 'items', AS, 'as'), ...property(from, 'orderedItems', AS, 'as')]) {
       const id = stringOf(item);
       const url = id ? parseHttpUri(id) : null;
-      if (url && url.protocol === 'https:' && !url.hash && !actors.includes(url.href)) actors.push(url.href);
+      if (url && url.protocol === 'https:' && !url.hash) actors.add(url.href);
     }
     for (const value of [
       ...listOf(from.atprotoMembers),
@@ -627,7 +629,7 @@ export function parseListCollection(body: unknown): ParsedListPage {
       ...listOf(from[ATPROTO_MEMBERS])
     ]) {
       const did = stringOf(value);
-      if (did && isAtprotoMember(did) && !dids.includes(did)) dids.push(did);
+      if (did && isAtprotoMember(did)) dids.add(did);
     }
   };
   addItems(doc);
@@ -665,8 +667,8 @@ export function parseListCollection(body: unknown): ParsedListPage {
     isCollection,
     isPage,
     name: name ? name.slice(0, 200) : null,
-    actors,
-    dids,
+    actors: [...actors],
+    dids: [...dids],
     next,
     totalItems: Number.isFinite(total) && total >= 0 ? total : null,
     atprotoList: listUriOf(stringOf(doc.atprotoList ?? doc['apods:atprotoList'] ?? doc[ATPROTO_LIST]))

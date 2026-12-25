@@ -71,7 +71,7 @@ the owner's to make: this repository's automation cannot change them.
 | --- | --- | --- | --- |
 | `pod-backend` (new) | `ghcr.io/outlaw-dame/activitypods-backend@…`, port 3000 | public domain | `/.well-known/nodeinfo` |
 | `pod-frontend` (new) | `ghcr.io/outlaw-dame/activitypods-frontend@…`, port 5001 | public domain | `/` |
-| `fuseki` (exists) | unchanged, heap `JVM_ARGS=-Xmx256m`; volume still 1 GB (about 24 MB per pod, so about 40 pods): grow it in the dashboard before testing at scale | private only | |
+| `oxigraph` | our Oxigraph image, pinned by the digest in `pod-provider/docker-compose.yml`, `MAX_OPEN_DATASETS=100`, 1 GB memory, 5 GB volume on `/data`. The main store since Dec 14; Fuseki was removed from staging on Dec 17 | private only | |
 | `valkey` (new) | `valkey/valkey:9.1.4-alpine@sha256:56729e68…`, databases 0–3 for the pod; see below | private only, no public TCP proxy | |
 | `Redis` (exists, 8.2) | no longer used by the pod; kept until the first deploy on Valkey passes, then removed | private only | |
 
@@ -118,8 +118,8 @@ its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`
 `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The backend refuses to start
 unless `SEMAPPS_COOKIE_SECRET` holds at least 32 characters, so an existing
 empty one must be filled in (`openssl rand -base64 48`) before the deploy;
-changing it later signs everyone out of their login sessions. The pod reads the Fuseki
-password from the Fuseki service (`${{fuseki.ADMIN_PASSWORD}}`). Production
+changing it later signs everyone out of their login sessions. The pod reads the store's
+password from the Oxigraph service (`${{oxigraph.ADMIN_PASSWORD}}`). Production
 has its own token and so its own set; nothing reuses a value from the leaked
 `pod-provider/backend/.env`.
 
@@ -167,7 +167,7 @@ Startup checks, on by default with no off switch:
 ### Key backend variables
 
 `NODE_ENV=production`, `SEMAPPS_HOME_URL` and `SEMAPPS_FRONTEND_URL` (the two
-public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.railway.internal:3030/`,
+public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://oxigraph.railway.internal:3030/`,
 `SEMAPPS_JENA_USER=admin` (or the store-neutral `SEMAPPS_TRIPLESTORE_URL`, `SEMAPPS_TRIPLESTORE_USER` and
 `SEMAPPS_TRIPLESTORE_PASSWORD`, which mean the same; set one name of each pair, not both), `SEMAPPS_REDIS_CACHE_URL` / `SEMAPPS_QUEUE_SERVICE_URL` /
 `SEMAPPS_REDIS_OIDC_PROVIDER_URL` / `REDIS_URL` on Valkey databases 0, 1, 2 and 3,
@@ -197,10 +197,12 @@ stored HTML, SVG or XML file is answered with `Content-Security-Policy: sandbox`
 `/oauth` pages and any response with its own policy excepted), so a file someone uploads to a Pod can neither run
 script nor read the app's sign-in.
 
-## Moving Pods to Oxigraph: the mirror on staging
+## Moving Pods between stores: the mirror
 
-Phase 3 of the move off Jena Fuseki runs Oxigraph beside Fuseki on staging, with Fuseki still serving every
-request. The backend's triplestore mirror (`pod-provider/backend/mixins/triplestore-mirror.js`) does the rest:
+Oxigraph is the default store. A provider still on Fuseki moves its Pods with the backend's triplestore mirror
+(`pod-provider/backend/mixins/triplestore-mirror.js`): Oxigraph runs beside Fuseki, Fuseki keeps serving every
+request, and the mirror does the rest. Staging went this way: Oxigraph became the main store on Dec 14 and
+Fuseki was removed on Dec 17. The mirror also runs the other way, Oxigraph to Fuseki, which CI proves.
 
 - when the backend starts, it copies every Pod (and the `settings` dataset) to Oxigraph, two at a time, while
   Fuseki keeps serving; each copy is read back and compared quad for quad, and logged as a
@@ -224,9 +226,198 @@ To turn it on:
 3. Run the mirror with the triplestore service on one backend node (the default): the per-Pod lock lives in the
    process.
 
-The "Staging remote fetch shadow report" workflow sums the mirror up every 6 hours, as counts only. The plan's bar
-for cutover is a week with no difference. To turn the mirror off, remove `SEMAPPS_TRIPLESTORE_MIRROR_URL`; Fuseki
-never depended on it.
+The "Staging remote fetch shadow report" workflow sums the mirror up every 6 hours, as counts only. Cut over once
+the copies match and no difference is logged, by pointing `SEMAPPS_SPARQL_ENDPOINT` at Oxigraph. To turn the mirror
+off, remove `SEMAPPS_TRIPLESTORE_MIRROR_URL`; the main store never depends on it.
+
+## Backups
+
+The backend's `backup` service (`pod-provider/backend/services/backup.service.mts`, logic in
+`pod-provider/backend/lib/backup/`) copies the Pod provider to S3-compatible object storage: Backblaze B2,
+Cloudflare R2, a Railway bucket or AWS S3. Railway's own volume backups stay on as well; this copy is off-provider
+and encrypted.
+
+### What a run covers
+
+- **Every Oxigraph dataset** (each Pod and `settings`), streamed as N-Quads from one RocksDB snapshot per dataset with
+  `GET /<dataset>/data?backup=1`. Our Oxigraph patch `0005-backup-completion-line.patch` ends that dump with
+  `# complete quads=<n>` only when the whole dataset was written (the HTTP response ends normally even when a dump
+  fails half-way). A dump without that line, with data after it or with another count is refused; the Pod is
+  retried twice with back-off, then recorded as failed, and the run carries on and is marked failed. A refused dump
+  is never uploaded: each object is sealed into a private temporary file first and uploaded only once verified.
+  A backup dump opens the dataset writable, so a write that arrives during the nightly dump does not wait for the
+  read-only instance to be upgraded. The listing itself is checked: a run whose listing lacks `settings`, or lists
+  fewer than half the datasets of the last weekly run (once that run had at least 4; each account deletion counts
+  one fewer), fails without uploading anything. A dump that answers 404 counts as a Pod deleted during the run only
+  if a second listing no longer has it; otherwise it is a failure.
+- **Each Pod's ATProto repository** (`repo.sqlite` with its `pod.json`) and the shard's `shard.sqlite` and
+  `sequencer.sqlite`, copied with SQLite's online backup API, so a copy never holds a half-written commit. Only the
+  process that owns the repository shard can do this (it holds `shard.sqlite` in exclusive locking mode): in
+  single-process mode that is the backend itself. In distributed mode the shard processes are not backed up by
+  this service yet; the run says so in its summary (`skipped.atproto`).
+- **The login keys folder** (`SEMAPPS_JWT_DIR`, or `<volume>/jwt`) and **the uploads folder** (`POD_UPLOADS_DIR`), one
+  object per file.
+
+Every object is compressed (zstd level 3, Node's built-in) and then encrypted with [age](https://age-encryption.org)
+(the `age-encryption` package) to `BACKUP_AGE_RECIPIENTS` before it leaves the process: the datasets hold the
+actors' private keys. Object keys are opaque, `<prefix>/<daily|weekly>/runs/<runId>/<oxigraph|atproto|jwt|uploads>/
+<random>.<ext>.zst.age`. The run's manifest, uploaded last as `manifest.json.age`, is encrypted too, since it is what
+names the Pods: for each object its dataset or DID, size, SHA-256 of the stored bytes and of the content, and quad
+count. A plain `COMPLETE` marker beside it, with counts, times and the kinds of content the run did not cover
+(`skipped`, for example `["atproto"]` on a process without the repository shard; the log warns about it too), is
+written when no item failed. A run without a manifest is a failed run.
+
+The run on `BACKUP_FULL_WEEKDAY` (Sunday by default) uploads everything. Every other day uploads only what changed
+since that weekly run: an item whose content hashes the same as the weekly copy is listed in the daily manifest with
+the weekly copy's key. Unchanged Pods are still read (a full dump each), which is acceptable at today's size; marking
+Pods as changed when they are written would remove that read and is a follow-up. The service keeps the weekly
+references in `<PROVIDER_DATA_DIR>/backup-state.json` (hashes and keys, no content), with a fingerprint of the target
+they were stored in: the SHA-256 of the endpoint, bucket, prefix, recipients and weekly lock and expiry days. When the
+configured target's fingerprint differs, the run drops every weekly reference (one log line says so) and uploads
+everything, so a daily manifest never points to a copy in another bucket, under another prefix, readable only by an
+old key or kept for a shorter time.
+
+A run still going after `BACKUP_RUN_TIMEOUT_MINUTES` (default 360) is aborted: its in-flight dump and upload stop, no
+manifest is written, and it is reported failed. Every S3 request also has a 30 s connection timeout and a 5 min
+request timeout. Stopping the backend aborts a run in progress the same way (it waits up to 30 s), and on start the
+service removes temporary run folders an interrupted run left behind.
+
+**Not covered yet**: Postgres (rely on Railway's point-in-time recovery; a `pg_dump` job to the same bucket is the next
+step), the R2 media bucket (a bucket-to-bucket copy is a later step), and an automatic weekly restore drill.
+
+### Turning it on
+
+Off until all six of these are set on `pod-backend` (the log says `[backup] off: ...` with what is missing):
+
+| Variable | Value |
+| --- | --- |
+| `BACKUP_S3_ENDPOINT` | the bucket service's S3 endpoint, https (for example `https://s3.us-west-004.backblazeb2.com` or `https://<account>.r2.cloudflarestorage.com`) |
+| `BACKUP_S3_REGION` | its region (`auto` for R2) |
+| `BACKUP_S3_BUCKET` | the bucket |
+| `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` | a write-only key for that bucket: no read, no list, no delete (the service never reads); see "Overwrites" below |
+| `BACKUP_AGE_RECIPIENTS` | the operators' age public keys (`age1...`), comma-separated; all X25519 or all post-quantum (`age1pq1...`) |
+
+Optional: `BACKUP_S3_PREFIX` (default `pod-provider/<Railway environment name>`), `BACKUP_S3_FORCE_PATH_STYLE=true`
+(for services that need path-style URLs), `BACKUP_CRON` (UTC, default `30 3 * * *`), `BACKUP_FULL_WEEKDAY` (0-6,
+default 0, Sunday), `BACKUP_OBJECT_LOCK_DAYS` and `BACKUP_OBJECT_LOCK_WEEKLY_DAYS` (below), `BACKUP_CONCURRENCY`
+(Pods at a time, default 1), `BACKUP_RETRIES` (default 2), `BACKUP_RUN_TIMEOUT_MINUTES` (default 360),
+`BACKUP_S3_CONDITIONAL_PUT=true` (below), `BACKUP_TEMP_DIR` (default the system temporary folder; it holds one sealed
+object at a time), `BACKUP_STATE_FILE`. In distributed mode set `BACKUP_NODE_ID` to the one
+node that runs it. The triplestore address and password are the backend's own (`SEMAPPS_TRIPLESTORE_URL`, ...),
+and the Oxigraph image must carry patch 0005, or every dump is refused.
+
+`backup.run` (`{ full: true }` for a weekly-style run) runs one now; `backup.status` gives the schedule, the target
+(host, bucket, prefix) and the last run's summary. A failed run is logged as `[backup] <runId> (...) FAILED` and emits
+the `backup.failed` event; so do a run that throws and a scheduled run skipped because the previous one is still
+going (both with `runId: null`).
+
+### On Storj
+
+Set `BACKUP_S3_PROVIDER=storj`. It fills in whatever is left empty: `BACKUP_S3_ENDPOINT=https://gateway.storjshare.io`,
+`BACKUP_S3_REGION=us1`, path-style addresses, `BACKUP_S3_CHECKSUMS=when_required` (Storj's gateway may refuse the
+checksum headers newer AWS SDKs send by default; Storj tracks this in storj/gateway-st#89), and per-object expiry
+of 30 days for daily objects and 84 for weekly ones (`BACKUP_OBJECT_EXPIRE_DAYS`,
+`BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS`), because Storj has no bucket lifecycle rules: each object is sent with
+`X-Amz-Meta-Object-Expires`. Expiry may not be set shorter than the Object Lock days. It leaves
+`BACKUP_S3_CONDITIONAL_PUT` off: Storj's gateway does not support conditional writes
+(docs/paper-s3-archive-provider-qualification.md). With the preset, setting `BACKUP_OBJECT_LOCK_DAYS` alone is
+refused: set `BACKUP_OBJECT_LOCK_WEEKLY_DAYS` too (at least 14 more; 30 and 84 fit the preset's expiry).
+
+In the Storj console, the operator:
+
+1. keeps the account on a paid plan (a trial ends with the account's limits cut once it runs out; the paid plan
+   bills at least $5 a month);
+2. creates a project or bucket for Pod backups only, separate from the November custody test bucket
+   (`paper-worm-disposable` in `APods_test`), with versioning and Object Lock turned on when it is created and no
+   default retention (the service sends each object's own retention);
+3. creates an S3 access key for that bucket only that can write and nothing else (no read, no list, no delete), and
+   puts the access key and secret into Railway's `pod-backend` variables (`BACKUP_S3_ACCESS_KEY_ID`,
+   `BACKUP_S3_SECRET_ACCESS_KEY`) directly, never through a chat or the repository;
+4. creates a second key for restores, allowed to read and list (versions included) and not to write or delete, and
+   keeps it with the restore identity, off the server.
+
+Storj bills objects under 50 kB as 50 kB and keeps each object for at least 30 days. Small Pods make small objects,
+so the bill counts about 50 kB per object; at 1,000 Pods that is a few GB, far below the $5 minimum. Check the first
+run against a test bucket before the real one, with the same versioning and Object Lock settings: that Storj accepts
+a locked put with its CRC32 checksum (single and multipart), keeps each object's lock, deletes it at its
+`X-Amz-Meta-Object-Expires` date and not before, and that the write-only key can upload. All of this has been tested
+only against a local S3 stub.
+
+### Retention: the bucket's rules, not ours
+
+The service never reads, deletes, overwrites or lists objects, so its key can be write-only and retention is the
+bucket's (on Storj, which has no lifecycle rules, each object's own expiry; see above):
+
+- lifecycle rules: delete objects under `<prefix>/daily/` 30 days after creation and under `<prefix>/weekly/` after
+  84 days (12 weeks). A daily manifest points only to weekly copies at most 14 days older than itself, so those rules
+  never remove an object a live manifest needs. Also abort incomplete multipart uploads after 1 day;
+- Object Lock (the bucket must be created with it): set `BACKUP_OBJECT_LOCK_DAYS=30` and
+  `BACKUP_OBJECT_LOCK_WEEKLY_DAYS=84`, and every object is sent with `x-amz-object-lock-mode: COMPLIANCE` and a
+  retain-until date that many days ahead, so not even the bucket's owner can delete it early. Leave them unset until
+  the bucket has Object Lock. A locked put always carries a CRC32 checksum (`x-amz-checksum-crc32`), whatever
+  `BACKUP_S3_CHECKSUMS` says, since S3 refuses lock parameters without one.
+
+Since a daily manifest can point to a weekly copy up to 14 days older than itself, weekly objects must be kept and
+locked at least 14 days longer than daily ones: the service turns itself off, saying why, unless
+`BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS >= BACKUP_OBJECT_EXPIRE_DAYS + 14` and
+`BACKUP_OBJECT_LOCK_WEEKLY_DAYS >= BACKUP_OBJECT_LOCK_DAYS + 14` whenever the daily value is set. A weekly value is never
+taken from the daily one.
+
+### Overwrites
+
+Object Lock protects each stored version, not the key, and age does not say who encrypted an object (anyone with the
+public keys can). So whoever holds the server's write key, for example someone who took over the server, could put
+a new object, or a forged manifest, at an existing key; a locked bucket keeps the original as an older version, but
+a plain read returns the newest. Three things limit this:
+
+- the server's key is write-only, and restores use a separate read+list key held by the operator;
+- `BACKUP_S3_CONDITIONAL_PUT=true` sends `If-None-Match: *` with every put (the single PUT and the completion of a
+  multipart upload), so a service that supports it refuses any write to an existing key. Leave it off on Storj, which
+  does not;
+- the restore tool with `--s3` lists the versions of the manifest's key and of every object's key before reading it,
+  and refuses a key with more than one version or a delete marker (exit code 1, naming the key). With
+  `--allow-overwritten` it reads that key's oldest version instead, with a warning. It always reads the version it
+  checked. A bucket without versioning cannot show overwrites, and neither can a local copy (`--objects-dir`): the
+  tool warns, and the bucket should be versioned.
+
+An account's deletion (`management.deleteAccount`) calls `backup.deleteDataset`, which only forgets the Pod's weekly
+reference: copies already stored expire with these rules, so a deleted account's data stays in backups for up to
+12 weeks. Say so in the privacy notice.
+
+### Keys
+
+The operator generates the age key pair offline (`age-keygen -o backup-identity.txt`, or `age-keygen -pq` for a
+post-quantum key) and puts only the public key on the server. Keep two private keys, each recipient of every
+object: the main restore key, kept offline (for example on paper and in a password manager outside Railway), and a
+separate drill key used for staging restore drills. Staging and production use different buckets or prefixes, and
+the server refuses an `AGE-SECRET-KEY-...` in `BACKUP_AGE_RECIPIENTS`. Changing the keys (or the endpoint, bucket,
+prefix or weekly lock or expiry) changes the target fingerprint: the next run uploads everything instead of pointing
+to weekly copies only the old keys can open, and every run after it builds on the new keys. Copies already stored
+stay readable with the old private key until they expire, so keep it until then.
+
+### Restoring
+
+`pod-provider/backend/scripts/backup-restore.mts` restores, run by an operator from a checkout with the backend's
+dependencies:
+
+1. Read the bucket directly with `--s3` and the `BACKUP_S3_*` variables of the operator's read+list key (preferred:
+   each key's versions are checked, see "Overwrites"), giving the manifest as `--manifest-key
+   <prefix>/<class>/runs/<runId>/manifest.json.age`. Or copy the run (`<prefix>/<class>/runs/<runId>/`, plus
+   `<prefix>/weekly/` for a daily run's unchanged objects) to a local folder, e.g. with `rclone copy`, and give
+   `--objects-dir <folder>` and `--manifest <folder>/<key of manifest.json.age>`; the tool then warns that it cannot
+   tell overwritten objects.
+2. List it: `node scripts/backup-restore.mts --manifest-key <key> --identity backup-identity.txt --s3 --list`.
+3. Restore one Pod (`--dataset alice`, and `--did did:plc:...` for its repository) or everything:
+   `--oxigraph-url http://<oxigraph>:3030 --oxigraph-password-file <file> --files-dir <restore folder>`. Each
+   object's SHA-256 is checked before it is decrypted and after; each dataset is created, loaded with
+   `POST /<dataset>/data` and dumped again to compare its quad count and fingerprint with the backup. An existing
+   non-empty dataset is refused unless `--replace`.
+4. SQLite files, login keys and uploads are written under the restore folder (`atproto/`, `jwt/`, `uploads/`), each
+   SQLite file checked with `PRAGMA integrity_check`. With the backend stopped, move them into `ATPROTO_REPO_DIR`,
+   the JWT folder and `POD_UPLOADS_DIR`.
+
+The identity is read from the file named on the command line only, never from the environment or the backend's
+configuration.
 
 ## Rolling back by hand
 
@@ -245,7 +436,7 @@ Cancelling a run by hand while a service is deploying does not: check
 
 `SEMAPPS_PROVIDER_APPS` on `pod-backend` lists the apps this provider offers on its own Apps page, beside the public activitypods.org directory: comma-separated application URIs. On staging it is Paper's, `https://memory-api-staging-f6128817.up.railway.app/activitypods/app`. The page reads each app's name, picture and address from that document, so the app's server must answer it with CORS open to this provider.
 
-On hosted staging the ordinary ActivityPods backend takes new accounts at `POST /auth/signup`, by invitation only. It counts as hosted staging only when `isHostedStagingProvider()` (`pod-provider/backend/utils/paper-release-mode.js`) verifies, on every request: `NODE_ENV=production`, `PAPER_RELEASE_MODE=hosted-staging`, an owner-only `PAPER_STAGING_AUTHORIZATION_FILE` signed by the reviewed staging operator key and unexpired (at most seven days), matching `RAILWAY_PROJECT_ID`, `RAILWAY_ENVIRONMENT_ID`, `SEMAPPS_HOME_URL`, `SEMAPPS_FRONTEND_URL`, the public PLC directory and the staging handle domain (below), no `*_DISPOSABLE` variable or helper file variable, and no privileged variable other than the provider's own triplestore admin password. That password (`SEMAPPS_JENA_PASSWORD` or `SEMAPPS_TRIPLESTORE_PASSWORD`) is what the provider uses to create each Pod's dataset; when it is set, `SEMAPPS_SPARQL_ENDPOINT` / `SEMAPPS_TRIPLESTORE_URL` must be the authorization's Fuseki. The Oxigraph mirror (`SEMAPPS_TRIPLESTORE_MIRROR_URL` and `SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD`, set together) is allowed beside that password when its URL is another private Railway service (`http://<service>.railway.internal:<port>/`, not the signed Fuseki); the mirror copies every Pod the provider creates. PostgreSQL, issuer and dataset-admin credentials still refuse. When the check passes, these open together and nothing else: the invitation-only `/auth/signup` gate in `services/core/auth.mts`, NodeInfo `openRegistrations` with `metadata.invitationRequired: true` (`services/nodeinfo.mts`, recomputed per request), the ATProto provisioning lock (`atprotoProvisioningReleased()` in `services/core/atproto-provisioning.mts`) and the operator-only retirement of staging DIDs (below). Every other production deployment keeps all of them closed.
+On hosted staging the ordinary ActivityPods backend takes new accounts at `POST /auth/signup`, by invitation only. It counts as hosted staging only when `isHostedStagingProvider()` (`pod-provider/backend/utils/paper-release-mode.js`) verifies, on every request: `NODE_ENV=production`, `PAPER_RELEASE_MODE=hosted-staging`, an owner-only `PAPER_STAGING_AUTHORIZATION_FILE` signed by the reviewed staging operator key and unexpired (at most seven days), matching `RAILWAY_PROJECT_ID`, `RAILWAY_ENVIRONMENT_ID`, `SEMAPPS_HOME_URL`, `SEMAPPS_FRONTEND_URL`, the public PLC directory and the staging handle domain (below), no `*_DISPOSABLE` variable or helper file variable, and no privileged variable other than the provider's own triplestore admin password. That password (`SEMAPPS_JENA_PASSWORD` or `SEMAPPS_TRIPLESTORE_PASSWORD`) is what the provider uses to create each Pod's dataset; when it is set, `SEMAPPS_SPARQL_ENDPOINT` / `SEMAPPS_TRIPLESTORE_URL` must be the authorization's triplestore. The Oxigraph mirror (`SEMAPPS_TRIPLESTORE_MIRROR_URL` and `SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD`, set together) is allowed beside that password when its URL is another private Railway service (`http://<service>.railway.internal:<port>/`, not the signed store); the mirror copies every Pod the provider creates. PostgreSQL, issuer and dataset-admin credentials still refuse. When the check passes, these open together and nothing else: the invitation-only `/auth/signup` gate in `services/core/auth.mts`, NodeInfo `openRegistrations` with `metadata.invitationRequired: true` (`services/nodeinfo.mts`, recomputed per request), the ATProto provisioning lock (`atprotoProvisioningReleased()` in `services/core/atproto-provisioning.mts`) and the operator-only retirement of staging DIDs (below). Every other production deployment keeps all of them closed.
 
 ### Public PLC directory
 

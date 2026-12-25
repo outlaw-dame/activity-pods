@@ -21,7 +21,7 @@
 import crypto from 'crypto';
 import Redis from 'ioredis';
 import moleculerWeb from 'moleculer-web';
-import { idOf, isObject, isOnActorPod, namesOnly, sameIri } from '../lib/actor-binding.mts';
+import { idOf, isObject, isOnActorPod, listOf, namesOnly, sameIri } from '../lib/actor-binding.mts';
 
 /** moleculer-web's errors, as the route hook uses them (its declarations leave the third parameter out). */
 interface WebErrorsUsed {
@@ -43,7 +43,7 @@ const DONE_TTL_SEC = 14 * 24 * 60 * 60;
 /** Fields the Pod decides for a post it stores; the sidecar's values name ids that don't exist here. */
 const POD_FIELDS = ['id', '@id', '@context', 'context', 'contextHistory', 'replies', 'url'];
 /** Fields an edit made in an ATProto app replaces; the post keeps the rest (audience, reply target, quote). */
-const EDITED_FIELDS = ['content', 'summary', 'sensitive', 'tag', 'attachment', 'name', 'icon', 'preview'];
+const EDITED_FIELDS = ['content', 'summary', 'sensitive', 'tag'];
 /** Other renderings of the text, which would still say what the post said before the edit. */
 const STALE_AFTER_EDIT = ['source', 'contentMap', 'summaryMap', 'nameMap'];
 
@@ -124,11 +124,33 @@ export function newPost(object: JsonRecord, actorUri: string, followers: string 
   return post;
 }
 
+/**
+ * The people and custom emojis the stored post names that ATProto has no way to name (someone on the fediverse only,
+ * for one), as long as the new text still holds them.
+ */
+function tagsStillInText(stored: JsonRecord, object: JsonRecord): unknown[] {
+  const text = typeof object.content === 'string' ? object.content : '';
+  const names = new Set(listOf(object.tag).map(tag => (isObject(tag) ? tag.name : undefined)));
+  return listOf(stored.tag).filter(
+    tag =>
+      isObject(tag) &&
+      (tag.type === 'Mention' || tag.type === 'Emoji') &&
+      typeof tag.name === 'string' &&
+      tag.name.length > 1 &&
+      !names.has(tag.name) &&
+      text.includes(tag.name)
+  );
+}
+
 /** The stored post with what the edit changed. */
 export function editedPost(stored: JsonRecord, object: JsonRecord): JsonRecord {
   const post = { ...stored };
   for (const field of [...EDITED_FIELDS, ...STALE_AFTER_EDIT]) delete post[field];
   for (const field of EDITED_FIELDS) if (object[field] !== undefined) post[field] = object[field];
+  // The sidecar leaves the media out when the post holds more of it here than on ATProto.
+  if (object.attachment !== undefined) post.attachment = object.attachment;
+  const kept = tagsStillInText(stored, object);
+  if (kept.length > 0) post.tag = [...listOf(object.tag), ...kept];
   if (object.updated !== undefined) post.updated = object.updated;
   return post;
 }
@@ -289,7 +311,7 @@ export const AtprotoPostReceiverService = {
             }
           );
         } catch (error) {
-          await this.redis.del(key).catch(() => {});
+          await this.redis.del(key).catch(() => undefined);
           const code = Number((error as ErrorLike)?.code);
           const refused = code >= 400 && code < 500 && code !== 408 && code !== 429;
           this.logger[refused ? 'warn' : 'error']('[atproto-post-receiver] The post was not published', {

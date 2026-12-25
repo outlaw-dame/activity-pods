@@ -190,6 +190,21 @@ test('an edit changes what readers see and keeps the rest of the stored post', a
   expect([to, cc]).toEqual([stored.to, stored.cc]);
 });
 
+test('an edit keeps media it does not state, and people only the fediverse can name who are still in the text', async () => {
+  const bob = { type: 'Mention', href: 'https://remote.example/users/bob', name: '@bob@remote.example' };
+  const carol = { type: 'Mention', href: 'https://remote.example/users/carol', name: '@carol@remote.example' };
+  const tag = { type: 'Hashtag', name: '#new' };
+  const attachment = [{ type: 'Image', url: 'https://cdn.example/1' }];
+  const stored = { id: POST, type: 'Note', attributedTo: ALICE, content: 'x', to: [PUBLIC], tag: [bob, carol], attachment };
+  const { posted, receive } = await start({ stored });
+  await receive(body('Update', note({ id: POST, content: '<p>hi @bob@remote.example #new</p>', tag: [tag] })));
+  expect(posted[0].params.object).toMatchObject({ tag: [tag, bob], attachment });
+  await receive(body('Update', note({ id: POST, attachment: [] }), {
+    bridge: { canonicalIntentId: intent('b'), provenance: { originProtocol: 'atproto' } }
+  }));
+  expect(posted[1].params.object.attachment).toEqual([]);
+});
+
 test('a delete names the stored post, and one already gone needs nothing', async () => {
   const stored = { id: POST, type: 'Note', attributedTo: ALICE, to: [PUBLIC], cc: [] };
   const { posted, receive } = await start({ stored });

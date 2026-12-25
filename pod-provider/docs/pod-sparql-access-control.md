@@ -88,6 +88,8 @@ Existing Pods can hold public collections that were stored without any rights, s
 call repair.addMissingCollectionRights --username *
 ```
 
+It skips deleted accounts. A Pod that fails is logged and the rest are still repaired; the last line logged says how many failed, and the command can be run again safely.
+
 Tests: `tests/collection-read-access.test.js`.
 
 ## Jena text search

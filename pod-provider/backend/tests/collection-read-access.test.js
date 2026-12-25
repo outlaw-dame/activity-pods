@@ -90,11 +90,13 @@ function aliceData() {
 let broker;
 let stores;
 let queries;
+let accounts;
 
 beforeEach(async () => {
   stores = { alice: new oxigraph.Store(), bob: new oxigraph.Store() };
   stores.alice.update(aliceData());
   queries = [];
+  accounts = [{ username: 'alice', webId: ALICE }];
   await broker.cacher.clean();
 });
 
@@ -140,7 +142,7 @@ beforeAll(async () => {
     'jsonld.context': { get: () => 'https://www.w3.org/ns/activitystreams' },
     'jsonld.parser': { compact: ctx => ctx.params.input },
     'activitypub.actor': {},
-    'auth.account': { find: () => [{ username: 'alice', webId: ALICE }] },
+    'auth.account': { find: () => accounts },
     'app-registrations': { isRegistered: ctx => [APP, INBOX_APP].includes(ctx.params.appUri) },
     'access-authorizations': {
       getSpecialRights: ctx => (ctx.params.appUri === INBOX_APP ? ['apods:ReadInbox', 'apods:ReadOutbox'] : [])
@@ -328,6 +330,30 @@ describe('collections without rights', () => {
     for (const uri of [`${ALICE}/following`, MUTED, BLOCKED, `${MUTED}/followers`]) {
       await expect(read(uri)).rejects.toMatchObject(FORBIDDEN);
     }
+  });
+
+  test('the repair skips deleted accounts, and one failing Pod does not stop the others', async () => {
+    // Neither has a dataset: the first was deleted, the second is broken.
+    accounts = [
+      { username: 'gone', webId: `${BASE}gone`, deletedAt: '2026-12-01T00:00:00.000Z' },
+      { username: 'broken', webId: `${BASE}broken` },
+      ...accounts
+    ];
+    const { logger } = broker.getLocalService('repair');
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await expect(broker.call('repair.addMissingCollectionRights', { username: '*' })).resolves.toEqual({
+        pods: 2,
+        opened: 2,
+        failed: ['broken']
+      });
+      const lines = error.mock.calls.map(([message]) => message);
+      expect(lines.some(line => line.includes('gone'))).toBe(false);
+      expect(lines.at(-1)).toContain('in 1 of 2 Pods. 1 failed, run this again for: broken');
+    } finally {
+      error.mockRestore();
+    }
+    await expect(read(`${ALICE}/data/1/replies`)).resolves.toMatchObject({ id: `${ALICE}/data/1/replies` });
   });
 });
 

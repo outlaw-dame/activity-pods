@@ -13,6 +13,7 @@ interface RdfDataModel {
 interface Account {
   username: string;
   webId: string;
+  deletedAt?: unknown;
 }
 /** An LDP container, as the list actions return it. */
 interface Container {
@@ -41,7 +42,7 @@ interface RepairContext {
 }
 /** The parts of the service the actions use. */
 interface RepairServiceThis {
-  logger: { info: (message: string) => void };
+  logger: { info: (message: string) => void; error: (message: string) => void };
 }
 
 // @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
@@ -279,6 +280,7 @@ export const RepairService = {
      * authorization at all: those whose creation was cut short, and the replies collections reply-policies used to
      * create without any. Collections are refused to whoever has no read right, so these can't be read otherwise.
      * A collection with any authorization of its own is left alone: its owner may have closed it.
+     * A Pod that fails is logged and counted, and the others are still repaired. Running it again is safe.
      */
     async addMissingCollectionRights(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
@@ -286,42 +288,61 @@ export const RepairService = {
         query: username === '*' ? undefined : { username }
       });
 
-      for (const { webId, username: dataset } of accounts) {
-        ctx.meta.dataset = dataset;
-        ctx.meta.webId = webId;
+      // A deleted account is listed for a year, but its dataset is gone.
+      const pods = accounts.filter(account => !account.deletedAt);
+      let opened = 0;
+      const failed: string[] = [];
 
-        // A link alone proves nothing: the Pod also stores other people's posts, whose links can name any address.
-        // So the collection must be where this Pod's own actor or post has its collection of that kind.
-        // The followers of a mute or block list hang from a collection, not an actor, and are private.
-        const results = await ctx.call<Pick<CollectionRow, 'collectionUri'>[]>('triplestore.query', {
-          query: `
-            PREFIX as: <${AS}>
-            PREFIX acl: <http://www.w3.org/ns/auth/acl#>
-            SELECT DISTINCT ?collectionUri
-            WHERE {
-              VALUES (?predicate ?path) { ${PUBLIC_COLLECTIONS.map(([predicate, path]) => `(<${predicate}> "${path}")`).join(' ')} }
-              ?objectUri ?predicate ?collectionUri .
-              ?collectionUri a as:Collection .
-              FILTER (str(?objectUri) = "${webId}" || strstarts(str(?objectUri), "${webId}/"))
-              FILTER (str(?collectionUri) = concat(str(?objectUri), ?path))
-              FILTER NOT EXISTS { ?objectUri a as:Collection }
-              FILTER NOT EXISTS { GRAPH <http://semapps.org/webacl> { ?authorization acl:accessTo ?collectionUri } }
-            }
-          `,
-          accept: MIME_TYPES.JSON,
-          webId: 'system',
-          dataset
-        });
+      for (const { webId, username: dataset } of pods) {
+        try {
+          ctx.meta.dataset = dataset;
+          ctx.meta.webId = webId;
 
-        for (const { collectionUri } of results) {
-          this.logger.info(`Collection ${collectionUri.value} has no rights, making it public...`);
-          await ctx.call('webacl.resource.addRights', {
-            resourceUri: collectionUri.value,
-            additionalRights: { anon: { read: true } },
-            webId: 'system'
+          // A link alone proves nothing: the Pod also stores other people's posts, whose links can name any address.
+          // So the collection must be where this Pod's own actor or post has its collection of that kind.
+          // The followers of a mute or block list hang from a collection, not an actor, and are private.
+          const results = await ctx.call<Pick<CollectionRow, 'collectionUri'>[]>('triplestore.query', {
+            query: `
+              PREFIX as: <${AS}>
+              PREFIX acl: <http://www.w3.org/ns/auth/acl#>
+              SELECT DISTINCT ?collectionUri
+              WHERE {
+                VALUES (?predicate ?path) { ${PUBLIC_COLLECTIONS.map(([predicate, path]) => `(<${predicate}> "${path}")`).join(' ')} }
+                ?objectUri ?predicate ?collectionUri .
+                ?collectionUri a as:Collection .
+                FILTER (str(?objectUri) = "${webId}" || strstarts(str(?objectUri), "${webId}/"))
+                FILTER (str(?collectionUri) = concat(str(?objectUri), ?path))
+                FILTER NOT EXISTS { ?objectUri a as:Collection }
+                FILTER NOT EXISTS { GRAPH <http://semapps.org/webacl> { ?authorization acl:accessTo ?collectionUri } }
+              }
+            `,
+            accept: MIME_TYPES.JSON,
+            webId: 'system',
+            dataset
           });
+
+          for (const { collectionUri } of results) {
+            this.logger.info(`Collection ${collectionUri.value} has no rights, making it public...`);
+            await ctx.call('webacl.resource.addRights', {
+              resourceUri: collectionUri.value,
+              additionalRights: { anon: { read: true } },
+              webId: 'system'
+            });
+            opened += 1;
+          }
+        } catch (error) {
+          failed.push(dataset);
+          this.logger.error(`Could not repair the collections of ${webId}: ${(error as Error).message}`);
         }
       }
+
+      const summary = `Made ${opened} collections public in ${pods.length - failed.length} of ${pods.length} Pods.`;
+      if (failed.length > 0) {
+        this.logger.error(`${summary} ${failed.length} failed, run this again for: ${failed.join(', ')}`);
+      } else {
+        this.logger.info(summary);
+      }
+      return { pods: pods.length, opened, failed };
     },
     async deleteDoubleNameFromProfiles(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;

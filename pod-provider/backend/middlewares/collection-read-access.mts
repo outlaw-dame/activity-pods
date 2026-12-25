@@ -32,7 +32,10 @@ interface CollectionReadContext {
   call: (action: string, params: JsonRecord, opts?: { meta: JsonRecord }) => Promise<unknown>;
 }
 type ActionHandler = (ctx: CollectionReadContext) => unknown;
-type Rights = { read?: boolean; control?: boolean };
+interface Rights {
+  read?: boolean;
+  control?: boolean;
+}
 
 const { MoleculerError } = moleculer.Errors;
 const VIEW_MARKER = '/streams/';

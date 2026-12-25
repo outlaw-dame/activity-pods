@@ -4,10 +4,10 @@ import nodeFetch from 'node-fetch';
 import type { Response } from 'node-fetch';
 import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
-import { MIME_TYPES } from '@semapps/mime-types';
 import { guardedWebAgent, requestDeadline } from '../utils/oauth-http.mts';
-import { podDatasetOf } from '../utils/pod-dataset-of.mts';
 import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -19,6 +19,10 @@ interface WebErrorsUsed {
 }
 
 const { MoleculerError } = moleculer.Errors;
+// What resolve-activity answers: the activities an Undo can take back, and the fields the bridge reads from them
+// (the reaction's content and emoji tag for an EmojiReact).
+const UNDOABLE_TYPES = new Set(['Like', 'EmojiReact', 'Announce', 'Follow']);
+const UNDO_TARGET_FIELDS = ['@context', 'type', 'actor', 'object', 'content', 'tag', 'published'] as const;
 const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 // Most inboxes one batched inbound delivery may name (apdm.inbound-batch accepts up to 2,000).
@@ -314,17 +318,6 @@ async function fetchRemoteMediaWith(
 
 const RECIPIENT_FIELDS = ['to', 'cc', 'bto', 'bcc'];
 
-/**
- * Activity types resolve-activity answers for (ActivityStreams 2.0 Activity and IntransitiveActivity types, and the
- * extension activities this provider stores).
- */
-const ACTIVITY_TYPES = new Set([
-  'Accept', 'Add', 'Announce', 'Arrive', 'Block', 'Create', 'Delete', 'Dislike', 'Flag', 'Follow', 'Ignore', 'Invite',
-  'Join', 'Leave', 'Like', 'Listen', 'Move', 'Offer', 'Question', 'Read', 'Reject', 'Remove', 'TentativeAccept',
-  'TentativeReject', 'Travel', 'Undo', 'Update', 'View', 'EmojiReact', 'QuoteRequest'
-]);
-const MAX_RESOLVE_URI_LENGTH = 2048;
-
 // Limit concurrent remote actor resolution to avoid overwhelming the remote-fetch pool
 const MAX_CONCURRENT_RESOLUTIONS = 10;
 
@@ -360,10 +353,10 @@ interface BridgeParams {
   remoteIp?: unknown;
   benchmark?: unknown;
   actorUri?: unknown;
-  activityId?: unknown;
-  expectedActorUri?: unknown;
   mediaUrl?: unknown;
   maxBytes?: unknown;
+  activityId?: unknown;
+  expectedActorUri?: unknown;
 }
 /** Options of a Moleculer call, as the service passes them. */
 interface CallOptions {
@@ -396,7 +389,6 @@ interface BridgeServiceThis {
     maxDeliveries: number;
     maxActivityBytes: number;
     localInboxOrigins: string;
-    baseUrl: string;
   };
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: {
@@ -443,8 +435,7 @@ export const InternalActivityPubBridgeApiService = {
     maxRecipientUris: Number(process.env.AP_BRIDGE_MAX_RECIPIENT_URIS || 1000),
     maxDeliveries: Number(process.env.AP_BRIDGE_MAX_DELIVERIES || 500),
     maxActivityBytes: Number(process.env.AP_BRIDGE_MAX_ACTIVITY_BYTES || 262144),
-    localInboxOrigins: String(process.env.AP_BRIDGE_LOCAL_INBOX_ORIGINS || ''),
-    baseUrl: process.env.SEMAPPS_HOME_URL || ''
+    localInboxOrigins: String(process.env.AP_BRIDGE_LOCAL_INBOX_ORIGINS || '')
   },
 
   async started(this: BridgeServiceThis) {
@@ -623,84 +614,44 @@ export const InternalActivityPubBridgeApiService = {
     },
 
     /**
-     * An activity of a local Pod, read from that Pod as system: `{ activityId, expectedActorUri? }` ->
-     * `{ activityId, activity }`. The sidecar uses it to find the Follow a Pod's `Undo { object: <Follow id> }`
-     * undoes. 400 for bad input, 404 for an activity that is not in a local Pod or does not exist, 422 for a
-     * resource that is not an activity, 409 when its actor is not expectedActorUri; the sidecar reads all four as
-     * "not found". bto and bcc are never returned.
+     * The activity an Undo names by its id only, so the bridge can carry the undo to ATProto (the sidecar's
+     * ActivityPubBridgeActivityResolverClient). It answers only what an undo can take back (a Like, EmojiReact,
+     * Announce or Follow) stored on this provider by the undoing actor, and only the fields the bridge reads,
+     * so the route can't be used to read anyone's posts or private activities. Anything else answers 404, which
+     * the bridge treats as "not resolvable" and skips.
      */
     resolveActivity: {
       async handler(this: BridgeServiceThis, ctx: BridgeContext) {
-        const activityId = ctx.params?.activityId;
-        const expectedActorUri = ctx.params?.expectedActorUri;
-        if (typeof activityId !== 'string' || activityId.length === 0 || activityId.length > MAX_RESOLVE_URI_LENGTH) {
-          ctx.meta.$statusCode = 400;
-          return { error: 'invalid_request', message: 'activityId is required' };
-        }
-        if (
-          expectedActorUri !== undefined &&
-          expectedActorUri !== null &&
-          (typeof expectedActorUri !== 'string' || expectedActorUri.length === 0 || expectedActorUri.length > MAX_RESOLVE_URI_LENGTH)
-        ) {
-          ctx.meta.$statusCode = 400;
-          return { error: 'invalid_request', message: 'expectedActorUri must be a URI' };
-        }
-        try {
-          const { protocol } = new URL(activityId);
-          if (protocol !== 'https:' && protocol !== 'http:') throw new Error('not http');
-        } catch {
-          ctx.meta.$statusCode = 400;
-          return { error: 'invalid_request', message: 'activityId must be an http(s) URI' };
-        }
-
-        const dataset = podDatasetOf(activityId, this.settings.baseUrl);
-        if (!dataset) {
+        const activityId = this.normalizeAbsoluteUrl(ctx.params?.activityId, 'activityId');
+        const expectedActorUri = this.normalizeAbsoluteUrl(ctx.params?.expectedActorUri, 'expectedActorUri');
+        if (!activityId) throw new MoleculerError('Missing activityId', 400, 'INVALID_INPUT');
+        if (!expectedActorUri) throw new MoleculerError('Missing expectedActorUri', 400, 'INVALID_INPUT');
+        const notFound = () => {
           ctx.meta.$statusCode = 404;
-          return { error: 'not_found', message: 'activityId is not in a Pod of this provider' };
-        }
-
-        let resource: Activity | null;
+          return { error: 'not_found', message: 'Activity could not be resolved.' };
+        };
+        if (!isOnThisProvider(activityId, providerBaseUrl())) return notFound();
+        const dataset = getDatasetFromUri(activityId);
+        if (!dataset) return notFound();
+        let activity: Record<string, unknown> | null = null;
         try {
-          resource = await ctx.call<Activity | null>(
+          activity = await ctx.call<Record<string, unknown> | null>(
             'ldp.resource.get',
             { resourceUri: activityId, accept: MIME_TYPES.JSON, webId: 'system' },
             { meta: { webId: 'system', dataset } }
           );
         } catch (err) {
-          const code = (err as ErrorLike).code;
-          if (code === 404 || code === 403 || (err as ErrorLike).type === 'NOT_FOUND') {
-            ctx.meta.$statusCode = 404;
-            return { error: 'not_found', message: 'activity not found' };
-          }
-          this.logger.error('[ActivityPubBridgeApi] Activity resolution failed', {
-            activityId,
-            error: (err as ErrorLike).message
-          });
-          ctx.meta.$statusCode = 503;
-          return { error: 'unavailable', message: 'activity could not be read' };
+          if ((err as { code?: number })?.code === 404) return notFound();
+          throw err;
         }
-        if (!resource || typeof resource !== 'object' || Array.isArray(resource)) {
-          ctx.meta.$statusCode = 404;
-          return { error: 'not_found', message: 'activity not found' };
-        }
-
-        const rawType = resource.type ?? resource['@type'];
-        const types = (Array.isArray(rawType) ? rawType : [rawType]).filter((t): t is string => typeof t === 'string');
-        const actorUri = this.extractActivityActorUri(resource);
-        if (!actorUri || !types.some(type => ACTIVITY_TYPES.has(type))) {
-          ctx.meta.$statusCode = 422;
-          return { error: 'not_an_activity', message: 'the resource is not an activity' };
-        }
-        if (typeof expectedActorUri === 'string' && actorUri !== expectedActorUri) {
-          ctx.meta.$statusCode = 409;
-          return { error: 'actor_mismatch', message: 'the activity has another actor' };
-        }
-
-        const activity: Activity = { ...resource };
-        delete activity.bto;
-        delete activity.bcc;
-        ctx.meta.$statusCode = 200;
-        return { activityId, activity, resolvedAt: new Date().toISOString() };
+        if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return notFound();
+        if (typeof activity.type !== 'string' || !UNDOABLE_TYPES.has(activity.type)) return notFound();
+        const actor = activity.actor;
+        const actorId = typeof actor === 'string' ? actor : (actor as { id?: unknown } | null)?.id;
+        if (actorId !== expectedActorUri) return notFound();
+        const answer: Record<string, unknown> = { id: activityId };
+        for (const field of UNDO_TARGET_FIELDS) if (activity[field] !== undefined) answer[field] = activity[field];
+        return { activityId, activity: answer, resolvedAt: new Date().toISOString() };
       }
     },
 

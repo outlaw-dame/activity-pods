@@ -112,7 +112,8 @@ export const GroupsService = {
         username: id,
         webId: groupWebId,
         group: true,
-        owner: ownerWebId
+        owner: ownerWebId,
+        createdAt: new Date().toISOString()
       });
 
       // Create storage

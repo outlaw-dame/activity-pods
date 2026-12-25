@@ -43,6 +43,8 @@ import {
 } from '../../lib/moderation-lists.mts';
 import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
 import { sameIri } from '../../lib/actor-binding.mts';
+import { podCreationDates } from '../../lib/pod-created-at.mts';
+import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import {
   ADULT_CONTENT_WEB_ONLY,
   DEFAULT_LABEL_SETTINGS,
@@ -756,6 +758,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   mrfCircuit: CircuitBreaker;
   reportBridgeCircuit: CircuitBreaker;
   _announcements: Announcement[];
+  _podDates: PodDateCache;
   _invitations: Invitation[];
   _auditLog: AuditEntry[];
   _moderationDecisions: ModerationDecision[];
@@ -1138,6 +1141,7 @@ export const UserSettingsApiService = {
 
     // In-memory stores for provider-level data (file-backed on mutations)
     this._announcements = [];
+    this._podDates = new Map();
     this._invitations = [];
     this._auditLog = [];
     this._moderationDecisions = [];
@@ -1570,8 +1574,7 @@ export const UserSettingsApiService = {
         const accounts = await ctx.call<PodAccount[]>('auth.account.find');
         totalPods = accounts.length;
 
-        for (const account of accounts) {
-          const created = account.createdAt || account['dc:created'] || account.created_at;
+        for (const created of await this.podCreationDates(ctx, accounts)) {
           if (created) {
             if (created >= oneWeekAgo) newThisWeek++;
             if (created >= oneMonthAgo) newThisMonth++;
@@ -1614,13 +1617,14 @@ export const UserSettingsApiService = {
         throw new MoleculerError(`Could not fetch pod list: ${(err as Error).message}`, 502, 'UPSTREAM_ERROR');
       }
 
-      const pods = accounts
-        .filter(a => !a.tombstone)
-        .map(a => ({
+      const listed = accounts.filter(a => !a.tombstone);
+      const dates = await this.podCreationDates(ctx, listed);
+      const pods = listed
+        .map((a, index) => ({
           webId: a.webId || a['@id'],
           username: a.username || a.preferredUsername,
           email: a.email,
-          createdAt: a.createdAt || a['dc:created'] || a.created_at,
+          createdAt: dates[index],
           suspended: a.suspended === true || a.deactivated === true
         }))
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
@@ -10271,6 +10275,16 @@ export const UserSettingsApiService = {
           error: String((error as ErrorFields | null)?.message || 'sync_failed')
         };
       }
+    },
+
+    /** When each account's Pod was created, in the same order (lib/pod-created-at.mts). */
+    podCreationDates(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, accounts: PodAccount[]) {
+      return podCreationDates(accounts, {
+        call: (action, params, opts) => ctx.call(action, params, opts),
+        cache: this._podDates,
+        onError: (webId, error) =>
+          this.logger.warn(`[Dashboard] No creation date read for ${webId}: ${(error as Error)?.message}`)
+      });
     },
 
     async runAtprotoAutoSyncSweep(this: UserSettingsApiServiceThis) {

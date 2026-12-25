@@ -1,6 +1,6 @@
 'use strict';
 
-const serviceDefinition = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
 
 function createService(overrides = {}) {
   return {
@@ -446,7 +446,8 @@ describe('delegated-moderation-api', () => {
         'user-settings-api.update',
         {
           resourceUri: 'https://pod.example/prefs/sensitive-media',
-          data: { value: 'hide' }
+          data: { value: 'hide' },
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -468,7 +469,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/test/resource/123'
+          resourceUri: 'https://pod.example/test/resource/123',
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -551,7 +553,8 @@ describe('delegated-moderation-api', () => {
         'user-settings-api.update',
         {
           resourceUri: 'https://pod.example/trust/labeler-1',
-          data: { enabled: false, actionMode: 'hide' }
+          data: { enabled: false, actionMode: 'hide' },
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -573,7 +576,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/test/resource/123'
+          resourceUri: 'https://pod.example/test/resource/123',
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -735,7 +739,8 @@ describe('delegated-moderation-api', () => {
         'user-settings-api.update',
         {
           resourceUri: 'https://pod.example/filter/spam-keywords',
-          data: { keywords: ['spam', 'scam', 'phishing'] }
+          data: { keywords: ['spam', 'scam', 'phishing'] },
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -757,7 +762,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/test/resource/123'
+          resourceUri: 'https://pod.example/test/resource/123',
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -870,7 +876,6 @@ describe('delegated-moderation-api', () => {
     test('removeAppModerationPreference uses resourceUri from query params as fallback', async () => {
       const service = createService();
       const ctx = createCtx({
-        meta: { webId: 'https://pod.example/users/alice#me', impersonatedUser: undefined },
         params: { resourceUri: undefined },
         meta: {
           webId: 'https://pod.example/users/alice#me',
@@ -885,10 +890,60 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/prefs/from-query'
+          resourceUri: 'https://pod.example/prefs/from-query',
+          delegatedContainer: 'preferences'
         },
         expect.any(Object)
       );
+    });
+  });
+
+  describe('Authorization - SAI special rights', () => {
+    const APP = 'https://pod.example/apps/memory#me';
+    const OWNER = 'https://pod.example/users/bob#me';
+    const ctxWithRights = rights =>
+      createCtx({
+        meta: { webId: APP, impersonatedUser: OWNER, tokenPayload: {} },
+        call: jest.fn(async (actionName, params) => {
+          if (actionName === 'access-authorizations.getSpecialRights') {
+            expect(params).toEqual({ appUri: APP, podOwner: OWNER });
+            return rights;
+          }
+          if (actionName === 'user-settings-api.create') return { data: { id: 'created-123', ...params.data } };
+          throw new Error(`Unexpected action: ${actionName}`);
+        })
+      });
+
+    test('apods:ReadModeration granted on the SAI screen lets the app read moderation', async () => {
+      const service = createService({ listByContainer: jest.fn().mockResolvedValue([]) });
+      const result = await serviceDefinition.actions.listAppModerationPreferences.call(
+        service,
+        ctxWithRights(['apods:ReadInbox', 'apods:ReadModeration'])
+      );
+      expect(Array.isArray(result.data)).toBe(true);
+    });
+
+    test('apods:WriteModeration also answers a read', async () => {
+      const service = createService({ listByContainer: jest.fn().mockResolvedValue([]) });
+      const result = await serviceDefinition.actions.listAppModerationPreferences.call(
+        service,
+        ctxWithRights(['http://activitypods.org/ns/core#WriteModeration'])
+      );
+      expect(Array.isArray(result.data)).toBe(true);
+    });
+
+    test('apods:ReadModeration does not let the app write', async () => {
+      const service = createService();
+      await expect(
+        serviceDefinition.actions.createAppModerationPreference.call(service, ctxWithRights(['apods:ReadModeration']))
+      ).rejects.toMatchObject({ code: 403, type: 'APP_CONSENT_REQUIRED' });
+    });
+
+    test('other special rights grant no moderation access', async () => {
+      const service = createService();
+      await expect(
+        serviceDefinition.actions.listAppModerationPreferences.call(service, ctxWithRights(['apods:ReadInbox']))
+      ).rejects.toMatchObject({ code: 403, type: 'APP_CONSENT_REQUIRED' });
     });
   });
 });

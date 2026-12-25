@@ -1,0 +1,7 @@
+{
+  "RAILWAY_ENVIRONMENT_ID": "ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df",
+  "RAILWAY_SERVICE_POD_BACKEND": "fa1abf0d-a97a-4eed-89e3-1530bdb3183e",
+  "RAILWAY_SERVICE_POD_FRONTEND": "",
+  "POD_BASE_URL": "https://pod-backend-staging-ab77a5f7.up.railway.app",
+  "FRONTEND_URL": ""
+}

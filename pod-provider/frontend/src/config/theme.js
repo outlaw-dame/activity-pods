@@ -3,15 +3,21 @@ import { defaultTheme as raTheme } from 'react-admin';
 import { grey } from '@mui/material/colors';
 import { colors, fonts, radii } from './tokens';
 const muiTheme = createTheme();
+// An unset or invalid colour makes createTheme and darken throw, which leaves the whole app blank.
+const COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const configColor = (value, fallback) =>
+  typeof value === 'string' && COLOR.test(value.trim()) ? value.trim() : fallback;
+const primaryColor = configColor(CONFIG.COLOR_PRIMARY, '#8563f6');
+const secondaryColor = configColor(CONFIG.COLOR_SECONDARY, '#373737');
 const fontFamily = fonts.body;
 const theme = createTheme({
   ...raTheme,
   palette: {
     primary: {
-      main: CONFIG.COLOR_PRIMARY
+      main: primaryColor
     },
     secondary: {
-      main: CONFIG.COLOR_SECONDARY
+      main: secondaryColor
     },
     black: {
       main: '#000'
@@ -138,7 +144,7 @@ const theme = createTheme({
             color: colors.dark
           },
           '&:focus-visible': {
-            outline: `2px solid ${darken(CONFIG.COLOR_PRIMARY, 0.2)}`,
+            outline: `2px solid ${darken(primaryColor, 0.2)}`,
             outlineOffset: 2
           },
           '&.Mui-disabled': {
@@ -170,7 +176,7 @@ const theme = createTheme({
       styleOverrides: {
         root: {
           '&.Mui-focused': {
-            color: darken(CONFIG.COLOR_PRIMARY, 0.5) // Darker color for better contrast (WCAG 2.1 standards)
+            color: darken(primaryColor, 0.5) // Darker color for better contrast (WCAG 2.1 standards)
           },
           '&.Mui-disabled': {
             color: grey[700]
@@ -221,7 +227,7 @@ const theme = createTheme({
       styleOverrides: {
         root: {
           '&.RaCreateButton-floating': {
-            backgroundColor: CONFIG.COLOR_SECONDARY,
+            backgroundColor: secondaryColor,
             bottom: 80
           }
         }

@@ -11,11 +11,11 @@ const globals = require('globals');
 module.exports = tsEslint.config(
   // Ignore
   {
-    ignores: ['**/dist/*', 'pod-provider/data/**']
+    ignores: ['**/dist/**', '**/build/**', 'pod-provider/data/**']
   },
   // Globals
   {
-    languageOptions: { globals: { ...globals.commonjs, CONFIG: true, process: false } },
+    languageOptions: { globals: { ...globals.es2021, ...globals.commonjs, CONFIG: true, process: false } },
     rules: {
       'array-callback-return': 'warn',
       'arrow-body-style': 'off',
@@ -85,7 +85,10 @@ module.exports = tsEslint.config(
     files: [
       'app-framework/app/**',
       'pod-provider/backend/**',
+      'pod-provider/docker/**',
+      'pod-provider/scripts/**',
       'tests/**',
+      'scripts/**',
       'pod-provider/backend/tests/**',
       'conf/*',
       'config/eslint/**',
@@ -102,9 +105,50 @@ module.exports = tsEslint.config(
   {
     files: ['pod-provider/frontend/**']
   },
+  // Backend TypeScript: the compiler checks types (pod-provider/backend/scripts/typecheck.sh),
+  // so these rules need no type information.
+  ...[...tsEslint.configs.recommended, ...tsEslint.configs.stylistic].map(config => ({
+    ...config,
+    files: ['pod-provider/backend/**/*.{ts,mts,cts}']
+  })),
+  {
+    files: ['pod-provider/backend/**/*.{ts,mts,cts}'],
+    languageOptions: { parser: tsEslint.parser, sourceType: 'module' },
+    rules: {
+      'jsdoc/require-jsdoc': 'off',
+      // Imports name the file they load, extension included, as Node requires.
+      'import-x/extensions': 'off',
+      // The compiler checks default and namespace imports. import-x would parse the
+      // ES module build of packages such as node-fetch and markdown-it as a script.
+      'import-x/default': 'off',
+      'import-x/namespace': 'off'
+    }
+  },
+  {
+    // Ambient declarations describe globals the way TypeScript's own libraries do.
+    files: ['pod-provider/backend/**/*.d.ts'],
+    rules: { 'no-var': 'off', 'vars-on-top': 'off' }
+  },
+  // These SemApps runtime exports are absent from upstream TypeScript declarations.
+  // Keep this exception here: CRA's separate ESLint configuration lacks import-x.
+  {
+    files: [
+      'pod-provider/frontend/src/common/inputs/QuickCreateLocationInput/AddLocationButton.js',
+      'pod-provider/frontend/src/resources/Location/LocationForm.js',
+      'pod-provider/frontend/src/config/i18nProvider.js'
+    ],
+    rules: { 'import-x/named': 'off' }
+  },
   // Tests
   {
-    files: ['tests/**', 'pod-provider/backend/tests/**'],
+    files: ['docs/src/content/config.ts'],
+    rules: {
+      // Astro provides this exact virtual module during its build.
+      'import-x/no-unresolved': ['error', { ignore: ['^astro:content$'] }]
+    }
+  },
+  {
+    files: ['tests/**', 'pod-provider/backend/tests/**', '**/*.test.js', '**/*.test.mts'],
     languageOptions: { globals: { ...globals.jest } },
     // plugins: { jest: eslintJest },
     rules: {

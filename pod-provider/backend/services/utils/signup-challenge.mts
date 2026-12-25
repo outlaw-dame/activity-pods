@@ -1,0 +1,1 @@
+export const MAX_SIGNUP_CHALLENGE_BYTES = 900;

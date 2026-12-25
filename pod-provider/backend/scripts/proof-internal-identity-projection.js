@@ -10,6 +10,9 @@
 
 'use strict';
 
+const { requireInternalToken } = require('./lib/internal-token');
+
+
 const fetch = require('node-fetch');
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -139,7 +142,7 @@ async function createAccountWithRetries(base, password) {
 
 (async () => {
   const base = env('BACKEND_BASE_URL', 'http://localhost:3000');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken();
   const password = process.env.UNIFIED_TEST_PASSWORD || 'Phase7LivePass123';
   const created = await createAccountWithRetries(base, password);
   const canonicalAccountId = created.canonicalAccountId;

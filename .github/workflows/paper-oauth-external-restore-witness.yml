@@ -1,0 +1,202 @@
+name: Paper OAuth independent PostgreSQL restore witness — two PG18 clusters
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-oauth-external-restore-witness.yml'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v3-bound-commit-intents.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v4-commit-only-reconciliation.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v7-pre-deny-writer-fence.sql'
+      - 'pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mjs'
+      - 'pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mjs'
+      - 'pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs'
+      - 'pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs'
+      - 'pod-provider/backend/candidates/oauth-independent-pre-deny-admission.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs'
+      - 'pod-provider/independent-authority/signed-generation-high-water.mjs'
+      - 'pod-provider/backend/scripts/proof-signed-generation-high-water.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs'
+      - '.github/workflows/paper-oauth-s3-compliance-archive.yml'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-writer.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/independent-witness-commit-reconciler.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-witness-signed-head-correlation.sql'
+      - 'pod-provider/backend/candidates/oauth-external-witness-reader.js'
+      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-oauth-external-witness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  independent-restore-witness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      canonical:
+        image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: paper_probe
+          POSTGRES_PASSWORD: probe_local_only
+          POSTGRES_DB: atproto_signed_repo_proof_test
+        ports:
+          - 5549:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_probe -d atproto_signed_repo_proof_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      independent-witness:
+        image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: witness_probe
+          POSTGRES_PASSWORD: fixture_witness_only
+          POSTGRES_DB: oauth_witness_disposable
+        ports:
+          - 5550:5432
+        options: >-
+          --health-cmd "pg_isready -U witness_probe -d oauth_witness_disposable"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0
+        ports:
+          - 6398:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: test
+      SEMAPPS_AVAILABLE_LOCALES: en
+      SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
+      SEMAPPS_HOME_URL: https://paper.example.org
+      PAPER_OAUTH_PG_EPOCH_DISPOSABLE: confirmed
+      PAPER_OAUTH_PG_RESTORE_DISPOSABLE: confirmed
+      PAPER_OAUTH_EPOCH_REDIS_DISPOSABLE: confirmed
+      PAPER_OAUTH_WITNESS_DISPOSABLE: confirmed
+      PAPER_OAUTH_WORM_READBACK_DISPOSABLE: confirmed
+      PAPER_OAUTH_S3_COMPLIANCE_DISPOSABLE: confirmed
+      PAPER_OAUTH_WITNESS_SIGNED_REPO_DISPOSABLE: confirmed
+      ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+      PAPER_OAUTH_PG_RESTORE_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5549/atproto_signed_repo_proof_test
+      PAPER_OAUTH_WITNESS_DSN: postgres://witness_probe:fixture_witness_only@127.0.0.1:5550/oauth_witness_disposable
+      PAPER_OAUTH_EPOCH_REDIS_URL: redis://127.0.0.1:6398
+    steps:
+      - name: Checkout trusted exact-head source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Reject test gate bypass or invalid syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check pod-provider/backend/scripts/proof-oauth-external-witness.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mjs
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v7-pre-deny-writer-fence.sql
+          if grep -R -n 'paper-oauth-external-restore-witness-v7-pre-deny-writer-fence' pod-provider/backend/services; then
+            echo '::error::Witness v7 may not be auto-migrated or activated by production services'
+            exit 1
+          fi
+          node --check pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mjs
+          node --check pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
+          node --check pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+          grep -q 'NONACTIVATED' pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
+          node --check pod-provider/backend/candidates/oauth-external-witness-reader.js
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-writer.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/independent-witness-commit-reconciler.mjs
+          grep -q 'NONACTIVATED' pod-provider/backend/candidates/atproto-signed-repo-proof/pg-witness-signed-head-correlation.sql
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v3-bound-commit-intents.sql
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v4-commit-only-reconciliation.sql
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql
+          if grep -R -n 'paper-oauth-external-restore-witness-v1.sql' pod-provider/backend/services; then
+            echo '::error::The independent witness candidate must not be auto-migrated by the production provider'
+            exit 1
+          fi
+      - name: Install locked backend without lifecycle scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Install locked signed-repo proof dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof \
+            --ignore-scripts --no-audit --no-fund
+      - name: Load separately pinned upstream Bluesky reference MST
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/witness-atproto-reference" \
+            --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
+            @atproto/repo@0.11.0 kafkajs@2.2.4
+          test -f "$RUNNER_TEMP/witness-atproto-reference/node_modules/@atproto/repo/dist/index.js"
+      - name: Check independent S3 COMPLIANCE archive wire format and fail-closed readback
+        shell: bash
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+      - name: Install pinned official AWS S3 SDK for real command constructors
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/paper-s3-contract" \
+            --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
+            @aws-sdk/client-s3@3.1174.0
+          test -f "$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js"
+      - name: Check actual upstream AWS S3 SDK command types
+        shell: bash
+        run: |
+          set -euo pipefail
+          PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
+            node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+      - name: Prove independent immutable receipt readback candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mjs
+      - name: Prove independent PG18 witness blocks restored PG and Redis
+        shell: bash
+        run: |
+          set -euo pipefail
+          ATPROTO_REFERENCE_REPO_ENTRY="$RUNNER_TEMP/witness-atproto-reference/node_modules/@atproto/repo/dist/index.js" \
+            node pod-provider/backend/scripts/proof-oauth-external-witness.mjs
+
+      - name: Prove pending and resolved signed-write WORM receipts block revoke ACK
+        shell: bash
+        env:
+          PAPER_OAUTH_WORM_INTENTS_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
+      - name: Prove PG18 v7 prepared denial prevents new signed writes and preserves pending intent
+        shell: bash
+        env:
+          PAPER_OAUTH_PRE_DENY_WITNESS_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mjs

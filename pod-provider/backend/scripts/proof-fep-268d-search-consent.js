@@ -26,7 +26,7 @@ const {
   deriveDefaultSearchableBy,
   AS_PUBLIC,
   FEP_268D_CONTEXT
-} = require('../utils/search-consent');
+} = require('../utils/search-consent.mts');
 
 const AS_FOLLOWERS = 'https://example.com/users/1/followers';
 const ACTOR_URI = 'https://example.com/users/1';

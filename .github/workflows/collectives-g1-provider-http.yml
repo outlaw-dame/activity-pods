@@ -1,0 +1,202 @@
+name: G1 Collectives — Live Provider HTTP + SAI Consent
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/scripts/proof-collective-provider-http-server.js'
+      - 'pod-provider/backend/candidates/local-signup-app.js'
+      - 'pod-provider/backend/scripts/check-local-signup-app.cjs'
+      - 'pod-provider/backend/scripts/proof-collective-provider-http.js'
+      - 'pod-provider/backend/scripts/proof-collective-provider-oidc.js'
+      - 'pod-provider/backend/scripts/proof-native-membership-http.cjs'
+      - 'pod-provider/backend/scripts/fixtures/sai-native-membership-probe.cjs'
+      - 'pod-provider/backend/scripts/fixtures/g1-provider-origin.cjs'
+      - 'pod-provider/backend/tests/sai-scoped-endpoint.test.js'
+      - 'pod-provider/backend/scripts/fixtures/sai-scoped-consent-app.cjs'
+      - 'pod-provider/backend/services/utils/sai-scoped-consent-http.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-consent.mts'
+      - 'pod-provider/backend/tests/hosted-sai-document-resolver-node.test.cjs'
+      - 'pod-provider/backend/services/sai/data-registrations.mts'
+      - 'pod-provider/backend/services/utils/sai-native-membership.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-endpoint.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-release.mts'
+      - 'pod-provider/backend/middlewares/sai-scoped-cache.mts'
+      - 'pod-provider/backend/middlewares/sai-scoped-lifecycle-access.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-epoch.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-lifecycle.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-execution.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-transaction.mts'
+      - 'pod-provider/backend/scripts/proof-hosted-sai-native-readback.cjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.mjs'
+      - 'pod-provider/backend/candidates/hosted-sai-manifest.js'
+      - 'pod-provider/backend/candidates/hosted-sai-document-resolver.mts'
+      - 'pod-provider/docker-compose-collectives-e2e.yml'
+      - 'pod-provider/backend/services/sai/access-authorizations.mts'
+      - 'pod-provider/backend/services/sai/data-authorizations.mts'
+      - 'pod-provider/backend/middlewares/ldp-write-permissions.mts'
+      - 'pod-provider/backend/services/sai/app-registrations.mts'
+      - 'pod-provider/backend/services/sai/auth-agent.mts'
+      - 'pod-provider/backend/services/utils/sai-v23-policy.mts'
+      - 'pod-provider/backend/tests/sai-v23-policy-node.test.cjs'
+      - 'pod-provider/backend/services/solid/solid-oidc.mts'
+      - 'pod-provider/backend/services/api.mts'
+      - 'pod-provider/backend/middlewares/ldp-write-permissions.mts'
+      - 'pod-provider/backend/services/core/webacl.mts'
+      - 'pod-provider/backend/services/sai/auth-registry.mts'
+      - 'pod-provider/backend/middlewares/app-control.mts'
+      # The login flow this check proves depends on these; a change to either
+      # (or a missing cookie key in the test stack) must re-run it.
+      - 'pod-provider/backend/config/oidc.js'
+      - 'pod-provider/docker-compose-test.yml'
+      - 'pod-provider/backend/config/oidc-cors-policy.js'
+      - 'pod-provider/backend/tests/oidc-cors-policy.test.js'
+      - 'pod-provider/backend/services/collective-consent-fence.service.mts'
+      - 'pod-provider/backend/services/utils/collective-access-policy.mts'
+      - '.github/workflows/collectives-g1-provider-http.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  actual-provider-sai:
+    name: real Pod provider / HTTPS / native SAI (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: paper-e2e.test
+            second: ''
+          - host: paper-e2e-secondary.test
+            second: confirmed
+    env:
+      G1_E2E_PROVIDER_HOST: ${{ matrix.host }}
+      G1_E2E_SECOND_PROVIDER: ${{ matrix.second }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18.0'
+
+      - name: Create disposable TLS authority and two HTTPS origins
+        run: |
+          set -euo pipefail
+          mkdir -p e2e-tls/scoped-consent-fixture
+          rm -f e2e-tls/scoped-consent-fixture/active
+          openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+            -keyout e2e-tls/ca.key -out e2e-tls/ca.crt \
+            -subj '/CN=Paper-G1-Disposable-CI-CA'
+          openssl req -new -newkey rsa:2048 -nodes -sha256 \
+            -keyout e2e-tls/leaf.key -out e2e-tls/leaf.csr \
+            -subj "/CN=$G1_E2E_PROVIDER_HOST"
+          printf 'subjectAltName=DNS:%s,DNS:app-e2e.test\nextendedKeyUsage=serverAuth\n' "$G1_E2E_PROVIDER_HOST" > e2e-tls/leaf.ext
+          openssl x509 -req -in e2e-tls/leaf.csr -CA e2e-tls/ca.crt \
+            -CAkey e2e-tls/ca.key -CAcreateserial -out e2e-tls/leaf.crt \
+            -days 1 -sha256 -extfile e2e-tls/leaf.ext
+          chmod 600 e2e-tls/*.key
+          printf '127.0.0.1 %s app-e2e.test\n' "$G1_E2E_PROVIDER_HOST" | sudo tee -a /etc/hosts
+          openssl verify -CAfile e2e-tls/ca.crt e2e-tls/leaf.crt
+
+      - name: Build real Pod provider backend
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml build backend; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Full Pod-provider backend image build failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+
+      - name: Start isolated real Pod storage, SAI and Redis
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml down -v || true
+          sudo rm -rf data/fuseki_test data/redis_test
+          mkdir -p data/fuseki_test data/redis_test
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
+
+      - name: Start disposable CA-trusted HTTPS gateway and real Pod provider
+        run: |
+          set -euo pipefail
+          G1_E2E_CERT="$PWD/e2e-tls/leaf.crt" G1_E2E_KEY="$PWD/e2e-tls/leaf.key" \
+            nohup node backend/scripts/proof-collective-provider-http-server.js \
+              > /tmp/g1-provider-https-proxy.log 2>&1 < /dev/null &
+          echo $! > /tmp/g1-provider-https-proxy.pid
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            up -d --no-deps backend
+          ready=false
+          for attempt in $(seq 1 180); do
+            if curl -sS --max-time 3 --cacert e2e-tls/ca.crt \
+              --resolve "$G1_E2E_PROVIDER_HOST:3443:127.0.0.1" \
+              "https://$G1_E2E_PROVIDER_HOST:3443/" -o /dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" != true ]; then
+            echo "::error::Real HTTPS Pod provider did not become reachable"
+            cat /tmp/g1-provider-https-proxy.log
+            exit 1
+          fi
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+
+      - name: Execute actual Pod HTTPS signup and SAI consent/revoke/unregister
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            exec -T -e FUSEKI_URL=http://fuseki_test:3030 backend \
+              node scripts/proof-collective-provider-http.js
+
+      - name: Verify enrollment requirements against the CA-trusted application
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ github.workspace }}/pod-provider/e2e-tls/ca.crt
+        run: node backend/scripts/check-local-signup-app.cjs
+
+      - name: Verify native Solid-OIDC interactive PKCE login and signed user token
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            exec -T backend node scripts/proof-collective-provider-oidc.js
+
+      - name: Record independently executed fixture identity
+        run: |
+          set -euo pipefail
+          printf 'provider=%s revision=%s\n' "$G1_E2E_PROVIDER_HOST" "$GITHUB_SHA"
+          openssl x509 -in e2e-tls/ca.crt -noout -fingerprint -sha256
+          openssl x509 -in e2e-tls/leaf.crt -noout -fingerprint -sha256
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml ps --services --status running
+          echo 'Independent disposable runner and storage; real native SAI lifecycle proof completed.'
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          cat /tmp/g1-provider-https-proxy.log || true
+          # Retain a bounded, startup-focused diagnostic before the repeated
+          # discovery 500 responses bury the original provider-init failure.
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            logs --no-color --tail=3000 backend 2>/dev/null | \
+            grep -Ei -m 35 'solid-oidc|oidc-provider|failed to start|error starting|cannot find module|ERR_|TypeError|ReferenceError' | \
+            cut -c 1-900 || true
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
+            logs --no-color --tail=500 backend fuseki_test redis || true
+
+      - name: Destroy disposable provider and CA
+        if: always()
+        run: |
+          docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml down -v || true
+          if [ -f /tmp/g1-provider-https-proxy.pid ]; then
+            kill "$(cat /tmp/g1-provider-https-proxy.pid)" 2>/dev/null || true
+          fi
+          sudo rm -rf data/fuseki_test data/redis_test e2e-tls

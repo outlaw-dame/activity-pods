@@ -1,0 +1,130 @@
+name: Storage JVM native intent — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-native-storage-intent.yml'
+      - 'pod-provider/docker/fuseki/native-intent/**'
+      - 'pod-provider/docker/fuseki/hosted-native-java17*'
+      - 'pod-provider/docker/fuseki/hosted-native-gate*'
+      - 'pod-provider/docker/fuseki/hosted-authorized-snapshot*'
+      - 'pod-provider/docker/fuseki/prove-encrypted-snapshot.sh'
+      - 'pod-provider/docker/fuseki/qualify-native-device-reattachment.py'
+      - 'pod-provider/docker/fuseki/prove-native-reattachment.py'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-*.mjs'
+      - 'pod-provider/backend/utils/paper-release-mode.js'
+      - 'pod-provider/docker/fuseki/build-hosted-native-gate.sh'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs'
+      - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
+      - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-local-observation-fixture.mjs'
+      - 'pod-provider/backend/package-lock.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-native-storage-intent-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-intent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Real JVM and filesystem claim admission (no Jena mutation)
+        run: node --test pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+
+  legacy-runtime-refusal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PAPER_NATIVE_INTENT_IMAGE: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Inspect exact previously tested storage image JVM
+        run: |
+          docker pull "$PAPER_NATIVE_INTENT_IMAGE"
+          docker run --rm --network none --entrypoint java "$PAPER_NATIVE_INTENT_IMAGE" -version
+      - name: Verify known legacy runtime refuses native admission without mutation
+        run: node --test --test-name-pattern='legacy pinned image' pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+
+  java17-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FUSEKI_IMAGE: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+      PAPER_NATIVE_INTENT_IMAGE: paper-fuseki-hosted:ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build exact qualified Java 17 runtime digest
+        run: |
+          set -euo pipefail
+          docker pull "$FUSEKI_IMAGE"
+          java_image="eclipse-temurin@sha256:2b4113ae80e31f103b284dd3bc3e008add670cf8555417b5b289fa1128f2f0a3"
+          docker pull "$java_image"
+          printf 'Candidate Java runtime: %s\n' "$java_image"
+          docker build --build-arg FUSEKI_IMAGE="$FUSEKI_IMAGE" --build-arg JAVA_IMAGE="$java_image" \
+            -f pod-provider/docker/fuseki/hosted-native-java17.dockerfile -t "$PAPER_NATIVE_INTENT_IMAGE" pod-provider
+          docker run --rm --network none --entrypoint java "$PAPER_NATIVE_INTENT_IMAGE" -version
+      - name: Exact native claim and disposable mounted journal in candidate runtime
+        run: node --test --test-name-pattern='candidate image runtime' pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+      - name: Install existing locked SemApps template dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Reuse actual Jena native TLS, WebACL, restart and rotation acceptance
+        run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
+      - name: Compile native gate against exact candidate Jena distribution
+        run: bash pod-provider/docker/fuseki/build-hosted-native-gate.sh overlay
+      - name: Build dedicated authorized acquisition candidate
+        run: |
+          set -euo pipefail
+          base='node@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694'
+          docker pull "$base"
+          printf 'Resolved acquisition Node base: %s\n' "$base"
+          docker build --build-arg NODE_IMAGE="$base" -f pod-provider/docker/fuseki/hosted-authorized-snapshot.dockerfile -t paper-authorized-snapshot:ci pod-provider
+      - name: Require disposable Linux block-device tools
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if ! command -v cryptsetup >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 update
+            sudo apt-get -o Acquire::Retries=2 install --no-install-recommends -y cryptsetup-bin
+          fi
+          sudo modprobe dm_crypt
+          sudo modprobe loop
+      - name: Actual native Jena acquisition, encrypted recovery and device reattachment
+        env:
+          PAPER_NATIVE_GATE_PROOF: confirmed
+          PAPER_AUTHORIZED_SNAPSHOT_PROOF: confirmed
+          PAPER_ENCRYPTED_SNAPSHOT_REHEARSAL: confirmed
+        run: bash pod-provider/docker/fuseki/prove-encrypted-snapshot.sh

@@ -1,0 +1,344 @@
+name: ATProto protected Fuseki write-isolation candidate — disposable
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-atproto-fuseki-isolation-proof.yml'
+      - 'pod-provider/docker-compose-fuseki-isolation.yml'
+      - 'pod-provider/scripts/fixtures/fuseki-isolation-shiro.ini'
+      - 'pod-provider/backend/candidates/local-native-account-store.js'
+      - 'pod-provider/backend/sql/paper-local-native-auth.sql'
+      - 'pod-provider/backend/tests/local-native-auth-node.test.cjs'
+      - 'pod-provider/backend/middlewares/account-enrollment.mts'
+      - 'pod-provider/backend/sql/paper-credential-epoch-authority-v1.sql'
+      - 'pod-provider/backend/sql/paper-credential-epoch-authority-v2-certified-head.sql'
+      - 'pod-provider/backend/sql/paper-credential-epoch-authority-v3-native-bcrypt.sql'
+      - 'pod-provider/backend/moleculer.config.js'
+      - 'pod-provider/backend/candidates/local-pod-data.js'
+      - 'pod-provider/backend/candidates/local-binding-index.js'
+      - 'pod-provider/backend/candidates/local-paper-app-access.js'
+      - 'pod-provider/backend/candidates/local-signup-app.js'
+      - 'pod-provider/backend/tests/local-paper-app-access-node.test.cjs'
+      - 'pod-provider/backend/services/solid/solid-oidc.mts'
+      - 'pod-provider/backend/tests/local-binding-index-node.test.cjs'
+      - 'pod-provider/backend/services/core/triplestore.mts'
+      - 'pod-provider/backend/config/config.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
+      - 'pod-provider/backend/services/core/triplestore.mts'
+      - 'pod-provider/backend/services/core/dataset-provisioning.mts'
+      - 'pod-provider/backend/services/provider-capabilities.service.mts'
+      - 'pod-provider/backend/services/unified-account-api.service.mts'
+      - 'pod-provider/backend/services/unified-account.service.mts'
+      - 'pod-provider/backend/services/accounts.service.mts'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.mts'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinated-signup.mts'
+      - 'pod-provider/backend/tests/authenticated-account-coordinator.test.js'
+      - 'pod-provider/backend/services/core/auth.mts'
+      - 'pod-provider/backend/tests/auth-signup-durable-dataset-ticket.test.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.mts'
+      - 'pod-provider/backend/services/solid/storage.mts'
+      - 'pod-provider/backend/services/identitybindings.service.mts'
+      - 'pod-provider/backend/services/sai/access-grants.mts'
+      - 'pod-provider/backend/services/sai/data-grants.mts'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  disposable-credential-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: atproto_signed_repo_proof_test
+          POSTGRES_USER: paper_probe
+          POSTGRES_PASSWORD: probe_local_only
+        ports:
+          - 5548:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_probe -d atproto_signed_repo_proof_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: test
+      ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+      APODS_ACCOUNT_RESERVATION_DISPOSABLE: confirmed
+      ATPROTO_PROJECTION_ROLE_TEST_DISPOSABLE: confirmed
+      ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: confirmed
+      FUSEKI_ISOLATION_URL: http://127.0.0.1:3041
+      ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - name: Checkout without retained credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check isolated verifier syntax
+        run: |
+          set -euo pipefail
+          node --check backend/candidates/atproto-signed-repo-proof/fuseki-writer-isolation-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/pg-protected-rdf-attestor-role.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/protected-rdf-attestor.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/pg-attested-projection-ops.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/protected-rdf-attested-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/native-sai-pg-attested-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.test.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/pg-journal-bound-sai-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/journal-bound-sai-pg-attestor.mjs
+          node --check backend/candidates/journal-bound-consent-issuer.js
+          node --check backend/candidates/journal-bound-consent-issuer.test.cjs
+          node --check backend/candidates/atproto-signed-repo-proof/journal-bound-sai-pg-attestor.test.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/provider-storage-credential-admission.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/provider-storage-credential-admission-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-reservation-issuer.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-reservation-issuer-child.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-http.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-issuer-http.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-worker-http.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-reservation-child.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/account-reservation-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-child.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs
+          node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-ordinary-client-child.mjs
+          # node --check does not parse TypeScript, and dependencies are not
+          # installed yet: check the service's syntax with its types removed.
+          for file in \
+            backend/services/utils/atproto-account-coordinator-client.mts \
+            backend/services/utils/atproto-account-coordinated-signup.mts \
+            backend/services/unified-account-api.service.mts \
+            backend/services/provider-capabilities.service.mts \
+            backend/services/core/auth.mts \
+            backend/services/utils/atproto-dataset-admin-delegation.mts \
+            backend/services/core/dataset-provisioning.mts \
+            backend/services/unified-account.service.mts \
+            backend/services/accounts.service.mts; do
+              node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" "$file"
+              node --check /tmp/chk.mjs
+          done
+
+      - name: Prepare fresh temporary Fuseki security configuration
+        run: |
+          set -euo pipefail
+          sudo rm -rf data/fuseki_isolation
+          mkdir -p data/fuseki_isolation
+          cp scripts/fixtures/fuseki-isolation-shiro.ini data/fuseki_isolation/shiro.ini
+          chmod 0644 data/fuseki_isolation/shiro.ini
+          docker compose -p paper-fuseki-isolation -f docker-compose-fuseki-isolation.yml up -d
+          # A default entrypoint may silently replace the role/URL policy.
+          # Fail before any admission proof if the mounted file was altered.
+          cmp scripts/fixtures/fuseki-isolation-shiro.ini data/fuseki_isolation/shiro.ini
+
+      - name: Prove protected/ordinary SQL-independent TDB2 admission boundaries
+        env:
+          NODE_ENV: test
+          ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: confirmed
+          FUSEKI_ISOLATION_URL: http://127.0.0.1:3041
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/fuseki-writer-isolation-live.mjs prepare
+
+      - name: Check actual-provider generic credential segregation before restart
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/provider-storage-credential-admission-live.mjs prepare
+
+      - name: Install locked signed-PG proof dependencies
+        run: |
+          set -euo pipefail
+          npm ci --prefix backend --ignore-scripts --no-audit --no-fund
+          npm ci --prefix backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+
+      - name: Prove journal-bound native SAI on actual isolated Jena and PostgreSQL 18
+        env:
+          PAPER_ACCOUNTS_DISPOSABLE: confirmed
+          PAPER_JOURNAL_BOUND_SAI_DISPOSABLE: confirmed
+          PAPER_JOURNAL_BOUND_SAI_JENA: confirmed
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node --test backend/candidates/journal-bound-consent-issuer.test.cjs
+          node --test backend/candidates/atproto-signed-repo-proof/journal-bound-sai-pg-attestor.test.mjs
+          node backend/candidates/atproto-signed-repo-proof/pg-journal-bound-sai-live.mjs
+
+      - name: Verify native private account signup with an isolated login
+        env:
+          PAPER_LOCAL_NATIVE_AUTH_DSN: postgres://paper_native_account_login:disposable_private_auth@127.0.0.1:5548/atproto_signed_repo_proof_test
+          PAPER_LOCAL_POD_DATA_PASSWORD: fixture-ordinary-only
+          PAPER_ACCOUNTS_DISPOSABLE: confirmed
+          APODS_ACCOUNT_COORDINATOR_DISPOSABLE: confirmed
+          APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE: confirmed
+          PAPER_LOCAL_NATIVE_AUTH: confirmed
+          PAPER_CREDENTIAL_NATIVE_DISPOSABLE: confirmed
+          PAPER_CREDENTIAL_PG_DISPOSABLE: confirmed
+          PAPER_NATIVE_CREDENTIAL_TEST_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+          SEMAPPS_SPARQL_ENDPOINT: http://127.0.0.1:3041
+        run: |
+          set -euo pipefail
+          npm rebuild --prefix backend bcrypt --build-from-source
+          psql "$ATPROTO_REPO_PROOF_DSN" -X -v ON_ERROR_STOP=1 -f backend/sql/paper-local-native-auth.sql
+          for migration in paper-credential-epoch-authority-v1.sql paper-credential-epoch-authority-v2-certified-head.sql paper-credential-epoch-authority-v3-native-bcrypt.sql; do
+            psql "$ATPROTO_REPO_PROOF_DSN" -X -v ON_ERROR_STOP=1 -f "backend/sql/$migration"
+          done
+          psql "$ATPROTO_REPO_PROOF_DSN" -X -v ON_ERROR_STOP=1 -c "CREATE ROLE paper_native_account_login LOGIN PASSWORD 'disposable_private_auth'; GRANT paper_private_auth_runtime TO paper_native_account_login WITH INHERIT TRUE, SET FALSE, ADMIN FALSE"
+          unset ATPROTO_REPO_PROOF_DSN
+          node --test backend/tests/local-native-auth-node.test.cjs
+
+      - name: Verify private binding index and current Paper app permissions
+        env:
+          PAPER_LOCAL_POD_DATA_PASSWORD: fixture-ordinary-only
+          PAPER_LOCAL_BINDING_INDEX_PASSWORD: fixture-binding-index-only
+          PAPER_LOCAL_BROWSER_CONFIG: disposable-index-probe
+          PAPER_LOCAL_NATIVE_AUTH: confirmed
+          APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE: confirmed
+          SEMAPPS_SPARQL_ENDPOINT: http://127.0.0.1:3041
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 10 --user fixture-provisioner:fixture-admin-only \
+            --data 'dbName=binding-index-proof&dbType=tdb2' 'http://127.0.0.1:3041/$/datasets' >/dev/null
+          unset ATPROTO_REPO_PROOF_DSN
+          curl --fail --silent --show-error --max-time 10 --user fixture-provisioner:fixture-admin-only \
+            --data 'dbName=claimtest-paperaccess01&dbType=tdb2' 'http://127.0.0.1:3041/$/datasets' >/dev/null
+          PAPER_BROWSER_ENROLLMENT_DISPOSABLE=confirmed node --test backend/tests/local-binding-index-node.test.cjs backend/tests/local-paper-app-access-node.test.cjs
+
+      - name: Prove durable PostgreSQL account reservation and cross-replica identity fencing
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/account-reservation-live.mjs prepare
+
+      - name: Prove separate Fuseki dataset administrator with signed pre-account PG18 claim
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs prepare
+
+      - name: Prove authenticated two-cell account reservation, signed claim and actual Jena dataset
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/account-coordinator-live.mjs prepare
+
+      - name: Verify independent PG18 attestor, protected Jena RDF and revocation race
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/protected-rdf-attested-live.mjs prepare
+
+      - name: Prove native owner attestor refuses contradictory RDF and unsafe SQL roles
+        env:
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node --test backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.test.mjs
+
+      - name: Reserve a native owner SAI grant and independently read protected Jena
+        env:
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/native-sai-pg-attested-live.mjs prepare
+
+      - name: Restart persistent Fuseki for independent readback
+        run: |
+          set -euo pipefail
+          docker compose -p paper-fuseki-isolation -f docker-compose-fuseki-isolation.yml restart fuseki_isolation
+
+      - name: Prove no cross-credential mutation after restart
+        env:
+          NODE_ENV: test
+          ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: confirmed
+          FUSEKI_ISOLATION_URL: http://127.0.0.1:3041
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/fuseki-writer-isolation-live.mjs verify
+
+      - name: Recheck generic provider credential segregation after Fuseki restart
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/provider-storage-credential-admission-live.mjs verify
+
+      - name: Recheck authenticated coordinator recovery after process and Jena restart
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/account-coordinator-live.mjs verify
+
+      - name: Reconcile durable account reservation after new process and persistent Jena restart
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/account-reservation-live.mjs verify
+
+      - name: Replay signed dataset-admin claim across process and persistent Jena restart
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs verify
+
+      - name: Prove native SAI readback attestation across process and Jena restart
+        env:
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/native-sai-pg-attested-live.mjs verify
+
+      - name: Prove independent protected-RDF receipt after persistent Jena restart
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/protected-rdf-attested-live.mjs verify
+
+      - name: Destroy disposable authenticated account coordinator credentials and receipts
+        if: always()
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/account-coordinator-live.mjs cleanup
+
+      - name: Destroy disposable account reservation ledger and restricted SQL principals
+        if: always()
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/account-reservation-live.mjs cleanup
+
+      - name: Destroy disposable signed dataset-admin claims and SQL principals
+        if: always()
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs cleanup
+
+      - name: Destroy native owner SAI activation and scoped credentials
+        if: always()
+        env:
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/native-sai-pg-attested-live.mjs cleanup
+
+      - name: Destroy disposable PostgreSQL schemas and restricted credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/protected-rdf-attested-live.mjs cleanup
+
+      - name: Inspect failed disposable Fuseki
+        if: failure()
+        run: |
+          docker compose -p paper-fuseki-isolation -f docker-compose-fuseki-isolation.yml logs --tail=120 fuseki_isolation || true
+
+      - name: Remove isolated container and all disposable storage
+        if: always()
+        run: |
+          docker compose -p paper-fuseki-isolation -f docker-compose-fuseki-isolation.yml down -v --remove-orphans || true
+          sudo rm -rf data/fuseki_isolation

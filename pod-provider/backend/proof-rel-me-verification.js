@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const service = require('./services/actor-metadata-verification.service');
+const { ActorMetadataVerificationService: service } = require('./services/actor-metadata-verification.service.mts');
 
 let passed = 0;
 let failed = 0;

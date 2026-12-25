@@ -3,6 +3,13 @@
 module.exports = {
   app: {
     action: {
+      adjust_profile_picture: 'Ajuster votre photo de profil',
+      fit_whole_photo: 'Afficher toute la photo',
+      use_photo_as_is: 'Garder la photo telle quelle',
+      use_this_crop: 'Utiliser ce cadrage',
+      zoom_in: 'Zoomer',
+      zoom_out: 'Dézoomer',
+      choose_profile_picture: 'Choisir une photo de profil',
       accept: 'Accepter',
       accept_contact_request: 'Accepter la demande',
       add: 'Ajouter',
@@ -10,7 +17,6 @@ module.exports = {
       add_location: 'Ajouter une adresse',
       copy: 'Copier dans votre presse-papier',
       create_invite_link: "Créer un lien d'invitation",
-      edit_profile: 'Éditer mon profil',
       edit_public_profile: 'Éditer le profil public',
       edit_private_profile: 'Éditer le profil privé',
       ignore: 'Ignorer',
@@ -19,10 +25,9 @@ module.exports = {
       login: 'Se connecter',
       open_app: "Ouvrir l'appli",
       link_atproto_account: 'Lier votre compte ATProto',
-      continue_to_bluesky: 'Continuer vers Bluesky',
-      atproto_link_starting: 'Démarrage de la liaison...',
       delete_app: "Supprimer l'appli",
       reject: 'Refuser',
+      skip_optional_permissions: 'Continuer sans les autorisations facultatives',
       reject_contact_request: 'Rejeter la demande',
       remove_contact: 'Retirer de mes contacts',
       send: 'Envoyer',
@@ -116,7 +121,6 @@ module.exports = {
       settings_advanced: 'Paramètres avancés',
       settings_email: 'Modifier mon mail',
       settings_password: 'Modifier mon mot de passe',
-      settings_atproto_link: 'Lier un compte ATProto',
       settings_locale: 'Changer ma langue',
       add_contact: 'Demander une mise en relation',
       create_profile: 'Créez votre profil',
@@ -147,20 +151,25 @@ module.exports = {
       private_profile: 'Profil privé',
       private_profile_desc: 'Visible seulement par mes contacts',
       public_profile: 'Profil public',
-      public_profile_desc: 'Visible de tout le monde, sans restriction',
+      public_profile_desc: 'Votre nom, photo et bio, visibles de tout le monde',
       profile_metadata: 'Champs de profil',
       profile_metadata_field: 'Champ',
       author_attribution: "Domaines d'attribution d'auteur",
+      discoverable: 'Découvrable',
       email: 'Adresse mail',
       password: 'Mot de passe',
       addresses: 'Mes adresses',
       address: '%{smart_count} adresse |||| %{smart_count} adresses',
       locale: 'Langue',
-      atproto_link: 'Compte ATProto',
-      atproto_link_description: 'Lier un compte ATProto externe existant',
       export: 'Exporter les données',
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
+      atproto_identity: 'Identité ATProto',
+      atproto_identity_description: 'Les clés de votre DID et ses modifications récentes',
+      move_account_here: 'Déménager un compte ici',
+      move_account_here_description: 'Récupérer vos abonné·es depuis un autre compte du Fédivers',
+      mastodon_import: 'Importer depuis Mastodon',
+      mastodon_import_description: 'Abonnements, blocages, masquages et domaines bloqués depuis les exports CSV',
       moderation: 'Modération',
       app_permissions: 'Permissions des applications',
       trust_sources: 'Sources de confiance',
@@ -196,9 +205,23 @@ module.exports = {
       read_outbox: "Lire ma boîte d'envoi",
       post_outbox: "Poster dans ma boîte d'envoi",
       query_sparql_endpoint: 'Rechercher mes données',
+      create_social_group: 'Créer des communautés sociales via mon fournisseur',
+      read_social_groups: 'Lire les communautés auxquelles je peux accéder',
       create_wac_group: 'Créer et gérer des groupes de permissions',
       create_collection: 'Créer et gérer des collections',
       update_webid: 'Modifier mon identité (WebId)',
+      write_blocks: 'Bloquer et débloquer des comptes pour moi, sur tous les réseaux',
+      write_blocks_help:
+        "Un blocage agit comme si je l'avais fait dans les paramètres : il est envoyé sur ActivityPub et Bluesky, met fin aux abonnements dans les deux sens et reste actif jusqu'à ce qu'il soit retiré. L'application peut aussi retirer n'importe lequel de mes blocages.",
+      write_mutes: 'Masquer et ne plus masquer des comptes pour moi, sur tous les réseaux',
+      write_mutes_help:
+        "Un masquage agit comme si je l'avais fait dans les paramètres : il reste sur mon Pod et s'applique dans toutes les applications. Le compte masqué n'est pas prévenu. L'application peut aussi retirer n'importe lequel de mes masquages.",
+      read_moderation: 'Voir mes filtres, masquages, blocages et paramètres de modération',
+      read_moderation_help:
+        "L'application les utilise pour cacher ce que j'ai demandé de cacher, comme mes autres applications. Elle ne peut pas les modifier.",
+      write_moderation: 'Modifier mes filtres et paramètres de modération, et masquer des comptes pour moi',
+      write_moderation_help:
+        "L'application peut lire mes filtres, masquages, blocages et paramètres de modération, ajouter, modifier et retirer des filtres et des paramètres, et masquer des comptes pour moi (un masquage s'applique dans toutes les applications). Un blocage qu'elle ajoute reste dans les paramètres seulement, et elle ne peut retirer un blocage ou un masquage que si je l'autorise aussi à bloquer ou masquer pour moi.",
       unknown: 'Permission inconnue "%{key}"'
     },
     card: {
@@ -210,6 +233,7 @@ module.exports = {
       contact_requests: 'Nouvelles demandes de contact'
     },
     input: {
+      zoom: 'Zoom',
       about_you: 'Quelques mots sur vous',
       message: 'Message',
       atproto_pds_url: 'URL du PDS ATProto',
@@ -219,7 +243,6 @@ module.exports = {
       user_id: 'Identifiant utilisateur',
       email: 'Email',
       current_password: 'Mot de passe actuel',
-      atproto_link_activitypods_password: 'Votre mot de passe MyPod.local',
       new_password: 'Nouveau mot de passe',
       confirm_new_password: 'Confirmer le nouveau mot de passe',
       provider_url: "URL de l'espace personnel (POD)",
@@ -234,9 +257,13 @@ module.exports = {
       profile_field_type_link: 'Lien',
       profile_field_value: 'Valeur',
       profile_field_rel_me: 'Utiliser rel=me',
-      author_attribution_domain: 'Domaine autorisé'
+      author_attribution_domain: 'Domaine autorisé',
+      profile_picture: 'Photo de profil'
     },
     helper: {
+      adjust_profile_picture:
+        'Faites glisser la photo pour la déplacer et utilisez le curseur ou pincez pour zoomer. Le cercle montre ce que les autres verront.',
+      profile_picture: 'Touchez le cadre pour choisir une photo sur votre appareil, puis enregistrez.',
       add_contact:
         "Pour faire une demande de mise en relation, vous devez connaître l'identifiant de la personne (au format @bob@serveur.com).",
       user_id: "Entrez l'identifiant de la personne que vous souhaitez contacter",
@@ -245,15 +272,6 @@ module.exports = {
         'Envoyer un message à %{username} lui donnera le droit de voir votre profil, pour lui permettre de vous répondre.',
       profile_visibility: "Votre profil n'est visible que des personnes que vous avez accepté dans votre réseau",
       share_contact: 'Pour vous connecter à une personne que vous connaissez, vous pouvez créer un lien ci-dessous.',
-      atproto_link:
-        "Utilisez cette page pour lier un compte ATProto externe. Entrez votre mot de passe ActivityPods actuel, puis continuez dans l'écran OAuth du fournisseur ATProto.",
-      atproto_link_passwords:
-        'Étape 1 : entrez ici votre mot de passe ActivityPods. Étape 2 : sur la page Bluesky, connectez-vous avec votre identifiant/e-mail Bluesky et votre mot de passe Bluesky.',
-      atproto_link_activitypods_password:
-        "Il s'agit de votre mot de passe local MyPod.local, pas de votre mot de passe Bluesky.",
-      atproto_link_identifier_hint:
-        'Si renseigné, cet identifiant est envoyé à Bluesky comme indication de connexion. Utilisez exactement le compte que vous voulez ouvrir.',
-      atproto_link_send_login_hint: "Envoyer l'identifiant à Bluesky comme indication de connexion",
       location_comment: 'Indications supplémentaires pour aider à trouver ce lieu',
       login: 'Je me connecte à mon espace personnel',
       signup: 'Je crée mon espace personnel',
@@ -281,6 +299,8 @@ module.exports = {
         'Ajoutez des champs de profil comme les pronoms, votre site web ou votre portfolio. Les champs de type lien peuvent utiliser rel=me pour la vérification.',
       author_attribution:
         'Autorisez des sites web à créditer votre profil fediverse dans les aperçus de liens. Entrez des domaines nus comme example.com.',
+      discoverable:
+        "Votre profil peut être suggéré, vos publications publiques peuvent apparaître dans les recherches et les relais peuvent les partager avec d'autres serveurs. Désactivez cette option pour les en exclure.",
       public_profile_view: 'Vous visualisez votre profil public, visible de tout le monde.',
       private_profile_view: 'Vous visualisez votre profil privé, visible seulement de vos contacts.',
       create_group:
@@ -291,6 +311,8 @@ module.exports = {
         "Vous ne pouvez pas ajouter d'adresses car votre hébergeur n'a pas configuré d'access token pour MapBox"
     },
     message: {
+      authorization_verification_failed:
+        'Impossible de vérifier l’autorisation du fournisseur ou d’ouvrir l’application en toute sécurité. Vérifiez la session du Pod et l’adresse de retour de l’application.',
       copied_to_clipboard: 'Copié !',
       creating_invite_link: 'Créer...',
       loading_invite_link: 'Chargement en cours...',
@@ -312,6 +334,7 @@ module.exports = {
       cannot_display_resource: 'Pour des raisons de sécurité, cette ressource ne peut être affichée ici'
     },
     notification: {
+      profile_picture_crop_failed: "Cette photo n'a pas pu être recadrée. Réessayez, ou gardez la photo telle quelle.",
       contact_request_accepted: 'Demande de contact acceptée',
       contact_request_ignored: 'Demande de contact ignorée',
       contact_request_rejected: 'Demande de contact refusée',
@@ -329,6 +352,10 @@ module.exports = {
       reset_password_error: "Une erreur s'est produite",
       signup_network_error: 'Erreur réseau. Veuillez réessayer.',
       password_changed: 'Le mot de passe a été changé avec succès',
+      password_changed_sign_in_again:
+        'Votre mot de passe a été changé, vous avez donc été déconnecté partout. Connectez-vous avec votre nouveau mot de passe.',
+      passkey_sign_in_again:
+        'Par sécurité, modifier les clés d’accès ou les mots de passe d’application demande une connexion récente. Reconnectez-vous pour continuer.',
       new_password_error: "Une erreur s'est produite",
       invalid_password: 'Mot de passe incorrect',
       locale_changed: 'La langue a été changée avec succès',
@@ -358,11 +385,83 @@ module.exports = {
       contact_link_copying_failed: 'La copie du lien de contact a échoué. Veuillez le copier manuellement : \n%{link}',
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
-      profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}',
-      atproto_link_success: 'Compte ATProto lié avec succès',
-      atproto_link_password_required: 'Veuillez entrer votre mot de passe MyPod.local pour continuer',
-      atproto_link_start_failed: 'Impossible de démarrer la liaison ATProto : %{error}',
-      atproto_link_start_failed_generic: 'Impossible de démarrer la liaison ATProto'
+      profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}'
+    },
+    atproto_identity: {
+      title: 'Identité ATProto',
+      intro:
+        'Votre identité ATProto (votre DID) liste les clés de rotation autorisées à la modifier, par ordre de priorité. Par défaut, seul ce fournisseur en détient une, comme sur Bluesky.',
+      recovery_key_hint:
+        'La plupart des gens n’ont pas besoin de leur propre clé de récupération. Si vous en voulez une, vous la créez sur votre ordinateur avec des outils standard comme goat, et l’ajoutez avec votre mot de passe et un code envoyé par mail. Voir',
+      recovery_key_guide: 'le guide de récupération de compte ATProto',
+      load_failed: 'Impossible de charger votre identité : %{error}',
+      no_identity: 'Ce compte n’a pas encore d’identité did:plc chez ce fournisseur.',
+      identity: 'Votre identité',
+      rotation_keys: 'Clés de rotation, de la plus prioritaire à la moins prioritaire',
+      key_provider: 'La clé de ce fournisseur',
+      key_other_above: 'Une autre clé, placée au-dessus de celle de ce fournisseur',
+      key_other: 'Une autre clé',
+      drift:
+        'Votre identité dans l’annuaire PLC diffère de ce qu’attend ce fournisseur (%{codes}). Si vous n’êtes pas à l’origine de ce changement, vérifiez-le maintenant.',
+      pending: 'Une modification de votre identité est en cours d’envoi à l’annuaire PLC.',
+      provider_has_no_authority:
+        'Ce fournisseur ne détient plus de clé pour votre identité et ne peut donc plus la modifier. Utilisez votre propre clé et les outils standard.',
+      history: 'Modifications récentes de votre identité',
+      signed_by_provider: 'Signée par ce fournisseur',
+      signed_by_other: 'Signée par une autre clé',
+      notices: 'Notifications'
+    },
+    fediverse_move: {
+      title: 'Déménager un compte ici',
+      intro:
+        "Pour déménager depuis un autre compte du Fédivers (par exemple sur Mastodon), ajoutez d'abord cet ancien compte ci-dessous comme alias de celui-ci. Puis, sur votre ancien serveur, ouvrez les paramètres de migration du compte (« Déménager vers un compte différent »), indiquez ce compte et cliquez sur « Déménager les abonné·es ». Vos abonné·es suivront alors automatiquement ce compte.",
+      this_account: 'Ce compte',
+      aliases: 'Anciens comptes (alias)',
+      no_aliases: "Aucun alias pour l'instant.",
+      alias_input: 'Ancien compte (@utilisateur@serveur ou URL du profil)',
+      add_alias: "Ajouter l'alias",
+      remove_alias: "Retirer l'alias",
+      alias_added: 'Alias ajouté. Vous pouvez maintenant déménager vos abonné·es depuis votre ancien serveur.',
+      alias_removed: 'Alias retiré.',
+      moved_to: 'Ce compte a déménagé vers %{target}.',
+      load_failed: 'Impossible de charger les paramètres de déménagement : %{error}'
+    },
+    mastodon_import: {
+      title: 'Importer depuis Mastodon',
+      intro:
+        "Envoyez un fichier CSV exporté depuis Mastodon (Préférences > Import et export > Export de données). Chaque compte est recherché sur son serveur, l'import des gros fichiers prend donc du temps. Au plus %{max} lignes sont importées par fichier.",
+      type: 'Type de fichier',
+      type_following: 'Abonnements (following_accounts.csv)',
+      type_blocks: 'Comptes bloqués (blocked_accounts.csv)',
+      type_mutes: 'Comptes masqués (muted_accounts.csv)',
+      type_domain_blocks: 'Domaines bloqués (blocked_domains.csv)',
+      choose_file: 'Choisir un fichier CSV',
+      start: 'Importer',
+      progress: '%{done} lignes importées sur %{total}',
+      truncated: 'Le fichier contient plus de %{max} lignes ; seules les %{max} premières ont été importées.',
+      summary: 'Résultat',
+      problems: 'Lignes non importées',
+      status_followed: 'Suivi',
+      status_blocked: 'Bloqué',
+      status_muted: 'Masqué',
+      status_domain_blocked: 'Domaine bloqué',
+      status_already_present: 'Déjà présent',
+      status_skipped: 'Ignoré',
+      status_invalid: 'Ligne invalide',
+      status_failed: 'Échec',
+      failed: "Échec de l'import : %{error}",
+      domain_blocks_not_enforced:
+        "Les domaines bloqués ont été enregistrés comme sources de confiance. Ce serveur se contente pour l'instant de journaliser leurs activités (évaluation de confiance en mode observation) ; elles ne sont pas encore rejetées.",
+      reason_blocked: 'vous bloquez ce compte ou son domaine',
+      reason_block_check_failed: "vos blocages n'ont pas pu être vérifiés, le compte n'a donc pas été suivi",
+      reason_target_unreachable: "le compte n'a pas pu être joint",
+      reason_invalid_target: "ce n'est pas une adresse de compte valide",
+      reason_not_an_actor: "ce n'est pas un compte ActivityPub",
+      reason_timeout: "délai dépassé ; relancez l'import pour réessayer",
+      reason_failed: "n'a pas pu être importé",
+      reason_self: "c'est votre propre compte",
+      reason_invalid_account_address: "ce n'est pas une adresse de compte valide",
+      reason_invalid_domain: "ce n'est pas un domaine valide"
     },
     user: {
       unknown: 'Inconnu',

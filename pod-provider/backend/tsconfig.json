@@ -1,0 +1,31 @@
+{
+  // Type-checks the backend's TypeScript files. Nothing is compiled: Node 22.18+
+  // runs .mts/.ts files directly by stripping their types, so the code that runs
+  // is the code in the repository. See docs/typescript.md.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node", "jest"],
+    "strict": true,
+    "noEmit": true,
+    // Only syntax Node can strip: no enums, namespaces or parameter properties.
+    "erasableSyntaxOnly": true,
+    // Imports name the file they load, extension included, as Node requires.
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    // TypeScript files can import the JavaScript that has not been converted
+    // yet; those JavaScript files are read for their types but not checked.
+    "allowJs": true,
+    "checkJs": false,
+    "maxNodeModuleJsDepth": 0
+  },
+  "include": ["**/*.ts", "**/*.mts", "**/*.cts"],
+  "exclude": ["node_modules", "data", "p1-fixtures"]
+}

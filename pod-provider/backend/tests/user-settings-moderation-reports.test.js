@@ -1,6 +1,6 @@
 'use strict';
 
-const serviceDefinition = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
 
 function createService(publishResult = { ok: true, canonicalIntentId: 'intent-123' }) {
   return {

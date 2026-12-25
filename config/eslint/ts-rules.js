@@ -2,10 +2,15 @@ const tsEslint = require('typescript-eslint');
 const path = require('path');
 
 const files = ['**/*.ts'];
+// The backend's TypeScript has its own compiler settings (pod-provider/backend/tsconfig.json)
+// and is type-checked by `yarn typecheck` there, so it is linted without type information
+// by eslint.config.js instead of against the root project.
+const ignores = ['pod-provider/backend/**'];
 
 module.exports = tsEslint.config(
   {
     files,
+    ignores,
     languageOptions: {
       parser: tsEslint.parser,
       parserOptions: {
@@ -16,11 +21,13 @@ module.exports = tsEslint.config(
   // Restrict typescript configs to ts files...
   ...[...tsEslint.configs.recommendedTypeChecked, ...tsEslint.configs.stylisticTypeChecked].map(config => ({
     ...config,
-    files
+    files,
+    ignores
   })),
   {
     name: 'additional ts rules',
     files,
+    ignores,
     rules: {
       '@typescript-eslint/await-thenable': 'warn',
       '@typescript-eslint/ban-ts-comment': 'off',

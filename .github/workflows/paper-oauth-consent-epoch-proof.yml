@@ -1,0 +1,146 @@
+name: Paper PDS OAuth consent epoch and refresh replay proof — Redis 8.2
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-oauth-consent-epoch-proof.yml'
+      - 'pod-provider/backend/services/oauth/oauth-api.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-session-registry.service.mts'
+      - 'pod-provider/backend/utils/oauth-browser-session-policy.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent-challenge.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-par.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-dpop-nonce.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-authorization.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
+      - 'pod-provider/backend/utils/oauth-refresh-atomic-policy.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.js'
+      - 'pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.js'
+      - 'pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.js'
+      - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.js'
+      - 'pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs'
+      - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/paper-oauth-consent-epoch-proof.yml'
+      - 'pod-provider/backend/services/oauth/**'
+      - 'pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.js'
+      - 'pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.js'
+      - 'pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.js'
+      - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.js'
+      - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oauth-consent-epoch-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  redis-oauth-epoch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0
+        ports:
+          - 6398:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: test
+      SEMAPPS_AVAILABLE_LOCALES: en
+      SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
+      SEMAPPS_HOME_URL: https://paper.example.org
+      PAPER_OAUTH_EPOCH_REDIS_DISPOSABLE: confirmed
+      PAPER_OAUTH_EPOCH_REDIS_URL: redis://127.0.0.1:6398
+      ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+      ATPROTO_PDS_WRITE_TEST_DISPOSABLE: confirmed
+      ATPROTO_PDS_OAUTH_TEST_DISPOSABLE: confirmed
+      ATPROTO_PDS_OAUTH_REDIS_URL: redis://127.0.0.1:6398
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax-check OAuth, replay and PDS authority
+        run: |
+          set -euo pipefail
+          node -e "require('./pod-provider/backend/utils/oauth-browser-session-policy.mts')"
+          node -e "require('./pod-provider/backend/utils/oauth-refresh-atomic-policy.mts')"
+          # Moleculer's fabric recursively loads every .js and .mts file in
+          # services/!(utils)/**/*.{js,mts} as a service schema. Helpers must
+          # not be placed under services/oauth or provider startup fails.
+          node - <<'NODE'
+          const fs=require('node:fs');
+          const dir='pod-provider/backend/services/oauth';
+          const offenders=fs.readdirSync(dir).filter(name=>
+            (name.endsWith('.js') && !name.endsWith('.service.js')) ||
+            (name.endsWith('.mts') && !name.endsWith('.service.mts')));
+          if(offenders.length)throw Error('OAuth helper in auto-loaded service directory');
+          const policy=require('./pod-provider/backend/utils/oauth-refresh-atomic-policy.mts');
+          if(typeof policy.ISSUE_REFRESH!=='string'||
+             typeof policy.ROTATE_REFRESH!=='string')throw Error('OAuth Redis policy missing');
+          console.log('PASS: OAuth utilities excluded from Moleculer recursive service loader');
+          NODE
+          node --check pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.js
+          node --check pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.js
+          node --check pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.js
+          node --check pod-provider/backend/scripts/proof-oauth-browser-session-redis.js
+          node --check pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs
+          node --check pod-provider/backend/scripts/proof-provider-pds-oauth.js
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs
+      - name: Install exact locked backend runtime without package scripts
+        run: |
+          set -euo pipefail
+          npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+          # The OAuth services import moleculer, ioredis and jose, so they are
+          # loaded (node --check doesn't parse .mts) once the dependencies are installed.
+          node -e "require('./pod-provider/backend/services/oauth/oauth-api.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-session-registry.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-consent.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-consent-challenge.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-par.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-dpop-nonce.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-code-store.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-authorization.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-token.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-refresh-session.service.mts')"
+      - name: Verify production OAuth browser session signing and malformed cookie safety
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.js
+      - name: Verify owner bearer requires provider-issued RS256 signature
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs
+      - name: Verify cross-replica Redis browser-session logout and denial
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-browser-session-redis.js
+      - name: Verify Redis 8.2 single-use PAR, consent challenge and DPoP nonce
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.js
+      - name: Verify Redis 8.2 consent epoch and two-replica refresh CAS
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.js
+      - name: Verify provider signed DPoP PDS and revoke-reapprove
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-provider-pds-oauth.js

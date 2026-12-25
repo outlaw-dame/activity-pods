@@ -1,0 +1,193 @@
+name: Paper OAuth PostgreSQL recovery fence — PostgreSQL 18 + Redis 8.2
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-oauth-pg-restore-fence.yml'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v1.sql'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v2-owner-consent.sql'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql'
+      - 'pod-provider/backend/candidates/oauth-pg-epoch-reader.js'
+      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-authorization.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent.service.mts'
+      - 'pod-provider/backend/tests/oauth-production-release-fuse-node.test.cjs'
+      - 'pod-provider/backend/candidates/oauth-initial-owner-epoch-issuer.cjs'
+      - 'pod-provider/backend/candidates/oauth-initial-owner-consent-coordinator.cjs'
+      - 'pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs'
+      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v3-bound-commit-intents.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v4-commit-only-reconciliation.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql'
+      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs'
+      - 'pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs'
+      - 'pod-provider/backend/candidates/oauth-external-witness-reader.js'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/paper-oauth-pg-restore-fence.yml'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql'
+      - 'pod-provider/backend/candidates/oauth-pg-epoch-reader.js'
+      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-authorization.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent.service.mts'
+      - 'pod-provider/backend/tests/oauth-production-release-fuse-node.test.cjs'
+      - 'pod-provider/backend/candidates/oauth-initial-owner-epoch-issuer.cjs'
+      - 'pod-provider/backend/candidates/oauth-initial-owner-consent-coordinator.cjs'
+      - 'pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs'
+      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v3-bound-commit-intents.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v4-commit-only-reconciliation.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql'
+      - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql'
+      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
+      - 'pod-provider/backend/candidates/oauth-external-witness-reader.js'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-oauth-pg-restore-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oauth-pg-restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: paper_probe
+          POSTGRES_PASSWORD: probe_local_only
+          POSTGRES_DB: atproto_signed_repo_proof_test
+        ports:
+          - 5549:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_probe -d atproto_signed_repo_proof_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      independent-witness:
+        image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: witness_probe
+          POSTGRES_PASSWORD: fixture_witness_only
+          POSTGRES_DB: oauth_witness_disposable
+        ports:
+          - 5550:5432
+        options: >-
+          --health-cmd "pg_isready -U witness_probe -d oauth_witness_disposable"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0
+        ports:
+          - 6398:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: test
+      SEMAPPS_AVAILABLE_LOCALES: en
+      SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
+      SEMAPPS_HOME_URL: https://paper.example.org
+      PAPER_OAUTH_PG_RESTORE_DISPOSABLE: confirmed
+      PAPER_OAUTH_PG_EPOCH_DISPOSABLE: confirmed
+      PAPER_OAUTH_PG_RESTORE_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5549/atproto_signed_repo_proof_test
+      PAPER_OAUTH_EPOCH_REDIS_DISPOSABLE: confirmed
+      PAPER_OAUTH_EPOCH_REDIS_URL: redis://127.0.0.1:6398
+      PAPER_OAUTH_WITNESS_DSN: postgres://witness_probe:fixture_witness_only@127.0.0.1:5550/oauth_witness_disposable
+    steps:
+      - name: Checkout pinned source without persistent credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check recovery fixture syntax and nonactivated status
+        run: |
+          set -euo pipefail
+          node --check pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-external-witness.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
+          node --check pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
+          node --check pod-provider/backend/candidates/oauth-external-witness-reader.js
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql
+          node --check pod-provider/backend/candidates/oauth-pg-epoch-reader.js
+          node --check pod-provider/backend/candidates/oauth-initial-owner-epoch-issuer.cjs
+          node --check pod-provider/backend/candidates/oauth-initial-owner-consent-coordinator.cjs
+          node --check pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs
+          if grep -R -nE 'oauth-initial-owner-(epoch-issuer|consent-coordinator)' pod-provider/backend/services; then
+            echo '::error::Nonactivated enrollment OAuth bridge cannot be imported by runtime services'
+            exit 1
+          fi
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql
+          grep -q 'FOR SHARE OF e,s,i' pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql
+          grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql
+          if grep -R -nE 'paper-atproto-canonical-authority-v[45]-oauth-.*\.sql' pod-provider/backend/services; then
+            echo '::error::OAuth PG candidate must not be loaded into production services'
+            exit 1
+          fi
+      - name: Install exact locked backend dependencies without lifecycle scripts
+        run: |
+          set -euo pipefail
+          npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+          # These load moleculer (and the services ioredis and jose), so they are
+          # checked once the dependencies are installed.
+          node -e "require('./pod-provider/backend/utils/oauth-pg-epoch-policy.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-token.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-refresh-session.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-code-store.service.mts')"
+      - name: Reject production PDS OAuth issuance and restored Redis JWT reuse
+        env:
+          NODE_ENV: production
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
+        run: |
+          node --check pod-provider/backend/tests/oauth-production-release-fuse-node.test.cjs
+          node --test pod-provider/backend/tests/oauth-production-release-fuse-node.test.cjs
+      - name: Prove owner-bound first grant staging and restored Redis ES256 denial
+        env:
+          PAPER_ACCOUNTS_DISPOSABLE: confirmed
+          PAPER_JOURNAL_BOUND_SAI_DISPOSABLE: confirmed
+          PAPER_OAUTH_WORM_READBACK_DISPOSABLE: confirmed
+          PAPER_OAUTH_WORM_HIGHWATER_DISPOSABLE: confirmed
+          PAPER_OAUTH_WITNESS_DISPOSABLE: confirmed
+          PAPER_OWNER_OAUTH_REDIS_DISPOSABLE: confirmed
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
+        run: |
+          set -euo pipefail
+          node --test pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs
+      - name: Prove monotonic PG revocation survives a restored Redis grant
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs
+      - name: Prove separated witness survives primary PG and Redis rollback
+        env:
+          PAPER_OAUTH_WITNESS_DISPOSABLE: confirmed
+          PAPER_OAUTH_WORM_READBACK_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-external-witness.mjs

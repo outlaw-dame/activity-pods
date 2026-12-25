@@ -10,3 +10,10 @@ export { default as UserMenu } from './components/UserMenu';
 // Messages
 export { default as englishMessages } from './messages/en';
 export { default as frenchMessages } from './messages/fr';
+
+// Media
+export { prepareMediaUpload } from './media/prepareMediaUpload';
+export type { PreparedMedia, PrepareMediaOptions } from './media/prepareMediaUpload';
+
+// Direct messages (ActivityPub with MLS, and ATProto chat)
+export * from './dm/index';

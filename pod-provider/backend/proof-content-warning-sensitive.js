@@ -6,7 +6,7 @@ const {
   deriveCanonicalWarningAndSensitive,
   normalizeObjectContentWarning,
   normalizeActivityContentWarning
-} = require('./utils/content-warning');
+} = require('./utils/content-warning.mts');
 
 let passed = 0;
 const ok = (name, fn) => {

@@ -1,0 +1,4 @@
+**
+!docker/
+!docker/fuseki/
+!docker/fuseki/hosted-rehearsal-entrypoint.sh

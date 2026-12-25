@@ -13,13 +13,18 @@
   ],
   "scripts": {
     "build": "parcel build && yalc publish --push --changed",
-    "watch": "nodemon --ext ts,tsx,js --watch src --exec 'yarn build'"
+    "watch": "nodemon --ext ts,tsx,js --watch src --exec 'yarn build'",
+    "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
+    "@noble/ciphers": "2.1.1",
+    "@noble/hashes": "^2.2.0",
     "@semapps/activitypub-components": "1.1.2",
     "@semapps/semantic-data-provider": "1.1.2",
     "http-link-header": "^1.1.2",
     "jwt-decode": "^3.0.0",
+    "mediabunny": "1.66.5",
+    "ts-mls": "^1.6.2",
     "url-join": "^4.0.1"
   },
   "peerDependencies": {
@@ -38,6 +43,7 @@
     "@parcel/transformer-typescript-types": "2.12.0",
     "@types/url-join": "^4.0.1",
     "react": "^18.2.0",
+    "react-dom": "^18.2.0",
     "react-admin": "^4.11.0",
     "react-router-dom": "^6.1.0",
     "typescript": ">=3.0.0",

@@ -17,10 +17,15 @@
  *
  * If OG fetch fails or the Note already has publisher-provided preview claims,
  * the object is returned unmodified.
+ *
+ * The card image is our own copy (utils/card-image-pins.mts): pinned in the
+ * media pipeline while the post exists and named by our media link, on both
+ * networks. A Delete releases the post's images.
  */
 
 const { hasType } = require('@semapps/ldp');
-const { fetchOpenGraph } = require('../utils/opengraph');
+const { fetchOpenGraph } = require('../utils/opengraph.mts');
+const { CardImagePins } = require('../utils/card-image-pins.mts');
 
 // ---------------------------------------------------------------------------
 // URL extraction helpers
@@ -307,51 +312,159 @@ const shouldEnrich = activity =>
   typeof activity.object === 'object' &&
   hasType(activity.object, 'Note');
 
-const enrichActivity = async activity => {
-  if (!shouldEnrich(activity)) return activity;
+const actorOf = activity => {
+  const actor = activity?.actor;
+  if (typeof actor === 'string') return actor;
+  return typeof actor?.id === 'string' ? actor.id : null;
+};
+
+const idOf = value => {
+  if (typeof value === 'string') return value;
+  return typeof value?.id === 'string' ? value.id : null;
+};
+
+/**
+ * Returns { activity, pending }: the enriched activity, and, when its card
+ * image was pinned under a placeholder holder because the post has no id yet,
+ * { holder, image } to move onto the post's id once it is stored.
+ */
+const enrichActivity = async (activity, pins, collectionUri) => {
+  if (!shouldEnrich(activity)) return { activity };
 
   const note = activity.object;
-  if (hasExplicitPreviewClaims(note)) return activity;
+  if (hasExplicitPreviewClaims(note)) return { activity };
 
   const url = extractFirstPreviewUrl(note);
-  if (!url) return activity;
+  if (!url) return { activity };
 
-  const ogData = await fetchOpenGraph(url);
-  if (!ogData) return activity;
+  let ogData = await fetchOpenGraph(url);
+  if (!ogData) return { activity };
+
+  let pending;
+  if (ogData.thumbUrl && pins?.enabled) {
+    const noteId = idOf(note);
+    // A Create may leave out its actor (the outbox fills it in): the outbox's
+    // own address then stands in, it only has to be unique to this post.
+    const holder = noteId || CardImagePins.pendingHolder(actorOf(activity) || collectionUri);
+    const link = holder ? await pins.pin(ogData.thumbUrl, holder) : null;
+    if (link) {
+      if (!noteId) pending = { holder, image: ogData.thumbUrl };
+      ogData = { ...ogData, thumbUrl: link };
+    }
+  }
 
   return {
-    ...activity,
-    object: enrichNoteWithLinkPreview(note, ogData)
+    activity: {
+      ...activity,
+      object: enrichNoteWithLinkPreview(note, ogData)
+    },
+    pending
   };
+};
+
+const PENDING_META = 'linkPreviewPendingCardPin';
+
+/** After the post is stored: pin its card image under its id, drop the placeholder. */
+const settlePendingPin = async (pins, pending, result) => {
+  const objectId = idOf(result?.object) || pending.storedObjectId;
+  if (!objectId) return; // keep the placeholder pin rather than lose the image
+  // The placeholder is released only once the post id holds the image, so
+  // the stored card never names an image nobody holds.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (await pins.pin(pending.image, objectId)) {
+      await pins.release(pending.holder);
+      return;
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------
 // Moleculer middleware
 // ---------------------------------------------------------------------------
 
-const LinkPreviewMiddleware = () => ({
-  name: 'LinkPreviewMiddleware',
-  localAction: (next, action) => {
-    // Only intercept outbound: inbox posts are foreign content, not ours to enrich.
-    if (action.name !== 'activitypub.outbox.post') {
-      return next;
-    }
-
-    return async ctx => {
-      if (!ctx.params || typeof ctx.params !== 'object') {
-        return next(ctx);
+const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
+  let pins = pinsOverride;
+  const cardPins = () => {
+    pins ||= new CardImagePins();
+    return pins;
+  };
+  return {
+    name: 'LinkPreviewMiddleware',
+    localAction: (next, action) => {
+      // The outbox stores the post's object here, before its side effects run.
+      // Noting its id (and that storing began) tells a failed post apart from
+      // one whose object was stored anyway: SemApps rolls back only the
+      // activity, never the object, so that object still names our image.
+      if (action.name === 'activitypub.object.process') {
+        return async ctx => {
+          const pending = ctx.meta?.[PENDING_META];
+          if (!pending) return next(ctx);
+          pending.storing = true;
+          const processed = await next(ctx);
+          pending.storedObjectId = idOf(processed?.object) || pending.storedObjectId;
+          return processed;
+        };
+      }
+      // Only intercept outbound: inbox posts are foreign content, not ours to enrich.
+      if (action.name !== 'activitypub.outbox.post') {
+        return next;
       }
 
-      const { collectionUri, ...activity } = ctx.params;
-      const enriched = await enrichActivity(activity);
+      return async ctx => {
+        if (!ctx.params || typeof ctx.params !== 'object') {
+          return next(ctx);
+        }
 
-      ctx.params = collectionUri ? { collectionUri, ...enriched } : enriched;
-      return next(ctx);
-    };
-  }
-});
+        const { collectionUri, ...activity } = ctx.params;
+        const { activity: enriched, pending } = await enrichActivity(activity, cardPins(), collectionUri);
+
+        ctx.params = collectionUri ? { collectionUri, ...enriched } : enriched;
+        // Shared (by reference) with the calls the outbox makes, see above;
+        // taken off again so it never reaches the caller's meta.
+        if (pending) {
+          ctx.meta ||= {};
+          ctx.meta[PENDING_META] = pending;
+        }
+        let result;
+        try {
+          result = await next(ctx);
+        } catch (error) {
+          if (pending) {
+            if (pending.storedObjectId) {
+              // The object was stored before the failure and is still there:
+              // its id takes over the pin, as for a post that went out.
+              settlePendingPin(cardPins(), pending, null).catch(() => {});
+            } else if (!pending.storing) {
+              // Nothing was stored: nothing should hold its card image.
+              cardPins()
+                .release(pending.holder)
+                .catch(() => {});
+            }
+            // Storing began but its id is unknown: the placeholder keeps the
+            // image rather than risk a stored post naming one nobody holds.
+          }
+          throw error;
+        } finally {
+          if (pending) delete ctx.meta[PENDING_META];
+        }
+
+        // Neither of these holds up the post; both log their own failures.
+        if (pending) settlePendingPin(cardPins(), pending, result).catch(() => {});
+        if (hasType(activity, 'Delete')) {
+          const deletedId = idOf(activity.object);
+          if (deletedId)
+            cardPins()
+              .release(deletedId)
+              .catch(() => {});
+        }
+        return result;
+      };
+    }
+  };
+};
 
 module.exports = LinkPreviewMiddleware;
 module.exports.extractFirstPreviewUrl = extractFirstPreviewUrl;
 module.exports.enrichNoteWithLinkPreview = enrichNoteWithLinkPreview;
 module.exports.buildLinkPreviewAttachment = buildLinkPreviewAttachment;
+module.exports.enrichActivity = enrichActivity;

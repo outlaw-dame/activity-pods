@@ -16,7 +16,7 @@ const {
   CURRENT_SCHEMA_VERSION,
   TRUST_SOURCE_TYPES,
   TRUST_SOURCE_SCOPES
-} = require('../lib/user-settings-validators');
+} = require('../lib/user-settings-validators.mts');
 
 // ---------------------------------------------------------------------------
 // validateFilter
@@ -60,6 +60,70 @@ describe('validateFilter', () => {
     expect(validateFilter({ pattern: 'spam', expiresAt: 'tomorrow' })).toMatch(/expiresAt/);
   });
 
+  test('accepts the Mastodon-style and app display fields', () => {
+    expect(validateFilter({ pattern: 'gore', action: 'blur' })).toBeNull();
+    expect(
+      validateFilter({
+        pattern: 'finale',
+        action: 'warn',
+        presentation: 'dim',
+        contexts: ['home', 'thread', 'search'],
+        enabled: false,
+        scope: 'tags',
+        reach: 'related',
+        title: 'Spoilers'
+      })
+    ).toBeNull();
+  });
+
+  test('rejects bad display fields', () => {
+    expect(validateFilter({ pattern: 'x', contexts: ['timeline'] })).toMatch(/contexts/);
+    expect(validateFilter({ pattern: 'x', contexts: 'home' })).toMatch(/contexts/);
+    expect(validateFilter({ pattern: 'x', enabled: 'no' })).toMatch(/enabled/);
+    expect(validateFilter({ pattern: 'x', action: 'warn', presentation: 'shout' })).toMatch(/presentation/);
+    expect(validateFilter({ pattern: 'x', action: 'hide', presentation: 'dim' })).toMatch(/warn filters only/);
+    expect(validateFilter({ pattern: 'x', scope: 'links' })).toMatch(/scope/);
+    expect(validateFilter({ pattern: 'x', reach: 'far' })).toMatch(/reach/);
+    expect(validateFilter({ pattern: 'x', title: 'a'.repeat(101) })).toMatch(/title/);
+  });
+
+  test('a filter sent with only a duration gets an end date', () => {
+    const before = Date.now();
+    const { data, error } = prepareForContainer('filters', { pattern: 'x', duration: '1d' });
+    expect(error).toBeNull();
+    const end = Date.parse(data.expiresAt);
+    expect(end).toBeGreaterThanOrEqual(before + 24 * 60 * 60 * 1000);
+    expect(end).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60 * 1000);
+  });
+
+  test('an end date given is kept, and null clears it', () => {
+    const given = '2027-01-01T00:00:00.000Z';
+    expect(prepareForContainer('filters', { pattern: 'x', duration: '1w', expiresAt: given }).data.expiresAt).toBe(given);
+    const cleared = prepareForContainer('filters', { pattern: 'x', duration: 'indefinite', expiresAt: null });
+    expect(cleared.error).toBeNull();
+    expect(cleared.data.expiresAt).toBeUndefined();
+  });
+
+  test('clearing the end date of a timed filter makes it indefinite instead of giving it a new end date', () => {
+    const { data, error } = prepareForContainer('filters', { pattern: 'x', duration: '1d', expiresAt: null });
+    expect(error).toBeNull();
+    expect(data.expiresAt).toBeUndefined();
+    expect(data.duration).toBe('indefinite');
+  });
+
+  test('a duration named like a built-in property is rejected, not turned into an end date', () => {
+    for (const duration of ['constructor', 'toString', '__proto__']) {
+      const { data, error } = prepareForContainer('filters', { pattern: 'x', duration });
+      expect(error).toMatch(/duration must be one of/);
+      expect(data.expiresAt).toBeUndefined();
+    }
+  });
+
+  test('a single context is kept as a list', () => {
+    const { data } = prepareForContainer('filters', { pattern: 'x', contexts: ['home'] });
+    expect(data.contexts).toEqual(['home']);
+  });
+
   test('rejects unsupported schemaVersion', () => {
     expect(validateFilter({ pattern: 'spam', schemaVersion: 2 })).toMatch(/unsupported schemaVersion/);
   });
@@ -74,8 +138,8 @@ describe('validateFilter', () => {
     expect(validateFilter({ pattern: 'spam', action: '' })).toMatch(/action/);
   });
 
-  test('FILTER_ACTIONS covers hide, warn, filter', () => {
-    expect([...FILTER_ACTIONS].sort()).toEqual(['filter', 'hide', 'warn']);
+  test('FILTER_ACTIONS covers hide, warn, filter, blur', () => {
+    expect([...FILTER_ACTIONS].sort()).toEqual(['blur', 'filter', 'hide', 'warn']);
   });
 
   test('FILTER_MATCH_TYPES and FILTER_DURATIONS stay stable', () => {
@@ -201,7 +265,19 @@ describe('validateAppConsent', () => {
 
   test('KNOWN_CONSENT_SCOPES contains expected values', () => {
     expect([...KNOWN_CONSENT_SCOPES].sort()).toEqual(
-      ['app:overrides', 'read:moderation', 'read:trust', 'write:moderation', 'write:trust'].sort()
+      [
+        'app:overrides',
+        'read:chat',
+        'read:feeds',
+        'read:moderation',
+        'read:trust',
+        'write:blocks',
+        'write:chat',
+        'write:feeds',
+        'write:moderation',
+        'write:mutes',
+        'write:trust'
+      ].sort()
     );
   });
 
@@ -474,7 +550,7 @@ describe('validateForContainer', () => {
 // Service-level validation wiring (using Moleculer ServiceBroker)
 // ---------------------------------------------------------------------------
 const { ServiceBroker } = require('moleculer');
-const UserSettingsApiService = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService } = require('../services/dashboard/user-settings-api.service.mts');
 
 describe('user-settings-api.create validation wiring', () => {
   let broker;

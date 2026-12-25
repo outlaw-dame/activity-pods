@@ -1,0 +1,33 @@
+name: Oxigraph independent volume recovery
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/oxigraph-independent-volume-recovery.yml'
+      - 'pod-provider/oxigraph/proof-independent-recovery.sh'
+      - 'pod-provider/oxigraph/proof-independent-recovery.mjs'
+      - 'pod-provider/scripts/triplestore-migration/store.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Qualify separate restored volume on the deployed image
+        env:
+          PAPEL_OXIGRAPH_RECOVERY: confirmed
+        run: bash pod-provider/oxigraph/proof-independent-recovery.sh
+      - name: Upload fixture-only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxigraph-independent-recovery
+          path: measurements/oxigraph-recovery/
+          if-no-files-found: error
+          retention-days: 30

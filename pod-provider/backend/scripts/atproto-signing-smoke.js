@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 "use strict";
 
+const { requireInternalToken } = require('./lib/internal-token');
+
 /**
  * atproto-signing-smoke.js
  *
@@ -23,12 +25,13 @@
  *
  * Environment variables (all optional, defaults match local dev):
  *   ATPROTO_SMOKE_BASE_URL              default: http://localhost:3004
- *   ACTIVITYPODS_TOKEN                  default: test-atproto-signing-token-local
+ *   ACTIVITYPODS_TOKEN                  required: the backend's internal token
  *   ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID  default: http://localhost:3000/atproto365133
  */
 
+
 const BASE_URL = process.env.ATPROTO_SMOKE_BASE_URL || "http://localhost:3000";
-const TOKEN = process.env.ACTIVITYPODS_TOKEN || "test-atproto-signing-token-local";
+const TOKEN = requireInternalToken();
 const CANONICAL_ACCOUNT_ID =
   process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || "http://localhost:3000/atproto365133";
 

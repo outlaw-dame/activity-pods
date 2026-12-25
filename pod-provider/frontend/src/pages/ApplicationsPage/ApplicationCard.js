@@ -7,6 +7,7 @@ import CloudOffIcon from '@mui/icons-material/CloudOff';
 import LoopIcon from '@mui/icons-material/Loop';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { arraysEqual, getLangString } from '../../utils';
+import { getAppLaunchUrl, isAppDescription } from '../../utils/providerApps';
 import AppSettingsDialog from './AppSettingsDialog';
 
 const useStyles = makeStyles(theme => ({
@@ -60,7 +61,6 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }) => {
   const classes = useStyles();
   const translate = useTranslate();
   const [locale] = useLocaleState();
-  const appDomain = new URL(app.id).host;
 
   useEffect(() => {
     (async () => {
@@ -78,6 +78,13 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }) => {
     })();
   }, [app, setRemoteApp, setIsOffline]);
 
+  // The Pod's stored copy of a registered app may be old: show the app's current name, picture and address.
+  const shownApp = isAppDescription(remoteApp, app.id) ? remoteApp : app;
+  const thumbnail = shownApp['interop:applicationThumbnail'];
+  // Where the app opens, which can be another address than its description's.
+  const appDomain = new URL(shownApp['oidc:client_uri'] || app.id, app.id).host;
+  const name = getLangString(shownApp['interop:applicationName'], locale);
+
   const isUpgradeRequired = useMemo(() => {
     if (remoteApp) {
       return !arraysEqual(app['interop:hasAccessNeedGroup'], remoteApp['interop:hasAccessNeedGroup']);
@@ -86,12 +93,12 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }) => {
 
   return (
     <Card className={classes.card}>
-      <img src={app['interop:applicationThumbnail']} alt={app['interop:applicationName']} className={classes.logo} />
+      <img src={thumbnail?.id || thumbnail} alt={name} className={classes.logo} />
       <Typography variant="h4" className={classes.title}>
-        {app['interop:applicationName']}
+        {name}
       </Typography>
       <Typography variant="body2" className={classes.description}>
-        {getLangString(app['interop:applicationDescription'], locale)}
+        {getLangString(shownApp['interop:applicationDescription'], locale)}
       </Typography>
       <Typography variant="body2" className={classes.url}>
         {appDomain}
@@ -129,16 +136,18 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }) => {
           />
         )
       )}
-      <a
-        href={isOffline ? undefined : app['oidc:client_uri']}
+      <Button
+        component={isOffline ? 'button' : 'a'}
+        variant="contained"
+        color="primary"
+        disabled={isOffline}
+        href={isOffline ? undefined : getAppLaunchUrl(shownApp, CONFIG.BACKEND_URL)}
         target="_blank"
         rel="noopener noreferrer"
         className={classes.link}
       >
-        <Button variant="contained" color="primary" disabled={isOffline}>
-          {translate('app.action.open_app')}
-        </Button>
-      </a>
+        {translate('app.action.open_app')}
+      </Button>
       {isRegistered && (
         <IconButton onClick={() => setOpenSettings(true)} aria-label={translate('app.action.app_settings')}>
           <SettingsIcon />

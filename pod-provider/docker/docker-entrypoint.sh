@@ -1,17 +1,29 @@
-#!/bin/bash
-
-set -e
-
+#!/bin/sh
+set -eu
 cd /app/frontend
 
-echo "Updating the build/index.html file to use ${REACT_APP_CONFIG_URL} as a config url..."
+# Substitute only the expected script tag. Parse and escape the configured URL
+# rather than interpolating arbitrary environment text into a sed expression.
+node <<'NODE'
+const fs = require('node:fs');
+const raw = process.env.REACT_APP_CONFIG_URL;
+let url;
+try {
+  url = new URL(raw);
+} catch {
+  throw new Error('REACT_APP_CONFIG_URL must be an absolute HTTP(S) URL');
+}
+if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
+  throw new Error('REACT_APP_CONFIG_URL must be HTTP(S) without credentials');
+}
+const escaped = url.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const file = 'build/index.html';
+const html = fs.readFileSync(file, 'utf8');
+const pattern = /<script id="config-script" src="[^"]*"><\/script>/g;
+if ([...html.matchAll(pattern)].length !== 1) {
+  throw new Error('Expected exactly one runtime config script tag');
+}
+fs.writeFileSync(file, html.replace(pattern, () => '<script id="config-script" src="' + escaped + '"></script>'));
+NODE
 
-# Replace REACT_APP_CONFIG_URL set during build with runtime env var
-# See https://stackoverflow.com/a/7189727
-sed -r -i -e 's|<script id="config-script" src="([^"]*)"></script>|<script id="config-script" src="'"${REACT_APP_CONFIG_URL}"'"></script>|g' /app/frontend/build/index.html
-
-# Execute the CMD (usually "serve")
 exec "$@"
-
-# Prevent the container to exit
-tail -f /dev/null

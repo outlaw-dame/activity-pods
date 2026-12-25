@@ -1,9 +1,46 @@
 const urlJoin = require('url-join');
 
+// OIDC errors can contain untrusted OAuth request parameters. Never render
+// them as HTML or log token-bearing Error objects.
+const ERROR_HTML_ENTITIES = Object.freeze({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+});
+function escapeOidcError(value) {
+  return String(value ?? '').slice(0, 2048).replace(/[&<>"']/gu, char => ERROR_HTML_ENTITIES[char]);
+}
+
+// The provider signs its session and interaction cookies with this key. Without
+// one, oidc-provider fails on the first cookie it sets, so every authorization
+// request answers 500 while discovery still works. Refuse to start instead.
+const MIN_COOKIE_SECRET_LENGTH = 32;
+function assertCookieSecret(secret) {
+  // Surrounding whitespace doesn't count: 32 spaces is not a key.
+  if (typeof secret !== 'string' || secret.trim().length < MIN_COOKIE_SECRET_LENGTH) {
+    throw new Error(
+      `SEMAPPS_COOKIE_SECRET must be set to a random value of at least ${MIN_COOKIE_SECRET_LENGTH} characters ` +
+        '(e.g. openssl rand -base64 48); the OIDC provider cannot sign its session cookies without it'
+    );
+  }
+  return secret;
+}
+
+// For an error that is not an OIDC protocol error, log only its class name and
+// Node error code (both fixed identifiers), never its message.
+function unexpectedErrorKind(error) {
+  if (!(error instanceof Error)) return {};
+  const kind = {};
+  const name = error.constructor && error.constructor.name;
+  if (typeof name === 'string' && /^[A-Za-z]{1,40}$/u.test(name)) kind.errorName = name;
+  if (typeof error.code === 'string' && /^ERR_[A-Z0-9_]{1,60}$/u.test(error.code)) kind.nodeCode = error.code;
+  return kind;
+}
+
 // Inspired from https://github.com/CommunitySolidServer/CommunitySolidServer/blob/15a929a87e4ce00c0ed266e296405c8e4a22d4a7/config/identity/handler/base/provider-factory.json#L30
 module.exports = (settings, privateJwk) => ({
   claims: {
-    openid: ['azp'],
+    // auth_time and amr let middlewares/oidc-token-fence.mts refuse a token by when and how the person signed in.
+    // amr does not tell the app which passkey was used (utils/oidc-credential-fence.mts).
+    openid: ['azp', 'auth_time', 'amr'],
     webid: ['webid']
   },
   extraParams: [
@@ -14,7 +51,7 @@ module.exports = (settings, privateJwk) => ({
   clientDefaults: { id_token_signed_response_alg: privateJwk.alg },
   clockTolerance: 120,
   cookies: {
-    keys: [settings.cookieSecret],
+    keys: [assertCookieSecret(settings.cookieSecret)],
     long: { signed: true, maxAge: 86400000 },
     short: { signed: true }
   },
@@ -101,16 +138,13 @@ module.exports = (settings, privateJwk) => ({
     url: async (ctx, interaction) => {
       switch (interaction?.prompt?.name) {
         case 'login': {
-          const loginUrl = new URL(urlJoin(settings.frontendUrl, '/login'));
-          loginUrl.searchParams.set('interaction_id', interaction.jti);
-          loginUrl.searchParams.set('client_id', interaction?.params?.client_id);
-          loginUrl.searchParams.set('redirect', interaction.returnTo);
-          if (interaction?.params?.is_signup === 'true') loginUrl.searchParams.set('signup', true); // Extra param
-          return loginUrl.toString();
+          // oidc-provider scopes its signed interaction cookie to this path.
+          // The same endpoint receives the authenticated form completion.
+          return urlJoin(settings.baseUrl, '/.oidc/login-completed');
         }
 
         default: {
-          console.error('Unknown interaction', interaction);
+          throw new Error('Unsupported OIDC interaction');
         }
       }
     }
@@ -150,7 +184,14 @@ module.exports = (settings, privateJwk) => ({
     Session: 31536000
   },
   renderError: async (ctx, out, error) => {
-    console.error(error);
+    const errorCode = typeof error?.error === 'string' &&
+      /^[a-z_]{1,48}$/u.test(error.error) ? error.error : 'unspecified';
+    const statusCode = Number.isSafeInteger(error?.statusCode) ? error.statusCode : null;
+    console.error('OIDC error response', {
+      errorCode,
+      statusCode,
+      ...(errorCode === 'unspecified' ? unexpectedErrorKind(error) : {})
+    });
     ctx.type = 'html';
     ctx.body = `
       <!DOCTYPE html>
@@ -160,8 +201,8 @@ module.exports = (settings, privateJwk) => ({
       <body>
         <div>
           <h1>Error</h1>
-          ${Object.entries(out)
-            .map(([key, value]) => `<pre><strong>${key}</strong>: ${value}</pre>`)
+          ${Object.entries(out && typeof out === 'object' ? out : {}).slice(0, 16)
+            .map(([key, value]) => `<pre><strong>${escapeOidcError(key)}</strong>: ${escapeOidcError(value)}</pre>`)
             .join('')}
         </div>
       </body>

@@ -14,7 +14,7 @@ const {
   inferApTypeFromMime,
   normalizeMediaAttachment,
   normalizeObjectMediaAttachments
-} = require('./utils/media-attachments');
+} = require('./utils/media-attachments.mts');
 const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
 
 let passed = 0;
@@ -181,7 +181,7 @@ ok('Document with Mastodon description → mapped to AP name', () => {
 console.log('\n§ 5  normalizeMediaAttachment — Link type');
 
 ok('Link image/jpeg (old-style `href`) → Image with url', () => {
-  // extractMediaAttachmentLinks in long-form-text.js produces {type:'Image', href:...}
+  // extractMediaAttachmentLinks in long-form-text.mts produces {type:'Image', href:...}
   // which is a kind of Link; this should be re-homed to url
   const item = {
     type: 'Image',
@@ -274,7 +274,7 @@ ok('Video multi-version url array → same reference (valid FEP-1311)', () => {
   assert.strictEqual(normalizeMediaAttachment(item), item);
 });
 
-ok('Image preserves digestMultibase + size + focalPoint + blurHash', () => {
+ok('Image preserves digestMultibase + size + focalPoint + blurhash (from blurHash)', () => {
   const item = {
     type: 'Image',
     href: 'https://example.com/cow.jpg',
@@ -292,7 +292,7 @@ ok('Image preserves digestMultibase + size + focalPoint + blurHash', () => {
   assert.equal(result.size, 9045);
   assert.equal(result.digestMultibase, 'zQmaeDPzhNL32WQZnnzB1H6QJWvvFNEHdViDB71yrxyXU1t');
   assert.deepStrictEqual(result.focalPoint, [0.0, 0.5]);
-  assert.equal(result.blurHash, 'LGF5?xYk^6#M@-5c,1J5@[or[Q6.');
+  assert.equal(result.blurhash, 'LGF5?xYk^6#M@-5c,1J5@[or[Q6.');
 });
 
 // ============================================================================

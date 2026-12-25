@@ -1,0 +1,3 @@
+# Legacy RDF cryptographic dependency candidate
+
+Exact delivery scans identify 16 high-severity matches for node-forge 0.10.0. Registry metadata artifact 16416597068 (workflow 48570179124) supplies the exact npm tarball, SHA-512 integrity and engine range for 1.4.1. Both locks use that release with explicit resolution/override. The previous consumers are the three vc-js legacy crypto-ld, jsonld-signatures and rdf-canonize dependencies. No unrelated signing package upgrade is intended. Major-version compatibility requires actual npm/Yarn installation, legacy RSA sign/verify and tamper rejection, RDF canonicalization, fresh scan. No deployment or release threshold change.

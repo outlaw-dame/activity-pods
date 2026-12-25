@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const pollService = require('./services/polls-manager.service');
+const { PollsManagerService: pollService } = require('./services/polls-manager.service.mts');
 
 let passed = 0;
 let failed = 0;

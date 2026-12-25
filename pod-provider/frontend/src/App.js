@@ -18,7 +18,6 @@ import DataResourcePage from './pages/DataPage/DataShowPage';
 import SettingsPage from './pages/SettingsPage/SettingsPage';
 import SettingsOwnerDashboardPage from './pages/SettingsPage/SettingsOwnerDashboardPage';
 import SettingsProviderDashboardPage from './pages/SettingsPage/SettingsProviderDashboardPage';
-import SettingsAtprotoLinkPage from './pages/SettingsPage/SettingsAtprotoLinkPage';
 import AdvancedSettingsPage from './pages/SettingsPage/AdvancedSettingsPage';
 import SettingsPasswordPage from './pages/SettingsPage/SettingsPasswordPage';
 import SettingsEmailPage from './pages/SettingsPage/SettingsEmailPage';
@@ -29,6 +28,7 @@ import AuthorizePage from './pages/AuthorizePage/AuthorizePage';
 import UserPage from './pages/UserPage';
 import RedirectPage from './pages/RedirectPage';
 import InvitePage from './pages/InvitePage/InvitePage';
+import IntentPage from './pages/IntentPage/IntentPage';
 import ApplicationsPage from './pages/ApplicationsPage/ApplicationsPage';
 import LoginPage from './pages/LoginPage';
 import NetworkPage from './pages/NetworkPage/NetworkPage';
@@ -42,6 +42,9 @@ import PublicProfilePage from './pages/SettingsPage/ProfilesPage/PublicProfilePa
 import PrivateProfilePage from './pages/SettingsPage/ProfilesPage/PrivateProfilePage';
 import ModerationPage from './pages/SettingsPage/ModerationPage';
 import ModerationListsPage from './pages/SettingsPage/ModerationListsPage';
+import AccountMovePage from './pages/SettingsPage/AccountMovePage';
+import IdentityPage from './pages/SettingsPage/IdentityPage';
+import MastodonImportPage from './pages/SettingsPage/MastodonImportPage';
 import AppPermissionsPage from './pages/SettingsPage/AppPermissionsPage';
 import TrustSourcesPage from './pages/SettingsPage/TrustSourcesPage';
 import MrfControlPage from './pages/SettingsPage/MrfControlPage';
@@ -87,9 +90,11 @@ const App = () => (
           <Route path="/" element={<HomePage />} />
           <Route path="/u/:id" element={<UserPage />} />
           <Route path="/r" element={<RedirectPage />} />
+          <Route path="/reset-password" element={<Navigate to="/login?reset_password=1" replace />} />
           <Route path="/initialize" element={<ProfileCreatePage />} />
           <Route path="/authorize" element={<AuthorizePage />} />
           <Route path="/invite/:capability" element={<InvitePage />} />
+          <Route path="/i/:intentType" element={<IntentPage />} />
           <Route path="/groups">
             <Route path="create" element={<CreateGroupPage />} />
           </Route>
@@ -118,11 +123,13 @@ const App = () => (
             </Route>
             <Route path="email" element={<SettingsEmailPage />} />
             <Route path="password" element={<SettingsPasswordPage />} />
-            <Route path="atproto-link" element={<SettingsAtprotoLinkPage />} />
             <Route path="locale" element={<SettingsLocalePage />} />
             <Route path="advanced" element={<AdvancedSettingsPage />} />
             <Route path="export" element={<SettingsExportPage />} />
             <Route path="delete" element={<SettingsDeletePage />} />
+            <Route path="move" element={<AccountMovePage />} />
+            <Route path="identity" element={<IdentityPage />} />
+            <Route path="import" element={<MastodonImportPage />} />
             <Route path="moderation" element={<ModerationListsPage />} />
             <Route path="moderation/reports" element={<OwnerModerationPage />} />
             <Route path="moderation/rules" element={<ModerationPage />} />

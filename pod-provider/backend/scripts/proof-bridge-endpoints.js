@@ -17,6 +17,9 @@
 
 'use strict';
 
+const { requireInternalToken } = require('./lib/internal-token');
+
+
 const fetch = require('node-fetch');
 
 // ---------------------------------------------------------------------------
@@ -451,7 +454,7 @@ async function testResolveProfileMedia(base, token) {
 
 (async () => {
   const base = env('BACKEND_BASE_URL', 'http://localhost:3000');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken();
 
   console.log(`\nBridge Endpoint Proof  [${base}]`);
   console.log('='.repeat(60));

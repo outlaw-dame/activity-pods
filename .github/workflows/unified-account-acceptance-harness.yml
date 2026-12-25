@@ -1,0 +1,23 @@
+name: Unified account acceptance harness
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/scripts/unified-account-live-proof.js'
+      - 'pod-provider/backend/tests/unified-account-live-proof-node.test.cjs'
+      - '.github/workflows/unified-account-acceptance-harness.yml'
+  push:
+    branches: [test/unified-account-no-seed-acceptance]
+permissions:
+  contents: read
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: node --test pod-provider/backend/tests/unified-account-live-proof-node.test.cjs

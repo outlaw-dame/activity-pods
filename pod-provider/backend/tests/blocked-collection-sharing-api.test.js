@@ -1,4 +1,6 @@
-const serviceDefinition = require('../services/blocked-collection-sharing-api.service');
+const {
+  BlockedCollectionSharingApiService: serviceDefinition
+} = require('../services/blocked-collection-sharing-api.service.mts');
 
 describe('blocked-collection-sharing-api service', () => {
   function createService(overrides = {}) {

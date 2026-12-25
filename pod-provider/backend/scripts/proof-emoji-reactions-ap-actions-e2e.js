@@ -1,6 +1,6 @@
 const assert = require('assert');
 const { ServiceBroker } = require('moleculer');
-const HashtagNormalizationMiddleware = require('../middlewares/hashtag-normalization');
+const { HashtagNormalizationMiddleware } = require('../middlewares/hashtag-normalization.mts');
 
 async function run() {
   const broker = new ServiceBroker({

@@ -3,8 +3,8 @@ const {
   normalizeArticleObject,
   normalizeLongFormActivity,
   extractMediaAttachmentLinks
-} = require('../utils/long-form-text');
-const { normalizeActivityPubObjectHashtags } = require('../utils/hashtags');
+} = require('../utils/long-form-text.mts');
+const { normalizeActivityPubObjectHashtags } = require('../utils/hashtags.mts');
 
 const rawArticle = {
   type: 'Article',

@@ -1,4 +1,7 @@
-const serviceDefinition = require('../services/dashboard/user-settings-api.service');
+jest.mock('node-fetch', () => jest.fn());
+
+const fetch = require('node-fetch');
+const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
 
 describe('user-settings hashtag follows', () => {
   function createServiceContext() {
@@ -81,6 +84,54 @@ describe('user-settings hashtag follows', () => {
     ctx.params = { data: { tag: '#hello' } };
     const unfollowResult = await serviceDefinition.actions.unfollowHashtag.call(service, ctx);
     expect(unfollowResult.data.hashtags.map(item => item.tag)).toEqual(['привет', 'ぼっち・ざ・ろっく']);
+  });
+
+  test('an import can follow its tags without notifications', async () => {
+    const { service, ctx } = createServiceContext();
+
+    ctx.params = { data: { tags: ['#AI', 'ArtificialIntelligence', '#ai'], options: { notify: false } } };
+    const importResult = await serviceDefinition.actions.importFollowedHashtags.call(service, ctx);
+    expect(importResult.data.added).toBe(2);
+    expect(importResult.data.hashtags.map(item => [item.tag, item.notify, item.includeCrossProtocol])).toEqual([
+      ['ai', false, true],
+      ['artificialintelligence', false, true]
+    ]);
+
+    // Without options an import keeps notifications on, as before.
+    ctx.params = { data: { tags: '#Hello' } };
+    const defaultImport = await serviceDefinition.actions.importFollowedHashtags.call(service, ctx);
+    expect(defaultImport.data.hashtags.find(item => item.tag === 'hello').notify).toBe(true);
+  });
+
+  test('tells the sidecar the whole followed-tag list after each change, without failing the save', async () => {
+    const { service, ctx } = createServiceContext();
+    service.settings.followedTagsSidecarUrl = 'http://sidecar:8080';
+    service.settings.followedTagsSidecarToken = 'secret';
+    service.settings.followedTagsSidecarSync = true;
+    fetch.mockReset();
+    fetch.mockResolvedValue({ ok: true, status: 200 });
+
+    ctx.params = { data: { tags: ['#AI', 'ArtificialIntelligence'], options: { notify: false } } };
+    await serviceDefinition.actions.importFollowedHashtags.call(service, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toBe('http://sidecar:8080/internal/followed-tags');
+    expect(init).toMatchObject({ method: 'PUT', headers: { authorization: 'Bearer secret' } });
+    expect(JSON.parse(init.body)).toEqual({
+      webId: 'http://localhost:3000/alice/profile/card#me',
+      tags: ['ai', 'artificialintelligence']
+    });
+
+    // A sidecar that is down costs one retry and a log line, never the person's change.
+    fetch.mockReset();
+    fetch.mockRejectedValue(new Error('down'));
+    ctx.params = { data: { tag: '#llm' } };
+    await expect(serviceDefinition.actions.followHashtag.call(service, ctx)).resolves.toBeTruthy();
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(service.logger.warn).toHaveBeenCalled();
   });
 
   test('rejects oversized hashtag import payloads', async () => {

@@ -3,6 +3,13 @@
 module.exports = {
   app: {
     action: {
+      adjust_profile_picture: 'Adjust your profile picture',
+      fit_whole_photo: 'Fit whole photo',
+      use_photo_as_is: 'Use photo as is',
+      use_this_crop: 'Use this crop',
+      zoom_in: 'Zoom in',
+      zoom_out: 'Zoom out',
+      choose_profile_picture: 'Choose a profile picture',
       accept: 'Accept',
       accept_contact_request: 'Accept contact request',
       add: 'Add',
@@ -10,7 +17,6 @@ module.exports = {
       add_location: 'Add an address',
       copy: 'Copy to clipboard',
       create_invite_link: 'Create Invite Link',
-      edit_profile: 'Edit my profile',
       edit_public_profile: 'Edit public profile',
       edit_private_profile: 'Edit private profile',
       ignore: 'Ignore',
@@ -19,11 +25,10 @@ module.exports = {
       login: 'Login with an account',
       open_app: 'Open application',
       link_atproto_account: 'Link your ATProto account',
-      continue_to_bluesky: 'Continue to Bluesky',
-      atproto_link_starting: 'Starting link flow...',
       delete_app: 'Delete application',
       open: 'Open',
       reject: 'Reject',
+      skip_optional_permissions: 'Continue without optional permissions',
       reject_contact_request: 'Reject contact request',
       remove_contact: 'Remove contact',
       send: 'Send',
@@ -117,7 +122,6 @@ module.exports = {
       settings_email: 'Update email address',
       settings_password: 'Update password',
       settings_locale: 'Change language',
-      settings_atproto_link: 'Link ATProto account',
       add_contact: 'Send a connection request',
       create_profile: 'Create your profile',
       authorize: 'Authorization required',
@@ -147,20 +151,25 @@ module.exports = {
       private_profile: 'Private profile',
       private_profile_desc: 'Visible only by my contact',
       public_profile: 'Public profile',
-      public_profile_desc: 'Visible by everyone, without restriction',
+      public_profile_desc: 'Your name, picture and bio, visible to everyone',
       profile_metadata: 'Profile fields',
       profile_metadata_field: 'Field',
       author_attribution: 'Author attribution domains',
+      discoverable: 'Discoverable',
       email: 'Email address',
       password: 'Password',
       addresses: 'My addresses',
       address: '%{smart_count} address |||| %{smart_count} addresses',
       locale: 'Language',
-      atproto_link: 'ATProto account',
-      atproto_link_description: 'Link an existing external ATProto account',
       export: 'Export all my data',
       delete: 'Delete my Pod',
       developer_mode: 'Developer mode',
+      atproto_identity: 'ATProto identity',
+      atproto_identity_description: 'The keys of your DID and the recent changes to it',
+      move_account_here: 'Move an account here',
+      move_account_here_description: 'Bring your followers from another Fediverse account',
+      mastodon_import: 'Import from Mastodon',
+      mastodon_import_description: 'Follows, blocks, mutes and blocked domains from CSV exports',
       moderation: 'Moderation',
       app_permissions: 'App Permissions',
       trust_sources: 'Trust Sources',
@@ -195,9 +204,23 @@ module.exports = {
       read_outbox: 'Read my outbox',
       post_outbox: 'Post in my outbox',
       query_sparql_endpoint: 'Search on my data',
+      create_social_group: 'Create social communities through my provider',
+      read_social_groups: 'Read communities I am allowed to access',
       create_wac_group: 'Create and manage permissions groups',
       create_collection: 'Create and manage collections',
       update_webid: 'Update my identity (WebId)',
+      write_blocks: 'Block and unblock accounts for me, on every network',
+      write_blocks_help:
+        'A block works as if I made it in Settings: it is sent on ActivityPub and Bluesky, ends follows both ways and stays until it is removed. The app can also remove any of my blocks.',
+      write_mutes: 'Mute and unmute accounts for me, on every network',
+      write_mutes_help:
+        'A mute works as if I made it in Settings: it stays on my Pod and applies in every app. The muted account is not told. The app can also remove any of my mutes.',
+      read_moderation: 'See my filters, mutes, blocks and moderation settings',
+      read_moderation_help:
+        'The app uses them to hide what I asked to hide, the same way my other apps do. It cannot change them.',
+      write_moderation: 'Change my filters and moderation settings, and mute accounts for me',
+      write_moderation_help:
+        'The app can read my filters, mutes, blocks and moderation settings, add, change and remove filters and settings, and mute accounts for me (a mute applies in every app). A block it adds stays in Settings only, and it can remove a block or mute only if I also let it block or mute for me.',
       unknown: 'Unknown special right "%{key}"'
     },
     card: {
@@ -209,6 +232,7 @@ module.exports = {
       contact_requests: 'New contact requests'
     },
     input: {
+      zoom: 'Zoom',
       about_you: 'A few words about you',
       message: 'Message',
       atproto_pds_url: 'ATProto PDS URL',
@@ -218,7 +242,6 @@ module.exports = {
       user_id: 'User ID',
       email: 'Email',
       current_password: 'Current password',
-      atproto_link_activitypods_password: 'Your MyPod.local password',
       new_password: 'New password',
       confirm_new_password: 'Confirm new password',
       provider_url: 'Provider URL',
@@ -233,9 +256,13 @@ module.exports = {
       profile_field_type_link: 'Link',
       profile_field_value: 'Value',
       profile_field_rel_me: 'Use rel=me',
-      author_attribution_domain: 'Allowed domain'
+      author_attribution_domain: 'Allowed domain',
+      profile_picture: 'Profile picture'
     },
     helper: {
+      adjust_profile_picture:
+        'Drag the photo to move it and use the slider or pinch to zoom. The circle shows what people will see.',
+      profile_picture: 'Tap the box to pick a photo from your device, then press Save.',
       add_contact: 'To add an user to your network, you need to know his ID (format: @bob@server.com).',
       user_id: 'Enter the ID of the person you want to contact',
       about_you: 'Introduce yourself briefly so the person can identify you',
@@ -243,14 +270,6 @@ module.exports = {
         'Sending a message to %{username} will give him/her the right to see your profile, in order to be able to respond.',
       profile_visibility: 'Your profile is visible only by users you have accepted in your network',
       share_contact: 'To connect with someone you know, you can create a link below.',
-      atproto_link:
-        'Use this page to link an external ATProto account. Enter your current ActivityPods password, then continue in the ATProto provider OAuth screen.',
-      atproto_link_passwords:
-        'Step 1: enter your ActivityPods password here. Step 2: on the Bluesky page, sign in with your Bluesky handle/email and Bluesky password.',
-      atproto_link_activitypods_password: 'This is your local MyPod.local password, not your Bluesky password.',
-      atproto_link_identifier_hint:
-        'If provided, this identifier is sent to Bluesky as a login hint. Use the exact account you intend to sign into.',
-      atproto_link_send_login_hint: 'Send identifier to Bluesky as login hint',
       location_comment: 'Additional information to help find this place',
       login: 'Sign in to your personal space',
       signup: 'Create your personal space',
@@ -276,6 +295,8 @@ module.exports = {
         'Add profile fields like pronouns, website or portfolio links. Link fields may include rel=me for verification.',
       author_attribution:
         'Allow websites to credit your fediverse profile in link previews. Enter bare domains like example.com.',
+      discoverable:
+        'Your profile can be suggested to people, your public posts can show up in search, and relays can share them with other servers. Turn this off to keep them out.',
       public_profile_view: 'You are viewing your public profile, visible by everyone',
       private_profile_view: 'You are viewing your private profile, visible only by your contacts',
       create_group: 'Please select on the list below the provider that you wish to use to create your group',
@@ -284,6 +305,8 @@ module.exports = {
       cannot_add_addresses: 'You cannot add addresses because your provider did not configure a MapBox access token'
     },
     message: {
+      authorization_verification_failed:
+        'Unable to verify provider authorization or safely open the application. Check the Pod session and application callback.',
       copied_to_clipboard: 'Copied !',
       loading_invite_link: 'Loading...',
       loading_invite_link_failed: 'Loading failed',
@@ -304,6 +327,7 @@ module.exports = {
       cannot_display_resource: 'For security reasons, this resource cannot be displayed here'
     },
     notification: {
+      profile_picture_crop_failed: 'That photo could not be cropped. Try again, or use the photo as is.',
       contact_request_accepted: 'Contact request accepted',
       contact_request_ignored: 'Contact request ignored',
       contact_request_rejected: 'Contact request rejected',
@@ -321,6 +345,10 @@ module.exports = {
       reset_password_error: 'An error occurred',
       signup_network_error: 'Network error. Please try again.',
       password_changed: 'Password changed successfully',
+      password_changed_sign_in_again:
+        'Your password was changed, so you were signed out everywhere. Sign in with your new password.',
+      passkey_sign_in_again:
+        'For your safety, changing passkeys or app passwords needs a recent sign-in. Sign in again to continue.',
       new_password_error: 'An error occurred',
       invalid_password: 'Invalid password',
       locale_changed: 'Language changed successfully',
@@ -350,11 +378,83 @@ module.exports = {
       contact_link_copying_failed: 'Copying contact link failed. Please manually copy it: \n%{link}',
       already_connected: 'You are already connected with the person who invited you.',
       export_failed: 'The export failed: %{error}',
-      profile_metadata_verification_summary: '%{verified} of %{total} links verified',
-      atproto_link_success: 'ATProto account linked successfully',
-      atproto_link_password_required: 'Please enter your MyPod.local password to continue',
-      atproto_link_start_failed: 'Unable to start ATProto link flow: %{error}',
-      atproto_link_start_failed_generic: 'Unable to start ATProto link flow'
+      profile_metadata_verification_summary: '%{verified} of %{total} links verified'
+    },
+    atproto_identity: {
+      title: 'ATProto identity',
+      intro:
+        'Your ATProto identity (your DID) lists the rotation keys allowed to change it, in priority order. By default only this provider holds one, as on Bluesky.',
+      recovery_key_hint:
+        'Most people don’t need a recovery key of their own. If you want one, you make it on your own computer with standard tools such as goat, and add it with your password and a code sent by mail. See',
+      recovery_key_guide: 'the ATProto account recovery guide',
+      load_failed: 'Unable to load your identity: %{error}',
+      no_identity: 'This account has no did:plc identity on this provider yet.',
+      identity: 'Your identity',
+      rotation_keys: 'Rotation keys, highest priority first',
+      key_provider: 'This provider’s key',
+      key_other_above: 'Another key, ranked above this provider’s',
+      key_other: 'Another key',
+      drift:
+        'Your identity in the PLC directory differs from what this provider expects (%{codes}). If you did not make this change yourself, check it now.',
+      pending: 'A change to your identity is being sent to the PLC directory.',
+      provider_has_no_authority:
+        'This provider no longer holds a key for your identity, so it cannot change it. Use your own key and standard tools.',
+      history: 'Recent changes to your identity',
+      signed_by_provider: 'Signed by this provider',
+      signed_by_other: 'Signed by another key',
+      notices: 'Notices'
+    },
+    fediverse_move: {
+      title: 'Move an account here',
+      intro:
+        'To move from another Fediverse account (for example on Mastodon), first add that old account below as an alias of this one. Then, on your old server, open the account migration settings ("Move to a different account"), enter this account and press "Move followers". Your followers will then follow this account automatically.',
+      this_account: 'This account',
+      aliases: 'Old accounts (aliases)',
+      no_aliases: 'No alias yet.',
+      alias_input: 'Old account (@user@server or profile URL)',
+      add_alias: 'Add alias',
+      remove_alias: 'Remove alias',
+      alias_added: 'Alias added. You can now press "Move followers" on your old server.',
+      alias_removed: 'Alias removed.',
+      moved_to: 'This account has moved to %{target}.',
+      load_failed: 'Unable to load the account move settings: %{error}'
+    },
+    mastodon_import: {
+      title: 'Import from Mastodon',
+      intro:
+        'Upload a CSV file from Mastodon (Preferences > Import and export > Data export). Each account is looked up on its server, so large files take a while. At most %{max} rows are imported per file.',
+      type: 'File type',
+      type_following: 'Follows (following_accounts.csv)',
+      type_blocks: 'Blocked accounts (blocked_accounts.csv)',
+      type_mutes: 'Muted accounts (muted_accounts.csv)',
+      type_domain_blocks: 'Blocked domains (blocked_domains.csv)',
+      choose_file: 'Choose CSV file',
+      start: 'Import',
+      progress: 'Imported %{done} of %{total} rows',
+      truncated: 'The file has more than %{max} rows; only the first %{max} were imported.',
+      summary: 'Result',
+      problems: 'Rows that were not imported',
+      status_followed: 'Followed',
+      status_blocked: 'Blocked',
+      status_muted: 'Muted',
+      status_domain_blocked: 'Domain blocked',
+      status_already_present: 'Already present',
+      status_skipped: 'Skipped',
+      status_invalid: 'Invalid row',
+      status_failed: 'Failed',
+      failed: 'Import failed: %{error}',
+      domain_blocks_not_enforced:
+        'The blocked domains were saved as trust sources. This server currently only logs activities from them (trust evaluation in observe mode); they are not rejected yet.',
+      reason_blocked: 'you block this account or its domain',
+      reason_block_check_failed: 'your blocks could not be checked, so it was not followed',
+      reason_target_unreachable: 'the account could not be reached',
+      reason_invalid_target: 'not a valid account address',
+      reason_not_an_actor: 'not an ActivityPub account',
+      reason_timeout: 'timed out; run the import again to retry',
+      reason_failed: 'could not be imported',
+      reason_self: 'this is your own account',
+      reason_invalid_account_address: 'not a valid account address',
+      reason_invalid_domain: 'not a valid domain'
     },
     user: {
       unknown: 'Unknown',

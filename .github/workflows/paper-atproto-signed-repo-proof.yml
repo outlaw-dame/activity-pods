@@ -1,0 +1,450 @@
+name: ATProto signed repository v3 — disposable PostgreSQL 18 proof
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-atproto-signed-repo-proof.yml'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
+      - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
+      - 'pod-provider/backend/services/core/atproto-provisioning.mts'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v6-repo-writer-oauth-lock.sql'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v7-session-oauth.sql'
+  workflow_dispatch:
+
+# Never accumulate an unbounded queue of expensive PG/Jena and backend builds
+# for superseded commits on the same PR. Other PRs stay isolated.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  signed-empty-repository:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: atproto_signed_repo_proof_test
+          POSTGRES_USER: paper_probe
+          POSTGRES_PASSWORD: probe_local_only
+        ports:
+          - 5548:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_probe -d atproto_signed_repo_proof_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout trusted PR code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check before dependency installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/genesis.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/store.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/proof.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/reference-interop.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-authority.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-moleculer.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-authority.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/projection-recovery.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/projection-recovery.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/fuseki-fence.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/fuseki-fence-proof.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/cross-store-live.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-account-lookup.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-account-lookup.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-consent-fence.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-operation-ticket.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-activitypods-adapter.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-per-user-live.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pod-fence-child.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-lease-ticket.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-lease-ticket-canonical-gate.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-canonical-authority-live.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-native-sai-consent-activation-live.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-journal-bound-sai-live.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/journal-bound-sai-pg-attestor.mjs
+          node --check pod-provider/backend/candidates/journal-bound-consent-issuer.js
+          node --check pod-provider/backend/candidates/journal-bound-consent-issuer.test.cjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/journal-bound-sai-pg-attestor.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-sai-pg-attested-live.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-writer-login.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-exact-runtime-privileges.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-writer-live.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-projection-worker-role.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-ops.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-worker-live.test.mjs
+          node -e "require('./pod-provider/backend/utils/atproto-canonical-pg-authority.mts')"
+          # node --check does not parse TypeScript, and no dependencies are
+          # installed yet: check the native fence's syntax with its types removed.
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/utils/atproto-sai-native-fence.mts
+          node --check /tmp/chk.mjs
+          node --check pod-provider/backend/tests/support/require-with-stubs.cjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/new-signup-cross-authority.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/new-signup-cross-authority.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/sync-xrpc-candidate.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/sync-xrpc-candidate.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/sync-multirecord-xrpc.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pds-write-xrpc-candidate.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pds-write-xrpc.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-signup-pds-attestation.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/postseal-signup-completion-evidence.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/postseal-hosted-signup.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-bridge-role-admission.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/fixed-origin-pds-https.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-record-write-consent-fence.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/signed-single-record.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/single-record-writer.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/single-record-writer.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-outbox-dispatch.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-outbox-dispatch.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/signed-record-projection.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-generation-ticket.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-writer.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-writer.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-car-export.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-car-export.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-commit-proof.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-commit-proof.test.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-redpanda-publisher.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-redpanda-receipts.mjs
+          node --check pod-provider/backend/candidates/atproto-signed-repo-proof/native-redpanda-live.test.mjs
+          node --check pod-provider/backend/candidates/postgres-account-lifecycle.js
+
+      - name: Install integrity-locked proof dependencies (no lifecycle scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof \
+            --ignore-scripts --no-audit --no-fund
+
+      - name: Check for high/critical dependency advisories
+        shell: bash
+        run: |
+          npm audit --prefix pod-provider/backend/candidates/atproto-signed-repo-proof \
+            --omit=dev --audit-level=high
+
+      - name: Run complete signed-repository and transaction acceptance
+        env:
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          PAPER_ACCOUNTS_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test --prefix pod-provider/backend/candidates/atproto-signed-repo-proof
+
+      - name: Verify canonical-PG requirement for signed projection tickets
+        env:
+          NODE_ENV: test
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/pg-lease-ticket-canonical-gate.test.mjs
+
+      - name: Prove restricted canonical PG roles and competing revocation
+        env:
+          NODE_ENV: test
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/candidates/atproto-signed-repo-proof/pg-canonical-authority-live.mjs
+
+      - name: Validate native SAI evidence parser and attestor deny-by-default
+        env:
+          NODE_ENV: test
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+          ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.test.mjs
+
+      - name: Prove initial native-SAI consent admission and immutable PG revocation
+        env:
+          NODE_ENV: test
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/candidates/atproto-signed-repo-proof/pg-native-sai-consent-activation-live.mjs
+
+      - name: Prove journal-bound native SAI attestor deny-first operation and role rules
+        env:
+          NODE_ENV: test
+          PAPER_ACCOUNTS_DISPOSABLE: confirmed
+          ATPROTO_SAI_ACTIVATION_DISPOSABLE: confirmed
+          ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: confirmed
+          PAPER_JOURNAL_BOUND_SAI_DISPOSABLE: confirmed
+        run: |
+          set -euo pipefail
+          node --test pod-provider/backend/candidates/journal-bound-consent-issuer.test.cjs
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/journal-bound-sai-pg-attestor.test.mjs
+
+      - name: Prove journal-bound SAI consent over real PostgreSQL 18 signup v1-v6 and reservation v4
+        env:
+          NODE_ENV: test
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          PAPER_ACCOUNTS_DISPOSABLE: confirmed
+          PAPER_JOURNAL_BOUND_SAI_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/candidates/atproto-signed-repo-proof/pg-journal-bound-sai-live.mjs
+
+      - name: Independently verify against Bluesky reference repository implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/atproto-reference"
+          npm install --prefix "$RUNNER_TEMP/atproto-reference" \
+            --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
+            @atproto/repo@0.11.0 kafkajs@2.2.4
+          export ATPROTO_REFERENCE_REPO_ENTRY="$RUNNER_TEMP/atproto-reference/node_modules/@atproto/repo/dist/index.js"
+          test -f "$ATPROTO_REFERENCE_REPO_ENTRY"
+          node pod-provider/backend/candidates/atproto-signed-repo-proof/reference-interop.mjs
+          # The full-MST candidate is still nonactivated and cannot pull a
+          # runtime version from npm. The exact same separately pinned
+          # upstream library is injected for its disposable PG18 proof.
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-writer.test.mjs
+          # Isolated PG18 logins + actual @atproto/repo MST + restricted CAS.
+          # No public route or production data is involved.
+          NODE_ENV=test \
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_WRITER_ROLE_TEST_DISPOSABLE=confirmed \
+          PAPER_OAUTH_PG_EPOCH_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-writer-live.test.mjs
+          # Different restricted projection login: lease, exact signed head,
+          # Jena-readback-gated ACK, stale epoch, and canonical revoke.
+          NODE_ENV=test \
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_PROJECTION_ROLE_TEST_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-worker-live.test.mjs
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-car-export.test.mjs
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/sync-multirecord-xrpc.test.mjs
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/native-commit-proof.test.mjs
+          # This fixture exercises the actual HTTP edge with a canonical-PG
+          # row lock, upstream MST signer, native outbox and projection CAS.
+          # Its provider-auth callback is disposable, never production OAuth.
+          NODE_ENV=test \
+          ATPROTO_PDS_WRITE_TEST_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/pds-write-xrpc.test.mjs
+          # The new-account release probe reads current Solid/PG evidence,
+          # independently requests real loopback XRPC over HTTP, verifies
+          # the signed genesis CAR and only then enters the v4 PG completion.
+          NODE_ENV=test \
+          PAPER_ACCOUNTS_DISPOSABLE=confirmed \
+          PAPER_ACCOUNT_COMPLETION_DISPOSABLE=confirmed \
+          APODS_ACCOUNT_RESERVATION_DISPOSABLE=confirmed \
+          ATPROTO_PDS_ATTESTATION_DISPOSABLE=confirmed \
+          ATPROTO_PDS_EGRESS_TEST_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DISPOSABLE=confirmed \
+          ATPROTO_REPO_PROOF_DSN=postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test \
+            node --test pod-provider/backend/candidates/atproto-signed-repo-proof/postseal-hosted-signup.test.mjs
+
+
+      - name: Start disposable pinned Redpanda 26.2.7 broker (local Kafka listener only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --rm --name paper-native-redpanda \
+            --publish 127.0.0.1:19092:19092 \
+            docker.redpanda.com/redpandadata/redpanda:v26.2.7 \
+            redpanda start \
+            --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092 \
+            --rpc-addr 0.0.0.0:33145 \
+            --advertise-rpc-addr 127.0.0.1:33145 \
+            --mode dev-container --smp 1 --default-log-level=warn
+          ready=false
+          for attempt in $(seq 1 45); do
+            if docker exec paper-native-redpanda rpk cluster info \
+              -X brokers=127.0.0.1:9092 >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+
+      - name: Prove real all-ISR broker ACK, historic event bytes, replay dedupe and >1 MiB topic
+        env:
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REDPANDA_TEST_DISPOSABLE: confirmed
+          ATPROTO_REDPANDA_BROKERS: '127.0.0.1:19092'
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ATPROTO_REFERENCE_REPO_ENTRY="$RUNNER_TEMP/atproto-reference/node_modules/@atproto/repo/dist/index.js"
+          export ATPROTO_KAFKAJS_ENTRY="$RUNNER_TEMP/atproto-reference/node_modules/kafkajs/index.js"
+          test -f "$ATPROTO_REFERENCE_REPO_ENTRY"
+          test -f "$ATPROTO_KAFKAJS_ENTRY"
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/native-redpanda-live.test.mjs
+
+      - name: Disposable Redpanda failure diagnostics
+        if: failure()
+        shell: bash
+        run: docker logs --tail=200 paper-native-redpanda || true
+
+      - name: Destroy disposable Redpanda broker
+        if: always()
+        shell: bash
+        run: docker rm -f paper-native-redpanda || true
+
+
+  real-fuseki-rdf-projection-fence:
+    name: Real PG18 + Jena TDB2 cross-store crash/fencing and restart
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: atproto_signed_repo_proof_test
+          POSTGRES_USER: paper_probe
+          POSTGRES_PASSWORD: probe_local_only
+        ports:
+          - 5548:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_probe -d atproto_signed_repo_proof_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - name: Checkout candidate proof
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run disposable Fuseki TDB2
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose-test.yml down -v || true
+          sudo rm -rf data/fuseki_test
+          mkdir -p data/fuseki_test
+          docker compose -f docker-compose-test.yml up -d fuseki_test
+          FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
+
+      - name: Prove real Jena conditional write, stale-fence rejection and contention
+        env:
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/fuseki-fence-proof.mjs prepare
+
+      - name: Install locked PG18 proof dependencies (no lifecycle scripts)
+        run: |
+          set -euo pipefail
+          npm ci --prefix backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+
+      - name: Prove combined real PG18 and Fuseki cross-store crash recovery
+        env:
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/cross-store-live.mjs prepare
+
+      - name: Prove real per-user Pod Jena consent and grant-fenced write
+        env:
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/pod-per-user-live.mjs prepare
+
+      - name: Prove forged privileged Fuseki consent cannot revive revoked PG authority
+        env:
+          NODE_ENV: test
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/pg-canonical-authority-live.mjs
+
+      - name: Restart persistent Fuseki TDB2
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose-test.yml restart fuseki_test
+          FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
+
+      - name: Verify fenced RDF projection persisted over restart
+        env:
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/fuseki-fence-proof.mjs verify
+
+      - name: Verify combined signed PostgreSQL and Jena state after restart
+        env:
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/cross-store-live.mjs verify
+
+      - name: Verify per-user grant/revocation durability after Fuseki restart
+        env:
+          ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
+          FUSEKI_URL: http://127.0.0.1:3040
+        run: |
+          set -euo pipefail
+          node backend/candidates/atproto-signed-repo-proof/pod-per-user-live.mjs verify
+
+      - name: Fuseki diagnostics
+        if: failure()
+        run: docker compose -f docker-compose-test.yml logs --no-color --tail=160 fuseki_test
+
+      - name: Destroy disposable RDF dataset
+        if: always()
+        run: |
+          docker compose -f docker-compose-test.yml down -v || true
+          sudo rm -rf data/fuseki_test

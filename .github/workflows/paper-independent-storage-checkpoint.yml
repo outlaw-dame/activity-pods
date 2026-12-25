@@ -1,0 +1,127 @@
+name: Independent storage checkpoint store — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-independent-storage-checkpoint.yml'
+      - 'pod-provider/independent-authority/storage-checkpoint-postgres*'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-signed-persistence-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-session.mjs'
+      - 'pod-provider/backend/utils/paper-postgres-tls.js'
+      - 'pod-provider/independent-authority/storage-transition-checkpoint-provisioning.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-commitment-publication.mjs'
+      - 'pod-provider/independent-authority/storage-transition-current-authority.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment-fixture.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-initialization-fixture.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-immutable-claim-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-recovery-manifest-fixture.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-immutable-claim.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-attempt-journal.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-recovery-manifest.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  independent-checkpoint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [race, signed]
+    services:
+      checkpoint:
+        image: postgres:18
+        env:
+          POSTGRES_DB: paper_independent_checkpoint_test
+          POSTGRES_USER: paper_checkpoint_fixture_admin
+          POSTGRES_PASSWORD: fixture_admin_local_only
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      NODE_ENV: test
+      PAPER_INDEPENDENT_STORAGE_CHECKPOINT_FIXTURE: confirmed
+      PAPER_HOSTED_RESERVATION_TLS_FIXTURE: confirmed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+      - name: Set up separate disposable checkpoint roles
+        env:
+          PG_CONTAINER: ${{ job.services.checkpoint.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test < pod-provider/independent-authority/storage-checkpoint-postgres-fixture.sql
+          reader="$(openssl rand -hex 32)"
+          writer="$(openssl rand -hex 32)"
+          echo "::add-mask::$reader"
+          echo "::add-mask::$writer"
+          printf "ALTER ROLE paper_checkpoint_reader PASSWORD '%s';\nALTER ROLE paper_checkpoint_writer PASSWORD '%s';\n" "$reader" "$writer" | docker exec -i "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test
+          printf 'PAPER_CHECKPOINT_READER_PASSWORD=%s\nPAPER_CHECKPOINT_WRITER_PASSWORD=%s\n' "$reader" "$writer" >> "$GITHUB_ENV"
+      - name: Race actual separate client processes and refuse mutations
+        if: matrix.mode == 'race'
+        run: node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs race
+      - name: Configure disposable hostname-verified checkpoint TLS
+        if: matrix.mode == 'signed'
+        env:
+          PG_CONTAINER: ${{ job.services.checkpoint.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/paper-checkpoint-tls"
+          mkdir -m 700 "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$dir/ca.key" -out "$dir/ca.pem" -subj '/CN=Paper checkpoint CI CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$dir/wrong.key" -out "$dir/wrong.pem" -subj '/CN=Paper unrelated CI CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$dir/server.key" -out "$dir/server.csr" -subj '/CN=checkpoint.railway.internal'
+          printf '%s\n' 'subjectAltName=DNS:checkpoint.railway.internal' 'extendedKeyUsage=serverAuth' 'basicConstraints=critical,CA:FALSE' > "$dir/server.ext"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" -CAcreateserial -days 1 -extfile "$dir/server.ext" -out "$dir/server.crt"
+          docker cp "$dir/server.crt" "$PG_CONTAINER:/tmp/checkpoint-server.crt"
+          docker cp "$dir/server.key" "$PG_CONTAINER:/tmp/checkpoint-server.key"
+          docker exec -u root "$PG_CONTAINER" sh -ec 'chown postgres:postgres /tmp/checkpoint-server.crt /tmp/checkpoint-server.key; chmod 0600 /tmp/checkpoint-server.crt /tmp/checkpoint-server.key'
+          docker exec "$PG_CONTAINER" psql -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_cert_file = '/tmp/checkpoint-server.crt'"
+          docker exec "$PG_CONTAINER" psql -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_key_file = '/tmp/checkpoint-server.key'"
+          docker exec "$PG_CONTAINER" psql -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl = 'on'"
+          docker exec -u postgres "$PG_CONTAINER" sh -ec 'hba="$PGDATA/pg_hba.conf"; { printf "%s\n" "hostnossl paper_independent_checkpoint_test paper_checkpoint_reader,paper_checkpoint_writer all reject" "hostssl paper_independent_checkpoint_test paper_checkpoint_reader,paper_checkpoint_writer all scram-sha-256"; cat "$hba"; } > "$hba.new"; mv "$hba.new" "$hba"'
+          docker restart "$PG_CONTAINER" >/dev/null
+          for i in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(docker exec "$PG_CONTAINER" psql -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test -XAt -c 'SHOW ssl')" = on
+          printf '%s\n' '127.0.0.1 checkpoint.railway.internal wrong-checkpoint.railway.internal' | sudo tee -a /etc/hosts >/dev/null
+          rm -f "$dir/ca.key" "$dir/wrong.key" "$dir/server.key"
+          printf 'PAPER_CHECKPOINT_CA_FILE=%s\nPAPER_CHECKPOINT_WRONG_CA_FILE=%s\n' "$dir/ca.pem" "$dir/wrong.pem" >> "$GITHUB_ENV"
+      - name: Signed provisioning and read-only response on actual checkpoint database
+        if: matrix.mode == 'signed'
+        run: node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs signed
+      - name: Abrupt server stop and recovery
+        if: matrix.mode == 'race'
+        env:
+          PG_CONTAINER: ${{ job.services.checkpoint.id }}
+        run: |
+          set -euo pipefail
+          docker kill --signal=KILL "$PG_CONTAINER"
+          docker start "$PG_CONTAINER"
+          for i in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$PG_CONTAINER" pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test
+          node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs recover
+      - name: Remove ephemeral checkpoint TLS material
+        if: always() && matrix.mode == 'signed'
+        run: rm -rf "$RUNNER_TEMP/paper-checkpoint-tls"

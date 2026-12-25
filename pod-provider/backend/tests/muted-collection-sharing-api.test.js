@@ -1,4 +1,6 @@
-const serviceDefinition = require('../services/muted-collection-sharing-api.service');
+const {
+  MutedCollectionSharingApiService: serviceDefinition
+} = require('../services/muted-collection-sharing-api.service.mts');
 
 describe('muted-collection-sharing-api service', () => {
   function createService(overrides = {}) {

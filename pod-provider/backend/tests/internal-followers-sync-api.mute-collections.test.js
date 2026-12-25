@@ -1,4 +1,6 @@
-const serviceDefinition = require('../services/internal-followers-sync-api.service');
+const {
+  InternalFollowersSyncApiService: serviceDefinition
+} = require('../services/internal-followers-sync-api.service.mts');
 
 describe('internal-followers-sync-api mute collection projections', () => {
   function createService(overrides = {}) {

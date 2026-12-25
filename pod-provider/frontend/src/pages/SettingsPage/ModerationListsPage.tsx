@@ -38,15 +38,17 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useNotify } from 'react-admin';
 import { useNavigate } from 'react-router-dom';
 import { dashboardApi } from './dashboardApi';
+import NamedModerationListsPanel from './NamedModerationListsPanel';
 
 type ListKind = 'mutes' | 'blocks';
-type SubjectProtocol = 'ap' | 'atproto';
+type SubjectProtocol = 'ap' | 'atproto' | 'atproto-list';
 
 type LdpResource = { '@id': string };
 
 type ModerationSubject = LdpResource & {
   subjectCanonicalId: string;
   subjectProtocol: string;
+  name?: string;
 };
 
 type SharingState = {
@@ -66,6 +68,22 @@ const PROTOCOL_OPTIONS: Array<{ value: SubjectProtocol; label: string }> = [
   { value: 'ap', label: 'ActivityPub' },
   { value: 'atproto', label: 'ATProto/Bluesky' }
 ];
+
+// Blocks only: subscribe to a Bluesky moderation list (blocks every account on it).
+const BLOCK_PROTOCOL_OPTIONS: Array<{ value: SubjectProtocol; label: string }> = [
+  ...PROTOCOL_OPTIONS,
+  { value: 'atproto-list', label: 'Bluesky block list' }
+];
+
+const PROTOCOL_LABELS: Record<string, string> = {
+  ...Object.fromEntries(BLOCK_PROTOCOL_OPTIONS.map(option => [option.value, option.label])),
+  // A subscription to a list (made from the Lists tab): every account on it is muted or blocked.
+  'atproto-list': 'Bluesky list',
+  'activitypub-list': 'ActivityPub list'
+};
+
+const protocolLabel = (protocol: string): string =>
+  (Object.prototype.hasOwnProperty.call(PROTOCOL_LABELS, protocol) && PROTOCOL_LABELS[protocol]) || 'ActivityPub';
 
 const LIST_META: Record<
   ListKind,
@@ -323,7 +341,7 @@ const ModerationListsPage = () => {
 
     const protocolCounts = listState.items.reduce(
       (acc, item) => {
-        if (item.subjectProtocol === 'atproto') {
+        if (item.subjectProtocol === 'atproto' || item.subjectProtocol === 'atproto-list') {
           acc.atproto += 1;
         } else {
           acc.ap += 1;
@@ -465,14 +483,18 @@ const ModerationListsPage = () => {
               onChange={event => updateDraft(kind, { subject: event.target.value })}
               onKeyDown={event => event.key === 'Enter' && void handleAddSubject(kind)}
               sx={{ flex: 1 }}
-              helperText="Examples: @user@example.org, https://example.org/users/alice, did:plc:..."
+              helperText={
+                draft.protocol === 'atproto-list'
+                  ? 'A bsky.app list link or at://did:plc:.../app.bsky.graph.list/... (moderation lists only)'
+                  : 'Examples: @user@example.org, https://example.org/users/alice, did:plc:...'
+              }
             />
             <FormControl size="small" sx={{ minWidth: 190 }}>
               <Select
                 value={draft.protocol}
                 onChange={event => updateDraft(kind, { protocol: event.target.value as SubjectProtocol })}
               >
-                {PROTOCOL_OPTIONS.map(option => (
+                {(kind === 'blocks' ? BLOCK_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS).map(option => (
                   <MenuItem key={option.value} value={option.value}>
                     {option.label}
                   </MenuItem>
@@ -525,16 +547,15 @@ const ModerationListsPage = () => {
                   <ListItemText
                     primary={
                       <Typography fontFamily="monospace" variant="body2">
-                        {item.subjectCanonicalId}
+                        {(item.subjectProtocol === 'atproto-list' || item.subjectProtocol === 'activitypub-list') &&
+                        item.name
+                          ? `${item.name} (${item.subjectCanonicalId})`
+                          : item.subjectCanonicalId}
                       </Typography>
                     }
                     secondary={
                       <Stack direction="row" spacing={1} mt={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
-                        <Chip
-                          label={item.subjectProtocol === 'atproto' ? 'ATProto/Bluesky' : 'ActivityPub'}
-                          size="small"
-                          variant="outlined"
-                        />
+                        <Chip label={protocolLabel(item.subjectProtocol)} size="small" variant="outlined" />
                       </Stack>
                     }
                   />
@@ -571,6 +592,7 @@ const ModerationListsPage = () => {
   };
 
   const activeKind: ListKind = activeTab === 0 ? 'mutes' : 'blocks';
+  const listsTab = activeTab === 2;
   const dialogKind: ListKind = pendingVisibilityAction?.kind || activeKind;
   const dialogMeta = LIST_META[dialogKind];
 
@@ -588,8 +610,9 @@ const ModerationListsPage = () => {
             Moderation Lists
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            A Bluesky-style, list-first view for your muted and blocked accounts. These lists are still pod-wide
-            settings shared with compatible apps.
+            A Bluesky-style, list-first view for your muted and blocked accounts, and your named moderation lists: make
+            lists, mute or block them, and subscribe to other people&apos;s lists on Bluesky and ActivityPub. All of it
+            is pod-wide, shared with the apps you allow.
           </Typography>
         </Box>
         <Button variant="outlined" startIcon={<SettingsIcon />} onClick={() => navigate('/settings/moderation/rules')}>
@@ -612,10 +635,11 @@ const ModerationListsPage = () => {
         >
           <Tab label="Muted accounts" />
           <Tab label="Blocked accounts" />
+          <Tab label="Lists" />
         </Tabs>
         <Divider />
         <Box px={2.5} pb={2.5}>
-          {renderListPanel(activeKind)}
+          {listsTab ? <NamedModerationListsPanel /> : renderListPanel(activeKind)}
         </Box>
       </Paper>
 

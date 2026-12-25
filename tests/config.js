@@ -1,11 +1,17 @@
 // Read all .env* files in the root folder and add them to process.env
 // See https://github.com/kerimdzhanov/dotenv-flow for more details
+const EXPLICIT_ENV = new Set(Object.keys(process.env));
 require('dotenv-flow').config();
 
+// The store-neutral SEMAPPS_TRIPLESTORE_* names, with the older Fuseki names as aliases
+const TRIPLESTORE = require('../pod-provider/backend/utils/triplestore-config.mts').resolveTriplestoreSettings(process.env, {
+  explicit: EXPLICIT_ENV
+});
+
 module.exports = {
-  SPARQL_ENDPOINT: process.env.SEMAPPS_SPARQL_ENDPOINT,
-  JENA_USER: process.env.SEMAPPS_JENA_USER,
-  JENA_PASSWORD: process.env.SEMAPPS_JENA_PASSWORD,
+  SPARQL_ENDPOINT: TRIPLESTORE.url,
+  JENA_USER: TRIPLESTORE.user,
+  JENA_PASSWORD: TRIPLESTORE.password,
   FUSEKI_BASE: process.env.FUSEKI_BASE,
   SHAPE_REPOSITORY_URL: process.env.SEMAPPS_SHAPE_REPOSITORY_URL,
   MAILCATCHER_API_URL: process.env.SEMAPPS_MAILCATCHER_API_URL,

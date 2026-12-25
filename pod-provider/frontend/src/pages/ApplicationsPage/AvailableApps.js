@@ -7,11 +7,11 @@ const AvailableApps = ({ registeredApps, trustedApps }) => {
   const translate = useTranslate();
 
   // Filter out applications which are already registered
-  const availableApps = trustedApps?.filter(
-    trustedApp => !registeredApps.some(registerApp => registerApp.id === trustedApp.id)
+  const availableApps = trustedApps.filter(
+    trustedApp => !registeredApps?.some(registerApp => registerApp.id === trustedApp.id)
   );
 
-  if (availableApps?.length === 0) return null;
+  if (availableApps.length === 0) return null;
 
   return (
     <>

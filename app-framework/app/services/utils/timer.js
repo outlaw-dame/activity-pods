@@ -18,15 +18,26 @@ module.exports = {
       // Delete any existing timer with the same key
       await this.actions.delete({ key }, { parentCtx: ctx });
 
+      // Bull runs a job with a NaN delay immediately (upstream 0a29c402)
+      const delay = new Date(time).getTime() - Date.now();
+      if (Number.isNaN(delay)) {
+        this.logger.warn(`Invalid time ${time} for timer ${this.serializeKey(key)}, ignoring it`);
+        return;
+      }
+
       this.createJob(
         'timeout',
         this.serializeKey(key),
         { actionName, params, time },
         {
-          delay: new Date(time) - Date.now(),
+          delay,
           // Try again after 3 minutes and until 12 hours later
           attempts: 8,
           backoff: { type: 'exponential', delay: '180000' },
+          // Finished timers are never looked up again (getJob only reads delayed
+          // jobs), so keep a bounded history instead of every job forever.
+          removeOnComplete: 10000,
+          removeOnFail: 10000,
           repeat: repeat && { every: repeat }
         }
       );

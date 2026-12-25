@@ -1,0 +1,22 @@
+name: SAI 2.3 authorization compatibility policy
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/services/utils/sai-v23-policy.mts'
+      - 'pod-provider/backend/services/sai/app-registrations.mts'
+      - 'pod-provider/backend/services/sai/auth-agent.js'
+      - 'pod-provider/backend/tests/sai-v23-policy-node.test.cjs'
+      - '.github/workflows/sai-v23-policy.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+      - run: node --test pod-provider/backend/tests/sai-v23-policy-node.test.cjs

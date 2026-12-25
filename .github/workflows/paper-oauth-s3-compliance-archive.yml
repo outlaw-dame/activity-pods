@@ -1,0 +1,282 @@
+name: Paper OAuth immutable S3 COMPLIANCE readback contract — NONACTIVATED
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-oauth-s3-compliance-archive.yml'
+      - 'pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs'
+      - 'pod-provider/backend/candidates/oauth-r2-receipt-archive.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mjs'
+      - 'pod-provider/backend/candidates/oauth-r2-signed-checkpoint.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-r2-signed-checkpoint.mjs'
+      - 'pod-provider/backend/candidates/oauth-s3-independent-custody.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs'
+      - 'pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs'
+      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs'
+      - 'pod-provider/backend/scripts/probe-storj-cli-readonly.sh'
+      - 'pod-provider/backend/scripts/proof-storj-cli-readonly.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-receipt-writer.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs'
+      - 'pod-provider/backend/candidates/oauth-pre-deny-signed-head.mjs'
+      - 'pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-pre-deny-intent.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs'
+      - 'pod-provider/backend/candidates/oauth-independent-pre-deny-admission.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-pre-deny-inventory.mjs'
+      - 'pod-provider/independent-authority/immutable-denial-head-signer.mjs'
+      - 'pod-provider/independent-authority/oauth-generation-worm-journal.mjs'
+      - 'pod-provider/independent-authority/signed-generation-high-water.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mjs'
+      - 'pod-provider/backend/scripts/proof-signed-generation-high-water.mjs'
+      - 'docs/paper-independent-generation-journal-gate.md'
+      - 'pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-writeonce-probe.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs'
+      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-hostile-lock-probe.mjs'
+      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs'
+      - 'docs/paper-s3-archive-provider-qualification.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-oauth-s3-compliance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  s3-compliance-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      NODE_ENV: test
+      PAPER_OAUTH_S3_COMPLIANCE_DISPOSABLE: confirmed
+    steps:
+      - name: Checkout immutable PR source without GitHub credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Reject source syntax or accidental production activation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+          node --check pod-provider/backend/candidates/oauth-r2-receipt-archive.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mjs
+          node pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mjs
+          node --check pod-provider/backend/candidates/oauth-r2-signed-checkpoint.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-r2-signed-checkpoint.mjs
+          node pod-provider/backend/scripts/proof-oauth-r2-signed-checkpoint.mjs
+          node --check pod-provider/backend/candidates/oauth-s3-independent-custody.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs
+          node --check pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs
+          node --check pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
+          node --check pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs
+          bash -n pod-provider/backend/scripts/probe-storj-cli-readonly.sh
+          node --check pod-provider/backend/scripts/proof-storj-cli-readonly.mjs
+          node pod-provider/backend/scripts/proof-storj-cli-readonly.mjs
+          node --check pod-provider/backend/candidates/oauth-portable-s3-receipt-writer.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs
+          PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs
+          node --check pod-provider/backend/candidates/oauth-pre-deny-signed-head.mjs
+          node --check pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-pre-deny-intent.mjs
+          PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-pre-deny-intent.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs
+          PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_WITNESS_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs
+          node --check pod-provider/backend/candidates/oauth-portable-pre-deny-inventory.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs
+          node --check pod-provider/independent-authority/immutable-denial-head-signer.mjs
+          node --check pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs
+          node --check pod-provider/independent-authority/oauth-generation-worm-journal.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mjs
+          NODE_ENV=test PAPER_OAUTH_GENERATION_JOURNAL_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed \
+            node pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mjs
+          if grep -R -n 'oauth-generation-worm-journal' pod-provider/backend/services; then
+            echo '::error::Independent generation journal is not an ordinary provider service'
+            exit 1
+          fi
+          node --check pod-provider/independent-authority/signed-generation-high-water.mjs
+          node --check pod-provider/backend/scripts/proof-signed-generation-high-water.mjs
+          NODE_ENV=test PAPER_OAUTH_SIGNED_HIGHWATER_DISPOSABLE=confirmed \
+            node pod-provider/backend/scripts/proof-signed-generation-high-water.mjs
+          if grep -R -nE 'signed-generation-high-water|proof-signed-generation-high-water' pod-provider/backend/services pod-provider/backend/moleculer.config.js; then
+            echo '::error::Independent high-water authority must not be imported by ordinary provider services'
+            exit 1
+          fi
+          NODE_ENV=test PAPER_INDEPENDENT_DENIAL_SIGNER_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed \
+            node pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs
+          if grep -R -nE 'independent-authority/immutable-denial-head-signer|proof-independent-denial-head-signer' pod-provider/backend/services; then
+            echo '::error::Independent signer must not be imported by ordinary provider services'
+            exit 1
+          fi
+          NODE_ENV=test PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs
+          grep -q 'NONACTIVATED' pod-provider/backend/candidates/oauth-portable-pre-deny-inventory.mjs
+          if grep -R -n 'oauth-portable-pre-deny-inventory' pod-provider/backend/services pod-provider/backend/moleculer.config.js; then
+            echo '::error::Independent denial inventory is NOT a production service'
+            exit 1
+          fi
+          node --check pod-provider/backend/candidates/oauth-independent-pre-deny-admission.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs
+          PAPER_OAUTH_PRE_DENY_ADMISSION_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed PAPER_OAUTH_WITNESS_DISPOSABLE=confirmed PAPER_OAUTH_SIGNED_HIGHWATER_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs
+          grep -q 'NONACTIVATED' pod-provider/backend/candidates/oauth-independent-pre-deny-admission.mjs
+          if grep -R -nE 'oauth-independent-pre-deny-admission' pod-provider/backend/services pod-provider/backend/moleculer.config.js; then
+            echo '::error::Independent current-head candidate is NOT a production issuer or signer'
+            exit 1
+          fi
+          if grep -R -nE 'oauth-pre-deny-(intent-coordinator|signed-head)' pod-provider/backend/services pod-provider/backend/moleculer.config.js; then
+            echo '::error::Independent pre-denial authority cannot be activated in production services'
+            exit 1
+          fi
+          node --check pod-provider/backend/candidates/oauth-portable-s3-writeonce-probe.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs
+          node --check pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs
+          node pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs
+          node --check pod-provider/backend/candidates/oauth-portable-s3-hostile-lock-probe.mjs
+          node --check pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs
+          node --check pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
+          node pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
+          node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-archive.test.mjs
+          if grep -R -nE 'oauth-portable-s3-custody-readonly|probe-oauth-portable-s3-custody|probe-storj-cli-readonly|proof-storj-cli-readonly|oauth-portable-s3-receipt-writer|oauth-portable-s3-writeonce-probe|probe-oauth-portable-s3-writeonce|oauth-portable-s3-hostile-lock-probe|probe-oauth-portable-s3-hostile-lock' pod-provider/backend/services; then
+            echo '::error::Do not wire unapproved portable S3 evidence into production'
+            exit 1
+          fi
+          grep -q 'NONACTIVATED' pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs
+          if grep -R -nE 'oauth-(s3-(compliance-archive|independent-custody)|r2-receipt-archive)' pod-provider/backend/services; then
+            echo '::error::Do not wire an unapproved S3 adapter or custody probe into production services'
+            exit 1
+          fi
+      - name: Run deterministic fail-closed archival contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+          node pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs
+      - name: Reject operator endpoint and custom CA spoofing before SDK startup
+        shell: bash
+        env:
+          NODE_ENV: production
+          PAPER_WORM_CUSTODY_OPERATOR_CONFIRM: read-only-verified
+          PAPER_WORM_SDK_ROOT: /tmp/nonexistent-worm-sdk
+          PAPER_WORM_PROVIDER_PROFILE: provider-fake
+          PAPER_WORM_READER_PROFILE: archive-fake
+          PAPER_WORM_PROVIDER_ACCOUNT_ID: "111122223333"
+          PAPER_WORM_ARCHIVE_ACCOUNT_ID: "999988887777"
+          PAPER_WORM_BUCKET: paper-disposable-only
+          PAPER_WORM_REGION: us-east-1
+          PAPER_WORM_CUSTODY_PHASE: preflight
+        run: |
+          set -euo pipefail
+          for override in AWS_ENDPOINT_URL_S3 AWS_ENDPOINT_URL_STS AWS_CA_BUNDLE NODE_EXTRA_CA_CERTS; do
+            if env "$override=https://mock.example.invalid" node \
+              pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs \
+              > /tmp/paper-worm-operator-denial.log 2>&1; then
+              echo "::error::Unsafe operator override admitted: $override"
+              exit 1
+            fi
+            grep -qx 'REFUSED: WORM_CUSTODY_OPERATOR_CONFIGURATION' \
+              /tmp/paper-worm-operator-denial.log
+          done
+          rm -f /tmp/paper-worm-operator-denial.log
+      - name: Install exact-version upstream Apache-2.0 AWS S3 SDK only in disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/paper-s3-contract" \
+            --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
+            @aws-sdk/client-s3@3.1174.0 \
+            @aws-sdk/client-sts@3.1174.0 \
+            @aws-sdk/credential-providers@3.1174.0
+          test -f "$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js"
+      - name: Verify exact upstream S3 command types and fail-closed boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
+            node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+          NODE_ENV=test PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed \
+            PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
+            node pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs
+          NODE_ENV=test PAPER_INDEPENDENT_DENIAL_SIGNER_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed \
+            PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
+            node pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs
+          NODE_ENV=test PAPER_OAUTH_GENERATION_JOURNAL_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed \
+            PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
+            node pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mjs
+          PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
+            node pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs
+          node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
+          PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
+            node pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
+          if env PAPER_PORTABLE_WORM_HOSTILE_PHASE=hostile \
+            PAPER_PORTABLE_WORM_OPERATOR_CONFIRM=read-only-verified \
+            PAPER_PORTABLE_WORM_PROVIDER=storj \
+            PAPER_PORTABLE_WORM_ENDPOINT=https://gateway.storjshare.io/ \
+            PAPER_PORTABLE_WORM_READER_PROFILE=not-real-read \
+            PAPER_PORTABLE_WORM_ADVERSARY_PROFILE=not-real-hostile \
+            PAPER_PORTABLE_WORM_PLANNED_ADVERSARY_PROFILE=not-real-hostile \
+            PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs \
+            > /tmp/portable-hostile-unsafe.log 2>&1; then
+            echo '::error::Missing hostile-operator approval admitted'
+            exit 1
+          fi
+          grep -qx 'REFUSED: PORTABLE_WORM_HOSTILE_OPERATOR_APPROVAL_REQUIRED' /tmp/portable-hostile-unsafe.log
+          rm -f /tmp/portable-hostile-unsafe.log
+          if env PAPER_PORTABLE_WORM_OPERATOR_CONFIRM=read-only-verified \
+            PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
+            PAPER_PORTABLE_WORM_PROVIDER=filebase \
+            PAPER_PORTABLE_WORM_ENDPOINT=https://s3.filebase.com/ \
+            PAPER_PORTABLE_WORM_READER_PROFILE=not-real \
+            PAPER_PORTABLE_WORM_BUCKET=not-real-test \
+            PAPER_PORTABLE_WORM_PHASE=preflight \
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs > /tmp/portable-worm-unqualified.log 2>&1; then
+            echo '::error::Filebase unexpectedly qualified as a COMPLIANCE Object Lock provider'
+            exit 1
+          fi
+          grep -qx 'REFUSED: PORTABLE_WORM_PROVIDER_UNSUPPORTED' /tmp/portable-worm-unqualified.log
+          rm -f /tmp/portable-worm-unqualified.log
+          if env PAPER_PORTABLE_WORM_OPERATOR_CONFIRM=read-only-verified \
+            PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
+            PAPER_PORTABLE_WORM_PROVIDER=custom-s3 \
+            PAPER_PORTABLE_WORM_ENDPOINT=https://objects.vendor-domain.com/ \
+            PAPER_PORTABLE_WORM_REGION=us-east-1 \
+            PAPER_PORTABLE_WORM_READER_PROFILE=not-real \
+            PAPER_PORTABLE_WORM_BUCKET=not-real-test \
+            PAPER_PORTABLE_WORM_PHASE=preflight \
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs > /tmp/portable-worm-unpinned.log 2>&1; then
+            echo '::error::Unpinned generic S3 endpoint was accepted'
+            exit 1
+          fi
+          grep -qx 'REFUSED: PORTABLE_WORM_ENDPOINT_NOT_PINNED' /tmp/portable-worm-unpinned.log
+          rm -f /tmp/portable-worm-unpinned.log
+          if env PAPER_PORTABLE_WORM_OPERATOR_CONFIRM=disposable-write-approved \
+            PAPER_PORTABLE_WORM_WRITE_DISPOSABLE=confirmed \
+            PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
+            PAPER_PORTABLE_WORM_PROVIDER=storj \
+            PAPER_PORTABLE_WORM_ENDPOINT=https://gateway.storjshare.io/ \
+            PAPER_PORTABLE_WORM_READER_PROFILE=not-real-read \
+            PAPER_PORTABLE_WORM_WRITER_PROFILE=not-real-write \
+            PAPER_PORTABLE_WORM_BUCKET=paper-worm-disposable-qafixture \
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs > /tmp/portable-worm-write-unsafe.log 2>&1; then
+            echo '::error::Missing irreversible-bucket acknowledgement admitted'
+            exit 1
+          fi
+          grep -qx 'REFUSED: PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE' /tmp/portable-worm-write-unsafe.log
+          rm -f /tmp/portable-worm-write-unsafe.log

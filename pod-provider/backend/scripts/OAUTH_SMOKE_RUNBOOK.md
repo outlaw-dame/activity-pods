@@ -90,6 +90,6 @@ OAUTH_PROOF_SIDECAR_BASE_URL=http://localhost:8085 \
 OAUTH_PROOF_CANONICAL_ACCOUNT_ID=http://localhost:3000/atproto365133 \
 OAUTH_PROOF_CLIENT_ID=http://localhost:3901/memory-pwa.client.json \
 OAUTH_PROOF_REDIRECT_URI=http://localhost:3901/oauth/callback \
-ACTIVITYPODS_TOKEN=test-atproto-signing-token-local \
+ACTIVITYPODS_TOKEN="$ACTIVITYPODS_TOKEN" \
 bash scripts/proof-oauth-smoke.sh
 ```

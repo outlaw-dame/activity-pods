@@ -10,6 +10,9 @@ import GroupAddIcon from '@mui/icons-material/GroupAdd';
 import PlaylistAddIcon from '@mui/icons-material/PlaylistAdd';
 import ManageAccountsIcon from '@mui/icons-material/ManageAccounts';
 import HelpOutlineIcon from '@mui/icons-material/HelpOutline';
+import BlockIcon from '@mui/icons-material/Block';
+import VolumeOffIcon from '@mui/icons-material/VolumeOff';
+import ShieldIcon from '@mui/icons-material/Shield';
 import { arrayOf } from '../../utils';
 import useFetchShapeTree from '../../hooks/useFetchShapeTree';
 
@@ -30,6 +33,14 @@ const specialRights = {
     label: 'app.authorization.query_sparql_endpoint',
     icon: SearchIcon
   },
+  'apods:CreateGroup': {
+    label: 'app.authorization.create_social_group',
+    icon: GroupAddIcon
+  },
+  'apods:ReadGroups': {
+    label: 'app.authorization.read_social_groups',
+    icon: FolderIcon
+  },
   'apods:CreateWacGroup': {
     label: 'app.authorization.create_wac_group',
     icon: GroupAddIcon
@@ -41,6 +52,30 @@ const specialRights = {
   'apods:UpdateWebId': {
     label: 'app.authorization.update_webid',
     icon: ManageAccountsIcon
+  },
+  // The block and mute permissions (write:blocks, write:mutes on the Pod's app endpoints). Shown only when the app
+  // asks for them; granted only when the owner switches them on.
+  'apods:WriteBlocks': {
+    label: 'app.authorization.write_blocks',
+    help: 'app.authorization.write_blocks_help',
+    icon: BlockIcon
+  },
+  'apods:WriteMutes': {
+    label: 'app.authorization.write_mutes',
+    help: 'app.authorization.write_mutes_help',
+    icon: VolumeOffIcon
+  },
+  // read:moderation and write:moderation on the Pod's app endpoints: the owner's filters, mutes, blocks, preferences
+  // and trusted moderation sources.
+  'apods:ReadModeration': {
+    label: 'app.authorization.read_moderation',
+    help: 'app.authorization.read_moderation_help',
+    icon: ShieldIcon
+  },
+  'apods:WriteModeration': {
+    label: 'app.authorization.write_moderation',
+    help: 'app.authorization.write_moderation_help',
+    icon: ShieldIcon
   }
 };
 
@@ -57,6 +92,7 @@ const AccessNeedsList = ({ accessNeeds, required, allowedAccessNeeds, setAllowed
         if (specialRight) {
           return {
             label: translate(specialRight.label),
+            help: specialRight.help ? translate(specialRight.help) : undefined,
             icon: specialRight.icon,
             accessNeed
           };
@@ -131,12 +167,12 @@ const AccessNeedsList = ({ accessNeeds, required, allowedAccessNeeds, setAllowed
         </ListSubheader>
       }
     >
-      {parsedAccessNeeds.map(({ label, icon, accessNeed }, i) => {
+      {parsedAccessNeeds.map(({ label, help, icon, accessNeed }, i) => {
         const checked = arrayOf(allowedAccessNeeds).some(a => a === accessNeed || a === accessNeed?.id);
         return (
           <ListItem key={i} sx={{ p: 0 }}>
             <ListItemIcon sx={{ minWidth: 36 }}>{React.createElement(icon)}</ListItemIcon>
-            <ListItemText primary={label} />
+            <ListItemText primary={label} secondary={help} />
             <Switch
               edge="end"
               onChange={() => toggle(accessNeed, checked)}

@@ -1,0 +1,53 @@
+name: Managed ATProto repository provisioning gate
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-atproto-provider-repo-gate.yml'
+      - 'pod-provider/backend/services/core/atproto-provisioning.mts'
+      - 'pod-provider/backend/services/unified-account-api.service.mts'
+      - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts'
+      - 'pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs'
+      - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/paper-atproto-provider-repo-gate.yml'
+      - 'pod-provider/backend/services/core/atproto-provisioning.mts'
+      - 'pod-provider/backend/services/unified-account-api.service.mts'
+      - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts'
+      - 'pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs'
+      - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provider-repo-release-fuse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Syntax-check all touched runtime boundaries
+        run: |
+          set -euo pipefail
+          # node --check does not parse TypeScript, and dependencies are not
+          # installed: check the service's syntax with its types removed.
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/core/atproto-provisioning.mts
+          node --check /tmp/chk.mjs
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/unified-account-api.service.mts
+          node --check /tmp/chk.mjs
+          node -e "require('./pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts')"
+          node --check pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs
+      - name: Prove provider capability and release-fuse invariants
+        run: |
+          set -euo pipefail
+          node --test pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs

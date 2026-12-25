@@ -71,13 +71,14 @@ interface CommittedEventInput {
   isPublicActivity: boolean;
   searchConsent: PublicSearchConsent;
   deliveryPlanIntentId?: string;
+  protocolBridge?: Record<string, unknown> | undefined;
 }
 /** An error of the observation webhook, with whether to retry it. */
 type WebhookError = Error & { retryable?: boolean };
 /** The parts of a Moleculer Context the handlers and the methods use. */
 interface EmitterContext {
   params: { activity: Activity; deliveryPlan: DeliveryPlanV1 };
-  meta?: { podDataset?: unknown };
+  meta?: { podDataset?: unknown; protocolBridge?: unknown };
   call: (action: string, params: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>;
   emit: (event: string, payload: CommittedEvent) => void;
 }
@@ -96,6 +97,18 @@ interface EmitterServiceThis {
   determineVisibility: (activity: Activity) => string;
   buildSearchConsent: (ctx: EmitterContext, activity: Activity, actorUri: string | null) => Promise<PublicSearchConsent>;
   extractMetadataHashtags: (activity: Activity) => string[];
+}
+
+/**
+ * The mark atproto-post-receiver puts on a post that was written in an ATProto app, so that the sidecar does not
+ * write it to ATProto again. Only for the activity it was put on: another one that this post sets off in the same
+ * call (a request to quote, for one) shares its meta but is not that post.
+ */
+function bridgeOf(ctx: EmitterContext, activity: Activity): Record<string, unknown> | undefined {
+  const bridge = ctx.meta?.protocolBridge;
+  if (!bridge || typeof bridge !== 'object' || Array.isArray(bridge)) return undefined;
+  const { activityType, ...mark } = bridge as Record<string, unknown>;
+  return activityType === (activity.type || activity['@type']) ? mark : undefined;
 }
 
 export const OutboxEmitterService = {
@@ -120,7 +133,8 @@ export const OutboxEmitterService = {
           deliveryTargets: [],
           visibility,
           isPublicActivity,
-          searchConsent
+          searchConsent,
+          protocolBridge: bridgeOf(ctx, activity)
         });
         ctx.emit('outbox.event.ready', event);
         await this.deliverObservationToSidecar(event);
@@ -160,7 +174,7 @@ export const OutboxEmitterService = {
     async buildCommittedEvent(
       this: EmitterServiceThis,
       ctx: EmitterContext,
-      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId }: CommittedEventInput
+      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId, protocolBridge }: CommittedEventInput
     ): Promise<CommittedEvent> {
       const objectId = this.extractObjectId(activity);
       if (EMBED_SELF_ACTOR) {
@@ -185,7 +199,8 @@ export const OutboxEmitterService = {
           visibility,
           searchConsent,
           hashtags: this.extractMetadataHashtags(activity),
-          ...(deliveryPlanIntentId ? { deliveryPlanIntentId } : {})
+          ...(deliveryPlanIntentId ? { deliveryPlanIntentId } : {}),
+          ...(protocolBridge ? { protocolBridge } : {})
         }
       };
     },

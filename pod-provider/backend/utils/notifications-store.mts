@@ -130,6 +130,34 @@ const GROUP_SCAN_FACTOR = 5;
 const SCHEMA_LOCK = 734_221_901;
 const RETENTION_LOCK = 734_221_902;
 
+/** The kinds a Bluesky app shows (as like, repost, follow, mention, reply, quote and subscribed-post). */
+export const ATPROTO_KINDS: readonly NotificationKind[] = [
+  'favourite',
+  'reblog',
+  'follow',
+  'mention',
+  'reply',
+  'quote',
+  'status'
+];
+const ATPROTO_DEFAULT_LIMIT = 50;
+const ATPROTO_MAX_LIMIT = 100;
+/** Someone with a Bluesky identity, and an at:// record to point at. */
+const ATPROTO_SHOWABLE_SQL = `actor_did IS NOT NULL AND (activity_uri LIKE 'at://%' OR (kind IN ('mention','reply','quote','status') AND status_uri LIKE 'at://%'))`;
+
+/** A notification as a Bluesky app is given it, before the sidecar adds profiles and records. */
+export interface AtprotoNotificationRow {
+  id: string;
+  kind: NotificationKind;
+  actorDid: string;
+  /** The record behind it: the like, repost or follow, or the post. */
+  uri: string;
+  /** The post it is about (liked, reposted, replied to, quoted), when there is one. */
+  reasonSubject: string | null;
+  createdAt: string;
+  isRead: boolean;
+}
+
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pod_notifications (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -360,6 +388,85 @@ export class NotificationsStore {
       values
     );
     return Number(res.rows[0]?.n ?? 0);
+  }
+
+  /**
+   * The rows a Bluesky app can show, newest first: someone with a Bluesky identity, and an at:// record behind the
+   * notification (the like, repost or follow record, or the post itself). Same mutes, blocks and hidden kinds as
+   * the list apps read; `maxId` pages back.
+   */
+  async atprotoPage(
+    account: string,
+    options: {
+      limit?: number;
+      maxId?: string;
+      types?: NotificationKind[];
+      excludeTypes?: NotificationKind[];
+      exclude?: Exclusions;
+    }
+  ): Promise<{ rows: AtprotoNotificationRow[]; lastReadId: string }> {
+    const limit = Math.min(ATPROTO_MAX_LIMIT, Math.max(1, Math.trunc(Number(options.limit) || ATPROTO_DEFAULT_LIMIT)));
+    const values: unknown[] = [];
+    const where = this.where(account, { ...options, types: options.types ?? [...ATPROTO_KINDS] }, values);
+    const res = await this.pool.query<NotificationRow>(
+      `SELECT ${COLUMNS} FROM pod_notifications WHERE ${where} AND ${ATPROTO_SHOWABLE_SQL}
+       ORDER BY id DESC LIMIT ${limit}`,
+      values
+    );
+    const lastReadId = await this.getMarker(account);
+    return {
+      lastReadId,
+      rows: res.rows.map(row => ({
+        id: row.id,
+        kind: row.kind,
+        actorDid: row.actor_did as string,
+        uri: (row.activity_uri?.startsWith('at://') ? row.activity_uri : row.status_uri) as string,
+        reasonSubject: row.subject_at_uri,
+        createdAt: new Date(row.created_at).toISOString(),
+        isRead: BigInt(row.id) <= BigInt(lastReadId || '0')
+      }))
+    };
+  }
+
+  /** Unread rows a Bluesky app can show, capped like unreadCount. */
+  async atprotoUnreadCount(account: string, exclude?: Exclusions, excludeKinds?: NotificationKind[]): Promise<number> {
+    const marker = await this.getMarker(account);
+    const values: unknown[] = [account, marker, [...ATPROTO_KINDS]];
+    const clauses = [exclusionSql(exclude, values)].filter(Boolean);
+    if (excludeKinds && excludeKinds.length > 0) {
+      values.push(excludeKinds);
+      clauses.push(`NOT (kind = ANY($${values.length}::text[]))`);
+    }
+    const excluded = clauses.join(' AND ');
+    const res = await this.pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM (
+         SELECT 1 FROM pod_notifications
+         WHERE account = $1 AND id > $2::bigint AND kind = ANY($3::text[]) AND ${ATPROTO_SHOWABLE_SQL}${excluded ? ` AND ${excluded}` : ''}
+         ORDER BY id DESC LIMIT ${UNREAD_CAP}
+       ) t`,
+      values
+    );
+    return Number(res.rows[0]?.n ?? 0);
+  }
+
+  /** When the account last marked its notifications seen, or null. */
+  async seenAt(account: string): Promise<string | null> {
+    const res = await this.pool.query<{ updated_at: Date }>(
+      'SELECT updated_at FROM pod_notification_markers WHERE account = $1',
+      [account]
+    );
+    return res.rows[0] ? new Date(res.rows[0].updated_at).toISOString() : null;
+  }
+
+  /** Bluesky's updateSeen: everything that arrived up to `seenAt` is read. The marker only moves forward. */
+  async markSeenUntil(account: string, seenAt: Date): Promise<string> {
+    const res = await this.pool.query<{ id: string | null }>(
+      'SELECT max(id)::text AS id FROM pod_notifications WHERE account = $1 AND created_at <= $2',
+      [account, seenAt.toISOString()]
+    );
+    const id = res.rows[0]?.id;
+    if (!id) return this.getMarker(account);
+    return this.setMarker(account, id);
   }
 
   private where(account: string, options: ListOptions, values: unknown[]): string {

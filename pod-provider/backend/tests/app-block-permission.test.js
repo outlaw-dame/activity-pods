@@ -86,6 +86,7 @@ function createActivityPub({ blocked = [], followers = [], following = [] } = {}
         }
         return activity;
       }
+      if (action === 'blocked-list-members.among') return { lists: 0, blocked: [], settled: true };
       throw new Error(`unexpected ActivityPub call ${action}`);
     })
   };

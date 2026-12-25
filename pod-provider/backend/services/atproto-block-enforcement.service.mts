@@ -28,15 +28,24 @@
 //    and unmuteActorList (Settings mutes entries with subjectProtocol atproto-list).
 //  - listMembers: the members of any Bluesky moderation list, for the lists an owner subscribes to.
 //
-// On by default; POD_BLOCK_ENFORCEMENT=false turns enforcement, record writes and linking off. Fails open: when
-// a check cannot run, the interaction goes through and a warning is logged.
+//  - Apps keep their own copies of an owner's blocks (Memory hides two people from each other with them). Whenever
+//    an owner's blocks change, on either protocol, the sidecar is told whose, never whom, and passes it on.
+//
+// On by default; POD_BLOCK_ENFORCEMENT=false turns enforcement, record writes and linking off. A check that cannot
+// run is answered as unknown: the callers hold the interaction and ask again (lib/block-enforcement.mts).
 import crypto from 'crypto';
 import moleculerWeb from 'moleculer-web';
 import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
-import { errorMessage, idOf, isEnabled, isHttpUri } from '../lib/block-enforcement.mts';
+import {
+  INVALIDATE_EVENT as ACTIVITYPUB_INVALIDATE_EVENT,
+  errorMessage,
+  idOf,
+  isEnabled,
+  isHttpUri
+} from '../lib/block-enforcement.mts';
 import {
   INVALIDATE_EVENT,
   isAtprotoProtocol,
@@ -95,6 +104,7 @@ interface RouteRequest {
 /** The parameters of the actions and of the event. */
 interface AtprotoBlockEnforcementParams extends Record<string, unknown> {
   ownerUri: string;
+  ownerUris: string[];
   did: string;
   fresh?: boolean;
   recipients: string[];
@@ -134,6 +144,11 @@ interface AtprotoBlockEnforcementServiceThis {
   relationCacheGeneration: number;
   linkCache: Map<string, CacheEntry<LinkedSubject | null>>;
   fetchImpl: typeof fetch;
+  /** Owners whose blocks changed and who have not been named to the sidecar yet. */
+  changedOwners: Set<string>;
+  changedTimer: NodeJS.Timeout | null;
+  noteBlocksChanged: (ownerUri: unknown) => void;
+  tellBlocksChanged: (failures?: number) => Promise<void>;
   requireOwnerParam: (ctx: AtprotoBlockEnforcementContext) => string | null;
   parseBearerToken: (authHeader: unknown) => string | null | undefined;
   safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
@@ -168,6 +183,10 @@ interface AtprotoBlockEnforcementServiceThis {
 const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
+const CHANGED_DELAY_MS = 500;
+const CHANGED_RETRY_MS = [2000, 10000, 30000];
+const CHANGED_BATCH = 100;
+const CHANGED_MAX_OWNERS = 10000;
 const DEFAULT_LINK_CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_OWNERS = 5000;
 const CACHE_MAX_DIDS_PER_OWNER = 2000;
@@ -217,6 +236,11 @@ export const AtprotoBlockEnforcementService = {
     // `${family}:${subject}` -> { value, expiresAt }
     this.linkCache = new Map();
     this.fetchImpl = (...args: Parameters<typeof fetch>) => fetch(...args);
+    this.changedOwners = new Set();
+    this.changedTimer = null;
+  },
+  stopped(this: AtprotoBlockEnforcementServiceThis) {
+    if (this.changedTimer) clearTimeout(this.changedTimer);
   },
   dependencies: ['api'],
   async started(this: AtprotoBlockEnforcementServiceThis) {
@@ -320,20 +344,21 @@ export const AtprotoBlockEnforcementService = {
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const { did, recipients } = ctx.params;
         const blocked: string[] = [];
+        const unknown: string[] = [];
         for (const ownerUri of [...new Set(recipients)]) {
           try {
-            const relationship = await this.relationshipOf(ctx, ownerUri, did);
+            const relationship = await this.relationshipOf(ctx, ownerUri, did, { complete: true });
             if (relationship.blocking || relationship.blockedBy) blocked.push(ownerUri);
           } catch (error) {
-            // Fail open for this recipient.
-            this.logger.warn('[atproto-block-enforcement] block check failed, delivering normally', {
+            unknown.push(ownerUri);
+            this.logger.warn('[atproto-block-enforcement] block check failed', {
               ownerUri,
               did,
               error: errorMessage(error)
             });
           }
         }
-        return { blocked };
+        return { blocked, unknown };
       }
     },
     blockFromSettings: {
@@ -365,6 +390,14 @@ export const AtprotoBlockEnforcementService = {
         return this.sidecarRequest('POST', '/api/internal/atproto/identity/describe', {
           subject: normalizeAtSubject(ctx.params.subject)
         });
+      }
+    },
+    /** Whom these owners block changed in a way the invalidate events don't tell (a list they block did). */
+    noteChanged: {
+      visibility: 'public',
+      params: { ownerUris: { type: 'array', items: 'string' } },
+      handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+        for (const ownerUri of ctx.params.ownerUris) this.noteBlocksChanged(ownerUri);
       }
     },
     listRepoBlocks: {
@@ -602,7 +635,7 @@ export const AtprotoBlockEnforcementService = {
       visibility: 'public',
       params: {
         list: { type: 'string', min: 1, max: 2048 },
-        limit: { type: 'number', integer: true, positive: true, max: 5000, optional: true }
+        limit: { type: 'number', integer: true, positive: true, max: 20000, optional: true }
       },
       async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const limit = ctx.params.limit as number | undefined;
@@ -629,6 +662,10 @@ export const AtprotoBlockEnforcementService = {
     [INVALIDATE_EVENT](this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
       const ownerUri = ctx.params && ctx.params.ownerUri;
       if (typeof ownerUri === 'string') this.dropCachedOwner(ownerUri);
+      this.noteBlocksChanged(ownerUri);
+    },
+    [ACTIVITYPUB_INVALIDATE_EVENT](this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
+      this.noteBlocksChanged(ctx.params && ctx.params.ownerUri);
     }
   },
   methods: {
@@ -678,6 +715,53 @@ export const AtprotoBlockEnforcementService = {
         );
       }
       return payload;
+    },
+
+    /** Names an owner to the sidecar shortly: one change often comes as several events. */
+    noteBlocksChanged(this: AtprotoBlockEnforcementServiceThis, ownerUri: unknown) {
+      if (!isHttpUri(ownerUri) || !this.settings.token || !isEnabled()) return;
+      if (this.changedOwners.size >= CHANGED_MAX_OWNERS) return;
+      this.changedOwners.add(ownerUri);
+      if (this.changedTimer) return;
+      this.changedTimer = setTimeout(() => {
+        this.tellBlocksChanged();
+      }, CHANGED_DELAY_MS);
+      this.changedTimer.unref();
+    },
+    /** Never throws. What can't be delivered is tried again a few times; apps also read blocks again on their own. */
+    async tellBlocksChanged(this: AtprotoBlockEnforcementServiceThis, failures = 0) {
+      this.changedTimer = null;
+      const owners = [...this.changedOwners].slice(0, CHANGED_BATCH);
+      for (const ownerUri of owners) this.changedOwners.delete(ownerUri);
+      let failed = 0;
+      try {
+        if (owners.length > 0) {
+          await this.sidecarRequest('POST', '/api/internal/atproto/blocks/changed', { canonicalAccountIds: owners });
+        }
+      } catch (error) {
+        // 404: a sidecar from before this notice.
+        if ((error as { status?: unknown })?.status !== 404) {
+          failed = failures + 1;
+          if (failed <= CHANGED_RETRY_MS.length) for (const ownerUri of owners) this.changedOwners.add(ownerUri);
+          else {
+            this.logger.warn('[atproto-block-enforcement] apps were not told about changed blocks', {
+              owners: owners.length,
+              error: errorMessage(error)
+            });
+            failed = 0;
+          }
+        }
+      }
+      if (this.changedOwners.size === 0) return;
+      // A change noted meanwhile set a timer of its own.
+      if (this.changedTimer) clearTimeout(this.changedTimer);
+      this.changedTimer = setTimeout(
+        () => {
+          this.tellBlocksChanged(failed);
+        },
+        failed > 0 ? CHANGED_RETRY_MS[failed - 1] : CHANGED_DELAY_MS
+      );
+      this.changedTimer.unref();
     },
 
     // ------------------------------------------------------------------------------------------ relationships
@@ -750,8 +834,9 @@ export const AtprotoBlockEnforcementService = {
     },
 
     /**
-     * { blocking, blockedBy } between the local owner and a DID. Throws only when nothing could be checked (the
-     * caller fails open); a partial answer (Settings only, the sidecar unreachable) is used but not cached.
+     * { blocking, blockedBy } between the local owner and a DID. A partial answer (Settings only, the sidecar
+     * unreachable) is used but not cached; with `complete`, one that found no block throws instead. Without it, only
+     * a check that could read nothing throws.
      */
     async relationshipOf(
       this: AtprotoBlockEnforcementServiceThis,
@@ -770,6 +855,7 @@ export const AtprotoBlockEnforcementService = {
 
       let listed = false;
       let listedKnown = false;
+      let settled = true;
       let remote: Relationship | null = null;
       let failure: unknown = null;
       try {
@@ -777,6 +863,23 @@ export const AtprotoBlockEnforcementService = {
         listedKnown = true;
       } catch (error) {
         failure = error;
+      }
+      if (!listed) {
+        // On a list the owner blocks: a fediverse list, or a Bluesky list blocked privately, has no record the
+        // sidecar could know of (services/blocked-list-members.service.mts).
+        try {
+          const lists = await ctx.call<{ blocked: string[]; settled: boolean }>('blocked-list-members.among', {
+            ownerUri,
+            ids: [did],
+            ...(fresh ? { fresh } : {})
+          });
+          listed = lists.blocked.length > 0;
+          settled = listed || lists.settled;
+          if (!settled) failure = new Error('A blocked list has not been read yet');
+        } catch (error) {
+          settled = false;
+          failure = error;
+        }
       }
       try {
         const answer = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/relationships', {
@@ -792,13 +895,14 @@ export const AtprotoBlockEnforcementService = {
         else failure = error;
       }
       if (!remote && !listedKnown) throw failure;
-      if (complete && failure) throw failure;
 
       const value = {
         blocking: listed || Boolean(remote && remote.blocking),
         blockedBy: Boolean(remote && remote.blockedBy)
       };
-      if (remote && listedKnown && generation === this.relationCacheGeneration) this.cacheSet(ownerUri, did, value);
+      if (complete && failure && !value.blocking && !value.blockedBy) throw failure;
+      if (remote && listedKnown && settled && generation === this.relationCacheGeneration)
+        this.cacheSet(ownerUri, did, value);
       if (failure) {
         this.logger.warn('[atproto-block-enforcement] block check was partial', {
           ownerUri,

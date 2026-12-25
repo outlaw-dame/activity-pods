@@ -8,7 +8,7 @@
 // On by default. POD_BLOCK_ENFORCEMENT=false (the same switch as ActivityPub block enforcement) turns off the
 // inbound drop, the records written for Settings entries and the linking of identities; the Settings list
 // still follows the repo.
-import { canonicalDid, errorMessage, isEnabled } from './block-enforcement.mts';
+import { canonicalDid, errorMessage, isEnabled, splitWithRetries } from './block-enforcement.mts';
 import type { Caller, Split } from './block-enforcement.mts';
 
 /** A Settings "blocks" or "mutes" entry, as far as these helpers read it. */
@@ -95,8 +95,8 @@ export function entryDid(entry: SubjectEntry | null | undefined): string | null 
 
 /**
  * Split local recipients into those that get an ATProto interaction from `did` and those in a block
- * relationship with it (either direction). Never throws: when the check cannot run, every recipient gets it
- * (fail open, nothing is lost) and a warning is logged.
+ * relationship with it (either direction). Never throws: a recipient whose blocks can't be read, even after a
+ * moment, is `unknown` (the caller holds the interaction for them) and a warning is logged.
  */
 export async function splitAtprotoRecipients(
   caller: Caller,
@@ -104,22 +104,20 @@ export async function splitAtprotoRecipients(
   { did, recipients }: { did: unknown; recipients: unknown }
 ): Promise<Split> {
   const list: string[] = Array.isArray(recipients) ? recipients.filter(Boolean) : [];
-  if (!isEnabled() || list.length === 0 || !isDid(did)) return { allowed: list, blocked: [] };
-  try {
-    const result = (await caller.call(
-      `${SERVICE}.filterRecipients`,
-      { did, recipients: list },
-      { meta: { webId: 'system', dataset: undefined } }
-    )) as { blocked?: unknown } | null | undefined;
-    const blocked = new Set<unknown>(Array.isArray(result?.blocked) ? result.blocked : []);
-    return { allowed: list.filter(uri => !blocked.has(uri)), blocked: list.filter(uri => blocked.has(uri)) };
-  } catch (error) {
-    if (logger) {
-      logger.warn('[atproto-block-enforcement] block check failed, delivering normally', {
+  if (!isEnabled() || list.length === 0 || !isDid(did)) return { allowed: list, blocked: [], unknown: [] };
+  return splitWithRetries(
+    list,
+    asked =>
+      caller.call(
+        `${SERVICE}.filterRecipients`,
+        { did, recipients: asked },
+        { meta: { webId: 'system', dataset: undefined } }
+      ),
+    (error, unknown) =>
+      logger?.warn('[atproto-block-enforcement] block check failed, interaction held', {
         did,
+        recipients: unknown.length,
         error: errorMessage(error)
-      });
-    }
-    return { allowed: list, blocked: [] };
-  }
+      })
+  );
 }

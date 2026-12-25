@@ -26,11 +26,14 @@
  *   the resource owner blocked exactly like a missing resource (404, "Resource not found <uri>").
  *   Unsigned requests are never affected; paths that are no Pod cost one cached account lookup.
  *
- * Fails open: when the check cannot run, the activity or the fetch goes through and a warning is logged (at
+ * When the check cannot run, even after a moment, nothing goes through unchecked and nothing is lost: an inbound
+ * activity is answered 503 for that recipient, so the sender (or the sidecar, or the local delivery job) sends it
+ * again later, and a signed fetch is answered 503. Outbound, see filterOutboundRecipients. A warning is logged (at
  * most once a minute; at debug level for signed fetches).
  * Off switch: POD_BLOCK_ENFORCEMENT=false (read on every call).
  */
 import { getWebIdFromUri } from '@semapps/ldp';
+import moleculer from 'moleculer';
 import {
   errorMessage,
   filterOutboundRecipients,
@@ -43,6 +46,8 @@ import {
   SERVICE
 } from '../lib/block-enforcement.mts';
 import type { Caller, WarnLogger } from '../lib/block-enforcement.mts';
+
+const { MoleculerError } = moleculer.Errors;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -89,6 +94,10 @@ const LDP_GET = 'ldp.api.get';
 const LDP_HEAD = 'ldp.api.head';
 const OUTBOX_SERVICE = 'activitypub.outbox';
 
+/** The answer for a recipient whose blocks can't be read now: the sender tries again later. */
+const heldError = () =>
+  new MoleculerError('Service temporarily unavailable, try again later', 503, 'BLOCKS_UNREADABLE');
+
 function ownerOf(uri: unknown) {
   try {
     const owner = getWebIdFromUri(uri);
@@ -132,7 +141,8 @@ function wrapInboxPost(next: ActionHandler) {
     if (!ownerUri) return next(ctx);
 
     const logger = loggerOf(ctx.broker);
-    const { blocked } = await splitRecipients(ctx.broker, logger, { activity, recipients: [ownerUri] });
+    const { blocked, unknown } = await splitRecipients(ctx.broker, logger, { activity, recipients: [ownerUri] });
+    if (unknown.length > 0) throw heldError();
     if (blocked.length === 0) return next(ctx);
     if (!(await bodyVerified(ctx))) return next(ctx);
 
@@ -165,18 +175,20 @@ function wrapInboundBatch(next: ActionHandler) {
       if (ownerUri) ownerByInbox.set(collectionUri, ownerUri);
     }
     const logger = loggerOf(ctx.broker);
-    const { blocked } = await splitRecipients(ctx.broker, logger, {
+    const { blocked, unknown } = await splitRecipients(ctx.broker, logger, {
       activity,
       recipients: [...new Set(ownerByInbox.values())]
     });
-    if (blocked.length === 0) return next(ctx);
+    if (blocked.length === 0 && unknown.length === 0) return next(ctx);
     // A batch only comes from the verifying sidecar; anything else is refused by the batch action itself.
     if (!(await bodyVerified(ctx))) return next(ctx);
 
     const blockedOwners = new Set<unknown>(blocked);
+    const heldOwners = new Set<unknown>(unknown);
     const droppedInboxes = collectionUris.filter(uri => blockedOwners.has(ownerByInbox.get(uri)));
-    const keptInboxes = collectionUris.filter(uri => !blockedOwners.has(ownerByInbox.get(uri)));
-    if (logger) {
+    const heldInboxes = collectionUris.filter(uri => heldOwners.has(ownerByInbox.get(uri)));
+    const keptInboxes = collectionUris.filter(uri => !droppedInboxes.includes(uri) && !heldInboxes.includes(uri));
+    if (logger && droppedInboxes.length > 0) {
       logger.info(
         '[block-enforcement] dropped an inbound activity from (or carrying) a blocked actor for some inboxes',
         {
@@ -190,13 +202,16 @@ function wrapInboundBatch(next: ActionHandler) {
     }
     await rejectFollows(ctx.broker, logger, { activity, ownerUris: blocked });
 
-    const droppedResults = droppedInboxes.map(targetInbox => ({ targetInbox, status: 202 }));
-    if (keptInboxes.length === 0) return { batched: true, results: droppedResults };
+    const ownResults = [
+      ...droppedInboxes.map(targetInbox => ({ targetInbox, status: 202 })),
+      ...heldInboxes.map(targetInbox => ({ targetInbox, status: 503, error: heldError().message }))
+    ];
+    if (keptInboxes.length === 0) return { batched: true, results: ownResults };
     ctx.params = { ...params, collectionUris: keptInboxes };
     const delivered = (await next(ctx)) as { results?: unknown[] } | null | undefined;
     return {
       ...(delivered || {}),
-      results: [...((delivered && delivered.results) || []), ...droppedResults]
+      results: [...((delivered && delivered.results) || []), ...ownResults]
     };
   };
 }
@@ -243,13 +258,13 @@ function wrapLdpRead(next: ActionHandler, action: LdpApiAction) {
     } catch (error) {
       const logger = loggerOf(ctx.broker);
       if (logger && typeof logger.debug === 'function') {
-        logger.debug('[block-enforcement] blocked-actor check failed, serving the request normally', {
+        logger.debug('[block-enforcement] blocked-actor check failed, answering 503', {
           ownerUri,
           actorUri: signer,
           error: errorMessage(error)
         });
       }
-      return next(ctx);
+      throw heldError();
     }
     if (blocked !== true) return next(ctx);
 
@@ -264,9 +279,12 @@ function wrapLocalPost(next: MethodHandler, method: ServiceMethod) {
   return async (recipients: unknown, activity: JsonRecord, ...rest: unknown[]) => {
     if (!isEnabled() || !Array.isArray(recipients)) return next(recipients, activity, ...rest);
     const logger = loggerOf(method.service);
-    const { allowed, blocked } = await splitRecipients(method.service.broker, logger, { activity, recipients });
-    if (blocked.length === 0) return next(recipients, activity, ...rest);
-    if (logger) {
+    const { allowed, blocked, unknown } = await splitRecipients(method.service.broker, logger, {
+      activity,
+      recipients
+    });
+    if (blocked.length === 0 && unknown.length === 0) return next(recipients, activity, ...rest);
+    if (logger && blocked.length > 0) {
       logger.info('[block-enforcement] local delivery skipped for recipients who blocked the actor', {
         activityId: idOf(activity),
         actorUri: idOf(activity && activity.actor),
@@ -274,8 +292,11 @@ function wrapLocalPost(next: MethodHandler, method: ServiceMethod) {
       });
     }
     await rejectFollows(method.service.broker, logger, { activity, ownerUris: blocked });
-    if (allowed.length === 0) return { success: [], failures: [] };
-    return next(allowed, activity, ...rest);
+    if (allowed.length === 0) return { success: [], failures: unknown };
+    const delivered = await next(allowed, activity, ...rest);
+    if (unknown.length === 0) return delivered;
+    const { success = [], failures = [] } = (delivered || {}) as { success?: unknown[]; failures?: unknown[] };
+    return { success, failures: [...failures, ...unknown] };
   };
 }
 
@@ -283,10 +304,12 @@ function wrapLocalPostToRecipient(next: MethodHandler, method: ServiceMethod) {
   return async (recipientUri: unknown, activity: JsonRecord, ...rest: unknown[]) => {
     if (!isEnabled() || typeof recipientUri !== 'string') return next(recipientUri, activity, ...rest);
     const logger = loggerOf(method.service);
-    const { blocked } = await splitRecipients(method.service.broker, logger, {
+    const { blocked, unknown } = await splitRecipients(method.service.broker, logger, {
       activity,
       recipients: [recipientUri]
     });
+    // The delivery job fails, and runs again later.
+    if (unknown.length > 0) throw heldError();
     if (blocked.length === 0) return next(recipientUri, activity, ...rest);
     if (logger) {
       logger.info('[block-enforcement] local delivery skipped: the recipient blocked the actor', {

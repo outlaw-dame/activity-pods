@@ -4257,9 +4257,22 @@ export const UserSettingsApiService = {
       entry: SettingsEntry
     ) {
       // An app's settings-only entry never counts for the check (settingsListsDid), so nothing to drop.
+      if (this.isSettingsOnlyBlock(entry)) return;
+      if (isAtprotoListProtocol(entry?.subjectProtocol) || isActivityPubListProtocol(entry?.subjectProtocol)) {
+        try {
+          await ctx.call('blocked-list-members.forget', { ownerUri: webId });
+          await ctx.call('atproto.block-enforcement.invalidate', { ownerUri: webId });
+        } catch (error) {
+          this.logger.warn('[user-settings-api] could not drop the kept members of blocked lists', {
+            webId,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+        return;
+      }
       if (!this.isEnforcedBlockEntry(entry)) return;
       const family = this.blockEntryFamily(entry);
-      if (family !== 'atproto' && family !== 'atproto-list') return;
+      if (family !== 'atproto') return;
       try {
         await ctx.call('atproto.block-enforcement.invalidate', { ownerUri: webId });
       } catch (error) {

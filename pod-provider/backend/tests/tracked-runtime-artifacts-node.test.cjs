@@ -27,7 +27,7 @@ test('reject runtime env files, RDB/AOF snapshots and persistence directories', 
 test('reject populated sensitive templates, unexpected test keys and duplicates', () => {
   const keys = [
     'SEMAPPS_JENA_PASSWORD', 'SEMAPPS_COOKIE_SECRET', 'SEMAPPS_SMTP_PASS',
-    'SEMAPPS_BACKUP_SERVER_PASSWORD', 'SIDECAR_TOKEN',
+    'BACKUP_S3_SECRET_ACCESS_KEY', 'SIDECAR_TOKEN',
     'ACTIVITYPODS_TOKEN', 'SIGNING_API_TOKEN'
   ];
   const example = keys.map(key => key + '=').join('\n');

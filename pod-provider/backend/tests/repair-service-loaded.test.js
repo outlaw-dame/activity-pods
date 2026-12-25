@@ -27,10 +27,12 @@ describe('repair service', () => {
     for (const action of called) expect(Object.keys(repair.actions)).toContain(action);
   });
 
-  test('backup stays unloaded until a backup target is decided', () => {
-    expect(fs.existsSync(path.join(backendDir, 'services/utils/backup.js'))).toBe(true);
+  // The old @semapps/backup mixin (services/utils/backup.js) only knew Fuseki and was never loaded. The Oxigraph-aware
+  // service replaces it; it loads in every pod-cell and stays off until a backup target is configured.
+  test('the backup service is loaded and the Fuseki-only mixin is gone', () => {
+    expect(fs.existsSync(path.join(backendDir, 'services/utils/backup.js'))).toBe(false);
     const { servicePatterns } = createMoleculerFabricConfig({});
     const loaded = new Set(servicePatterns.flatMap(pattern => glob.sync(pattern, { cwd: backendDir, nodir: true })));
-    expect([...loaded].filter(file => path.basename(file).startsWith('backup'))).toEqual([]);
+    expect([...loaded].filter(file => path.basename(file).startsWith('backup'))).toEqual(['services/backup.service.mts']);
   });
 });

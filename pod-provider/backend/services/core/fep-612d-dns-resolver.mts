@@ -32,8 +32,6 @@ export function isBaredomain(str: unknown): boolean {
   return typeof str === 'string' && BARE_DOMAIN_RE.test(str);
 }
 
-/** An ActivityPub object, as activitypub.actor.get or a direct fetch answers. */
-type ApObject = Record<string, unknown> & { id?: string; '@id'?: string };
 /** The parts of a Moleculer Context the actions use. */
 interface Fep612dContext {
   params: { domain?: string };

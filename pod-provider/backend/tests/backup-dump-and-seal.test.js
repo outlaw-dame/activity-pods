@@ -145,6 +145,28 @@ describe('backup configuration and schedule', () => {
     expect(locked.config.objectLockDays).toEqual({ daily: 30, weekly: 84 });
   });
 
+  test('fills in the Storj gateway, region and path style from BACKUP_S3_PROVIDER, keeping explicit values', () => {
+    const { BACKUP_S3_ENDPOINT: _e, BACKUP_S3_REGION: _r, ...rest } = complete;
+    const storj = readBackupConfig({ ...rest, BACKUP_S3_PROVIDER: 'Storj' }, defaults);
+    expect(storj.enabled).toBe(true);
+    expect(storj.config.s3).toMatchObject({
+      endpoint: 'https://gateway.storjshare.io',
+      region: 'us1',
+      forcePathStyle: true,
+      checksums: 'when_required'
+    });
+    expect(storj.config.objectExpiryDays).toEqual({ daily: 30, weekly: 84 });
+    expect(
+      readBackupConfig({ ...rest, BACKUP_S3_PROVIDER: 'storj', BACKUP_OBJECT_LOCK_DAYS: '40' }, defaults).reason
+    ).toMatch(/EXPIRE_DAYS must not be shorter/);
+    const own = readBackupConfig({ ...complete, BACKUP_S3_PROVIDER: 'storj' }, defaults);
+    expect(own.config.s3).toMatchObject({ endpoint: 'https://s3.example.test', region: 'auto' });
+    expect(readBackupConfig({ ...complete, BACKUP_S3_PROVIDER: 'nope' }, defaults)).toEqual({
+      enabled: false,
+      reason: 'BACKUP_S3_PROVIDER "nope" is not one of: storj'
+    });
+  });
+
   test('turns off with a reason on a malformed value', () => {
     expect(readBackupConfig({ ...complete, BACKUP_S3_ENDPOINT: 'http://s3.example.test' }, defaults).reason).toMatch(
       /https/

@@ -74,6 +74,12 @@ describe('the S3 object store', () => {
       expect(single.headers['x-amz-object-lock-mode']).toBe('COMPLIANCE');
       expect(single.headers['x-amz-object-lock-retain-until-date']).toBe('2027-01-24T03:30:00Z');
       expect(single.headers['content-type']).toBe('application/json');
+      await store.putBytes('pod-provider/test/daily/runs/r2/COMPLETE', Buffer.from('{}'), {
+        expiresAt: new Date('2027-01-24T03:30:00Z')
+      });
+      const expiring = stub.requests[stub.requests.length - 1];
+      expect(expiring.headers['x-amz-meta-object-expires']).toBe('2027-01-24T03:30:00.000Z');
+      expect(expiring.headers['x-amz-object-lock-mode']).toBeUndefined();
       expect(single.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=test-key-id\//);
 
       const big = path.join(dir, 'big.age');

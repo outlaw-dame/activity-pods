@@ -279,14 +279,20 @@ async function main(argv: string[]): Promise<number> {
   if (values['objects-dir']) reader = directoryReader(values['objects-dir']);
   else if (values.s3) {
     const { createS3ObjectReader } = await import('../lib/backup/s3-object-store.mts');
-    const env = process.env;
+    const { PROVIDER_PRESETS } = await import('../lib/backup/config.mts');
+    const preset = PROVIDER_PRESETS[(process.env.BACKUP_S3_PROVIDER || '').trim().toLowerCase()] || {};
+    const env: NodeJS.ProcessEnv = {
+      ...preset,
+      ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v))
+    };
     reader = createS3ObjectReader({
       endpoint: env.BACKUP_S3_ENDPOINT || '',
       region: env.BACKUP_S3_REGION || '',
       bucket: env.BACKUP_S3_BUCKET || '',
       accessKeyId: env.BACKUP_S3_ACCESS_KEY_ID || '',
       secretAccessKey: env.BACKUP_S3_SECRET_ACCESS_KEY || '',
-      forcePathStyle: (env.BACKUP_S3_FORCE_PATH_STYLE || '').toLowerCase() === 'true'
+      forcePathStyle: (env.BACKUP_S3_FORCE_PATH_STYLE || '').toLowerCase() === 'true',
+      checksums: (env.BACKUP_S3_CHECKSUMS || '').toLowerCase() === 'when_required' ? 'when_required' : 'when_supported'
     });
   } else {
     console.error('Give --objects-dir or --s3');

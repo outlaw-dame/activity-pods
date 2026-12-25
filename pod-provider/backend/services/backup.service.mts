@@ -278,6 +278,7 @@ export const BackupService = {
           sources: this.createSources(config),
           state: await this.currentState(config),
           objectLockDays: config.objectLockDays,
+          objectExpiryDays: config.objectExpiryDays,
           concurrency: config.concurrency,
           retries: config.retries,
           retryDelayMs: config.retryDelayMs,

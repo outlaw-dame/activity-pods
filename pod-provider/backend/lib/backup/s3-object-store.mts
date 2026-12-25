@@ -2,7 +2,8 @@
  * The backup's object store on any S3-compatible service (Backblaze B2, Cloudflare R2, Railway buckets, AWS S3):
  * uploads stream from the sealed temporary file through @aws-sdk/lib-storage, in multipart above 16 MiB, and each
  * object can carry an Object Lock retention in COMPLIANCE mode (x-amz-object-lock-mode / -retain-until-date). The
- * bucket must have Object Lock enabled for that; without BACKUP_OBJECT_LOCK_DAYS no lock header is sent.
+ * bucket must have Object Lock enabled for that; without BACKUP_OBJECT_LOCK_DAYS no lock header is sent. On a
+ * service without lifecycle rules (Storj), each object also carries its deletion date as X-Amz-Meta-Object-Expires.
  */
 import fs from 'node:fs';
 import type { Readable } from 'node:stream';
@@ -20,6 +21,8 @@ export function createS3Client(target: S3TargetConfig): S3Client {
     region: target.region,
     forcePathStyle: target.forcePathStyle,
     credentials: { accessKeyId: target.accessKeyId, secretAccessKey: target.secretAccessKey },
+    requestChecksumCalculation: target.checksums === 'when_required' ? 'WHEN_REQUIRED' : 'WHEN_SUPPORTED',
+    responseChecksumValidation: target.checksums === 'when_required' ? 'WHEN_REQUIRED' : 'WHEN_SUPPORTED',
     maxAttempts: 4
   });
 }
@@ -34,6 +37,8 @@ function params(bucket: string, key: string, options: PutOptions = {}): PutObjec
     input.ObjectLockMode = 'COMPLIANCE';
     input.ObjectLockRetainUntilDate = options.retainUntil;
   }
+  // Sent as X-Amz-Meta-Object-Expires, which Storj reads as the object's deletion date.
+  if (options.expiresAt) input.Metadata = { 'object-expires': options.expiresAt.toISOString() };
   return input;
 }
 

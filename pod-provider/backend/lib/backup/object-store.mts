@@ -7,6 +7,11 @@ import type { Readable } from 'node:stream';
 export interface PutOptions {
   /** With Object Lock: keep the object in COMPLIANCE mode until this date. */
   retainUntil?: Date | null;
+  /**
+   * Ask the service to delete the object at this date, for services without bucket lifecycle rules (Storj's
+   * `X-Amz-Meta-Object-Expires`). Never earlier than retainUntil.
+   */
+  expiresAt?: Date | null;
   contentType?: string;
 }
 

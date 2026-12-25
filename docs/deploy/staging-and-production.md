@@ -294,9 +294,35 @@ and the Oxigraph image must carry patch 0005, or every dump is refused.
 (host, bucket, prefix) and the last run's summary. A failed run is logged as `[backup] <runId> (...) FAILED` and emits
 the `backup.failed` event.
 
+### On Storj
+
+Set `BACKUP_S3_PROVIDER=storj`. It fills in whatever is left empty: `BACKUP_S3_ENDPOINT=https://gateway.storjshare.io`,
+`BACKUP_S3_REGION=us1`, path-style addresses, `BACKUP_S3_CHECKSUMS=when_required` (Storj's gateway may refuse the
+checksum headers newer AWS SDKs send by default; Storj tracks this in storj/gateway-st#89), and per-object expiry
+of 30 days for daily objects and 84 for weekly ones (`BACKUP_OBJECT_EXPIRE_DAYS`,
+`BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS`), because Storj has no bucket lifecycle rules: each object is sent with
+`X-Amz-Meta-Object-Expires`. Expiry may not be set shorter than the Object Lock days.
+
+In the Storj console, the operator:
+
+1. keeps the account on a paid plan (a trial ends with the account's limits cut once it runs out; the paid plan
+   bills at least $5 a month);
+2. creates a project or bucket for Pod backups only, separate from the November custody test bucket
+   (`paper-worm-disposable` in `APods_test`), with versioning and Object Lock turned on when it is created and no
+   default retention (the service sends each object's own retention);
+3. creates an S3 access key for that bucket only, allowed to write and read and not to delete or list, and puts
+   the access key and secret into Railway's `pod-backend` variables (`BACKUP_S3_ACCESS_KEY_ID`,
+   `BACKUP_S3_SECRET_ACCESS_KEY`) directly, never through a chat or the repository.
+
+Storj bills objects under 50 kB as 50 kB and keeps each object for at least 30 days. Small Pods make small objects,
+so the bill counts about 50 kB per object; at 1,000 Pods that is a few GB, far below the $5 minimum. Check the first
+run against a test bucket before the real one: Object Lock headers on multipart uploads and the checksum setting
+have been tested only against a local S3 stub.
+
 ### Retention: the bucket's rules, not ours
 
-The service never deletes, overwrites or lists objects, so its key can be write-only and retention is the bucket's:
+The service never deletes, overwrites or lists objects, so its key can be write-only and retention is the bucket's
+(on Storj, which has no lifecycle rules, each object's own expiry; see above):
 
 - lifecycle rules: delete objects under `<prefix>/daily/` 30 days after creation and under `<prefix>/weekly/` after
   84 days (12 weeks). A daily manifest points only to weekly copies at most 14 days older than itself, so those rules

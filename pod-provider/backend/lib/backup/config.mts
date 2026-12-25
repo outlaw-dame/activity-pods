@@ -16,6 +16,11 @@ export interface S3TargetConfig {
   accessKeyId: string;
   secretAccessKey: string;
   forcePathStyle: boolean;
+  /**
+   * When the SDK adds integrity checksums: `when_supported` (the SDK's default) or `when_required`, for gateways
+   * that refuse the newer checksum headers.
+   */
+  checksums: 'when_supported' | 'when_required';
 }
 
 export interface BackupConfig {
@@ -26,6 +31,8 @@ export interface BackupConfig {
   recipients: string[];
   /** Days each object is locked in COMPLIANCE mode, per run class; null sends no lock. */
   objectLockDays: { daily: number | null; weekly: number | null };
+  /** Days after which each object asks the service to delete it, per run class; null asks nothing. */
+  objectExpiryDays: { daily: number | null; weekly: number | null };
   schedule: CronSchedule;
   /** Day of the week (0 = Sunday) whose scheduled run uploads everything. */
   fullWeekday: number;
@@ -63,6 +70,37 @@ export const REQUIRED_ENV = [
 ] as const;
 
 export const DEFAULT_CRON = '30 3 * * *';
+
+/**
+ * Settings that BACKUP_S3_PROVIDER fills in when they are left empty. Storj's S3 gateway takes any region name and
+ * path-style addresses (https://storj.dev/dcs/api/s3/s3-compatibility).
+ */
+export const PROVIDER_PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  storj: {
+    BACKUP_S3_ENDPOINT: 'https://gateway.storjshare.io',
+    BACKUP_S3_REGION: 'us1',
+    BACKUP_S3_FORCE_PATH_STYLE: 'true',
+    // Storj has no bucket lifecycle rules: each object carries its own expiry instead.
+    BACKUP_OBJECT_EXPIRE_DAYS: '30',
+    BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS: '84',
+    // Storj's gateway may refuse the checksum headers newer AWS SDKs send by default.
+    BACKUP_S3_CHECKSUMS: 'when_required'
+  }
+};
+
+/** The environment with BACKUP_S3_PROVIDER's preset filled in where a setting is empty; throws on an unknown name. */
+function withProviderPreset(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const provider = (env.BACKUP_S3_PROVIDER ?? '').trim().toLowerCase();
+  if (!provider) return env;
+  const preset = PROVIDER_PRESETS[provider];
+  if (!preset)
+    throw new Error(`BACKUP_S3_PROVIDER "${provider}" is not one of: ${Object.keys(PROVIDER_PRESETS).join(', ')}`);
+  const merged: NodeJS.ProcessEnv = { ...env };
+  for (const [name, fallback] of Object.entries(preset)) {
+    if (!(merged[name] ?? '').trim()) merged[name] = fallback;
+  }
+  return merged;
+}
 
 const X25519_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
 const PQ_RECIPIENT = /^age1pq1[02-9ac-hj-np-z]{100,}$/;
@@ -131,7 +169,13 @@ function readEndpoint(text: string): string {
 }
 
 /** Read the configuration; never throws: a missing or malformed value turns the backup off with a reason. */
-export function readBackupConfig(env: NodeJS.ProcessEnv, defaults: BackupConfigDefaults): BackupConfigResult {
+export function readBackupConfig(rawEnv: NodeJS.ProcessEnv, defaults: BackupConfigDefaults): BackupConfigResult {
+  let env: NodeJS.ProcessEnv;
+  try {
+    env = withProviderPreset(rawEnv);
+  } catch (error) {
+    return { enabled: false, reason: (error as Error).message };
+  }
   const missing = REQUIRED_ENV.filter(name => !value(env, name));
   if (missing.length > 0) {
     return { enabled: false, reason: `no backup target is configured (missing ${missing.join(', ')})` };
@@ -146,6 +190,19 @@ export function readBackupConfig(env: NodeJS.ProcessEnv, defaults: BackupConfigD
       'BACKUP_OBJECT_LOCK_WEEKLY_DAYS',
       lockDays
     );
+    const expireDays = positiveInteger(value(env, 'BACKUP_OBJECT_EXPIRE_DAYS'), 'BACKUP_OBJECT_EXPIRE_DAYS', 0);
+    const weeklyExpireDays = positiveInteger(
+      value(env, 'BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS'),
+      'BACKUP_OBJECT_EXPIRE_WEEKLY_DAYS',
+      expireDays
+    );
+    if ((expireDays && expireDays < lockDays) || (weeklyExpireDays && weeklyExpireDays < weeklyLockDays)) {
+      throw new Error('BACKUP_OBJECT_EXPIRE_DAYS must not be shorter than BACKUP_OBJECT_LOCK_DAYS');
+    }
+    const checksums = (value(env, 'BACKUP_S3_CHECKSUMS') || 'when_supported').toLowerCase();
+    if (checksums !== 'when_supported' && checksums !== 'when_required') {
+      throw new Error('BACKUP_S3_CHECKSUMS must be when_supported or when_required');
+    }
     const config: BackupConfig = {
       s3: {
         endpoint: readEndpoint(value(env, 'BACKUP_S3_ENDPOINT')),
@@ -153,11 +210,13 @@ export function readBackupConfig(env: NodeJS.ProcessEnv, defaults: BackupConfigD
         bucket: value(env, 'BACKUP_S3_BUCKET'),
         accessKeyId: value(env, 'BACKUP_S3_ACCESS_KEY_ID'),
         secretAccessKey: value(env, 'BACKUP_S3_SECRET_ACCESS_KEY'),
-        forcePathStyle: value(env, 'BACKUP_S3_FORCE_PATH_STYLE').toLowerCase() === 'true'
+        forcePathStyle: value(env, 'BACKUP_S3_FORCE_PATH_STYLE').toLowerCase() === 'true',
+        checksums
       },
       prefix: cleanPrefix(value(env, 'BACKUP_S3_PREFIX') || defaultPrefix(env)),
       recipients: parseRecipients(value(env, 'BACKUP_AGE_RECIPIENTS')),
       objectLockDays: { daily: lockDays || null, weekly: weeklyLockDays || null },
+      objectExpiryDays: { daily: expireDays || null, weekly: weeklyExpireDays || null },
       schedule: parseCron(value(env, 'BACKUP_CRON') || DEFAULT_CRON),
       fullWeekday: positiveInteger(value(env, 'BACKUP_FULL_WEEKDAY'), 'BACKUP_FULL_WEEKDAY', 0, 0) % 7,
       concurrency: positiveInteger(value(env, 'BACKUP_CONCURRENCY'), 'BACKUP_CONCURRENCY', 1),

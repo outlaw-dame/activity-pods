@@ -54,6 +54,8 @@ export interface RunOptions {
   sources: RunSources;
   state: BackupState;
   objectLockDays: { daily: number | null; weekly: number | null };
+  /** Days until each object asks the service to delete it (services without lifecycle rules); omitted: never. */
+  objectExpiryDays?: { daily: number | null; weekly: number | null };
   concurrency: number;
   retries: number;
   retryDelayMs: number;
@@ -227,7 +229,10 @@ export async function runBackup(options: RunOptions): Promise<RunResult> {
   const runId = newRunId(startedAt);
   const { runClass, prefix, recipients, store } = options;
   const runPrefix = `${prefix}/${runClass}/runs/${runId}`;
-  const lock = { retainUntil: retainUntil(startedAt, options.objectLockDays[runClass]) };
+  const lock = {
+    retainUntil: retainUntil(startedAt, options.objectLockDays[runClass]),
+    expiresAt: retainUntil(startedAt, options.objectExpiryDays?.[runClass] ?? null)
+  };
   const entries: ManifestEntry[] = [];
   const failures: ManifestFailure[] = [];
   const skipped: Record<string, string> = {};

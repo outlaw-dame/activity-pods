@@ -126,6 +126,14 @@ jobs:
           SIDECAR_TOKEN="$(openssl rand -hex 24)" OAUTH_REFRESH_TOKEN_ENC_KEY_HEX="$(openssl rand -hex 32)" \
             node scripts/check-service-loading.js
 
+      - name: Check that every called Moleculer action exists
+        # Calling an action no service defines throws ServiceNotFoundError, which code that catches errors hides
+        # (activitypub.actor.isLocal kept Bluesky notifications from everyone). See the script for what it checks.
+        run: |
+          set -euo pipefail
+          SIDECAR_TOKEN="$(openssl rand -hex 24)" OAUTH_REFRESH_TOKEN_ENC_KEY_HEX="$(openssl rand -hex 32)" \
+            node scripts/check-action-names.js
+
       - name: Type-check backend TypeScript
         run: sh scripts/typecheck.sh
 

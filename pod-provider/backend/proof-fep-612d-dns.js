@@ -4,7 +4,7 @@
  * Proof: FEP-612d – Identifying ActivityPub Objects through DNS
  *
  * Verifies the core behaviours of:
- *   fep-612d-dns-resolver  (DNS TXT lookup + alsoKnownAs helpers)
+ *   fep-612d-dns-resolver  (DNS TXT lookup)
  *   fep-4adb-dereferencer  (bare-domain routing)
  *   fep-4adb-processor     (bare-domain identifier resolution & validation)
  *
@@ -253,69 +253,6 @@ function makeCtx(broker, params = {}) {
       caught = err;
     }
     assert.ok(caught, 'Expected an error for non-domain input');
-  });
-
-  // ─── §4  addDomainToAlsoKnownAs action ──────────────────────────────────────
-
-  console.log('\n§ 4  addDomainToAlsoKnownAs action');
-
-  await ok('adds domain to actor alsoKnownAs', async () => {
-    const actor = {
-      id: 'https://example.com/actors/alice',
-      type: 'Person',
-      alsoKnownAs: ['acct:alice@example.com']
-    };
-    const updates = [];
-
-    const broker = {
-      call: async (action, params) => {
-        if (action === 'activitypub.actor.get') return actor;
-        if (action === 'activitypub.actor.update') {
-          updates.push(params);
-          return null;
-        }
-        throw new Error(`unexpected: ${action}`);
-      }
-    };
-
-    const mod = await loadResolver();
-    const svc = instantiate(mod, broker);
-
-    const ctx = makeCtx(broker, { actorId: actor.id, domain: 'alice.example.com' });
-    const result = await mod.actions.addDomainToAlsoKnownAs.call(svc, ctx);
-
-    assert.strictEqual(result.success, true);
-    assert.ok(result.alsoKnownAs.includes('alice.example.com'));
-    assert.ok(result.alsoKnownAs.includes('acct:alice@example.com'));
-    assert.strictEqual(updates.length, 1);
-  });
-
-  await ok('is idempotent – skips update if domain already present', async () => {
-    const actor = {
-      id: 'https://example.com/actors/alice',
-      alsoKnownAs: ['alice.example.com']
-    };
-    const updates = [];
-
-    const broker = {
-      call: async action => {
-        if (action === 'activitypub.actor.get') return actor;
-        if (action === 'activitypub.actor.update') {
-          updates.push(1);
-          return null;
-        }
-        throw new Error(`unexpected: ${action}`);
-      }
-    };
-
-    const mod = await loadResolver();
-    const svc = instantiate(mod, broker);
-
-    const ctx = makeCtx(broker, { actorId: actor.id, domain: 'alice.example.com' });
-    const result = await mod.actions.addDomainToAlsoKnownAs.call(svc, ctx);
-
-    assert.strictEqual(result.success, true);
-    assert.strictEqual(updates.length, 0, 'No update should occur when domain already in alsoKnownAs');
   });
 
   // ─── §5  fep-4adb-dereferencer – bare domain routing ────────────────────────

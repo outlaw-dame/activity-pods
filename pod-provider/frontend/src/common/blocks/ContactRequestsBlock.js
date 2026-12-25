@@ -95,8 +95,7 @@ const ContactRequest = ({ activity, refetch }) => {
               <IgnoreContactRequestButton
                 activity={activity}
                 refetch={refetch}
-                variant="contained"
-                color="grey"
+                variant="outlined"
                 className={classes.button}
               >
                 {translate('app.action.ignore')}
@@ -105,8 +104,7 @@ const ContactRequest = ({ activity, refetch }) => {
               <RejectContactRequestButton
                 activity={activity}
                 refetch={refetch}
-                variant="contained"
-                color="grey"
+                variant="outlined"
                 className={classes.button}
               >
                 {translate('app.action.reject')}

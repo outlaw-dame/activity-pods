@@ -6,10 +6,11 @@ import MenuIcon from '@mui/icons-material/Menu';
 import SurfaceCard from './SurfaceCard';
 import Wordmark from './Wordmark';
 import { isProviderPath } from './Sidebar';
+import useIsProvider from '../hooks/useIsProvider';
 import { colors } from '../config/tokens';
 
-const getSectionLabel = pathname => {
-  if (isProviderPath(pathname)) return 'app.dashboard.title';
+const getSectionLabel = (pathname, isProvider) => {
+  if (isProvider && isProviderPath(pathname)) return 'app.dashboard.title';
   if (pathname.startsWith('/network')) return 'app.dashboard.page_contacts';
   if (pathname.startsWith('/apps')) return 'app.dashboard.page_apps';
   if (pathname.startsWith('/data')) return 'app.dashboard.page_data';
@@ -22,6 +23,7 @@ const getSectionLabel = pathname => {
 const AppBar = ({ titleRef, actionsRef, onOpenMenu }) => {
   const translate = useTranslate();
   const { pathname } = useLocation();
+  const isProvider = useIsProvider();
 
   return (
     <SurfaceCard
@@ -51,7 +53,7 @@ const AppBar = ({ titleRef, actionsRef, onOpenMenu }) => {
       >
         <Box ref={titleRef} sx={{ '&:not(:empty) + *': { display: 'none' } }} />
         <Typography noWrap sx={{ fontSize: 20, fontWeight: 500, lineHeight: 1.6, color: colors.dark }}>
-          {translate(getSectionLabel(pathname))}
+          {translate(getSectionLabel(pathname, isProvider))}
         </Typography>
       </Box>
       <Box

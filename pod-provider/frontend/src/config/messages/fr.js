@@ -75,6 +75,10 @@ module.exports = {
       active_invites: 'Invitations actives',
       announcements: 'Annonces',
       open_incidents: 'Incidents ouverts',
+      moderation_service_help:
+        'La modération suit Bluesky par défaut pour limiter les risques opérationnels et juridiques.',
+      immutable: 'Elle ne peut pas être modifiée.',
+      editable: 'Elle peut être modifiée.',
       moderation_service: 'Service de modération par défaut',
       active: 'Actif',
       not_seeded: 'Non configuré',

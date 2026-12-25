@@ -5,6 +5,9 @@ import { useCheckAuthenticated } from '@semapps/auth-provider';
 import { Alert, Box, List, Skeleton, Typography } from '@mui/material';
 import { Link, useNavigate } from 'react-router-dom';
 import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
+import GavelIcon from '@mui/icons-material/Gavel';
+import GroupIcon from '@mui/icons-material/Group';
+import HistoryIcon from '@mui/icons-material/History';
 import AnnouncementIcon from '@mui/icons-material/Announcement';
 import MailIcon from '@mui/icons-material/Mail';
 import PublicIcon from '@mui/icons-material/Public';
@@ -18,10 +21,13 @@ import SettingsItem from './SettingsItem';
 import { dashboardApi } from './dashboardApi';
 
 const CONFIGURATION_ITEMS = [
+  { to: '/settings/provider/moderation', icon: <GavelIcon />, label: 'app.setting.provider_moderation' },
   { to: '/settings/provider/spam', icon: <SecurityIcon />, label: 'app.setting.provider_spam_protection' },
   { to: '/settings/trust-sources', icon: <PublicIcon />, label: 'app.setting.trust_sources' },
+  { to: '/settings/provider/pods', icon: <GroupIcon />, label: 'app.setting.provider_pods' },
   { to: '/settings/provider/invitations', icon: <MailIcon />, label: 'app.setting.provider_invitations' },
   { to: '/settings/provider/announcements', icon: <AnnouncementIcon />, label: 'app.setting.provider_announcements' },
+  { to: '/settings/provider/audit-log', icon: <HistoryIcon />, label: 'app.setting.provider_audit_log' },
   { to: '/settings/advanced', icon: <TuneIcon />, label: 'app.page.settings_advanced' }
 ];
 
@@ -127,6 +133,12 @@ const SettingsProviderDashboardPage = () => {
             {moderationSource?.source && (
               <Typography noWrap title={moderationSource.source} sx={{ fontSize: 13, color: colors.dark50 }}>
                 {moderationSource.source}
+              </Typography>
+            )}
+            {moderationSource && (
+              <Typography sx={{ mt: 0.5, fontSize: 13, lineHeight: 1.3, color: colors.dark50 }}>
+                {translate('app.dashboard.moderation_service_help')}{' '}
+                {translate(moderationSource.immutable ? 'app.dashboard.immutable' : 'app.dashboard.editable')}
               </Typography>
             )}
           </StatCard>

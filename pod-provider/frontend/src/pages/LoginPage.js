@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import urlJoin from 'url-join';
-import { useDataProvider, useLocaleState, useTranslate, useLogin, useNotify } from 'react-admin';
+import { useAuthProvider, useDataProvider, useLocaleState, useTranslate, useLogin, useNotify } from 'react-admin';
 import { useSearchParams, Link, useNavigate } from 'react-router-dom';
 import { Box, Button, Chip, TextField, Typography, CircularProgress, InputAdornment, IconButton } from '@mui/material';
 import { alpha } from '@mui/material/styles';
@@ -442,6 +442,8 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
     return raw;
   };
 
+  const resetHref = buildLoginHref({ reset_password: 'true' }, interactionId, redirectTarget);
+
   const signupHref = `/login?${new URLSearchParams({
     signup: 'true',
     ...(interactionId ? { interaction_id: interactionId } : {}),
@@ -559,7 +561,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
           }}
         />
 
-        <Link to="/reset-password" style={{ color: colors.dark50, fontSize: 14, padding: '0 4px' }}>
+        <Link to={resetHref} style={{ color: colors.dark50, fontSize: 14, padding: '0 4px' }}>
           Forgot password?
         </Link>
 
@@ -626,6 +628,162 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
   );
 };
 
+// ─── Password reset ───────────────────────────────────────────────────────────
+
+const buildLoginHref = (params, interactionId, redirectTarget) => {
+  const query = new URLSearchParams({
+    ...params,
+    ...(interactionId ? { interaction_id: interactionId } : {}),
+    ...(redirectTarget ? { redirect: redirectTarget } : {})
+  }).toString();
+  return query ? `/login?${query}` : '/login';
+};
+
+const PasswordFormShell = ({ title, helper, loginHref, onSubmit, children }) => {
+  const translate = useTranslate();
+  return (
+    <PageShell titleKey="app.titles.login">
+      <SurfaceCard component="form" onSubmit={onSubmit} sx={{ pb: 3 }}>
+        <Typography component="h1" sx={{ fontSize: 20, fontWeight: 500, lineHeight: 1.2 }}>
+          {translate(title)}
+        </Typography>
+        <Typography sx={{ fontSize: 14, lineHeight: 1.4, color: colors.dark50, mb: 3 }}>{translate(helper)}</Typography>
+        {children}
+        <Typography sx={{ fontSize: 14, textAlign: 'center' }}>
+          <Link to={loginHref} style={linkStyle}>
+            {translate('auth.action.login')}
+          </Link>
+        </Typography>
+      </SurfaceCard>
+    </PageShell>
+  );
+};
+
+/** Asks for an e-mail with a link to choose a new password. */
+const ResetPasswordForm = ({ interactionId, redirectTarget }) => {
+  const translate = useTranslate();
+  const notify = useNotify();
+  const authProvider = useAuthProvider();
+  const [email, setEmail] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async e => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      await authProvider.resetPassword({ email });
+      notify('auth.notification.reset_password_submitted', { type: 'success' });
+    } catch (err) {
+      notify(err.message || 'auth.notification.reset_password_error', { type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <PasswordFormShell
+      title="auth.action.reset_password"
+      helper="auth.helper.reset_password"
+      loginHref={buildLoginHref({}, interactionId, redirectTarget)}
+      onSubmit={handleSubmit}
+    >
+      <Typography sx={labelSx}>{translate('auth.input.email')}</Typography>
+      <TextField
+        variant="outlined"
+        margin="none"
+        fullWidth
+        required
+        size="small"
+        type="email"
+        value={email}
+        onChange={e => setEmail(e.target.value)}
+        sx={{ ...fieldSx, mb: 3 }}
+        inputProps={{ 'aria-label': translate('auth.input.email') }}
+        autoComplete="email"
+      />
+      <Button type="submit" variant="contained" disabled={loading} sx={{ display: 'flex', mx: 'auto', mb: 1 }}>
+        {translate('auth.action.submit')}
+      </Button>
+    </PasswordFormShell>
+  );
+};
+
+/** Opened from the link of the reset e-mail, which holds the token. */
+const NewPasswordForm = ({ token, interactionId, redirectTarget }) => {
+  const translate = useTranslate();
+  const notify = useNotify();
+  const navigate = useNavigate();
+  const authProvider = useAuthProvider();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [error, setError] = useState({});
+  const [loading, setLoading] = useState(false);
+  const loginHref = buildLoginHref({}, interactionId, redirectTarget);
+
+  const handleSubmit = async e => {
+    e.preventDefault();
+    if (password.length < 8) return setError({ password: 'Password must be at least 8 characters' });
+    if (password !== confirmation) return setError({ confirmation: 'Passwords do not match' });
+
+    setError({});
+    setLoading(true);
+    try {
+      await authProvider.setNewPassword({ email, token, password });
+      notify('auth.notification.password_changed', { type: 'success' });
+      navigate(loginHref, { replace: true });
+    } catch (err) {
+      notify(err.message || 'auth.notification.new_password_error', { type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fields = [
+    { key: 'email', type: 'email', value: email, onChange: setEmail, autoComplete: 'email' },
+    { key: 'password', type: 'password', value: password, onChange: setPassword, label: 'new_password' },
+    {
+      key: 'confirmation',
+      type: 'password',
+      value: confirmation,
+      onChange: setConfirmation,
+      label: 'confirm_new_password'
+    }
+  ];
+
+  return (
+    <PasswordFormShell
+      title="auth.action.set_new_password"
+      helper="auth.helper.set_new_password"
+      loginHref={loginHref}
+      onSubmit={handleSubmit}
+    >
+      {fields.map(({ key, label = key, onChange, autoComplete = 'new-password', ...field }) => (
+        <Box key={key} sx={{ mb: 1 }}>
+          <Typography sx={labelSx}>{translate(`auth.input.${label}`)}</Typography>
+          <TextField
+            {...field}
+            variant="outlined"
+            margin="none"
+            fullWidth
+            required
+            size="small"
+            onChange={e => onChange(e.target.value)}
+            error={!!error[key]}
+            helperText={error[key]}
+            sx={error[key] ? errorFieldSx : fieldSx}
+            inputProps={{ 'aria-label': translate(`auth.input.${label}`) }}
+            autoComplete={autoComplete}
+          />
+        </Box>
+      ))}
+      <Button type="submit" variant="contained" disabled={loading} sx={{ display: 'flex', mx: 'auto', mt: 3, mb: 1 }}>
+        {translate('auth.action.submit')}
+      </Button>
+    </PasswordFormShell>
+  );
+};
+
 // ─── Page entry point ─────────────────────────────────────────────────────────
 
 const LoginPage = () => {
@@ -633,6 +791,20 @@ const LoginPage = () => {
   const interactionId = searchParams.get('interaction_id');
   const isSignup = searchParams.get('signup') !== null;
   const redirectTarget = searchParams.get('redirect') || '/network';
+
+  // The reset e-mail links to /login?new_password=true&token=...
+  if (searchParams.has('new_password')) {
+    return (
+      <NewPasswordForm
+        token={searchParams.get('token')}
+        interactionId={interactionId}
+        redirectTarget={redirectTarget}
+      />
+    );
+  }
+  if (searchParams.has('reset_password')) {
+    return <ResetPasswordForm interactionId={interactionId} redirectTarget={redirectTarget} />;
+  }
 
   return isSignup ? (
     <SignUpForm interactionId={interactionId} redirectTarget={redirectTarget} />

@@ -41,19 +41,9 @@ const ContactActions = ({ actor, publicProfileOnly }) => {
             color="primary"
           />
           {contactRequest.context ? (
-            <IgnoreContactRequestButton
-              activity={contactRequest}
-              refetch={refetchAll}
-              variant="contained"
-              color="grey"
-            />
+            <IgnoreContactRequestButton activity={contactRequest} refetch={refetchAll} variant="outlined" />
           ) : (
-            <RejectContactRequestButton
-              activity={contactRequest}
-              refetch={refetchAll}
-              variant="contained"
-              color="grey"
-            />
+            <RejectContactRequestButton activity={contactRequest} refetch={refetchAll} variant="outlined" />
           )}
         </>
       )}

@@ -344,8 +344,14 @@ describe('canonical endpoint with the durable record', () => {
     broker.createService({
       name: 'activitypub.actor',
       actions: {
-        get: ctx => ({ id: ctx.params.actorUri, inbox: `${ctx.params.actorUri}/inbox` }),
-        isLocal: ctx => ctx.params.actorUri.startsWith('https://pod.example/')
+        get: ctx => ({ id: ctx.params.actorUri, inbox: `${ctx.params.actorUri}/inbox` })
+      }
+    });
+    // The Pod's accounts (SemApps' actor service has no isLocal action).
+    broker.createService({
+      name: 'auth.account',
+      actions: {
+        findByWebId: ctx => (ctx.params.webId.startsWith('https://pod.example/') ? { webId: ctx.params.webId } : null)
       }
     });
     broker.createService({ name: 'activitypub.inbox', actions: { post: ctx => void inboxPosts.push(ctx.params) } });

@@ -34,14 +34,14 @@ const ctxFor = ({ webId, impersonatedUser, registered = true, rights = ['apods:P
 
 describe('validateTarget and validateRecord', () => {
   test('accept a post, like or repost with a valid record key', () => {
-    for (const collection of ['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost']) {
+    for (const collection of ['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost', 'app.bsky.graph.follow']) {
       expect(validateTarget({ collection, rkey: '3lbbbbbbbbbb2' })).toEqual({ collection, rkey: '3lbbbbbbbbbb2' });
     }
   });
 
   test('refuse other collections and bad record keys', () => {
     expect(() => validateTarget({ collection: 'app.bsky.actor.profile', rkey: 'self' })).toThrow('cannot be written');
-    expect(() => validateTarget({ collection: 'app.bsky.graph.follow', rkey: 'a' })).toThrow('cannot be written');
+    expect(() => validateTarget({ collection: 'app.bsky.graph.block', rkey: 'a' })).toThrow('cannot be written');
     for (const rkey of ['', '..', '.', 'a/b', 'a b', 'x'.repeat(513)]) {
       expect(() => validateTarget({ collection: 'app.bsky.feed.like', rkey })).toThrow('Invalid record key');
     }
@@ -51,6 +51,17 @@ describe('validateTarget and validateRecord', () => {
     expect(() => validateRecord('app.bsky.feed.like', null)).toThrow('object');
     expect(() => validateRecord('app.bsky.feed.like', { $type: 'app.bsky.feed.post' })).toThrow('$type');
     expect(validateRecord('app.bsky.feed.like', { $type: 'app.bsky.feed.like' })).toEqual({ $type: 'app.bsky.feed.like' });
+  });
+
+  test('a follow needs a DID subject and a date', () => {
+    const at = '2026-12-23T04:40:00.000Z';
+    const ok = { $type: 'app.bsky.graph.follow', subject: 'did:plc:abcdefghijklmnopqrstuvwx', createdAt: at };
+    expect(validateRecord('app.bsky.graph.follow', ok)).toEqual(ok);
+    expect(validateRecord('app.bsky.graph.follow', { ...ok, subject: 'did:web:alice.example' })).toBeTruthy();
+    for (const subject of [undefined, '', 'alice.bsky.social', 'https://x.example/alice', 'did:plc:short', 'did:key:z6Mk']) {
+      expect(() => validateRecord('app.bsky.graph.follow', { ...ok, subject })).toThrow('subject');
+    }
+    expect(() => validateRecord('app.bsky.graph.follow', { ...ok, createdAt: 'soon' })).toThrow('createdAt');
   });
 
   test('use the sidecar default upstream and refuse a non-http one', () => {
@@ -116,6 +127,18 @@ describe('create', () => {
       body: { repo: 'did:plc:alice', collection: 'app.bsky.feed.like', rkey: '3lbbbbbbbbbb2', record }
     });
     expect(calls[1].init.headers.authorization).toBe('Bearer jwt');
+  });
+
+  test('refuses a follow of the account itself before writing', async () => {
+    const calls = [];
+    global.fetch = jest.fn(async url => {
+      calls.push(String(url));
+      return new Response(JSON.stringify({ accessJwt: 'jwt', did: 'did:plc:abcdefghijklmnopqrstuvwx' }), { status: 200 });
+    });
+    const record = { $type: 'app.bsky.graph.follow', subject: 'did:plc:abcdefghijklmnopqrstuvwx', createdAt: '2026-12-23T04:40:00.000Z' };
+    const ctx = ctxFor({ webId: ALICE, params: { collection: 'app.bsky.graph.follow', rkey: '3lbbbbbbbbbb2', record } });
+    await expect(service.actions.create.handler.call(instance(), ctx)).rejects.toThrow('itself');
+    expect(calls.every(url => url.endsWith('/api/internal/atproto/session'))).toBe(true);
   });
 
   test('passes the sidecar’s refusal on with its status', async () => {

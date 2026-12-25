@@ -105,6 +105,8 @@ interface OauthApiServiceThis {
   setHtmlResponse: (ctx: OauthApiContext) => void;
   renderAuthorizePage: (context: Record<string, unknown>, state: AuthorizePageState) => string;
   escapeHtml: (value: unknown) => string;
+  describeSpaceGrants: (scope: string) => string[];
+  renderSpaceGrants: (scope: string) => string;
   signSessionPayload: (payload: string) => string;
   buildSessionToken: (webId: unknown, sessionId: unknown, credentialSeal: unknown) => string;
   getSession: (ctx: OauthApiContext) => BrowserSession | null;
@@ -954,6 +956,7 @@ export const OauthApiService = {
       <h1>Authorize Application</h1>
       <p>Client: <code>${clientId}</code></p>
       <p>Requested scope: <code>${scope || 'atproto'}</code></p>
+      ${this.renderSpaceGrants(String(context.scope || ''))}
       <p class="muted">Login hint: ${loginHint || 'none'}</p>
       ${state.hasSession ? `<p class="muted">Signed in as <code>${webId}</code></p>` : `
       <form method="post" action="/oauth/session/login">
@@ -976,6 +979,56 @@ export const OauthApiService = {
   </div>
 </body>
 </html>`;
+    },
+
+    /**
+     * What each `space:` grant in a requested scope lets the app do, in plain words, so the owner sees what they
+     * approve: which spaces (by type and whose), which actions, which collections, and whether it can manage them.
+     * The sidecar enforces the grants (spaces/SpaceGrants); this only describes them.
+     */
+    describeSpaceGrants(this: OauthApiServiceThis, scope: string): string[] {
+      const lines: string[] = [];
+      for (const item of scope.split(/\s+/u).slice(0, 64)) {
+        if (!item.startsWith('space:')) continue;
+        const [rawType = '', query = ''] = item.slice('space:'.length).split('?', 2);
+        let type = '';
+        try {
+          type = decodeURIComponent(rawType);
+        } catch {
+          continue;
+        }
+        if (!type) continue;
+        const params = new URLSearchParams(query);
+        const authority = params.get('authority') || 'self';
+        const whose =
+          authority === 'self' ? 'your own' : authority === '*' ? "anyone's" : `${authority}'s`;
+        const kind = type === '*' ? 'any type' : type;
+        const actions = params.getAll('action');
+        const effective = actions.length ? actions : ['read', 'create', 'update', 'delete'];
+        const collections = params.getAll('collection');
+        const writes = effective.filter(a => a === 'create' || a === 'update' || a === 'delete');
+        const parts: string[] = [];
+        if (effective.includes('read')) parts.push('read everything in them');
+        else if (effective.includes('read_self')) parts.push('read your own records in them');
+        if (writes.length) {
+          parts.push(
+            collections.length === 0
+              ? 'write nothing (no collections named)'
+              : `${writes.join(', ')} records in ${collections.includes('*') ? 'any collection' : collections.join(', ')}`
+          );
+        }
+        const manage = params.getAll('manage');
+        if (manage.length) parts.push(`${manage.join(', ')} the spaces themselves`);
+        lines.push(`Spaces of ${kind}, ${whose}: ${parts.length ? parts.join('; ') : 'nothing'}`);
+      }
+      return lines;
+    },
+
+    renderSpaceGrants(this: OauthApiServiceThis, scope: string) {
+      const lines = this.describeSpaceGrants(scope);
+      if (!lines.length) return '';
+      const items = lines.map(line => `<li>${this.escapeHtml(line)}</li>`).join('');
+      return `<p>This app is asking for access to spaces:</p><ul class="muted">${items}</ul>`;
     },
 
     escapeHtml(value: unknown) {

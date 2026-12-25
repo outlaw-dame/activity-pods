@@ -417,7 +417,9 @@ export interface PlcCurrentState {
  *    which appends to the list);
  *  - replace-recovery-key: one key of the user's replaced by another in the same place (replacedKey; when omitted, the
  *    single key above ours);
- *  - rotate-provider-key, move-pds (optionally with the new host's handle), update-handle.
+ *  - rotate-provider-key, move-pds (optionally with the new host's handle), update-handle;
+ *  - publish-kem-key: the provider's own KEM key (P-256) as the #atproto_kem method, for permissioned spaces, added
+ *    where the DID names none. A move away drops it, or takes the new host's.
  */
 export type PlcUpdateTransition =
   | { kind: 'add-recovery-key'; recoveryKey: string }
@@ -430,10 +432,13 @@ export type PlcUpdateTransition =
       signingKey: string;
       rotationKey?: string;
       handle?: string;
+      /** The new host's KEM key; null drops ours. Left out, a KEM key of ours is dropped too. */
+      kemKey?: string | null;
       userRequested: boolean;
       userReauthenticatedAt: string;
     }
-  | { kind: 'update-handle'; handle: string; userRequested: boolean };
+  | { kind: 'update-handle'; handle: string; userRequested: boolean }
+  | { kind: 'publish-kem-key'; kemKey: string };
 
 export const PLC_UPDATE_TRANSITIONS = [
   'add-recovery-key',
@@ -441,13 +446,30 @@ export const PLC_UPDATE_TRANSITIONS = [
   'replace-recovery-key',
   'rotate-provider-key',
   'move-pds',
-  'update-handle'
+  'update-handle',
+  'publish-kem-key'
 ] as const;
+
+/** The DID document's verification method id of an account's KEM key (com.atproto.space). */
+export const KEM_VERIFICATION_METHOD = 'atproto_kem';
+
+/** The canonical did:key of a P-256 key, or null: KEM keys are P-256 only. */
+export function canonicalKemDidKey(value: unknown): string | null {
+  const key = canonicalDidKey(value, { rotation: false });
+  if (!key) return null;
+  try {
+    return parseDidKey(key).jwtAlg === 'ES256' ? key : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The provider's own keys for the DID, as did:key strings. */
 export interface PlcProviderKeys {
   rotationKey: string;
   commitKey: string;
+  /** The account's KEM key, when it has one. */
+  kemKey?: string;
 }
 
 /**
@@ -666,6 +688,35 @@ export function buildPlcUpdateOperation({
       }
       // A move usually comes with the new host's handle (its getRecommendedDidCredentials).
       if (transition.handle !== undefined) setHandle(base, transition.handle);
+      // Our KEM key stays here: the DID takes the new host's, or none. Another host's key already named stays only
+      // when the move names it again.
+      if (typeof transition.kemKey === 'string') {
+        const kemKey = canonicalKemDidKey(transition.kemKey);
+        if (!kemKey || (provider.kemKey && kemKey === provider.kemKey)) {
+          notAuthorized("The new host's KEM key must be a new P-256 did:key", 400);
+        }
+        base.verificationMethods[KEM_VERIFICATION_METHOD] = kemKey;
+      } else if (
+        transition.kemKey === null ||
+        (provider.kemKey !== undefined && base.verificationMethods[KEM_VERIFICATION_METHOD] === provider.kemKey)
+      ) {
+        delete base.verificationMethods[KEM_VERIFICATION_METHOD];
+      }
+      break;
+    }
+    case 'publish-kem-key': {
+      const kemKey = canonicalKemDidKey(transition.kemKey);
+      if (!kemKey || !provider.kemKey || kemKey !== provider.kemKey) {
+        notAuthorized("Only this account's own KEM key can be published", 400);
+      }
+      if (cur.verificationMethods.atproto !== provider.commitKey) {
+        notAuthorized('The DID does not name the provider commit key; it is not hosted here', 409);
+      }
+      const existing = cur.verificationMethods[KEM_VERIFICATION_METHOD];
+      if (existing !== undefined && existing !== kemKey) {
+        notAuthorized('The DID already names another KEM key; refusing to replace it', 409);
+      }
+      base.verificationMethods[KEM_VERIFICATION_METHOD] = kemKey;
       break;
     }
     case 'update-handle': {
@@ -918,12 +969,19 @@ export function plcTransitionForRequest({
   let transition: PlcUpdateTransition | null = null;
   if (servicesChanged) {
     const added = target.rotationKeys.filter(key => !cur.rotationKeys.includes(key));
+    const targetKem = target.verificationMethods[KEM_VERIFICATION_METHOD];
+    const currentKem = cur.verificationMethods[KEM_VERIFICATION_METHOD];
     transition = {
       kind: 'move-pds',
       endpoint: target.services.atproto_pds?.endpoint ?? '',
       signingKey: target.verificationMethods.atproto ?? '',
       ...(rotationChanged && added.length === 1 ? { rotationKey: added[0] } : {}),
       ...(handleChanged ? { handle: handleOf(target.alsoKnownAs) ?? '' } : {}),
+      ...(targetKem !== undefined && targetKem !== currentKem
+        ? { kemKey: targetKem }
+        : targetKem === undefined && currentKem !== undefined
+          ? { kemKey: null }
+          : {}),
       userRequested: true,
       userReauthenticatedAt: reauthenticatedAt
     };
@@ -983,20 +1041,54 @@ export function plcTransitionForRequest({
 
 /**
  * Services a Pod's ATProto key may sign an inter-service token for, by bare DID.
- * Bluesky's chat service is the only one by default: our PDS passes chat.bsky.*
- * calls on to it with a token for the caller, the way the reference PDS does.
+ * By default Bluesky's chat service and Bluesky's AppView: our PDS passes chat.bsky.*
+ * calls to the first and the Bluesky app's app.bsky.* reads to the second, with a
+ * token for the caller, the way the reference PDS does.
  * ATPROTO_SERVICE_AUTH_AUDIENCES (comma-separated DIDs) replaces the list.
  */
-export const SERVICE_AUTH_DEFAULT_AUDIENCES: readonly string[] = ['did:web:api.bsky.chat'];
+export const SERVICE_AUTH_CHAT_AUDIENCE = 'did:web:api.bsky.chat';
+export const SERVICE_AUTH_APPVIEW_AUDIENCE = 'did:web:api.bsky.app';
+export const SERVICE_AUTH_DEFAULT_AUDIENCES: readonly string[] = [
+  SERVICE_AUTH_CHAT_AUDIENCE,
+  SERVICE_AUTH_APPVIEW_AUDIENCE
+];
 
 /** How long a token lives, as the reference PDS sets it (createServiceJwt). */
 export const SERVICE_AUTH_TTL_SECONDS = 60;
 
-/** A chat.bsky method NSID: chat.bsky.<group>.<method>. */
-const SERVICE_AUTH_LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+/** A chat.bsky or app.bsky method NSID: <ns>.bsky.<group>.<method>. */
+const SERVICE_AUTH_LXM_RE = /^(chat|app)\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+
+/**
+ * Whether a token for this audience may name this method: Bluesky's chat service only chat.bsky.*, Bluesky's
+ * AppView only app.bsky.*, and another allowlisted service (an operator's own) either.
+ */
+export function serviceAuthMethodAllowed(aud: string, lxm: string): boolean {
+  if (!SERVICE_AUTH_LXM_RE.test(lxm)) return false;
+  if (aud === SERVICE_AUTH_CHAT_AUDIENCE) return lxm.startsWith('chat.bsky.');
+  if (aud === SERVICE_AUTH_APPVIEW_AUDIENCE) return lxm.startsWith('app.bsky.');
+  return true;
+}
 
 /** A bare did:web (host only) or did:plc. A fragment, path or port is refused. */
 const SERVICE_AUTH_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
+
+/**
+ * Permissioned spaces: after a member writes to its repo in a space, its PDS tells the space host with
+ * com.atproto.space.notifyRepoUpdate, under a service token whose audience is the space authority's PDS
+ * (`<authority DID>#atproto_pds`, @atproto/space spaceHostAud), as the reference PDS does. The authority can be any
+ * account, so this one method is signed for any such audience; the token only says "my repo in your space changed",
+ * which the space host checks against the repo itself.
+ */
+export const SPACE_NOTIFY_LXM = 'com.atproto.space.notifyRepoUpdate';
+const SPACE_HOST_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})#atproto_pds$/;
+/**
+ * com.atproto.managedspace.checkAccess: a space authority asks the managing app of one of its managed spaces whether
+ * an account may read or write. Signed for a `did#serviceId` reference, the space's managingApp.
+ */
+export const MANAGEDSPACE_CHECK_LXM = 'com.atproto.managedspace.checkAccess';
+const SERVICE_REF_AUD_RE =
+  /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})#[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
@@ -1013,7 +1105,7 @@ export function serviceAuthAudiences(env: Record<string, string | undefined> = p
 
 /**
  * The exact bytes to sign for an inter-service token: the signer builds them
- * itself from an allowlisted audience and a chat.bsky method, so the internal
+ * itself from an allowlisted audience and a chat.bsky or app.bsky method, so the internal
  * API never signs a caller's bytes with a Pod's key. Same header and claims as
  * the reference PDS: { typ: JWT, alg: ES256K } and iat, iss, aud, exp, lxm, jti.
  */
@@ -1032,17 +1124,109 @@ export function buildServiceAuthSigningInput({
   jti: string;
   audiences: readonly string[];
 }): { signingInput: string; exp: number } {
-  if (typeof aud !== 'string' || !audiences.includes(aud)) {
-    fail('This host signs service tokens only for its allowlisted services', 'SERVICE_NOT_ALLOWED', 403);
-  }
-  if (typeof lxm !== 'string' || !SERVICE_AUTH_LXM_RE.test(lxm)) {
-    fail('A service token is signed only for one chat.bsky method', 'METHOD_NOT_ALLOWED', 403);
+  const spaceNotify = lxm === SPACE_NOTIFY_LXM;
+  if (spaceNotify) {
+    if (typeof aud !== 'string' || !SPACE_HOST_AUD_RE.test(aud) || aud.length > 300) {
+      fail('A space notification token is signed only for a space host', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else if (lxm === MANAGEDSPACE_CHECK_LXM) {
+    if (typeof aud !== 'string' || !SERVICE_REF_AUD_RE.test(aud) || aud.length > 400) {
+      fail('A managed space access check is signed only for a did#serviceId service', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else {
+    if (typeof aud !== 'string' || !audiences.includes(aud)) {
+      fail('This host signs service tokens only for its allowlisted services', 'SERVICE_NOT_ALLOWED', 403);
+    }
+    if (typeof lxm !== 'string' || !serviceAuthMethodAllowed(aud, lxm)) {
+      fail('A service token is signed only for one method this service serves', 'METHOD_NOT_ALLOWED', 403);
+    }
   }
   if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
   const exp = nowSeconds + SERVICE_AUTH_TTL_SECONDS;
   const header = { typ: 'JWT', alg: 'ES256K' };
   const payload = { iat: nowSeconds, iss, aud, exp, lxm, jti };
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
+}
+
+// ---------------------------------------------------------------------------
+// Permissioned spaces: delegation tokens
+// ---------------------------------------------------------------------------
+
+/** A delegation token's type and lifetime, as @atproto/space createDelegationToken sets them. */
+export const SPACE_DELEGATION_TYP = 'atproto-space-delegation+jwt';
+export const SPACE_DELEGATION_TTL_SECONDS = 60;
+const SPACE_REF_RE =
+  /^at:space\/(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})\/[a-zA-Z0-9.-]{1,317}\/[A-Za-z0-9._:~-]{1,512}$/;
+
+/**
+ * The exact bytes to sign for a space delegation token (com.atproto.space.getDelegationToken): the account's leave
+ * for an app or sync service to ask the space host for a read credential on its behalf. Built here from the space
+ * alone, as @atproto/space createDelegationToken builds it: header { alg: ES256K, typ, kid: #atproto }, claims
+ * iss (the account), sub (the space), aud (the authority's PDS, spaceHostAud), iat, exp (60 s) and jti; single use
+ * at the space host.
+ */
+export function buildSpaceDelegationSigningInput({
+  iss,
+  space,
+  nowSeconds,
+  jti
+}: {
+  iss: string;
+  space: unknown;
+  nowSeconds: number;
+  jti: string;
+}): { signingInput: string; exp: number } {
+  if (typeof space !== 'string' || space.length > 2048 || !SPACE_REF_RE.test(space)) {
+    fail('A delegation token is signed only for a space', 'INVALID_INPUT', 400);
+  }
+  if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
+  const authority = space.split('/')[1] as string;
+  const exp = nowSeconds + SPACE_DELEGATION_TTL_SECONDS;
+  const header = { alg: 'ES256K', typ: SPACE_DELEGATION_TYP, kid: '#atproto' };
+  const payload = { iss, sub: space, aud: `${authority}#atproto_pds`, iat: nowSeconds, exp, jti };
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
+}
+
+export const SPACE_CREDENTIAL_TYP = 'atproto-space-credential+jwt';
+export const SPACE_CREDENTIAL_TTL_SECONDS = 600;
+// A P-256 did:key (multicodec 0x1200 under base58btc: zDn…), the only kind a space credential is bound to.
+const P256_DID_KEY_RE = /^did:key:zDn[1-9A-HJ-NP-Za-km-z]{44,46}$/;
+
+/**
+ * The exact bytes to sign for a space credential (com.atproto.space.authorizeSpaceSync): the space authority's grant
+ * to read one of its own spaces, bound to the holder's P-256 key. Built as @atproto/space createSpaceCredential builds
+ * it: header { alg: ES256K, typ, kid: #atproto }, claims iss (the authority), sub (the space), cnf.kid (the holder's
+ * did:key), iat, exp (600 s) and jti. Refused for a space the signing account is not the authority of.
+ */
+export function buildSpaceCredentialSigningInput({
+  iss,
+  space,
+  keyId,
+  nowSeconds,
+  jti
+}: {
+  iss: string;
+  space: unknown;
+  keyId: unknown;
+  nowSeconds: number;
+  jti: string;
+}): { signingInput: string; exp: number } {
+  if (typeof space !== 'string' || space.length > 2048 || !SPACE_REF_RE.test(space)) {
+    fail('A space credential is signed only for a space', 'INVALID_INPUT', 400);
+  }
+  if (space.split('/')[1] !== iss) fail('A space credential is signed only by its authority', 'INVALID_INPUT', 400);
+  if (typeof keyId !== 'string' || !P256_DID_KEY_RE.test(keyId)) {
+    fail('credentialKey must be a P-256 did:key', 'INVALID_INPUT', 400);
+  }
+  if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
+  const exp = nowSeconds + SPACE_CREDENTIAL_TTL_SECONDS;
+  const header = { alg: 'ES256K', typ: SPACE_CREDENTIAL_TYP, kid: '#atproto' };
+  const payload = { iss, sub: space, cnf: { kid: keyId }, iat: nowSeconds, exp, jti };
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
 }

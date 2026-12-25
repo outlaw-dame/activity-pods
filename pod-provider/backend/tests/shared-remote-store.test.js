@@ -95,7 +95,7 @@ describe('which posts are shared', () => {
 });
 
 describe('writing a received post', () => {
-  const middleware = () => shared.SharedRemoteStoreMiddleware({ baseUrl: BASE });
+  const middleware = () => shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() });
   const store = (mw, next = jest.fn(async ctx => ctx.params.resource)) => ({
     handler: mw.localAction(next, { name: 'ldp.remote.store' }),
     next
@@ -125,14 +125,17 @@ describe('writing a received post', () => {
     await handler({ params: { resource: note({ content: 'v2' }), dataset: 'bob' }, meta: {}, call });
     await handler({ params: { resource: note({ content: 'v2' }), dataset: 'dana' }, meta: {}, call });
     expect(writes(calls).map(c => c.params.resource.content)).toEqual(['<p>hello</p>', 'v2']);
-    expect(calls.filter(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET)).toHaveLength(2);
+    const bodyDeletes = calls.filter(
+      c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET && !c.params.query.includes(shared.LAST_OPENED)
+    );
+    expect(bodyDeletes).toHaveLength(2);
   });
 
   test('an edit replaces the old body in one update, prepared before anything is removed', async () => {
     const { handler } = store(middleware());
     const { call, calls } = fakeCall();
     await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
-    const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes('INSERT {'));
+    const replace = calls.filter(c => c.action === 'triplestore.update' && c.params.query.includes(`DELETE { GRAPH <${GRAPH()}>`));
     expect(replace).toHaveLength(1);
     expect(replace[0].params.query).toContain(`DELETE { GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
     expect(replace[0].params.query).toContain(`INSERT { GRAPH <${GRAPH()}> {`);
@@ -198,7 +201,7 @@ describe('reading a stub', () => {
   const stub = shared.stubOf(note());
   const body = { '@context': CONTEXT, id: POST, type: 'Note', content: '<p>hello</p>', attributedTo: AUTHOR };
   const getStored = (result = stub) =>
-    shared.SharedRemoteStoreMiddleware({ baseUrl: BASE }).localAction(async () => result, { name: 'ldp.remote.getStored' });
+    shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() }).localAction(async () => result, { name: 'ldp.remote.getStored' });
 
   test('the shared body comes back under the stub, without the marker', async () => {
     const { call } = fakeCall({ sharedBody: body });
@@ -211,7 +214,7 @@ describe('reading a stub', () => {
   test("the read takes everything in the post's own graph, and nothing outside it", async () => {
     const { call, calls } = fakeCall({ sharedBody: body });
     await getStored()({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
-    const { query } = calls.find(c => c.action === 'triplestore.query').params;
+    const { query } = calls.find(c => c.action === 'triplestore.query' && c.params.query.startsWith('CONSTRUCT')).params;
     expect(query).toBe(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${shared.META_GRAPH}> { <${GRAPH()}> <${shared.BODY_OF}> <${POST}> } GRAPH <${GRAPH()}> { ?s ?p ?o } }`);
   });
 
@@ -227,11 +230,15 @@ describe('reading a stub', () => {
     const { call } = fakeCall();
     const full = note();
     expect(await getStored(full)({ params: { resourceUri: POST }, meta: {}, call })).toBe(full);
-    expect(call).not.toHaveBeenCalled();
+    // Only the once-per-process read of the posts moderators took down; no body is read.
+    expect(call.mock.calls.map(([action, params]) => (action === 'triplestore.query' ? params.query.split(' ')[0] : action))).toEqual([
+      'dataset-provisioning.ensureSecureDataset',
+      'SELECT'
+    ]);
   });
 
   test("a Pod deleting its copy reads the stub alone, and the flag doesn't outlive the delete", async () => {
-    const mw = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE });
+    const mw = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() });
     const getStoredHandler = mw.localAction(async () => stub, { name: 'ldp.remote.getStored' });
     const { call: base } = fakeCall();
     const meta = { dataset: 'bob' };
@@ -258,10 +265,10 @@ describe('a Delete from the post\'s server', () => {
     return ({ params: { collectionUri, ...activity }, ...rest }) => handler({ params: { activity, recipients: [collectionUri] }, ...rest });
   };
   const sharedDeletes = calls =>
-    calls.filter(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET);
+    calls.filter(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET && !c.params.query.includes(shared.LAST_OPENED));
 
   test('removes the shared copy once, however many Pods it reaches', async () => {
-    const handler = inboxPost(shared.SharedRemoteStoreMiddleware({ baseUrl: BASE }));
+    const handler = inboxPost(shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() }));
     const { call, calls } = fakeCall();
     const activity = { type: 'Delete', actor: AUTHOR, object: { id: POST, type: 'Tombstone' } };
     await handler({ params: { collectionUri: `${BASE}/bob/inbox`, ...activity }, meta: {}, call });
@@ -272,7 +279,7 @@ describe('a Delete from the post\'s server', () => {
   });
 
   test('ignores a Delete from another server, and an actor deleting itself', async () => {
-    const handler = inboxPost(shared.SharedRemoteStoreMiddleware({ baseUrl: BASE }));
+    const handler = inboxPost(shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() }));
     const { call, calls } = fakeCall();
     await handler({ params: { type: 'Delete', actor: 'https://elsewhere.example/u/x', object: POST }, meta: {}, call });
     await handler({ params: { type: 'Delete', actor: AUTHOR, object: AUTHOR }, meta: {}, call });
@@ -345,6 +352,105 @@ describe('the Pod export', () => {
   });
 });
 
+describe('what keeps a thread from being pruned', () => {
+  const updates = calls => calls.filter(c => c.action === 'triplestore.update' && c.params.dataset === shared.SHARED_DATASET);
+
+  test('a new or edited shared copy is dated as opened now', async () => {
+    const handler = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() }).localAction(
+      async ctx => ctx.params.resource,
+      { name: 'ldp.remote.store' }
+    );
+    const { call, calls } = fakeCall();
+    await handler({ params: { resource: note(), dataset: 'bob' }, meta: {}, call });
+    expect(updates(calls).some(c => c.params.query.includes(shared.LAST_OPENED))).toBe(true);
+  });
+
+  test('reading a post dates it, at most twice a day', async () => {
+    const state = shared.newState();
+    const { call, calls } = fakeCall({ sharedBody: { '@context': CONTEXT, id: POST, type: 'Note', content: 'x' } });
+    const ctx = { params: { resourceUri: POST }, meta: { dataset: 'bob' }, call };
+    await shared.completeRead(ctx, shared.stubOf(note()), state);
+    await shared.completeRead(ctx, shared.stubOf(note()), state);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(updates(calls).filter(c => c.params.query.includes(shared.LAST_OPENED))).toHaveLength(1);
+  });
+
+  test("an outgoing like, boost, pin, reply or quote marks the post it's about", () => {
+    const actor = `${BASE}/bob`;
+    expect(shared.interactedWith({ type: 'Like', actor, object: POST })).toEqual([POST]);
+    expect(shared.interactedWith({ type: 'Announce', actor, object: { id: POST } })).toEqual([POST]);
+    expect(shared.interactedWith({ type: 'Add', actor, object: POST, target: `${actor}/featured` })).toEqual([POST]);
+    expect(shared.interactedWith({ type: 'Create', actor, object: { type: 'Note', inReplyTo: POST } })).toEqual([POST]);
+    expect(shared.interactedWith({ type: 'Create', actor, object: { type: 'Note', quote: 'https://remote.example/notes/2' } })).toEqual([
+      'https://remote.example/notes/2'
+    ]);
+    expect(shared.interactedWith({ type: 'Follow', actor, object: AUTHOR })).toEqual([]);
+    // Every quote form the quote code accepts.
+    for (const key of ['https://w3id.org/fep/044f#quote', 'http://fedibird.com/ns#quoteUri', '_misskey_quote', 'quoteUrl']) {
+      expect(shared.interactedWith({ type: 'Create', actor, object: { type: 'Note', [key]: POST } })).toEqual([POST]);
+    }
+    // A bare object posted by a client counts as its own Create.
+    expect(shared.interactedWith({ type: 'Note', attributedTo: actor, inReplyTo: POST })).toEqual([POST]);
+    expect(shared.interactedWith({ type: 'Note', attributedTo: actor, content: 'hi' })).toEqual([]);
+  });
+
+  test('the mark is written after the outbox post, and bookmarks mark too', async () => {
+    const mw = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() });
+    const { call, calls } = fakeCall();
+    await mw.localAction(async () => 'sent', { name: 'activitypub.outbox.post' })({
+      params: { type: 'Like', actor: `${BASE}/bob`, object: POST },
+      meta: {},
+      call
+    });
+    await mw.localAction(async () => 'ok', { name: 'activitypub.bookmarks.add' })({
+      params: { actorUri: `${BASE}/bob`, uri: POST },
+      meta: {},
+      call
+    });
+    const marks = updates(calls).filter(c => c.params.query.includes(shared.KEPT));
+    expect(marks).toHaveLength(2);
+    expect(marks[0].params.query).toContain(`<${POST}>`);
+    expect(marks[0].params.query).toContain('INSERT DATA'); // kept even before the post's body is in the shared store
+  });
+
+  test('an emoji reaction keeps the post, under any of its names', () => {
+    const actor = `${BASE}/bob`;
+    for (const type of ['EmojiReact', 'litepub:EmojiReact', 'http://litepub.social/ns#EmojiReact']) {
+      expect(shared.interactedWith({ type, actor, object: POST, content: '🔥' })).toEqual([POST]);
+    }
+  });
+});
+
+describe('opening a pruned post', () => {
+  test('fetches it from its origin as the user, stores it again and shows it', async () => {
+    const { call, calls } = fakeCall();
+    const origin = note({ content: 'from origin' });
+    call.mockImplementation(async (action, params) => {
+      calls.push({ action, params });
+      if (action === 'ldp.remote.getNetwork') return origin;
+      if (action === 'triplestore.query') return [];
+      return undefined;
+    });
+    const doc = await shared.completeRead(
+      { params: { resourceUri: POST, webId: `${BASE}/bob` }, meta: { dataset: 'bob' }, call },
+      shared.stubOf(note()),
+      shared.newState()
+    );
+    expect(doc.content).toBe('from origin');
+    expect(calls.find(c => c.action === 'ldp.remote.getNetwork').params.webId).toBe(`${BASE}/bob`);
+    expect(calls.find(c => c.action === 'ldp.remote.store').params).toMatchObject({ resource: origin, dataset: 'bob' });
+  });
+
+  test('a post gone from its origin stays not found', async () => {
+    const call = jest.fn(async action => {
+      if (action === 'ldp.remote.getNetwork') return { id: POST, type: 'Tombstone' };
+      return [];
+    });
+    await expect(
+      shared.completeRead({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call }, shared.stubOf(note()), shared.newState())
+    ).rejects.toMatchObject({ code: 404 });
+  });
+});
 
 describe('the shared store queries, run on Oxigraph', () => {
   const oxigraph = require('oxigraph');
@@ -433,8 +539,11 @@ describe('a version for a narrower audience', () => {
     // A non-follower's stub still says public, so it reads the public graph.
     expect(read(shared.bodyGraphOf(POST, shared.audienceKeyOf(shared.stubOf(note()))))).toEqual(['public']);
     expect(read(shared.bodyGraphOf(POST, shared.audienceKeyOf(shared.stubOf(followersOnly))))).toEqual(['only followers']);
+    store.update(
+      `INSERT DATA { GRAPH <${shared.META_GRAPH}> { <${POST}> <${shared.LAST_OPENED}> "2026-12-22T00:00:00Z" . <${POST}> <${shared.KEPT}> true } }`
+    );
     store.update(shared.deleteBodiesUpdate(POST));
-    expect(store.size).toBe(0); // a Delete removes every version, and the records of them
+    expect(store.size).toBe(0); // a Delete removes every version, the records of them, and the post's dates and marks
   });
 
   test('the stub keeps the post\'s dates and links from its RDF, whatever its context calls them', () => {
@@ -510,5 +619,57 @@ describe('a version for a narrower audience', () => {
   test('the audience key reads the same from a received post, its stub, and its exported rows', () => {
     expect(shared.audienceKeyOf(note())).toBe(shared.audienceKeyOf(shared.stubOf(note())));
     expect(shared.audienceKeyOf(note({ to: ['as:Public'] }))).toBe(shared.audienceKeyOf(note({ to: [PUBLIC_IRI] })));
+  });
+});
+
+describe('posts the moderators took down', () => {
+  const removedCall = (removed = []) => {
+    const calls = [];
+    const call = jest.fn(async (action, params) => {
+      calls.push({ action, params });
+      if (action === 'dataset-provisioning.ensureSecureDataset') return { dataset: params.dataset };
+      if (action === 'triplestore.query') return removed.map(u => ({ u: { termType: 'NamedNode', value: u } }));
+      return undefined;
+    });
+    return { call, calls };
+  };
+
+  test('taking a post down removes its shared bodies and marks it for good, in one update', async () => {
+    const state = shared.newState();
+    const { call, calls } = removedCall();
+    await shared.removeByModerator({ params: {}, meta: {}, call }, state, POST, 'post-takedown:01');
+    const update = calls.find(c => c.action === 'triplestore.update').params.query;
+    expect(update).toContain(shared.deleteBodiesUpdate(POST));
+    expect(update).toContain(`INSERT DATA { GRAPH <${shared.META_GRAPH}> { <${POST}> <${shared.REMOVED_BY_MODERATOR}> "post-takedown:01" } }`);
+    expect((await shared.removedPosts({ params: {}, meta: {}, call }, state)).has(POST)).toBe(true);
+    await expect(shared.removeByModerator({ params: {}, meta: {}, call }, state, 'not a uri', 'x')).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('no Pod reads a stored copy of it again, a stub or its own full copy', async () => {
+    const { call } = removedCall([POST]);
+    const read = result =>
+      shared
+        .SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() })
+        .localAction(async () => result, { name: 'ldp.remote.getStored' })({ params: { resourceUri: POST }, meta: { dataset: 'bob' }, call });
+    await expect(read(note())).rejects.toMatchObject({ code: 404 });
+    await expect(read(shared.stubOf(note(), GRAPH()))).rejects.toMatchObject({ code: 404 });
+    const other = note({ id: 'https://remote.example/notes/2' });
+    expect(await read(other)).toBe(other);
+  });
+
+  test('no Pod stores it again, alone or in a batch', async () => {
+    const { call } = removedCall([POST]);
+    const mw = shared.SharedRemoteStoreMiddleware({ baseUrl: BASE, state: shared.newState() });
+    const next = jest.fn(async ctx => ctx.params);
+    await expect(
+      mw.localAction(next, { name: 'ldp.remote.store' })({ params: { resource: note(), dataset: 'bob' }, meta: {}, call })
+    ).rejects.toMatchObject({ code: 410, type: 'REMOVED_BY_MODERATOR' });
+    const other = note({ id: 'https://remote.example/notes/2' });
+    const kept = await mw.localAction(next, { name: 'apdm.local-write.storeAndLinkMany' })({
+      params: { items: [{ resource: note() }, { resource: other }], dataset: 'bob' },
+      meta: {},
+      call
+    });
+    expect(kept.items.map(item => item.resource.id)).toEqual(['https://remote.example/notes/2']);
   });
 });

@@ -32,6 +32,8 @@
  *   starter_pack_write     300 / user / hour   (create, change or delete a starter pack, answer a feature request)
  *   starter_pack_inbound    20 / account and server / hour (feature requests one server sends one account)
  *   starter_pack_view      600 / user / hour   (read a starter pack elsewhere from its origin)
+ *   moderation_list_write  600 / user / hour   (create, change or delete a moderation list, add or remove members)
+ *   moderation_list_read   300 / user / hour   (read a moderation list elsewhere, when not cached)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -100,7 +102,11 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   starter_pack_write: { windowSec: 3_600, max: 300 }, // 300 starter pack changes / user / hour
   // Feature requests from one server to one account: a server cannot fill an account's requests or its fetches.
   starter_pack_inbound: { windowSec: 3_600, max: 20 }, // 20 / account and sending server / hour
-  starter_pack_view: { windowSec: 3_600, max: 600 } // 600 packs elsewhere read / user / hour
+  starter_pack_view: { windowSec: 3_600, max: 600 }, // 600 packs elsewhere read / user / hour
+  // Moderation lists (services/moderation-lists.service.mts): each write changes a list and re-publishes its
+  // Bluesky form (several changes within a few seconds are one publish); reads fetch lists elsewhere (cache misses).
+  moderation_list_write: { windowSec: 3_600, max: 600 }, // 600 list changes / user / hour
+  moderation_list_read: { windowSec: 3_600, max: 300 } // 300 lists elsewhere read / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

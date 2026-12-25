@@ -1,7 +1,19 @@
 import crypto from 'crypto';
+import { createRequire } from 'node:module';
 import moleculerWeb from 'moleculer-web';
 import moleculer from 'moleculer';
 import { resolveOauthSessionSecret } from '../lib/oauth-session-secret.mts';
+
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { BASE_URL: string };
+const { paperAppAccess } = require('../candidates/local-paper-app-access.js') as {
+  paperAppAccess: (
+    broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> },
+    owner: string | undefined,
+    clientId: string | undefined,
+    issuer: string
+  ) => Promise<boolean>;
+};
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -45,6 +57,7 @@ interface StreamingPrincipalServiceThis {
       tokenCookieNames: string[];
     };
     routePath: string;
+    baseUrl: string;
   };
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: {
@@ -58,6 +71,7 @@ interface StreamingPrincipalServiceThis {
   ) => Promise<string | null>;
   resolvePrincipalFromCookieAction: (ctx: StreamingPrincipalContext, forwardedCookie: string) => Promise<string | null>;
   resolvePrincipalFromTokenCookie: (ctx: StreamingPrincipalContext, forwardedCookie: string) => Promise<string | null>;
+  verifiedPrincipal: (ctx: StreamingPrincipalContext, token: string) => Promise<string | null>;
   resolvePrincipalFromOauthSessionCookie: (forwardedCookie: string) => string | null;
 }
 
@@ -142,7 +156,9 @@ export const InternalStreamingPrincipalApiService = {
         .map(value => value.trim())
         .filter(Boolean)
     },
-    routePath: '/api/internal/streaming'
+    routePath: '/api/internal/streaming',
+    // The issuer exactly as solid-oidc passes it to the app admission check (CONFIG.BASE_URL, its trailing slash kept).
+    baseUrl: CONFIG.BASE_URL
   },
 
   created(this: StreamingPrincipalServiceThis) {
@@ -225,18 +241,56 @@ export const InternalStreamingPrincipalApiService = {
       };
     },
 
-    async resolvePrincipalFromBearerToken(ctx: StreamingPrincipalContext, forwardedAuthorization: string) {
+    async resolvePrincipalFromBearerToken(
+      this: StreamingPrincipalServiceThis,
+      ctx: StreamingPrincipalContext,
+      forwardedAuthorization: string
+    ) {
       const userToken = parseBearerToken(forwardedAuthorization);
       if (!userToken) {
         return null;
       }
-
-      try {
-        const payload = await ctx.call<PrincipalCandidate>('auth.jwt.decodeToken', { token: userToken });
-        return normalizeResolvedPrincipal(payload);
-      } catch {
-        throw new MoleculerError('Unable to decode forwarded bearer token', 401, 'LOGIN_REQUIRED');
+      const principal = await this.verifiedPrincipal(ctx, userToken);
+      if (!principal) {
+        throw new MoleculerError('The forwarded bearer token does not verify', 401, 'LOGIN_REQUIRED');
       }
+      return principal;
+    },
+
+    /**
+     * The account behind a token, checked as the API checks it: a session token's signature, expiry and session
+     * (auth.jwt.verifyServerSignedToken, which middlewares/session-lifetime.mts wraps), or a Solid-OIDC token's
+     * signature (jwk.verifyToken) and the app's admission. auth.jwt.decodeToken does not verify the signature, so
+     * it only tells the two kinds apart here, never who the token is for. An app's token gives the user behind it
+     * only while the user has registered the app and granted it apods:ReadInbox (the right to read what reaches
+     * them). DPoP-bound tokens can't be checked through a stream (no proof comes with it): with DPoP enforced, an
+     * app token is refused. Null when the token doesn't verify.
+     */
+    async verifiedPrincipal(this: StreamingPrincipalServiceThis, ctx: StreamingPrincipalContext, token: string) {
+      const claims = await ctx.call<{ azp?: unknown } | null>('auth.jwt.decodeToken', { token }).catch(() => null);
+      if (!claims?.azp) {
+        const session = await ctx
+          .call<PrincipalCandidate | null>('auth.jwt.verifyServerSignedToken', { token })
+          .catch(() => null);
+        return normalizeResolvedPrincipal(session);
+      }
+      if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') return null;
+      const payload = await ctx
+        .call<{ azp?: unknown; webid?: unknown } | null>('jwk.verifyToken', { token })
+        .catch(() => null);
+      const app = typeof payload?.azp === 'string' ? payload.azp : '';
+      const user = normalizePrincipal(typeof payload?.webid === 'string' ? payload.webid : '');
+      if (!app || !user) return null;
+      const admitted = await paperAppAccess(this.broker, user, app, this.settings.baseUrl).catch(() => false);
+      if (!admitted) return null;
+      const registered = await ctx
+        .call<boolean>('app-registrations.isRegistered', { appUri: app, podOwner: user })
+        .catch(() => false);
+      if (!registered) return null;
+      const rights = await ctx
+        .call<string[]>('access-authorizations.getSpecialRights', { appUri: app, podOwner: user })
+        .catch(() => [] as string[]);
+      return Array.isArray(rights) && rights.includes('apods:ReadInbox') ? user : null;
     },
 
     async resolvePrincipalFromCookieAction(
@@ -282,14 +336,10 @@ export const InternalStreamingPrincipalApiService = {
         }
 
         const candidateToken = parseBearerToken(tokenValue) || tokenValue;
-        try {
-          const payload = await ctx.call<PrincipalCandidate>('auth.jwt.decodeToken', { token: candidateToken });
-          const principal = normalizeResolvedPrincipal(payload);
-          if (principal) {
-            return principal;
-          }
-        } catch {
-          continue;
+        // Verified like a bearer token: a cookie anyone can set must not name the account.
+        const principal = await this.verifiedPrincipal(ctx, candidateToken).catch(() => null);
+        if (principal) {
+          return principal;
         }
       }
 

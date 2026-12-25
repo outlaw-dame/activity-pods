@@ -16,9 +16,15 @@ module.exports = {
     '\\.[cm]?[jt]sx?$': '<rootDir>/pod-provider/backend/tests/support/esm-node-modules-jest-transform.js'
   },
   setupFiles: ['<rootDir>/pod-provider/backend/tests/support/jest-symbol-dispose.js'],
-  // Default is to skip all of node_modules; transform the ES-module-only packages (SemApps, RDF/JS, and the
-  // ATProto repository library with the multiformats/CBOR packages it imports).
-  transformIgnorePatterns: ['/node_modules/(?!(@semapps|@rdfjs|@atproto|multiformats|cborg|uint8arrays)/)'],
+  // Default is to skip all of node_modules; transform the ES-module-only packages (SemApps, RDF/JS, the
+  // ATProto repository library with the multiformats/CBOR packages it imports, and parse5 8 with its tree
+  // adapters and their nested entities/domhandler/domelementtype, which cheerio's CommonJS build require()s, and
+  // domutils 4 with its dom-serializer 3, forced for GHSA-42h4-gpjh-8xhf and GHSA-67qx-9g9r-35qr).
+  // The transformer converts only files whose package is "type": "module"; CommonJS copies of the last three
+  // go through babel-jest as before.
+  transformIgnorePatterns: [
+    '/node_modules/(?!(@semapps|@rdfjs|@atproto|multiformats|cborg|uint8arrays|parse5|parse5-htmlparser2-tree-adapter|parse5-parser-stream|entities|domhandler|domelementtype|domutils|dom-serializer)/)'
+  ],
   // Those three packages export only an "import" condition, which Jest's CommonJS resolver does not match; point it
   // at the same files Node loads.
   moduleNameMapper: {

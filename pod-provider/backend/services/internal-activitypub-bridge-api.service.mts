@@ -7,6 +7,7 @@ import moleculerWeb from 'moleculer-web';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { guardedWebAgent, requestDeadline } from '../utils/oauth-http.mts';
 import { podDatasetOf } from '../utils/pod-dataset-of.mts';
+import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -231,8 +232,12 @@ async function fetchRemoteMediaWith(
     });
     state.response = response;
   } catch (err) {
-    const blocked = (err as ErrorLike | null | undefined)?.code === 'UNSAFE_TARGET' || (err as ErrorLike | null | undefined)?.reason === 'private_address';
-    const e: MediaError = new Error(`Failed to fetch remote ${label}: ${(err as ErrorLike | null | undefined)?.message || String(err)}`);
+    const blocked =
+      (err as ErrorLike | null | undefined)?.code === 'UNSAFE_TARGET' ||
+      (err as ErrorLike | null | undefined)?.reason === 'private_address';
+    const e: MediaError = new Error(
+      `Failed to fetch remote ${label}: ${(err as ErrorLike | null | undefined)?.message || String(err)}`
+    );
     e.code = blocked ? 'resolution_failed' : 'upstream_unavailable';
     e.statusCode = blocked ? 422 : 503;
     throw e;
@@ -495,8 +500,15 @@ export const InternalActivityPubBridgeApiService = {
   actions: {
     receiveInbound: {
       async handler(this: BridgeServiceThis, ctx: BridgeContext) {
-        const { targetInbox, targetInboxes, activity, verifiedActorUri, receivedAt, remoteIp, benchmark }: BridgeParams =
-          ctx.params || {};
+        const {
+          targetInbox,
+          targetInboxes,
+          activity,
+          verifiedActorUri,
+          receivedAt,
+          remoteIp,
+          benchmark
+        }: BridgeParams = ctx.params || {};
         const benchmarkMode = this.parseBooleanLike(benchmark);
 
         // A batch (targetInboxes) is one activity delivered to several local inboxes; each inbox gets
@@ -867,7 +879,11 @@ export const InternalActivityPubBridgeApiService = {
       for (const value of targetInboxes) {
         const normalized = this.normalizeTrustedInboxUrl(value);
         if (normalized && new URL(normalized).pathname === '/inbox')
-          results.push({ targetInbox: String(value), status: 400, error: 'the shared inbox takes one activity per call' });
+          results.push({
+            targetInbox: String(value),
+            status: 400,
+            error: 'the shared inbox takes one activity per call'
+          });
         else if (normalized) trusted.push({ value, normalized });
         else results.push({ targetInbox: String(value), status: 400, error: 'not a trusted local inbox URL' });
       }
@@ -898,8 +914,12 @@ export const InternalActivityPubBridgeApiService = {
             activityId: activity.id,
             inboxes: trusted.length
           });
-          const status = Number((err as ErrorLike).code) >= 400 && Number((err as ErrorLike).code) < 600 ? Number((err as ErrorLike).code) : 500;
-          for (const { value } of trusted) results.push({ targetInbox: value as string, status, error: (err as ErrorLike).message });
+          const status =
+            Number((err as ErrorLike).code) >= 400 && Number((err as ErrorLike).code) < 600
+              ? Number((err as ErrorLike).code)
+              : 500;
+          for (const { value } of trusted)
+            results.push({ targetInbox: value as string, status, error: (err as ErrorLike).message });
         }
       }
       ctx.meta.$statusCode = 200;
@@ -1048,8 +1068,8 @@ export const InternalActivityPubBridgeApiService = {
         await Promise.all(
           batch.map(async recipientUri => {
             try {
-              const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: recipientUri });
-              if (isLocal) return;
+              // Local recipients get the activity from the Pod itself, not over the network.
+              if (isOnThisProvider(recipientUri, providerBaseUrl())) return;
 
               const actorDoc = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
                 actorUri: recipientUri

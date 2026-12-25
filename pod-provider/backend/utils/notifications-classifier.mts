@@ -5,7 +5,8 @@
  * list (Memory, Paper, any ActivityPods app), instead of each app guessing from the raw inbox item.
  *
  * Kinds follow Mastodon's names where one exists, plus the ones Paper's Activity screen shows:
- *   favourite, reaction (emoji), reblog, follow, follow_accepted, mention, reply, quote, direct.
+ *   favourite, reaction (emoji), reblog, follow, follow_accepted, mention, reply, quote, direct, and status (a
+ *   new post from an account the recipient asked for alerts from, as Mastodon names it).
  * Undo and Delete come back as removals, so a withdrawn like or a deleted reply stops showing.
  */
 
@@ -23,7 +24,8 @@ export const NOTIFICATION_KINDS = [
   'mention',
   'reply',
   'quote',
-  'direct'
+  'direct',
+  'status'
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
@@ -160,6 +162,11 @@ export function excerptOf(content: unknown): string | null {
   return plain.length > MAX_EXCERPT ? `${plain.slice(0, MAX_EXCERPT - 1)}…` : plain;
 }
 
+/** True when excerptOf cut the text short, so a filter can't be judged from it alone. */
+export function excerptIsCut(excerpt: unknown): boolean {
+  return typeof excerpt === 'string' && excerpt.length >= MAX_EXCERPT && excerpt.endsWith('…');
+}
+
 function publishedOf(activity: Obj, object: Obj | null): string {
   for (const v of [activity.published, object?.published]) {
     if (typeof v === 'string' && Number.isFinite(Date.parse(v))) return new Date(v).toISOString();
@@ -239,7 +246,11 @@ function emojiOf(activity: Obj): { emoji: string | null; emojiUrl: string | null
 export function classifyReceived(
   activity: unknown,
   recipientWebId: string,
-  options: { bridgePrefix?: string } = {}
+  options: {
+    bridgePrefix?: string;
+    /** The recipient's alerts for this activity's actor, when it has any: a new post from them is a `status`. */
+    alerts?: { posts: boolean; replies: boolean } | null;
+  } = {}
 ): Classification {
   const result: Classification = { add: [], remove: [] };
   const a = asObject(activity);
@@ -350,6 +361,17 @@ export function classifyReceived(
     }
     if (mentionsOf(object).some(href => sameUri(href, recipientWebId))) {
       result.add.push(draft('mention', `post:${objectId}`, { statusUri: objectId, excerpt }));
+      return result;
+    }
+    // A new post from someone the recipient gets alerts from: posts, and replies only when asked for (as Bluesky
+    // offers; Mastodon sends posts only). The post is their own, not a boost (an Announce never gets here).
+    const alerts = options.alerts;
+    if (
+      alerts &&
+      sameUri(idOf(object.attributedTo) ?? actorUri, actorUri) &&
+      (parent ? alerts.replies : alerts.posts)
+    ) {
+      result.add.push(draft('status', `status:${objectId}`, { statusUri: objectId, excerpt }));
     }
     return result;
   }

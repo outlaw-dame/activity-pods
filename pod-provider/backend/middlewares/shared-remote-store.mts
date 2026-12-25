@@ -25,6 +25,7 @@
 import { createHash } from 'node:crypto';
 import moleculer from 'moleculer';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { quotedIrisOf } from '../lib/quote-authorization.mts';
 
 const {
   Errors: { MoleculerError }
@@ -74,6 +75,14 @@ const AUDIENCE_KEYS = ['to', 'cc', 'audience'];
 const PUBLIC = new Set([`${AS}Public`, 'as:Public', 'Public']);
 const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
 const DEDUPE_TTL_MS = 10 * 60 * 1000;
+/** The shared store's own bookkeeping, apart from the bodies: when each post was last opened, and which a local user interacted with. */
+export const META_GRAPH = 'http://activitypods.org/ns/core#sharedRemoteMeta';
+export const LAST_OPENED = 'http://activitypods.org/ns/core#sharedLastOpened';
+export const KEPT = 'http://activitypods.org/ns/core#sharedKept';
+const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
+/** A post read again within this time doesn't rewrite its last-opened date (pruning counts days, not reads). */
+const TOUCH_EVERY_MS = 12 * 60 * 60 * 1000;
+const TOUCH_MAX = 20000;
 const DEDUPE_MAX = 5000;
 
 /**
@@ -84,7 +93,6 @@ const DEDUPE_MAX = 5000;
  * keeps reading that one, as its own copy did before.
  */
 export const BODY_OF = 'http://activitypods.org/ns/core#sharedBodyOf';
-export const META_GRAPH = 'http://activitypods.org/ns/core#sharedRemoteMeta';
 const AUDIENCE_TERMS = ['to', 'cc', 'audience', 'bto', 'bcc'];
 const normaliseAudience = (id: string): string => (PUBLIC.has(id) ? `${AS}Public` : id);
 
@@ -371,8 +379,11 @@ export interface SharedStoreState {
   recent: RecentWrites;
   /** The graph a body (post and hash) was written to and its stub fields, so a repeat for another Pod skips converting it again. */
   graphs: Map<string, SharedWrite>;
+  touched: Map<string, number>;
   ready?: Promise<boolean>;
   logger?: { warn: (...args: unknown[]) => void };
+  /** Posts from other servers the provider's moderators took down, as last read from the shared dataset. */
+  removed?: { uris: Set<string>; loadedAt: number; loading?: Promise<void> };
 }
 
 export interface SharedWrite {
@@ -383,8 +394,141 @@ export interface SharedWrite {
 export const newState = (logger?: SharedStoreState['logger']): SharedStoreState => ({
   recent: new RecentWrites(),
   graphs: new Map(),
+  touched: new Map(),
   logger
 });
+
+/** The process's own state, shared by the middleware and the pruning service (which forgets what it removes). */
+export const defaultState: SharedStoreState = newState();
+
+/**
+ * A post from another server that the provider's moderators took down: kept for good, as Mastodon keeps a moderator's
+ * tombstone, so no Pod here stores, fetches or shows it again.
+ */
+export const REMOVED_BY_MODERATOR = 'http://activitypods.org/ns/core#removedByModerator';
+const REMOVED_REFRESH_MS = 60 * 1000;
+const REMOVED_MAX = 100000;
+
+async function loadRemoved(ctx: MiddlewareContext, state: SharedStoreState): Promise<Set<string>> {
+  const uris = new Set<string>();
+  if (!(await ensureSharedDataset(ctx, state))) return uris;
+  const rows = await ctx.call('triplestore.query', {
+    query: `SELECT ?u WHERE { GRAPH <${META_GRAPH}> { ?u <${REMOVED_BY_MODERATOR}> ?ref } } LIMIT ${REMOVED_MAX}`,
+    accept: MIME_TYPES.JSON,
+    webId: 'system',
+    dataset: SHARED_DATASET
+  });
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const term = isRecord(row) ? row.u : null;
+    const value = isRecord(term) ? term.value : term;
+    if (typeof value === 'string') uris.add(value);
+  }
+  return uris;
+}
+
+/**
+ * The posts taken down by moderators. Read once per process, then again at most every minute in the background, so a
+ * read of a stored post costs a set lookup; a takedown made in this process counts at once.
+ */
+export async function removedPosts(ctx: MiddlewareContext, state: SharedStoreState, now = Date.now()): Promise<Set<string>> {
+  if (!state.removed) {
+    const entry: NonNullable<SharedStoreState['removed']> = { uris: new Set(), loadedAt: 0 };
+    state.removed = entry;
+    entry.loading = loadRemoved(ctx, state)
+      .then(uris => {
+        for (const uri of uris) entry.uris.add(uri);
+      })
+      .catch(error => {
+        state.logger?.warn(`[SharedRemoteStore] Could not read the posts moderators took down: ${(error as Error).message}`);
+      })
+      .finally(() => {
+        entry.loadedAt = now;
+        entry.loading = undefined;
+      });
+  }
+  const entry = state.removed;
+  if (entry.loadedAt === 0 && entry.loading) await entry.loading;
+  else if (now - entry.loadedAt > REMOVED_REFRESH_MS && !entry.loading) {
+    // In the background: another process's takedown counts here within a minute.
+    entry.loading = loadRemoved(ctx, state)
+      .then(uris => {
+        for (const uri of uris) entry.uris.add(uri);
+      })
+      .catch(error => {
+        state.logger?.warn(`[SharedRemoteStore] Could not refresh the posts moderators took down: ${(error as Error).message}`);
+      })
+      .finally(() => {
+        entry.loadedAt = Date.now();
+        entry.loading = undefined;
+      });
+  }
+  return entry.uris;
+}
+
+/** Takes a post from another server down for every Pod here: its shared bodies go, and it is never stored again. */
+export async function removeByModerator(ctx: MiddlewareContext, state: SharedStoreState, uri: string, ref: string): Promise<void> {
+  if (!IRI_BODY.test(uri)) throw new MoleculerError('Not a post URI', 400, 'VALIDATION_ERROR');
+  if (!(await ensureSharedDataset(ctx, state))) {
+    throw new MoleculerError('The shared post store is unavailable', 503, 'SHARED_STORE_UNAVAILABLE');
+  }
+  const literal = JSON.stringify(ref.slice(0, 200));
+  await state.recent.serialize(uri, async () => {
+    await ctx.call('triplestore.update', {
+      query: `${deleteBodiesUpdate(uri)} ;\nINSERT DATA { GRAPH <${META_GRAPH}> { <${uri}> <${REMOVED_BY_MODERATOR}> ${literal} } }`,
+      webId: 'system',
+      dataset: SHARED_DATASET
+    });
+  });
+  forgetPruned(state, [uri]);
+  (await removedPosts(ctx, state)).add(uri);
+}
+
+const removedError = (uri: string) =>
+  new MoleculerError(`${uri} was taken down by this server's moderators`, 410, 'REMOVED_BY_MODERATOR');
+
+/** Records that a post was opened now (at most every TOUCH_EVERY_MS per post and process). */
+export async function touch(ctx: MiddlewareContext, state: SharedStoreState, uri: string, now = Date.now()): Promise<void> {
+  if (!IRI_BODY.test(uri)) return;
+  const last = state.touched.get(uri);
+  if (last !== undefined && now - last < TOUCH_EVERY_MS) return;
+  state.touched.delete(uri);
+  state.touched.set(uri, now);
+  while (state.touched.size > TOUCH_MAX) {
+    const oldest = state.touched.keys().next().value;
+    if (oldest === undefined) break;
+    state.touched.delete(oldest);
+  }
+  const at = new Date(now).toISOString();
+  await ctx.call('triplestore.update', {
+    query: `DELETE { GRAPH <${META_GRAPH}> { <${uri}> <${LAST_OPENED}> ?d } }
+      INSERT { GRAPH <${META_GRAPH}> { <${uri}> <${LAST_OPENED}> "${at}"^^<${XSD_DATETIME}> } }
+      WHERE { OPTIONAL { GRAPH <${META_GRAPH}> { <${uri}> <${LAST_OPENED}> ?d } } }`,
+    webId: 'system',
+    dataset: SHARED_DATASET
+  });
+}
+
+/** Marks posts a local user interacted with, so pruning keeps their threads. */
+export async function keep(ctx: MiddlewareContext, uris: string[]): Promise<void> {
+  const valid = [...new Set(uris)].filter(uri => IRI_BODY.test(uri));
+  if (valid.length === 0) return;
+  await ctx.call('triplestore.update', {
+    // Written whether or not the post is in the shared store yet: a post bookmarked before its body arrives (a bookmark
+    // stores only the link) keeps its mark when the body comes later. A Delete of the post clears it.
+    query: `INSERT DATA { GRAPH <${META_GRAPH}> { ${valid.map(uri => `<${uri}> <${KEPT}> true .`).join(' ')} } }`,
+    webId: 'system',
+    dataset: SHARED_DATASET
+  });
+}
+
+/** Forgets what this process remembers about posts the pruning removed, so they are written again when they come back. */
+export function forgetPruned(state: SharedStoreState, uris: string[]): void {
+  for (const uri of uris) {
+    state.recent.forget(uri);
+    state.touched.delete(uri);
+  }
+  for (const key of [...state.graphs.keys()]) if (uris.some(uri => key.startsWith(`${uri}\n`))) state.graphs.delete(key);
+}
 
 /** Creates the shared dataset once per process. False when it can't be created: posts then keep their full copies. */
 export function ensureSharedDataset(ctx: MiddlewareContext, state: SharedStoreState): Promise<boolean> {
@@ -437,6 +581,8 @@ export async function writeShared(ctx: MiddlewareContext, state: SharedStoreStat
       if (oldest === undefined) break;
       state.graphs.delete(oldest);
     }
+    state.touched.delete(uri); // a new or edited copy starts its 90 days now
+    await touch(ctx, state, uri);
   });
   return written;
 }
@@ -510,6 +656,8 @@ async function prepareWrite(ctx: MiddlewareContext, state: SharedStoreState, bas
     if (isRecord(resource)) params.resource = resource;
   }
   if (!isRecord(resource)) return;
+  const uri = idOf(resource);
+  if (uri && (await removedPosts(ctx, state)).has(uri)) throw removedError(uri);
   const stub = isEnabled() && typeof dataset === 'string' ? await shareAndStub(ctx, state, resource, baseUrl) : null;
   if (stub) params.resource = stub;
   else if (hasMarker(resource)) params.resource = withoutMarker(resource); // only this middleware sets the marker
@@ -519,8 +667,10 @@ async function prepareWriteMany(ctx: MiddlewareContext, state: SharedStoreState,
   const items = ctx.params.items;
   if (!Array.isArray(items)) return;
   const dataset = ctx.params.dataset ?? ctx.meta.dataset;
+  const removed = await removedPosts(ctx, state);
+  const kept = items.filter(item => !(isRecord(item) && isRecord(item.resource) && removed.has(idOf(item.resource) ?? '')));
   ctx.params.items = await Promise.all(
-    items.map(async item => {
+    kept.map(async item => {
       if (!isRecord(item) || !isRecord(item.resource)) return item;
       const stub =
         isEnabled() && typeof dataset === 'string' && dataset !== SHARED_DATASET
@@ -533,21 +683,64 @@ async function prepareWriteMany(ctx: MiddlewareContext, state: SharedStoreState,
 }
 
 /** Reads (ldp.remote.getStored): put the shared body back under a stub. */
-export async function completeRead(ctx: MiddlewareContext, result: unknown): Promise<unknown> {
+export async function completeRead(
+  ctx: MiddlewareContext,
+  result: unknown,
+  state: SharedStoreState = defaultState
+): Promise<unknown> {
+  // Every stored copy of a post the moderators took down, a stub or a Pod's own full copy, reads as gone.
+  const resultId = isRecord(result) ? idOf(result) : null;
+  if (resultId && (await removedPosts(ctx, state)).has(resultId)) throw notFound(resultId, ctx.meta.dataset);
   if (!hasMarker(result)) return result;
   const stub = result as JsonRecord;
   if (ctx.meta[STUB_ONLY] === true) return withoutMarker(stub);
   const uri = idOf(stub) ?? String(ctx.params.resourceUri);
   const body = await readShared(ctx, uri, ctx.params.jsonContext, graphOfStub(stub) ?? bodyGraphOf(uri, audienceKeyOf(stub)));
-  if (!body) throw notFound(uri, ctx.meta.dataset);
-  return mergeStub(stub, body);
+  if (body) {
+    // Opening a post keeps its thread from being pruned; a failed write never fails the read.
+    touch(ctx, state, uri).catch(error =>
+      state.logger?.warn(`[SharedRemoteStore] Could not record a read of ${uri}: ${(error as Error).message}`)
+    );
+    return mergeStub(stub, body);
+  }
+  // Pruned (or never written): fetched again from its origin, as the Pod's user, and stored again.
+  const fetched = await refetch(ctx, state, uri);
+  if (!fetched) throw notFound(uri, ctx.meta.dataset);
+  return mergeStub(stub, fetched);
 }
 
-/** Removes every shared body of a post, each version and audience, and the record of which graphs they were. */
+const TOMBSTONE = forms(['Tombstone']);
+
+/** A post fetched from its origin, stored again through ldp.remote.store (so it gets every check a received copy gets). */
+async function refetch(ctx: MiddlewareContext, state: SharedStoreState, uri: string): Promise<JsonRecord | null> {
+  if (!isEnabled()) return null;
+  const webId = ctx.params.webId ?? ctx.meta.webId;
+  let fetched: unknown;
+  try {
+    fetched = await ctx.call('ldp.remote.getNetwork', { resourceUri: uri, webId });
+  } catch {
+    return null;
+  }
+  if (!isRecord(fetched) || idOf(fetched) !== uri || typesOf(fetched).some(t => TOMBSTONE.has(t))) return null;
+  if (typeof ctx.meta.dataset === 'string') {
+    try {
+      await ctx.call('ldp.remote.store', { resource: fetched, webId, dataset: ctx.meta.dataset });
+    } catch (error) {
+      state.logger?.warn(`[SharedRemoteStore] Could not store ${uri} again: ${(error as Error).message}`);
+    }
+  }
+  return fetched;
+}
+
+/**
+ * Removes every shared body of a post, each version and audience, the record of which graphs they were, and the post's
+ * own dates and marks (when it was last opened, whether a local user kept it).
+ */
 export function deleteBodiesUpdate(uri: string): string {
   return [
     `DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } GRAPH ?g { ?s ?p ?o } }`,
-    `DELETE WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } }`
+    `DELETE WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } }`,
+    `DELETE WHERE { GRAPH <${META_GRAPH}> { <${uri}> ?p ?o } }`
   ].join(' ;\n');
 }
 
@@ -681,13 +874,69 @@ export async function fillSharedBodies<T extends SparqlRow>(
   return kept;
 }
 
+const INTERACTION_TYPES = new Set([
+  ...forms(['Like', 'Announce', 'EmojiReact', 'Dislike', 'Add']),
+  // Emoji reactions as LitePub names them (utils/emoji-reactions.mts accepts both)
+  'litepub:EmojiReact',
+  'http://litepub.social/ns#EmojiReact'
+]);
+const AUTHORING_TYPES = forms(['Create', 'Update']);
+
+/**
+ * The posts a local user's outgoing activity interacts with: what they like, boost, react to or pin (Add), and what
+ * they reply to or quote. A thread one of our users took part in is never pruned.
+ */
+export function interactedWith(activity: JsonRecord): string[] {
+  const types = typesOf(activity);
+  const uris: string[] = [];
+  if (types.some(t => INTERACTION_TYPES.has(t))) {
+    for (const object of arrayOf(activity.object)) {
+      const id = idOf(object);
+      if (id) uris.push(id);
+    }
+  }
+  // A client may post a bare object (the outbox wraps it in a Create), so a post type counts as its own Create.
+  const authored = types.some(t => AUTHORING_TYPES.has(t))
+    ? arrayOf(activity.object)
+    : types.some(t => POST_TYPES.has(t))
+      ? [activity]
+      : [];
+  if (authored.length > 0) {
+    for (const object of authored) {
+      if (!isRecord(object)) continue;
+      for (const term of ['inReplyTo', 'quote', 'quoteUrl', 'quoteUri']) {
+        for (const value of valuesOf(object, term)) {
+          const id = idOf(value);
+          if (id) uris.push(id);
+        }
+      }
+      // And every quote form the quote code accepts (FEP-044f, Fedibird, Misskey).
+      for (const id of quotedIrisOf(object)) uris.push(id);
+    }
+  }
+  return [...new Set(uris)];
+}
+
 const WRITE_ONE = new Set(['ldp.remote.store', 'apdm.local-write.storeAndLink']);
 
 export function SharedRemoteStoreMiddleware({
   baseUrl,
   logger,
-  state = newState(logger)
+  state = defaultState
 }: { baseUrl?: string; logger?: SharedStoreState['logger']; state?: SharedStoreState } = {}) {
+  if (logger && !state.logger) state.logger = logger;
+  const keepAfter = (uris: (ctx: MiddlewareContext) => string[], next: ActionHandler) => async (ctx: MiddlewareContext) => {
+    const result = await next(ctx);
+    if (isEnabled()) {
+      try {
+        const targets = uris(ctx);
+        if (targets.length > 0 && (await ensureSharedDataset(ctx, state))) await keep(ctx, targets);
+      } catch (error) {
+        state.logger?.warn(`[SharedRemoteStore] Could not keep a post a user interacted with: ${(error as Error).message}`);
+      }
+    }
+    return result;
+  };
   return {
     name: 'SharedRemoteStoreMiddleware',
     localAction(next: ActionHandler, action: { name?: string }) {
@@ -706,7 +955,7 @@ export function SharedRemoteStoreMiddleware({
       }
       if (name === 'ldp.remote.getStored') {
         // Stubs stay readable with the switch off: they hold no body of their own.
-        return async (ctx: MiddlewareContext) => completeRead(ctx, await next(ctx));
+        return async (ctx: MiddlewareContext) => completeRead(ctx, await next(ctx), state);
       }
       if (name === 'ldp.remote.delete') {
         return async (ctx: MiddlewareContext) => {
@@ -722,6 +971,10 @@ export function SharedRemoteStoreMiddleware({
             else delete meta[STUB_ONLY];
           }
         };
+      }
+      if (name === 'activitypub.outbox.post') return keepAfter(ctx => interactedWith(ctx.params), next);
+      if (name === 'activitypub.bookmarks.add') {
+        return keepAfter(ctx => (typeof ctx.params.uri === 'string' ? [ctx.params.uri] : []), next);
       }
       if (name === 'activitypub.side-effects.processInbox') {
         return async (ctx: MiddlewareContext) => {

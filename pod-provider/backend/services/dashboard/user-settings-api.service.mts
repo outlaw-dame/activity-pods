@@ -16,16 +16,53 @@ import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../../utils/
 import { invitationRequired } from '../../utils/provider-invitations.mts';
 import { assertOperatorCall } from '../../lib/atproto-staging-did-retirement.mts';
 import type { OperatorCallContext } from '../../lib/atproto-staging-did-retirement.mts';
-import { prepareForContainer, prepareAppConsent } from '../../lib/user-settings-validators.mts';
+import {
+  EXPAND_CW_CATEGORY,
+  SENSITIVE_MEDIA_CATEGORY,
+  FILTER_SHARING_CATEGORY,
+  prepareForContainer,
+  prepareAppConsent
+} from '../../lib/user-settings-validators.mts';
 import { normalizeHashtag } from '../../utils/hashtags.mts';
 import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../../lib/block-enforcement.mts';
 import {
   WRITE_BLOCKS,
   WRITE_MUTES,
   isOwnerGrantedScope,
+  isSpecialRightScope,
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
+import * as takedowns from '../../lib/post-takedowns.mts';
+import {
+  ModerationListInputError,
+  containerOfUse,
+  isActivityPubListProtocol,
+  isListSubscriptionProtocol,
+  prepareSubscription
+} from '../../lib/moderation-lists.mts';
+import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
+import { sameIri } from '../../lib/actor-binding.mts';
+import {
+  ADULT_CONTENT_WEB_ONLY,
+  DEFAULT_LABEL_SETTINGS,
+  LABEL_PREFERENCES_CATEGORY,
+  MAX_LABELER_CHANGES_PER_REQUEST,
+  applyLabelChanges,
+  atprotoDiffersFrom,
+  describeGlobalLabels,
+  isLabelerDid,
+  markPendingLabelChanges,
+  pendingLabelRemovals,
+  planAtprotoLabelPush,
+  pushedLabelSync,
+  readLabelPreferences,
+  readLabelPreferencesSync,
+  reconcileAtprotoLabelPreferences,
+  sameLabelSnapshot,
+  serializeLabelPreferences
+} from '../../lib/label-preferences.mts';
+import type { LabelKey, LabelPreferencesState, LabelPreferencesSync } from '../../lib/label-preferences.mts';
 import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
@@ -183,7 +220,29 @@ interface AtprotoLabelersPref {
 /** The ATProto preferences the sidecar keeps for an account hosted here. */
 interface AtprotoPreferences {
   labelers?: unknown[];
+  /** The whole app.bsky.actor.getPreferences array (contentLabelPref, adultContentPref, ...). */
+  preferences?: unknown[];
 }
+
+/** The ATProto preferences of an account hosted here, read before a label push (see readHostedAtprotoPreferences). */
+type HostedAtprotoPreferencesRead =
+  | { status: 'read'; preferences: unknown[] }
+  | { status: 'skipped' }
+  | { status: 'failed' };
+
+/** The Mastodon-style settings (the "Sensitive content" section) the labels endpoint reads and changes. */
+const SENSITIVE_MEDIA_VALUES: ReadonlySet<string> = new Set(['hide', 'warn', 'off']);
+/** The fields PUT/PATCH /apps/moderation/labels takes. */
+const LABEL_REQUEST_FIELDS: ReadonlySet<string> = new Set([
+  'labels',
+  'labelers',
+  'sensitiveMedia',
+  'expandContentWarnings',
+  'adultContentEnabled'
+]);
+// POD_LABEL_PREFERENCES_ATPROTO_SYNC=false stops writing the label preferences to the account's ATProto
+// preferences (Settings keeps them either way).
+const labelPreferencesAtprotoSync = () => process.env.POD_LABEL_PREFERENCES_ATPROTO_SYNC !== 'false';
 
 /** A subject of the Pod's own block-record writes: an account by DID, or a block list by URI. */
 interface OwnRepoSubject {
@@ -715,6 +774,8 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _queuedUnblocks?: Set<string>;
   _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
+  _labelPreferenceChains?: Map<string, Promise<unknown>>;
+  _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 
@@ -741,6 +802,13 @@ const IMMUTABLE_FIELDS_BY_CONTAINER: Record<string, string[]> = {
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
+// enforcement of a block the owner keeps private. Nothing is published: no ActivityPub Block sent, no ATProto block
+// or listblock record written, and a linked account is blocked privately too. Unlike a settings-only entry it is
+// enforced here as any block of the owner's: their activities are dropped, their signed fetches answered as missing,
+// the follows between two ActivityPub accounts cut. A list blocked privately is applied by the owner's apps, as a
+// muted list is (lib/moderation-lists.mts).
+const BLOCK_ENFORCEMENT_PRIVATE = 'private';
+
 // Bridgy Fed's bot accounts. Blocking one opts the account out of being bridged to that network
 // (fed.brid.gy/docs, "opt out"). The ATProto bot is named by its DID, which does not change with its handle.
 const BRIDGE_BOT_BLOCKS: readonly { subjectProtocol: string; subjectCanonicalId: string; aliases: string[] }[] = [
@@ -766,6 +834,20 @@ export function isBridgeBotOptOutEnabled(): boolean {
 
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
+// A notification read looks up at most this many handles on each protocol, so it stays quick; the rest come in
+// on the next reads (resolved Bluesky handles keep their DID, fediverse ones are kept in memory).
+const NOTIFICATION_HANDLE_LOOKUPS = 3;
+const FEDIVERSE_HANDLE_TTL_MS = 6 * 60 * 60 * 1000;
+const FEDIVERSE_HANDLE_MISS_TTL_MS = 10 * 60 * 1000;
+const FEDIVERSE_HANDLE_WAIT_MS = 2000;
+const FEDIVERSE_HANDLE_PENDING_MS = 60 * 1000;
+const FEDIVERSE_HANDLE_CACHE_MAX = 10000;
+
+/** user@host from "@user@host", "user@host" or "acct:user@host" (lower case), or null. */
+function fediverseHandleOf(value: string): string | null {
+  const match = /^(?:acct:)?@?([^@\s/]+)@([a-z0-9.-]+\.[a-z]{2,})$/i.exec(value.trim());
+  return match ? `${match[1]}@${match[2]}`.toLowerCase() : null;
+}
 
 // Block (and block-list) records this Pod writes or deletes for Settings entries (see noteOwnRepoBlockWrite): the
 // sidecar's notice of such a change is its echo, never a change made in an ATProto app, and a repo sync that reads
@@ -789,18 +871,68 @@ const ATPROTO_MUTE_RESOLVE_MEMORY = 10000;
 // Set by the server on create, never taken from the request data.
 const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
 
+// Where a Settings filter counts as one a Bluesky app applies: none listed (everywhere), or any place posts show.
+const MUTED_WORD_CONTEXTS = new Set(['home', 'public', 'feeds', 'thread', 'account', 'search', 'notifications']);
+const MAX_MUTED_WORDS = 1000;
+
+/**
+ * Settings keyword filters as app.bsky.actor.defs#mutedWord items: one per term of each filter that is on, hasn't
+ * ended and applies where posts show. A tags-only filter targets tags; any other, the text and tags. Each item's id
+ * is a hash of the filter and term, so Bluesky apps see the same word from one push to the next.
+ */
+export function mutedWordsFromFilters(filters: SettingsEntry[], now: number) {
+  const items: { id: string; value: string; targets: string[]; expiresAt?: string }[] = [];
+  const seen = new Set<string>();
+  for (const filter of filters) {
+    if (!filter || filter.enabled === false) continue;
+    const ends = Date.parse(typeof filter.expiresAt === 'string' ? filter.expiresAt : '');
+    if (Number.isFinite(ends) && ends <= now) continue;
+    const contexts = Array.isArray(filter.contexts) ? filter.contexts : [];
+    if (contexts.length > 0 && !contexts.some((place: unknown) => MUTED_WORD_CONTEXTS.has(place as string))) continue;
+    const targets = filter.scope === 'tags' ? ['tag'] : ['content', 'tag'];
+    const terms = Array.isArray(filter.terms) ? filter.terms : [filter.pattern];
+    for (const raw of terms) {
+      if (typeof raw !== 'string') continue;
+      const value = raw.trim().slice(0, 100);
+      const key = `${targets.join(',')}\n${value.toLowerCase()}`;
+      if (!value || seen.has(key)) continue;
+      seen.add(key);
+      const id = crypto
+        .createHash('sha256')
+        .update(`${String(filter.id ?? '')}\n${value}`)
+        .digest('hex')
+        .slice(0, 24);
+      items.push({
+        id: `apods-${id}`,
+        value,
+        targets,
+        ...(Number.isFinite(ends) ? { expiresAt: new Date(ends).toISOString() } : {})
+      });
+      if (items.length >= MAX_MUTED_WORDS) return items;
+    }
+  }
+  return items;
+}
+
 const CONTEXT = {
   apods: 'https://activitypods.org/ns/core#',
   dc: 'http://purl.org/dc/terms/',
   type: '@type',
   id: '@id',
   pattern: 'apods:pattern',
-  terms: 'apods:terms',
+  // Lists stay lists when read back: JSON-LD compaction would turn a list with one value into that value alone.
+  terms: { '@id': 'apods:terms', '@container': '@set' },
   action: 'apods:action',
   matchType: 'apods:matchType',
   includeHashtagVariants: 'apods:includeHashtagVariants',
   duration: 'apods:duration',
   expiresAt: 'apods:expiresAt',
+  // Filters: where one applies, how a warned post is shown, what it reads, how widely its terms were widened, a title.
+  contexts: { '@id': 'apods:contexts', '@container': '@set' },
+  presentation: 'apods:presentation',
+  scope: 'apods:scope',
+  reach: 'apods:reach',
+  title: 'apods:title',
   subjectCanonicalId: 'apods:subjectCanonicalId',
   subjectProtocol: 'apods:subjectProtocol',
   subjectDid: 'apods:subjectDid',
@@ -1085,6 +1217,11 @@ export const UserSettingsApiService = {
           'DELETE /provider/invitations/:id': 'user-settings-api.revokeInvitation',
           'GET /provider/audit-log': 'user-settings-api.listAuditLog',
           'POST /provider/moderation/decisions': 'user-settings-api.applyModerationDecision',
+          // Single-post takedowns, space hides, and the strikes and appeals that follow (post-takedowns.mts).
+          'POST /provider/moderation/post-takedowns': 'user-settings-api.takeDownPost',
+          'POST /provider/moderation/space-takedowns': 'user-settings-api.setSpaceTakedown',
+          'GET /provider/moderation/strikes': 'user-settings-api.listModerationStrikes',
+          'POST /provider/moderation/strikes/:id/appeal-decision': 'user-settings-api.decideModerationAppeal',
           'GET /provider/moderation/decisions': 'user-settings-api.listModerationDecisions',
           'DELETE /provider/moderation/decisions/:id': 'user-settings-api.revokeModerationDecision',
           'GET /provider/moderation/cases': 'user-settings-api.listModerationCases',
@@ -1102,9 +1239,15 @@ export const UserSettingsApiService = {
           'GET /moderation/cases': 'user-settings-api.listOwnerModerationCases',
           'GET /moderation/cases/:id': 'user-settings-api.getOwnerModerationCase',
           'GET /moderation/decisions': 'user-settings-api.listOwnerModerationDecisions',
+          'GET /moderation/strikes': 'user-settings-api.listOwnModerationStrikes',
+          'POST /moderation/strikes/:id/appeal': 'user-settings-api.appealModerationStrike',
           'POST /moderation/atproto/lists/fetch': 'user-settings-api.fetchAtprotoUserLists',
           'POST /moderation/atproto/lists/sync': 'user-settings-api.syncAtprotoUserLists',
           'GET /moderation/atproto/labelers/catalog': 'user-settings-api.listAtprotoLabelerCatalog',
+          // The owner's Settings page: the same as /apps/moderation/labels, and the only place adult content is
+          // turned on.
+          'GET /moderation/labels': 'user-settings-api.getOwnerLabelPreferences',
+          'PUT /moderation/labels': 'user-settings-api.updateOwnerLabelPreferences',
           'GET /moderation/atproto/sync/config': 'user-settings-api.getAtprotoSyncConfig',
           'POST /moderation/atproto/sync/config': 'user-settings-api.setAtprotoSyncConfig',
           'POST /moderation/atproto/sync/run': 'user-settings-api.runAtprotoSyncNow',
@@ -1138,10 +1281,33 @@ export const UserSettingsApiService = {
           'DELETE /apps/moderation/trust-sources': 'user-settings-api.removeAppTrustSource',
           'GET /apps/moderation/blocks': 'user-settings-api.listAppModerationBlocks',
           'POST /apps/moderation/blocks': 'user-settings-api.createAppModerationBlock',
+          // Its own path, so that a Pod without private blocks answers 404 rather than publish the block.
+          'POST /apps/moderation/blocks/private': 'user-settings-api.createAppModerationPrivateBlock',
           'DELETE /apps/moderation/blocks': 'user-settings-api.removeAppModerationBlock',
           'GET /apps/moderation/mutes': 'user-settings-api.listAppModerationMutes',
           'POST /apps/moderation/mutes': 'user-settings-api.createAppModerationMute',
           'DELETE /apps/moderation/mutes': 'user-settings-api.removeAppModerationMute',
+          // Moderation lists (services/moderation-lists.service.mts) and subscriptions to lists, for apps. The
+          // static paths come before /:id.
+          'GET /apps/moderation/lists': 'user-settings-api.listAppModerationLists',
+          'POST /apps/moderation/lists': 'user-settings-api.createAppModerationList',
+          'GET /apps/moderation/lists/members': 'user-settings-api.appModerationListMembers',
+          'GET /apps/moderation/lists/subscriptions': 'user-settings-api.listModerationListSubscriptions',
+          'POST /apps/moderation/lists/subscriptions': 'user-settings-api.subscribeModerationList',
+          'POST /apps/moderation/lists/subscriptions/private': 'user-settings-api.subscribeModerationListPrivately',
+          'DELETE /apps/moderation/lists/subscriptions': 'user-settings-api.unsubscribeModerationList',
+          'POST /apps/moderation/lists/subscriptions/remove': 'user-settings-api.unsubscribeModerationList',
+          'GET /apps/moderation/lists/:id': 'user-settings-api.getAppModerationList',
+          'PATCH /apps/moderation/lists/:id': 'user-settings-api.updateAppModerationList',
+          'DELETE /apps/moderation/lists/:id': 'user-settings-api.removeAppModerationList',
+          'POST /apps/moderation/lists/:id/members': 'user-settings-api.addAppModerationListMembers',
+          'DELETE /apps/moderation/lists/:id/members': 'user-settings-api.removeAppModerationListMembers',
+          'POST /apps/moderation/lists/:id/members/remove': 'user-settings-api.removeAppModerationListMembers',
+          // Label preferences (Bluesky contentLabelPref / adultContentPref) and the Mastodon-style sensitive-media
+          // settings. Apps read and change them; only the owner's own session changes adultContentEnabled.
+          'GET /apps/moderation/labels': 'user-settings-api.getAppLabelPreferences',
+          'PUT /apps/moderation/labels': 'user-settings-api.updateAppLabelPreferences',
+          'PATCH /apps/moderation/labels': 'user-settings-api.updateAppLabelPreferences',
           'GET /apps/moderation/filters': 'user-settings-api.listAppModerationFilters',
           'POST /apps/moderation/filters': 'user-settings-api.createAppModerationFilter',
           'PUT /apps/moderation/filters': 'user-settings-api.updateAppModerationFilter',
@@ -1549,8 +1715,11 @@ export const UserSettingsApiService = {
       ) {
         assertOperatorCall(ctx);
         if (!invitationRequired()) {
-          throw new MoleculerError('Operator invitations exist only on invitation-only hosted staging', 403,
-            'SIGNUP_INVITATION_NOT_RELEASED');
+          throw new MoleculerError(
+            'Operator invitations exist only on invitation-only hosted staging',
+            403,
+            'SIGNUP_INVITATION_NOT_RELEASED'
+          );
         }
         const { maxUses, expiresAt, note } = ctx.params;
         return { data: await this.addInvitation('operator', { maxUses, expiresAt, note }) };
@@ -1745,6 +1914,30 @@ export const UserSettingsApiService = {
       });
 
       return upstream;
+    },
+
+    async takeDownPost(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.takeDownPost(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async setSpaceTakedown(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.setSpaceTakedown(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async listModerationStrikes(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.listStrikes(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async decideModerationAppeal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.decideAppeal(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async listOwnModerationStrikes(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.listOwnStrikes(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
+    },
+
+    async appealModerationStrike(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return takedowns.appealStrike(this as unknown as takedowns.TakedownService, ctx as unknown as takedowns.Ctx);
     },
 
     async createModerationReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2565,9 +2758,9 @@ export const UserSettingsApiService = {
         const { webId, change } = ctx.params;
         const did = didOf(ctx.params.did);
         if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
-        // Settings-only entries (made by an app) are not tied to records: a record change leaves them alone.
+        // Settings-only and private entries are not tied to records: a record change leaves them alone.
         const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
-          entry => atprotoEntryDid(entry) === did && !this.isSettingsOnlyBlock(entry)
+          entry => atprotoEntryDid(entry) === did && !this.isUnpublishedBlock(entry)
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
@@ -2619,7 +2812,7 @@ export const UserSettingsApiService = {
         const listUri = listUriOf(ctx.params.listUri);
         if (!listUri) throw new MoleculerError('listUri must be an at:// list URI', 400, 'VALIDATION_ERROR');
         const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
-          entry => this.listBlockEntryUri(entry) === listUri && !this.isSettingsOnlyBlock(entry)
+          entry => this.listBlockEntryUri(entry) === listUri && !this.isUnpublishedBlock(entry)
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
@@ -2657,6 +2850,11 @@ export const UserSettingsApiService = {
         });
         const labelers = Array.isArray(preferences?.labelers) ? preferences.labelers.filter(isDid) : [];
         await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, labelers);
+        // Label preferences (contentLabelPref, adultContentPref) follow too, read again inside the owner's lock; a
+        // failure leaves the labelers synced.
+        await this.syncAtprotoLabelPreferencesIntoSettings(ctx, webId).catch(error => {
+          this.logger.warn('[ATProtoSync] Could not sync label preferences: %s', (error as Error).message);
+        });
         return { labelers: labelers.length };
       }
     },
@@ -2683,7 +2881,228 @@ export const UserSettingsApiService = {
           }
           if (did && !dids.includes(did)) dids.push(did);
         }
-        return { dids };
+        // The Bluesky lists the owner mutes (app.bsky.graph.getListMutes), by their at:// URIs; absent when none.
+        const lists: string[] = [];
+        for (const entry of entries) {
+          if (!isAtprotoListProtocol(entry?.subjectProtocol)) continue;
+          const listUri = listUriOf(entry.subjectCanonicalId);
+          if (listUri && !lists.includes(listUri)) lists.push(listUri);
+        }
+        return lists.length > 0 ? { dids, lists } : { dids };
+      }
+    },
+
+    /**
+     * Internal (notifications): whom the owner doesn't hear from, on both protocols. Every mute and block in
+     * Settings that hasn't ended: the accounts by actor URI and DID, and the moderation lists muted or blocked, by
+     * protocol and address, for the caller to read their members. An entry that names a fediverse handle
+     * (user@host, as the mute form and the Mastodon import take it) is looked up by WebFinger, a few per call and
+     * kept 6 h (a miss 10 min); a Bluesky handle is resolved to its DID as listAtprotoMuteDids does, and keeps it.
+     */
+    /**
+     * Internal (push): the owner's keyword filters that apply to notifications (no contexts listed, or
+     * notifications among them), on and not ended, as action and terms. Push only needs to know whether a
+     * notification's text may be shown, so it matches these loosely and errs toward showing less.
+     */
+    notificationFilters: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
+        const now = Date.now();
+        const unread = { count: 0 };
+        const entries = await this.listByContainer(ctx, ctx.params.webId, 'filters', {
+          skipAtprotoMirror: true,
+          unread
+        });
+        // A filter that couldn't be read might be one that covers this text: push then shows no text at all.
+        if (unread.count > 0) {
+          throw new MoleculerError('Some keyword filters could not be read', 503, 'FILTERS_INCOMPLETE');
+        }
+        const filters: { action: string; terms: string[] }[] = [];
+        for (const entry of entries) {
+          if (!entry || entry.enabled === false) continue;
+          const ends = Date.parse(typeof entry.expiresAt === 'string' ? entry.expiresAt : '');
+          if (Number.isFinite(ends) && ends <= now) continue;
+          const contexts = Array.isArray(entry.contexts) ? entry.contexts : [];
+          if (contexts.length > 0 && !contexts.includes('notifications')) continue;
+          const terms = (Array.isArray(entry.terms) ? entry.terms : [entry.pattern])
+            .filter((term: unknown): term is string => typeof term === 'string' && term.trim().length > 0)
+            // A long term cut short matches more often, never less: push errs toward showing less.
+            .map((term: string) => term.trim().slice(0, 200));
+          if (terms.length === 0) continue;
+          filters.push({ action: typeof entry.action === 'string' && entry.action ? entry.action : 'warn', terms });
+        }
+        return { filters };
+      }
+    },
+
+    /**
+     * Internal: who a call that reached another service of the Pod acts for, by the same rule the moderation API
+     * uses (requireDelegatedModerationAccess): the owner's own session, or an app that holds one of `permissions`
+     * for the owner (its token or its app consent). The caller's meta (webId, impersonatedUser, tokenPayload) is
+     * what is checked, so it must be called from the handler of the request it guards. 403 APP_CONSENT_REQUIRED
+     * otherwise.
+     */
+    delegatedAccess: {
+      visibility: 'public',
+      params: { permissions: { type: 'array', items: { type: 'string', min: 1 }, min: 1, max: 4 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ permissions: string[] }>) {
+        const delegated = await this.requireDelegatedModerationAccess(ctx, ctx.params.permissions);
+        return { ownerWebId: delegated.ownerWebId, clientId: delegated.clientId ?? null };
+      }
+    },
+
+    notificationExclusions: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
+        const { webId } = ctx.params;
+        const now = Date.now();
+        const actorUris = new Set<string>();
+        const dids = new Set<string>();
+        const lists = new Map<string, { protocol: string; uri: string }>();
+        const handles = new Set<string>();
+        const unread = { count: 0 };
+        // Handle-only entries whose account isn't known yet (not looked up this time, or the lookup didn't answer).
+        // One that a lookup found names no account counts as done, so a gone account can't hold pushes for good.
+        let unresolved = 0;
+        for (const container of ['mutes', 'blocks']) {
+          // Entries that have ended count for nothing, and take no lookup.
+          const entries = (
+            await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true, unread })
+          ).filter(entry => {
+            const ends = Date.parse(typeof entry?.expiresAt === 'string' ? entry.expiresAt : '');
+            return Number.isNaN(ends) || ends > now;
+          });
+          // Bluesky mutes and blocks that name a handle only: resolved (a few per call, least recently tried
+          // first) and kept on the entry.
+          const toResolve = new Set(
+            [
+              ...this.muteEntriesToResolve(
+                webId,
+                entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
+              )
+            ].slice(0, NOTIFICATION_HANDLE_LOOKUPS)
+          );
+          for (const entry of entries) {
+            const protocol = typeof entry?.subjectProtocol === 'string' ? entry.subjectProtocol : '';
+            if (isAtprotoListProtocol(protocol) || isActivityPubListProtocol(protocol)) {
+              const uri = typeof entry.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
+              if (uri) lists.set(`${protocol} ${uri}`, { protocol, uri });
+              continue;
+            }
+            let named = false;
+            for (const value of [entry?.subjectCanonicalId, entry?.subjectActorUri, entry?.subjectDid]) {
+              if (typeof value !== 'string') continue;
+              const id = value.trim();
+              if (/^https?:\/\//i.test(id)) {
+                actorUris.add(id);
+                named = true;
+              } else if (id.startsWith('did:')) {
+                dids.add(id);
+                named = true;
+              }
+            }
+            if (isAtprotoProtocol(protocol)) {
+              let did = atprotoEntryDid(entry);
+              if (!did && toResolve.has(entry)) {
+                const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container);
+                this.noteMuteResolution(webId, entry, resolution.status);
+                did = resolution.did;
+              }
+              if (did) dids.add(did);
+              else if (!named && !this.isKnownMissingMuteSubject(webId, entry)) unresolved += 1;
+            } else if (!named && typeof entry?.subjectCanonicalId === 'string') {
+              const handle = fediverseHandleOf(entry.subjectCanonicalId);
+              if (handle) handles.add(handle);
+            }
+          }
+        }
+        const handleReport = { unresolved: 0 };
+        for (const uri of await this.fediverseHandleActors(ctx, [...handles], handleReport)) actorUris.add(uri);
+        unresolved += handleReport.unresolved;
+        // complete: false when an entry couldn't be read or a handle isn't resolved yet; the list shows
+        // notifications anyway, push waits.
+        return {
+          actorUris: [...actorUris],
+          dids: [...dids],
+          lists: [...lists.values()],
+          complete: unread.count === 0 && unresolved === 0
+        };
+      }
+    },
+
+    /**
+     * Internal (moderation-lists, when an owner deletes one of their lists): the owner's own subscriptions to it,
+     * mute or block, go with it. Others' subscriptions stay (the list then reads as gone for them).
+     */
+    forgetListSubscriptions: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, listUri: { type: 'string', min: 1, max: 2048 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; listUri: string }>) {
+        const { webId, listUri } = ctx.params;
+        let deleted = 0;
+        for (const container of ['mutes', 'blocks']) {
+          const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+          for (const entry of entries) {
+            if (!isActivityPubListProtocol(entry?.subjectProtocol) || !this.subscriptionNames(entry, listUri)) continue;
+            const resourceUri = entry['@id'] || entry.id;
+            if (!resourceUri) continue;
+            await this.removeSettingsEntry(ctx, webId, resourceUri);
+            deleted += 1;
+          }
+        }
+        return { deleted };
+      }
+    },
+
+    /**
+     * Internal (the sidecar's app.bsky.graph.muteActorList, which has checked that it is a moderation list): mute a
+     * Bluesky list, one Settings mutes entry naming it. Private, no record.
+     */
+    addAtprotoMuteList: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, list: { type: 'string', min: 1, max: 2048 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; list: string }>) {
+        const { webId } = ctx.params;
+        const listUri = listUriOf(ctx.params.list);
+        if (!listUri) throw new MoleculerError('list must be an at:// list URI', 400, 'VALIDATION_ERROR');
+        const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        if (
+          entries.some(
+            entry => isAtprotoListProtocol(entry?.subjectProtocol) && listUriOf(entry.subjectCanonicalId) === listUri
+          )
+        ) {
+          return { created: false };
+        }
+        await this.createSettingsResource(ctx, webId, 'mutes', {
+          subjectCanonicalId: listUri,
+          subjectProtocol: ATPROTO_LIST_PROTOCOL
+        });
+        return { created: true };
+      }
+    },
+
+    /** Internal (the sidecar's app.bsky.graph.unmuteActorList): every Settings mute of this Bluesky list goes. */
+    removeAtprotoMuteList: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, list: { type: 'string', min: 1, max: 2048 } },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; list: string }>) {
+        const { webId } = ctx.params;
+        const listUri = listUriOf(ctx.params.list);
+        if (!listUri) throw new MoleculerError('list must be an at:// list URI', 400, 'VALIDATION_ERROR');
+        const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        const dataset = getDatasetFromUri(webId);
+        let deleted = 0;
+        for (const entry of entries) {
+          if (!isAtprotoListProtocol(entry?.subjectProtocol) || listUriOf(entry.subjectCanonicalId) !== listUri)
+            continue;
+          const resourceUri = entry?.['@id'] || entry?.id;
+          if (!resourceUri) continue;
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+          deleted += 1;
+        }
+        return { deleted };
       }
     },
 
@@ -2817,7 +3236,11 @@ export const UserSettingsApiService = {
         // Set by the server once the subject is resolved, never taken from the request.
         delete data.subjectActorUri;
         delete data.subjectDid;
-        if (data.enforcement !== undefined && data.enforcement !== BLOCK_ENFORCEMENT_SETTINGS_ONLY) {
+        if (
+          data.enforcement !== undefined &&
+          data.enforcement !== BLOCK_ENFORCEMENT_SETTINGS_ONLY &&
+          data.enforcement !== BLOCK_ENFORCEMENT_PRIVATE
+        ) {
           delete data.enforcement;
         }
         // An ATProto subject typed as a DID names its account already; a handle is resolved to its DID with the
@@ -2834,8 +3257,18 @@ export const UserSettingsApiService = {
 
       // A Bluesky block list: subscribe first (the list must be a moderation list), then keep one entry per list.
       // The answer is the refusal of a list that cannot be subscribed, so this one runs before the entry is stored.
-      if (c === 'blocks' && isAtprotoListProtocol(data.subjectProtocol)) {
+      if (c === 'blocks' && isAtprotoListProtocol(data.subjectProtocol) && !this.isPrivateBlock(data)) {
         const existing = await this.subscribeBlockListEntry(ctx, webId, data);
+        if (existing) return { data: existing };
+      }
+      // Any other list subscription (an ActivityPub list muted or blocked, a Bluesky list muted or blocked
+      // privately): checked, named and kept once per list (prepareListSubscriptionEntry).
+      if (
+        (c === 'blocks' || c === 'mutes') &&
+        (isActivityPubListProtocol(data.subjectProtocol) ||
+          (isAtprotoListProtocol(data.subjectProtocol) && (c === 'mutes' || this.isPrivateBlock(data))))
+      ) {
+        const existing = await this.prepareListSubscriptionEntry(ctx, webId, c, data);
         if (existing) return { data: existing };
       }
 
@@ -2873,6 +3306,9 @@ export const UserSettingsApiService = {
       }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
       if (c === 'trust-sources') this.announceDomainBlocks(webId, [data]);
+      if (c === 'filters' || (c === 'preferences' && data?.category === FILTER_SHARING_CATEGORY)) {
+        await this.pushMutedWordsToPreferences(ctx, webId);
+      }
 
       return { data: created };
     },
@@ -2907,6 +3343,9 @@ export const UserSettingsApiService = {
       }
 
       this.assertImmutableFields(existing, data || {}, container);
+      if (ctx.params.delegatedContainer !== undefined && container === 'preferences') {
+        this.assertNotLabelPreferences(data?.category);
+      }
 
       const candidate = {
         ...existing,
@@ -2932,6 +3371,13 @@ export const UserSettingsApiService = {
         await this.pushLabelersToPreferences(ctx, webId);
       }
       if (container === 'trust-sources') this.announceDomainBlocks(webId, [existing, next]);
+      if (
+        container === 'filters' ||
+        (container === 'preferences' &&
+          (existing?.category === FILTER_SHARING_CATEGORY || next?.category === FILTER_SHARING_CATEGORY))
+      ) {
+        await this.pushMutedWordsToPreferences(ctx, webId);
+      }
 
       return { data: next };
     },
@@ -3034,6 +3480,8 @@ export const UserSettingsApiService = {
 
     async createAppModerationPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      // The label preferences (adultContentEnabled among them) change only through /apps/moderation/labels.
+      this.assertNotLabelPreferences(ctx.params.data?.category);
 
       return ctx.call(
         'user-settings-api.create',
@@ -3082,6 +3530,40 @@ export const UserSettingsApiService = {
           }
         }
       );
+    },
+
+    /**
+     * GET /apps/moderation/labels (read:moderation): the labelers the owner subscribes to, the label preferences
+     * (Bluesky contentLabelPref items, as { labeler, label, visibility }), adultContentEnabled, and the Mastodon-style
+     * settings (sensitive media hide / warn / off, expand content warnings).
+     */
+    async getAppLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      return { data: await this.describeLabelPreferences(ctx, delegated) };
+    },
+
+    /**
+     * PUT / PATCH /apps/moderation/labels (write:moderation): change label preferences ({ labels: [{ labeler, label,
+     * visibility }] }, visibility null drops one), the Mastodon-style settings ({ sensitiveMedia, expandContentWarnings
+     * }) and the subscribed labelers ({ labelers: { add: [DID], remove: [DID] } }). Only what is sent changes.
+     * adultContentEnabled is the owner's alone, on the Pod's Settings page: an app that sends it is refused (403
+     * ADULT_CONTENT_WEB_ONLY) and nothing changes.
+     */
+    async updateAppLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return { data: await this.changeLabelPreferences(ctx, delegated, ctx.params?.data || ctx.params || {}) };
+    },
+
+    /** GET /moderation/labels: the owner's own session only (the Settings page). */
+    async getOwnerLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const owner = this.requireOwnerSession(ctx);
+      return { data: await this.describeLabelPreferences(ctx, owner) };
+    },
+
+    /** PUT /moderation/labels: as PUT /apps/moderation/labels, and adultContentEnabled may change here. */
+    async updateOwnerLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const owner = this.requireOwnerSession(ctx);
+      return { data: await this.changeLabelPreferences(ctx, owner, ctx.params?.data || ctx.params || {}) };
     },
 
     async listAppTrustSources(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -3166,7 +3648,7 @@ export const UserSettingsApiService = {
       if (delegated.clientId) {
         data = { ...data };
         if (this.delegatedHoldsPermission(delegated, WRITE_BLOCKS)) {
-          // The request does not choose the block's reach: never settings-only.
+          // Never settings-only, and not private here either: see createAppModerationPrivateBlock.
           delete data.enforcement;
         } else {
           data.enforcement = BLOCK_ENFORCEMENT_SETTINGS_ONLY;
@@ -3183,6 +3665,19 @@ export const UserSettingsApiService = {
             webId: delegated.ownerWebId
           }
         }
+      );
+    },
+
+    /**
+     * A block the owner keeps private (BLOCK_ENFORCEMENT_PRIVATE), made by an app: write:blocks only, as it is
+     * enforced like the owner's own.
+     */
+    async createAppModerationPrivateBlock(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, WRITE_BLOCKS);
+      return ctx.call(
+        'user-settings-api.create',
+        { container: 'blocks', data: { ...(ctx.params.data || {}), enforcement: BLOCK_ENFORCEMENT_PRIVATE } },
+        { meta: { webId: delegated.ownerWebId } }
       );
     },
 
@@ -3233,6 +3728,188 @@ export const UserSettingsApiService = {
         ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
         { delegatedContainer: 'mutes' }
       );
+    },
+
+    // ----- Moderation lists, for apps (and the owner's subscriptions) ------------------------------------------
+    //
+    // The lists themselves are kept by services/moderation-lists.service.mts, which these call as the owner the app
+    // acts for. Reading them (and any list's members, to apply a subscription) needs read:moderation; making,
+    // changing and deleting them, write:moderation (an app keeps the owner's moderation lists with it, as it keeps
+    // filters). A subscription is a Settings entry: subscribing as a block is POST /apps/moderation/blocks with the
+    // list (write:blocks makes it the owner's own block list, on Bluesky a listblock record; write:moderation alone
+    // keeps it in Settings only), as a mute POST /apps/moderation/mutes (write:mutes or write:moderation); leaving
+    // needs write:blocks or write:mutes, as removing a block or a mute does.
+
+    async listAppModerationLists(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      return this.callModerationLists(ctx, delegated, 'listMine', {});
+    },
+
+    async getAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      return this.callModerationLists(ctx, delegated, 'getMine', { id: ctx.params.id });
+    },
+
+    async createAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(
+        ctx,
+        delegated,
+        'createList',
+        this.listRequestFields(ctx.params, ['name', 'description', 'members'])
+      );
+    },
+
+    async updateAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'updateList', {
+        ...this.listRequestFields(ctx.params, ['name', 'description']),
+        id: ctx.params.id
+      });
+    },
+
+    async removeAppModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'removeList', { id: ctx.params.id });
+    },
+
+    async addAppModerationListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'addMembersToList', {
+        ...this.listRequestFields(ctx.params, ['members', 'member', 'subjectCanonicalId', 'subjectProtocol']),
+        id: ctx.params.id
+      });
+    },
+
+    async removeAppModerationListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      return this.callModerationLists(ctx, delegated, 'removeMembersFromList', {
+        ...this.listRequestFields(ctx.params, ['members', 'member', 'subjectCanonicalId', 'subjectProtocol']),
+        id: ctx.params.id
+      });
+    },
+
+    /**
+     * The members of any list, the owner's own (?id=) or one to subscribe to or already subscribed to (?list=, an
+     * at:// URI, a bsky.app list link or an ActivityPub Collection URI): what an app applies as a mute or a block.
+     */
+    async appModerationListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      const query = ctx.meta?.$query || {};
+      const pick = (name: string) => (ctx.params[name] !== undefined ? ctx.params[name] : query[name]);
+      return this.callModerationLists(ctx, delegated, 'membersOfList', {
+        ...(pick('id') !== undefined ? { id: pick('id') } : {}),
+        ...(pick('list') !== undefined ? { list: pick('list') } : {}),
+        ...(pick('protocol') !== undefined ? { protocol: pick('protocol') } : {}),
+        ...(pick('fresh') !== undefined ? { fresh: pick('fresh') } : {})
+      });
+    },
+
+    /** The owner's subscriptions to lists (Settings mutes and blocks that name a list), either protocol. */
+    async listModerationListSubscriptions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const kinds = ['read:moderation', WRITE_BLOCKS, WRITE_MUTES];
+      const delegated = await this.requireDelegatedModerationAccess(ctx, kinds, { want: kinds });
+      // read:moderation sees both kinds; an app with only write:blocks sees the blocked lists, and one with only
+      // write:mutes the muted ones, as the blocks and mutes routes keep them apart.
+      const readsAll = this.delegatedHoldsPermission(delegated, 'read:moderation');
+      const containers = (['mutes', 'blocks'] as const).filter(
+        container =>
+          readsAll || this.delegatedHoldsPermission(delegated, container === 'blocks' ? WRITE_BLOCKS : WRITE_MUTES)
+      );
+      return { data: await this.listSubscriptionEntries(ctx, delegated.ownerWebId, containers) };
+    },
+
+    /**
+     * Subscribe to a list { list, as: mute | block }: the Settings entry, made as POST /apps/moderation/blocks or
+     * /mutes make it (same rights, same effect). The list is checked (and named) before it is stored.
+     */
+    async subscribeModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      let subscription: { list: string; protocol: ListSubscriptionProtocol; use: SubscriptionUse };
+      try {
+        subscription = prepareSubscription(this.listRequestBody(ctx.params));
+      } catch (error) {
+        throw this.listInputError(error);
+      }
+      const action =
+        subscription.use === 'block'
+          ? 'user-settings-api.createAppModerationBlock'
+          : 'user-settings-api.createAppModerationMute';
+      const answer = await ctx.call<{ data?: SettingsEntry }>(action, {
+        data: { subjectCanonicalId: subscription.list, subjectProtocol: subscription.protocol }
+      });
+      return { data: answer?.data ? this.subscriptionView(answer.data, containerOfUse(subscription.use)) : null };
+    },
+
+    /** Block a list { list } privately: made as POST /apps/moderation/blocks/private makes a block. */
+    async subscribeModerationListPrivately(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      let subscription: { list: string; protocol: ListSubscriptionProtocol; use: SubscriptionUse };
+      try {
+        subscription = prepareSubscription(this.listRequestBody(ctx.params));
+      } catch (error) {
+        throw this.listInputError(error);
+      }
+      if (subscription.use !== 'block') {
+        throw new MoleculerError('Only a blocked list can be private: a muted one always is', 400, 'VALIDATION_ERROR', {
+          field: 'as'
+        });
+      }
+      const answer = await ctx.call<{ data?: SettingsEntry }>('user-settings-api.createAppModerationPrivateBlock', {
+        data: { subjectCanonicalId: subscription.list, subjectProtocol: subscription.protocol }
+      });
+      return { data: answer?.data ? this.subscriptionView(answer.data, 'blocks') : null };
+    },
+
+    /**
+     * Leave a list { list, as } (or { resourceUri, as }): every Settings entry of that use naming it, as DELETE
+     * /apps/moderation/blocks or /mutes removes one (write:blocks or write:mutes).
+     */
+    async unsubscribeModerationList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const body = { ...(ctx.meta?.$query || {}), ...this.listRequestBody(ctx.params) };
+      const rawUse = String(body.as ?? body.use ?? '')
+        .trim()
+        .toLowerCase();
+      if (rawUse !== 'mute' && rawUse !== 'block') {
+        throw new MoleculerError('as must be mute or block', 400, 'VALIDATION_ERROR', { field: 'as' });
+      }
+      const use = rawUse as SubscriptionUse;
+      const container = containerOfUse(use);
+      const delegated = await this.requireDelegatedModerationAccess(ctx, use === 'block' ? WRITE_BLOCKS : WRITE_MUTES);
+      const webId = delegated.ownerWebId;
+      const entries = (await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true })).filter(entry =>
+        isListSubscriptionProtocol(entry?.subjectProtocol)
+      );
+      let matching: SettingsEntry[];
+      if (typeof body.resourceUri === 'string' && body.resourceUri) {
+        matching = entries.filter(entry => (entry['@id'] || entry.id) === body.resourceUri);
+      } else {
+        let subscription: { list: string; protocol: ListSubscriptionProtocol };
+        try {
+          subscription = prepareSubscription({ ...body, as: use });
+        } catch (error) {
+          throw this.listInputError(error);
+        }
+        matching = entries.filter(entry => this.subscriptionNames(entry, subscription.list));
+        if (matching.length === 0 && subscription.protocol === ATPROTO_LIST_PROTOCOL && !listUriOf(subscription.list)) {
+          // A bsky.app link: the entry names the list by its at:// URI.
+          const resolved = await ctx.call<{ listUri?: string }>('moderation-lists.resolveSubscription', {
+            ownerWebId: webId,
+            protocol: subscription.protocol,
+            uri: subscription.list
+          });
+          if (resolved?.listUri) matching = entries.filter(entry => this.subscriptionNames(entry, resolved.listUri!));
+        }
+      }
+      let deleted = 0;
+      for (const entry of matching) {
+        const resourceUri = entry['@id'] || entry.id;
+        if (!resourceUri) continue;
+        await this.removeSettingsEntry(ctx, webId, resourceUri, {
+          delegatedContainer: container,
+          anyBlock: container === 'blocks'
+        });
+        deleted += 1;
+      }
+      return { deleted };
     },
 
     async listAppModerationFilters(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -3498,6 +4175,9 @@ export const UserSettingsApiService = {
       if (container === 'trust-sources' && this.isAtprotoLabelerSource(existing)) {
         await this.pushLabelersToPreferences(ctx, webId);
       }
+      if (container === 'filters' || (container === 'preferences' && existing?.category === FILTER_SHARING_CATEGORY)) {
+        await this.pushMutedWordsToPreferences(ctx, webId);
+      }
 
       return { deleted: true };
     },
@@ -3514,6 +4194,7 @@ export const UserSettingsApiService = {
      * block applies to that account too: its Settings entry is added (removed) and its protocol's block sent.
      * Entries an app made with write:moderation alone (enforcement "settings-only") are left as they are, on either
      * protocol. An app's block made with write:blocks is not settings-only: it takes effect like the owner's.
+     * A private entry publishes nothing, but is enforced here (syncPrivateBlock).
      *
      * Off the request path: resolving a handle or reading the actor document can take seconds, so the entry is
      * stored and answered at once and the sync runs after it, logged. Syncs for the same owner and subject run
@@ -3526,7 +4207,7 @@ export const UserSettingsApiService = {
       entry: SettingsEntry,
       direction: BlockDirection
     ) {
-      if (!this.shouldSyncBlockEntry(entry)) return null;
+      if (!this.isEnforcedBlockEntry(entry)) return null;
       if (!this._blockSyncChains) this._blockSyncChains = new Map();
       // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
       // (subjectActorUri and subjectDid only once its block ran).
@@ -3536,7 +4217,7 @@ export const UserSettingsApiService = {
       // after: a repo sync or a notice meanwhile must not bring the removed entry back (see isOwnRepoBlockEcho).
       const family = this.blockEntryFamily(entry);
       const subject =
-        direction !== 'unblock'
+        direction !== 'unblock' || this.isPrivateBlock(entry)
           ? null
           : family === 'atproto'
             ? { did: atprotoEntryDid(entry) }
@@ -3576,7 +4257,7 @@ export const UserSettingsApiService = {
       entry: SettingsEntry
     ) {
       // An app's settings-only entry never counts for the check (settingsListsDid), so nothing to drop.
-      if (!this.shouldSyncBlockEntry(entry)) return;
+      if (!this.isEnforcedBlockEntry(entry)) return;
       const family = this.blockEntryFamily(entry);
       if (family !== 'atproto' && family !== 'atproto-list') return;
       try {
@@ -3603,10 +4284,87 @@ export const UserSettingsApiService = {
       return protocolFamily(entry?.subjectProtocol);
     },
 
-    /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when it is settings-only. */
-    shouldSyncBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+    /** Is this entry a block the Pod enforces, published or private? Not when it is settings-only. */
+    isEnforcedBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
       return Boolean(subjectCanonicalId) && Boolean(this.blockEntryFamily(entry)) && !this.isSettingsOnlyBlock(entry);
+    },
+
+    /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when settings-only or private. */
+    shouldSyncBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+      return this.isEnforcedBlockEntry(entry) && !this.isPrivateBlock(entry);
+    },
+
+    /**
+     * Apply (or lift) a private block here, on both of the subject's accounts, publishing nothing. An ActivityPub
+     * subject is resolved to its actor, which is what the check reads (activitypub.block-enforcement), and the
+     * follows between the two are cut: the owner's own ends as any unfollow does. An ATProto handle is resolved to
+     * its DID (atproto.block-enforcement reads the entry itself).
+     */
+    async syncPrivateBlock(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      direction: BlockDirection,
+      { followLink = true }: { followLink?: boolean } = {}
+    ): Promise<BlockSyncResult | null> {
+      let subject = entry;
+      if (direction === 'block') {
+        if (family === 'ap') {
+          const known = typeof entry.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
+          const resolved = known
+            ? { actorUri: known }
+            : await ctx.call<{ actorUri?: string } | null>('activitypub.block-enforcement.resolveSubject', {
+                subject: entry.subjectCanonicalId!.trim()
+              });
+          if (!resolved?.actorUri) {
+            this.logger.warn('[user-settings] could not resolve the actor of a private block');
+            return null;
+          }
+          subject = { ...entry, subjectActorUri: resolved.actorUri };
+          await this.storeResolvedBlockSubject(ctx, webId, entry, family, { actorUri: resolved.actorUri });
+        } else if (!atprotoEntryDid(entry)) {
+          const did = await this.resolveEntrySubjectDid(ctx, webId, entry);
+          if (did) subject = { ...entry, subjectDid: did };
+        }
+        // Removed meanwhile, its unblock run on another node: nothing more to apply.
+        if (await this.isBlockEntryRemovedElsewhere(ctx, webId, entry)) return null;
+      }
+      if (family === 'ap') {
+        await ctx.call('activitypub.block-enforcement.applyPrivateBlock', {
+          ownerUri: webId,
+          direction,
+          ...(subject.subjectActorUri ? { actorUri: subject.subjectActorUri } : {})
+        });
+      } else {
+        await this.dropAtprotoRelations(ctx, webId, subject);
+      }
+      if (!followLink) return null;
+
+      const counterpart = await this.linkedBlockCounterpart(ctx, subject, family, direction);
+      if (!counterpart) return null;
+      const linkedFamily = this.blockEntryFamily(counterpart) as BlockFamily;
+      const keys = this.blockSubjectKeys(counterpart);
+      const enforced = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+        item =>
+          this.isEnforcedBlockEntry(item) &&
+          this.blockEntryFamily(item) === linkedFamily &&
+          [...this.blockSubjectKeys(item)].some(key => keys.has(key))
+      );
+      const linked = { ...counterpart, enforcement: BLOCK_ENFORCEMENT_PRIVATE };
+      if (direction === 'block') {
+        if (enforced.length > 0) return null;
+        const id = await this.createSettingsResource(ctx, webId, 'blocks', linked);
+        return this.syncPrivateBlock(ctx, webId, { ...linked, id }, linkedFamily, direction, { followLink: false });
+      }
+      const dataset = getDatasetFromUri(webId);
+      for (const item of enforced.filter(candidate => this.isPrivateBlock(candidate))) {
+        const resourceUri = item['@id'] || item.id;
+        if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+      }
+      return this.syncPrivateBlock(ctx, webId, linked, linkedFamily, direction, { followLink: false });
     },
 
     /** Never throws: the settings entry is kept whatever happens; a failure is logged. */
@@ -3617,9 +4375,15 @@ export const UserSettingsApiService = {
       entry: SettingsEntry,
       direction: BlockDirection
     ) {
-      if (!this.shouldSyncBlockEntry(entry)) return null;
+      if (!this.isEnforcedBlockEntry(entry)) return null;
       const family = this.blockEntryFamily(entry);
       try {
+        if (this.isPrivateBlock(entry)) {
+          if (family === 'atproto-list' || !isBlockEnforcementEnabled()) return null;
+          // Another private entry for the same subject keeps the block, on the linked account too.
+          if (direction === 'unblock' && (await this.isBlockSubjectStillListed(ctx, webId, entry))) return null;
+          return await this.syncPrivateBlock(ctx, webId, entry, family, direction);
+        }
         if (family === 'atproto-list') {
           return direction === 'unblock' ? await this.unsubscribeBlockListEntry(ctx, webId, entry) : null;
         }
@@ -3783,8 +4547,9 @@ export const UserSettingsApiService = {
     },
 
     /**
-     * Does another entry that acts on its protocol (not an app's settings-only entry) still block what `entry`
-     * blocked? Then its Undo, record delete or list unsubscribe is not sent. Any protocol.
+     * Does another entry of the same reach (both published, or both private; never settings-only) still block what
+     * `entry` blocked? Then its Undo, record delete or list unsubscribe is not sent. A private entry does not keep a
+     * published block: that one is taken back, and the private one goes on being enforced here. Any protocol.
      */
     async isBlockSubjectStillListed(
       this: UserSettingsApiServiceThis,
@@ -3798,7 +4563,8 @@ export const UserSettingsApiService = {
       const removedUri = entry?.['@id'] || entry?.id;
       const remaining = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
       return (remaining || []).some(item => {
-        if (!this.shouldSyncBlockEntry(item) || this.blockEntryFamily(item) !== family) return false;
+        if (!this.isEnforcedBlockEntry(item) || this.blockEntryFamily(item) !== family) return false;
+        if (this.isPrivateBlock(item) !== this.isPrivateBlock(entry)) return false;
         const itemUri = item?.['@id'] || item?.id;
         if (removedUri && itemUri === removedUri) return false;
         return [...this.blockSubjectKeys(item)].some(key => keys.has(key));
@@ -3824,6 +4590,7 @@ export const UserSettingsApiService = {
       if (!container || container !== delegatedContainer) {
         throw new MoleculerError('This endpoint cannot change that resource', 403, 'RESOURCE_TYPE_MISMATCH');
       }
+      if (container === 'preferences') this.assertNotLabelPreferences(existing?.category);
       if (container === 'blocks' && !anyBlock && !this.isSettingsOnlyBlock(existing)) {
         throw new MoleculerError('Only a block an app made can be changed by an app', 403, 'BLOCK_NOT_APP_MANAGED');
       }
@@ -3831,6 +4598,15 @@ export const UserSettingsApiService = {
 
     isSettingsOnlyBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_SETTINGS_ONLY;
+    },
+
+    isPrivateBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+      return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_PRIVATE;
+    },
+
+    /** An entry with no Block, block record or listblock record of its own, whatever the repo or an app says. */
+    isUnpublishedBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
+      return this.isSettingsOnlyBlock(entry) || this.isPrivateBlock(entry);
     },
 
     async sendBlockForEntry(
@@ -4011,6 +4787,47 @@ export const UserSettingsApiService = {
         family === 'ap'
           ? [sent?.actorUri, entry.subjectActorUri].find(uri => typeof uri === 'string' && /^https?:\/\//iu.test(uri))
           : undefined;
+      const counterpart = await this.linkedBlockCounterpart(ctx, entry, family, direction, actorUri);
+      if (!counterpart) return null;
+      const protocol = counterpart.subjectProtocol as BlockFamily;
+      const keys = this.blockSubjectKeys(counterpart);
+      const entries = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+        item =>
+          this.shouldSyncBlockEntry(item) &&
+          this.blockEntryFamily(item) === protocol &&
+          [...this.blockSubjectKeys(item)].some(key => keys.has(key))
+      );
+
+      if (direction === 'block') {
+        if (entries.length === 0) await this.createSettingsResource(ctx, webId, 'blocks', counterpart);
+        const result = await this.sendBlockForEntry(ctx, webId, counterpart, protocol, direction);
+        return { protocol: protocol, subjectCanonicalId: counterpart.subjectCanonicalId, result };
+      }
+      const unblock = async () => {
+        const dataset = getDatasetFromUri(webId);
+        for (const item of entries) {
+          const resourceUri = item?.['@id'] || item?.id;
+          if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+        }
+        return this.sendBlockForEntry(ctx, webId, counterpart, protocol, direction);
+      };
+      // An ATProto counterpart's removal is tracked as scheduleBlockSync tracks an unblock.
+      const result =
+        protocol === 'atproto'
+          ? await this.withOwnRepoBlockChange(ctx, webId, { did: counterpart.subjectDid }, 'unblock', unblock)
+          : await unblock();
+      return { protocol: protocol, subjectCanonicalId: counterpart.subjectCanonicalId, result };
+    },
+
+    /** The subject's account on the other protocol, when verifiably the same person's, as a blocks entry names it. */
+    async linkedBlockCounterpart(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      direction: BlockDirection,
+      actorUri: string | undefined = entry.subjectActorUri
+    ) {
       const link = await ctx.call<LinkedSubject | null>('atproto.block-enforcement.findLinkedSubject', {
         subjectCanonicalId:
           family === 'atproto' ? atprotoEntryDid(entry) || entry.subjectCanonicalId : entry.subjectCanonicalId,
@@ -4020,40 +4837,13 @@ export const UserSettingsApiService = {
       });
       if (!link || !link.subjectCanonicalId || (link.protocol !== 'ap' && link.protocol !== 'atproto')) return null;
 
-      const counterpart = {
+      return {
         subjectCanonicalId: link.subjectCanonicalId,
         subjectProtocol: link.protocol === 'ap' ? 'ap' : 'atproto',
         // Both verified by the link check: the actor's own id, the DID its document names.
         ...(link.protocol === 'ap' && typeof link.actorUri === 'string' ? { subjectActorUri: link.actorUri } : {}),
         ...(link.protocol === 'atproto' && isDid(link.did) ? { subjectDid: link.did } : {})
       };
-      const keys = this.blockSubjectKeys(counterpart);
-      const entries = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
-        item =>
-          this.shouldSyncBlockEntry(item) &&
-          this.blockEntryFamily(item) === link.protocol &&
-          [...this.blockSubjectKeys(item)].some(key => keys.has(key))
-      );
-
-      if (direction === 'block') {
-        if (entries.length === 0) await this.createSettingsResource(ctx, webId, 'blocks', counterpart);
-        const result = await this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
-        return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
-      }
-      const unblock = async () => {
-        const dataset = getDatasetFromUri(webId);
-        for (const item of entries) {
-          const resourceUri = item?.['@id'] || item?.id;
-          if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
-        }
-        return this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
-      };
-      // An ATProto counterpart's removal is tracked as scheduleBlockSync tracks an unblock.
-      const result =
-        link.protocol === 'atproto'
-          ? await this.withOwnRepoBlockChange(ctx, webId, { did: counterpart.subjectDid }, 'unblock', unblock)
-          : await unblock();
-      return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
     },
 
     isExternalAtprotoBinding(this: UserSettingsApiServiceThis, binding: IdentityBinding | null | undefined) {
@@ -4071,6 +4861,125 @@ export const UserSettingsApiService = {
      * URI and refuses anything but a moderation list), then name the list by its at:// URI on the entry. Returns the
      * existing entry when the list is already in Settings (one entry per list). A refusal is the API's answer.
      */
+    /** A request's body as the list routes take it: `data` when the client wraps it (as Settings does), else as is. */
+    listRequestBody(this: UserSettingsApiServiceThis, params: UserSettingsParams | null | undefined): JsonObject {
+      const data = params?.data;
+      if (data && typeof data === 'object' && !Array.isArray(data)) return data as JsonObject;
+      return (params || {}) as JsonObject;
+    },
+
+    /** Only these fields of a request go on to moderation-lists (which refuses any other: a typo is not dropped). */
+    listRequestFields(this: UserSettingsApiServiceThis, params: UserSettingsParams, fields: string[]) {
+      const body = this.listRequestBody(params);
+      const out: JsonObject = {};
+      for (const field of fields) {
+        if (Object.prototype.hasOwnProperty.call(body, field)) out[field] = body[field];
+      }
+      return out;
+    },
+
+    listInputError(this: UserSettingsApiServiceThis, error: unknown) {
+      if (error instanceof ModerationListInputError) {
+        return new MoleculerError(error.message, 400, 'VALIDATION_ERROR', { field: error.field });
+      }
+      return error;
+    },
+
+    /** A moderation-lists action, run as the owner an app acts for (or the signed-in owner). */
+    callModerationLists(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      delegated: DelegatedAccess,
+      action: string,
+      params: JsonObject
+    ) {
+      return ctx.call(`moderation-lists.${action}`, params, { meta: { webId: delegated.ownerWebId } });
+    },
+
+    /** Whether a subscription entry names this list (as typed, or in its canonical form). */
+    subscriptionNames(this: UserSettingsApiServiceThis, entry: SettingsEntry, list: string) {
+      const named = String(entry?.subjectCanonicalId || '').trim();
+      if (!named) return false;
+      const typed = list.trim();
+      if (named === typed) return true;
+      if (isAtprotoListProtocol(entry.subjectProtocol)) {
+        const listUri = listUriOf(typed);
+        return Boolean(listUri) && listUriOf(named) === listUri;
+      }
+      return sameIri(named, typed);
+    },
+
+    /** A subscription entry as the subscription routes answer it. */
+    subscriptionView(this: UserSettingsApiServiceThis, entry: SettingsEntry, container: string) {
+      return {
+        resourceUri: entry['@id'] || entry.id || null,
+        as: container === 'mutes' ? 'mute' : 'block',
+        list: entry.subjectCanonicalId || null,
+        protocol: String(entry.subjectProtocol || '')
+          .trim()
+          .toLowerCase(),
+        name: typeof entry.name === 'string' ? entry.name : null,
+        // Blocks only: an entry with no listblock record (settings-only, or private) says so.
+        ...(container === 'blocks' && this.isUnpublishedBlock(entry) ? { enforcement: entry.enforcement } : {}),
+        createdAt: entry.createdAt || null
+      };
+    },
+
+    async listSubscriptionEntries(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      containers: readonly ('mutes' | 'blocks')[] = ['mutes', 'blocks']
+    ) {
+      const out = [];
+      for (const container of containers) {
+        const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+        for (const entry of entries) {
+          if (isListSubscriptionProtocol(entry?.subjectProtocol)) out.push(this.subscriptionView(entry, container));
+        }
+      }
+      return out;
+    },
+
+    /**
+     * A Settings mute or block that subscribes to a list, before it is stored: an ActivityPub list (either use) or
+     * a Bluesky list as a mute (a Bluesky block list goes through subscribeBlockListEntry, which writes its
+     * listblock record). The list is checked (moderation-lists.resolveSubscription: a Bluesky list must be a
+     * moderation list, an ActivityPub one a Collection, a list here one of its moderation lists), named by its
+     * canonical address and given its name; one entry per list and use: an existing one is answered instead.
+     */
+    async prepareListSubscriptionEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      container: string,
+      data: SettingsEntry
+    ) {
+      const protocol: ListSubscriptionProtocol = isActivityPubListProtocol(data.subjectProtocol)
+        ? 'activitypub-list'
+        : ATPROTO_LIST_PROTOCOL;
+      const resolved = await ctx.call<{ listUri?: string; name?: string | null }>(
+        'moderation-lists.resolveSubscription',
+        { ownerWebId: webId, protocol, uri: String(data.subjectCanonicalId || '').trim() }
+      );
+      if (!resolved?.listUri) throw new MoleculerError('The list could not be read', 502, 'LIST_UNAVAILABLE');
+      data.subjectCanonicalId = resolved.listUri;
+      data.subjectProtocol = protocol;
+      if (!data.name && typeof resolved.name === 'string' && resolved.name) data.name = resolved.name.slice(0, 200);
+      const entries = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
+      const settingsOnly = container === 'blocks' && this.isSettingsOnlyBlock(data);
+      return (
+        entries.find(
+          entry =>
+            String(entry?.subjectProtocol || '')
+              .trim()
+              .toLowerCase() === protocol &&
+            this.subscriptionNames(entry, resolved.listUri!) &&
+            (container !== 'blocks' || settingsOnly || !this.isSettingsOnlyBlock(entry))
+        ) || null
+      );
+    },
+
     async subscribeBlockListEntry(
       this: UserSettingsApiServiceThis,
       ctx: UserSettingsCaller,
@@ -4115,10 +5024,10 @@ export const UserSettingsApiService = {
       if (!data.name && typeof result?.name === 'string' && result.name) data.name = result.name.slice(0, 200);
       if (!listUri) return null;
       const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
-      // One entry per list, except that a settings-only entry never stands for a subscription the owner made.
+      // One entry per list, except that a settings-only or private entry never stands for a subscription the owner made.
       return (
         entries.find(
-          entry => this.listBlockEntryUri(entry) === listUri && (settingsOnly || !this.isSettingsOnlyBlock(entry))
+          entry => this.listBlockEntryUri(entry) === listUri && (settingsOnly || !this.isUnpublishedBlock(entry))
         ) || null
       );
     },
@@ -4157,8 +5066,8 @@ export const UserSettingsApiService = {
       const byList = new Map<string, SettingsEntry[]>();
       for (const entry of entries) {
         const listUri = this.listBlockEntryUri(entry);
-        // An app's settings-only entry has no record and is never given one or removed with one.
-        if (!listUri || this.isSettingsOnlyBlock(entry)) continue;
+        // A settings-only or private entry has no record and is never given one or removed with one.
+        if (!listUri || this.isUnpublishedBlock(entry)) continue;
         if (!byList.has(listUri)) byList.set(listUri, []);
         byList.get(listUri)!.push(entry);
       }
@@ -4249,12 +5158,545 @@ export const UserSettingsApiService = {
       }
     },
 
+    /**
+     * The keyword filters kept readable in Settings, as Bluesky muted words, while the owner has "Share keyword
+     * filters with other apps" on (the keyword-filter-sharing preference); with it off, or unset, the muted words
+     * are taken away. Filters are private by default: Paper keeps them encrypted in the chat vault and writes a
+     * readable copy here only while sharing is on. The whole list is sent each time. Best effort: logged.
+     */
+    async pushMutedWordsToPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return null;
+        const preferences = await this.listByContainer(ctx, webId, 'preferences', { skipAtprotoMirror: true });
+        const sharing = pickPreference(preferences, FILTER_SHARING_CATEGORY).pref?.value === true;
+        const filters = sharing ? await this.listByContainer(ctx, webId, 'filters', { skipAtprotoMirror: true }) : [];
+        return await ctx.call('atproto.block-enforcement.setMutedWords', {
+          ownerUri: webId,
+          items: mutedWordsFromFilters(filters, Date.now())
+        });
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not share the keyword filters as muted words: %s',
+          (error as Error).message
+        );
+        return null;
+      }
+    },
+
     isDefaultBlueskyTrustSourceSafe(this: UserSettingsApiServiceThis, resource: SettingsEntry) {
       try {
         return this.isDefaultBlueskyTrustSource(resource);
       } catch {
         return false;
       }
+    },
+
+    /** An app may not change the label preferences entry through the generic preferences endpoints. */
+    assertNotLabelPreferences(this: UserSettingsApiServiceThis, category: unknown) {
+      if (typeof category === 'string' && category.trim() === LABEL_PREFERENCES_CATEGORY) {
+        throw new MoleculerError(
+          'Label preferences change through /apps/moderation/labels',
+          403,
+          'LABEL_PREFERENCES_ROUTE_ONLY'
+        );
+      }
+    },
+
+    /** The owner's own session (the Pod's Settings page), never an app acting for the owner. */
+    requireOwnerSession(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller): DelegatedAccess {
+      const webId = this.requireWebId(ctx);
+      const impersonated = typeof ctx.meta?.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
+      if (impersonated && impersonated !== webId) {
+        throw new MoleculerError('Only the account owner can use this page', 403, 'OWNER_SESSION_REQUIRED');
+      }
+      return { ownerWebId: webId, clientId: null, consent: null };
+    },
+
+    /** Changes to one owner's label preferences run one at a time (each reads, changes and writes one entry). */
+    withLabelPreferenceLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
+      if (!this._labelPreferenceChains) this._labelPreferenceChains = new Map();
+      const chains = this._labelPreferenceChains;
+      const previous = chains.get(webId) || Promise.resolve();
+      const run = previous.then(task, task);
+      const settled = run.then(
+        () => undefined,
+        () => undefined
+      );
+      chains.set(webId, settled);
+      void settled.then(() => {
+        if (chains.get(webId) === settled) chains.delete(webId);
+      });
+      return run;
+    },
+
+    /** The stored label preferences and the Mastodon-style sensitive-media settings, with their entries. */
+    async readLabelPreferenceSettings(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const preferences = await this.listByContainer(ctx, webId, 'preferences');
+      const labels = pickPreference(preferences, LABEL_PREFERENCES_CATEGORY);
+      const sensitive = pickPreference(preferences, SENSITIVE_MEDIA_CATEGORY);
+      const expand = pickPreference(preferences, EXPAND_CW_CATEGORY);
+      const sensitiveValue = sensitive.pref?.value;
+      const expandValue = expand.pref?.value;
+      return {
+        state: readLabelPreferences(labels.pref?.value),
+        sync: readLabelPreferencesSync(labels.pref?.value),
+        entry: labels.pref,
+        resourceUri: labels.resourceUri,
+        duplicateUris: labels.duplicateUris,
+        sensitiveMedia: {
+          value:
+            typeof sensitiveValue === 'string' && SENSITIVE_MEDIA_VALUES.has(sensitiveValue) ? sensitiveValue : 'warn',
+          entry: sensitive.pref
+        },
+        expandContentWarnings: { value: expandValue === true || expandValue === 'true', entry: expand.pref }
+      };
+    },
+
+    /** The answer of GET /apps/moderation/labels (and of a change). */
+    async describeLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, access: DelegatedAccess) {
+      const webId = access.ownerWebId;
+      const settings = await this.readLabelPreferenceSettings(ctx, webId);
+      const sources = await this.listByContainer(ctx, webId, 'trust-sources', {
+        seedProviderDefaults: false,
+        skipAtprotoMirror: true
+      });
+      const labelers = new Map<string, JsonObject>();
+      for (const item of sources) {
+        const did = typeof item?.source === 'string' ? item.source.trim() : '';
+        if (!this.isAtprotoLabelerSource(item) || !isLabelerDid(did) || labelers.has(did)) continue;
+        labelers.set(did, {
+          did,
+          name: typeof item.name === 'string' && item.name ? item.name : null,
+          enabled: item.enabled !== false,
+          resourceUri: item['@id'] || item.id || null,
+          default: this.isDefaultBlueskyTrustSourceSafe(item)
+        });
+      }
+      const { state } = settings;
+      return {
+        labelers: [...labelers.values()],
+        labels: state.labels,
+        globalLabels: describeGlobalLabels(state),
+        defaults: { ...DEFAULT_LABEL_SETTINGS },
+        adultContentEnabled: state.adultContentEnabled,
+        // Only the owner's own session, on the Pod's Settings page, may turn adult content on or off.
+        adultContentChangeable: !access.clientId,
+        sensitiveMedia: settings.sensitiveMedia.value,
+        expandContentWarnings: settings.expandContentWarnings.value
+      };
+    },
+
+    /** Check a change request (see updateAppLabelPreferences) before anything is written. */
+    checkLabelPreferencesRequest(this: UserSettingsApiServiceThis, access: DelegatedAccess, input: unknown) {
+      const body = this.requirePlainObject(input, 'data');
+      const invalid = (message: string) => new MoleculerError(message, 400, 'INVALID_LABEL_PREFERENCES');
+      const unknownField = Object.keys(body).find(key => !LABEL_REQUEST_FIELDS.has(key));
+      if (unknownField) throw invalid(`unknown field ${unknownField.slice(0, 64)}`);
+      if (body.adultContentEnabled !== undefined) {
+        if (access.clientId) {
+          throw new MoleculerError(
+            "Adult content is turned on or off only by the account owner, on the Pod's Settings page",
+            403,
+            ADULT_CONTENT_WEB_ONLY
+          );
+        }
+        if (typeof body.adultContentEnabled !== 'boolean') throw invalid('adultContentEnabled must be true or false');
+      }
+      if (body.sensitiveMedia !== undefined && !SENSITIVE_MEDIA_VALUES.has(body.sensitiveMedia as string)) {
+        throw invalid('sensitiveMedia must be hide, warn or off');
+      }
+      if (body.expandContentWarnings !== undefined && typeof body.expandContentWarnings !== 'boolean') {
+        throw invalid('expandContentWarnings must be true or false');
+      }
+      if (body.labels !== undefined) {
+        const { error } = applyLabelChanges({ labels: [], adultContentEnabled: false }, body.labels);
+        if (error) throw invalid(error);
+      }
+      let add: string[] = [];
+      let remove: string[] = [];
+      if (body.labelers !== undefined) {
+        const labelers = this.requirePlainObject(body.labelers, 'labelers');
+        const extra = Object.keys(labelers).find(key => key !== 'add' && key !== 'remove');
+        if (extra) throw invalid(`unknown field labelers.${extra.slice(0, 64)}`);
+        const dids = (value: unknown, name: string) => {
+          if (value === undefined) return [];
+          if (!Array.isArray(value) || value.some(did => !isLabelerDid(did))) {
+            throw invalid(`labelers.${name} must be a list of DIDs`);
+          }
+          return [...new Set(value as string[])];
+        };
+        add = dids(labelers.add, 'add');
+        remove = dids(labelers.remove, 'remove');
+        if (add.length + remove.length > MAX_LABELER_CHANGES_PER_REQUEST) {
+          throw invalid(`at most ${MAX_LABELER_CHANGES_PER_REQUEST} labeler changes at once`);
+        }
+        if (add.some(did => remove.includes(did))) throw invalid('a labeler cannot be added and removed at once');
+      }
+      return { body, add, remove };
+    },
+
+    /** Apply a checked change request; answers as describeLabelPreferences. */
+    async changeLabelPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      access: DelegatedAccess,
+      input: unknown
+    ) {
+      const { body, add, remove } = this.checkLabelPreferencesRequest(access, input);
+      const webId = access.ownerWebId;
+      await this.withLabelPreferenceLock(webId, async () => {
+        const settings = await this.readLabelPreferenceSettings(ctx, webId);
+        let state = settings.state;
+        let sync = settings.sync;
+        // The push replaces the account's whole contentLabelPref collection, so it is built on what the ATProto side
+        // holds now: read inside the owner's lock and folded in as the mirror folds it (a change pending on the Pod
+        // keeps its value), before the requested change is applied. When it cannot be read the change is kept
+        // pending and not pushed, and the mirror pushes it once it can read the ATProto side.
+        let upstream: HostedAtprotoPreferencesRead = { status: 'skipped' };
+        let reconciled = false;
+        let refusedAdultEnable = false;
+        if (body.labels !== undefined || typeof body.adultContentEnabled === 'boolean') {
+          upstream = await this.readHostedAtprotoPreferences(ctx, webId);
+          if (upstream.status === 'read') {
+            const merged = reconcileAtprotoLabelPreferences(state, upstream.preferences, sync);
+            state = merged.state;
+            reconciled = merged.changed;
+            refusedAdultEnable = merged.refusedAdultEnable;
+            sync = { ...sync, baseline: merged.upstream };
+          }
+        }
+        let changedLabels: LabelKey[] = [];
+        let adultChanged = false;
+        if (body.labels !== undefined) {
+          const result = applyLabelChanges(state, body.labels);
+          if (result.error) throw new MoleculerError(result.error, 400, 'INVALID_LABEL_PREFERENCES');
+          state = result.state;
+          changedLabels = result.changedKeys;
+        }
+        if (typeof body.adultContentEnabled === 'boolean' && body.adultContentEnabled !== state.adultContentEnabled) {
+          state = { ...state, adultContentEnabled: body.adultContentEnabled };
+          adultChanged = true;
+        }
+        const localChange = changedLabels.length > 0 || adultChanged;
+        // Kept as pending, with what it touched, until the ATProto preferences have it: a failed push is retried by
+        // the next mirror instead of the unchanged ATProto side being read back over it, and preferences it did not
+        // touch are still taken from there.
+        let next = localChange
+          ? markPendingLabelChanges(
+              sync,
+              { labels: changedLabels, adult: adultChanged },
+              new Date().toISOString(),
+              labelPreferencesAtprotoSync()
+            )
+          : sync;
+        let push = false;
+        if (upstream.status === 'read') {
+          push =
+            refusedAdultEnable || atprotoDiffersFrom(state, upstream.preferences, pendingLabelRemovals(state, next));
+          next = push
+            ? { ...next, pending: true }
+            : { ...next, pending: false, pendingLabels: [], pendingAdult: false };
+        }
+        const baselineMoved =
+          settings.sync.baseline !== null && !sameLabelSnapshot(settings.sync.baseline, next.baseline);
+        if (localChange || reconciled || push || next.pending !== settings.sync.pending || baselineMoved) {
+          const resourceUri = await this.saveLabelPreferences(ctx, webId, state, settings, next);
+          if (
+            push &&
+            upstream.status === 'read' &&
+            (await this.pushLabelPreferencesToAtproto(
+              ctx,
+              webId,
+              state,
+              upstream.preferences,
+              pendingLabelRemovals(state, next)
+            )) === 'pushed'
+          ) {
+            await this.saveLabelPreferences(
+              ctx,
+              webId,
+              state,
+              {
+                entry: { createdAt: settings.entry?.createdAt || new Date().toISOString() },
+                resourceUri,
+                duplicateUris: []
+              },
+              pushedLabelSync(next, state, new Date().toISOString())
+            );
+          }
+        }
+        if (body.sensitiveMedia !== undefined && body.sensitiveMedia !== settings.sensitiveMedia.value) {
+          await this.saveSimplePreference(
+            ctx,
+            webId,
+            SENSITIVE_MEDIA_CATEGORY,
+            body.sensitiveMedia,
+            settings.sensitiveMedia.entry
+          );
+        }
+        if (
+          body.expandContentWarnings !== undefined &&
+          body.expandContentWarnings !== settings.expandContentWarnings.value
+        ) {
+          await this.saveSimplePreference(
+            ctx,
+            webId,
+            EXPAND_CW_CATEGORY,
+            body.expandContentWarnings,
+            settings.expandContentWarnings.entry
+          );
+        }
+      });
+      if (add.length || remove.length) await this.changeSubscribedLabelers(ctx, webId, add, remove);
+      return this.describeLabelPreferences(ctx, access);
+    },
+
+    async saveLabelPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      state: LabelPreferencesState,
+      settings: { entry: Partial<SettingsEntry> | null; resourceUri: string | null; duplicateUris: string[] },
+      sync: LabelPreferencesSync | null = null
+    ) {
+      const updatedAt = new Date().toISOString();
+      const value = serializeLabelPreferences(state, updatedAt, sync);
+      if (settings.resourceUri) {
+        await ctx.call('ldp.resource.put', {
+          resourceUri: settings.resourceUri,
+          resource: {
+            '@context': CONTEXT,
+            // ldp.resource.put takes the URI from the resource itself; without it the call fails validation.
+            id: settings.resourceUri,
+            type: this.resourceTypeForContainer('preferences'),
+            category: LABEL_PREFERENCES_CATEGORY,
+            value,
+            createdAt: settings.entry?.createdAt || updatedAt,
+            updatedAt
+          },
+          contentType: JSON_LD,
+          webId
+        });
+        await this.removeDuplicatePreferences(ctx, webId, settings.duplicateUris);
+        return settings.resourceUri;
+      }
+      return this.createSettingsResource(ctx, webId, 'preferences', { category: LABEL_PREFERENCES_CATEGORY, value });
+    },
+
+    /** Store a plain preference value (a string or a boolean) in its category's entry, made if missing. */
+    async saveSimplePreference(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      category: string,
+      value: unknown,
+      entry: SettingsEntry | null
+    ) {
+      const resourceUri = entry ? String(entry['@id'] || entry.id || '') : '';
+      const updatedAt = new Date().toISOString();
+      if (resourceUri) {
+        await ctx.call('ldp.resource.put', {
+          resourceUri,
+          resource: {
+            '@context': CONTEXT,
+            id: resourceUri,
+            type: this.resourceTypeForContainer('preferences'),
+            category,
+            value,
+            createdAt: entry?.createdAt || updatedAt,
+            updatedAt
+          },
+          contentType: JSON_LD,
+          webId
+        });
+        return resourceUri;
+      }
+      return this.createSettingsResource(ctx, webId, 'preferences', { category, value });
+    },
+
+    /** Subscribe to (or turn back on) and unsubscribe from ATProto labelers: the owner's trust sources. */
+    async changeSubscribedLabelers(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      add: string[],
+      remove: string[]
+    ) {
+      const sources = await this.listByContainer(ctx, webId, 'trust-sources', {
+        seedProviderDefaults: false,
+        skipAtprotoMirror: true
+      });
+      const entriesOf = (did: string) =>
+        sources.filter(
+          item =>
+            this.isAtprotoLabelerSource(item) &&
+            String(item?.source || '')
+              .trim()
+              .toLowerCase() === did.toLowerCase()
+        );
+      const asOwner = { meta: { webId } };
+      for (const did of add) {
+        const existing = entriesOf(did);
+        if (existing.length > 0) {
+          for (const item of existing) {
+            if (item.enabled !== false) continue;
+            await ctx.call(
+              'user-settings-api.update',
+              { resourceUri: item['@id'] || item.id, data: { enabled: true }, delegatedContainer: 'trust-sources' },
+              asOwner
+            );
+          }
+          continue;
+        }
+        await ctx.call(
+          'user-settings-api.create',
+          {
+            container: 'trust-sources',
+            data: {
+              source: did,
+              sourceType: 'atproto-labeler',
+              enabled: true,
+              weight: 1,
+              priority: 100,
+              scopes: ['label:content', 'label:actor', 'filter:content', 'filter:actor'],
+              name: `ATProto labeler ${did}`
+            }
+          },
+          asOwner
+        );
+      }
+      for (const did of remove) {
+        for (const item of entriesOf(did)) {
+          await ctx.call(
+            'user-settings-api.remove',
+            { resourceUri: item['@id'] || item.id, delegatedContainer: 'trust-sources' },
+            asOwner
+          );
+        }
+      }
+    },
+
+    /**
+     * The ATProto preferences of the account hosted here, read for a label push to be built on: 'skipped' when there
+     * is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto account hosted here), 'failed'
+     * when they could not be read (a push then could delete preferences set there, so none is made).
+     */
+    async readHostedAtprotoPreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string
+    ): Promise<HostedAtprotoPreferencesRead> {
+      if (!labelPreferencesAtprotoSync()) return { status: 'skipped' };
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return { status: 'skipped' };
+        const read = await ctx.call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', {
+          ownerUri: webId
+        });
+        if (Array.isArray(read?.preferences)) return { status: 'read', preferences: read.preferences };
+        this.logger.warn(
+          '[user-settings] the ATProto preferences answer held no preferences; the change stays pending'
+        );
+        return { status: 'failed' };
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not read the ATProto preferences before a label change; it stays pending: %s',
+          (error as Error).message
+        );
+        return { status: 'failed' };
+      }
+    },
+
+    /**
+     * Settings -> ATProto preferences: the label preferences become the contentLabelPref items and the
+     * adultContentPref the sidecar keeps for an account hosted there (other preferences are kept). The sidecar
+     * replaces the whole contentLabelPref collection, so the push is built on `upstreamPreferences` (what the ATProto
+     * side holds, read inside the owner's lock): every item there the state lacks is carried over unless `removed`
+     * names it, and nothing is pushed when that cannot be done (planAtprotoLabelPush). Logged, never fatal: 'pushed'
+     * when the sidecar took them, 'failed' when it did not or the push was refused (the caller keeps the change
+     * pending), 'skipped' when there is nothing to push to (POD_LABEL_PREFERENCES_ATPROTO_SYNC=false, or no ATProto
+     * account hosted here).
+     */
+    async pushLabelPreferencesToAtproto(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      state: LabelPreferencesState,
+      upstreamPreferences: unknown,
+      removed: readonly LabelKey[] = []
+    ): Promise<'pushed' | 'failed' | 'skipped'> {
+      if (!labelPreferencesAtprotoSync()) return 'skipped';
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return 'skipped';
+        const plan = planAtprotoLabelPush(state, upstreamPreferences, removed);
+        if (plan.error) {
+          this.logger.warn(
+            '[user-settings] the ATProto label preferences were not pushed, the change stays pending: %s',
+            plan.error
+          );
+          return 'failed';
+        }
+        await ctx.call('atproto.block-enforcement.setModerationPreferences', {
+          ownerUri: webId,
+          contentLabelPrefs: plan.contentLabelPrefs,
+          adultContentEnabled: plan.adultContentEnabled
+        });
+        return 'pushed';
+      } catch (error) {
+        this.logger.warn(
+          '[user-settings] could not set the ATProto label preferences from Settings: %s',
+          (error as Error).message
+        );
+        return 'failed';
+      }
+    },
+
+    /**
+     * ATProto preferences -> Settings: label preferences set in an ATProto app are kept; adult content may be turned
+     * off there but never on (the Pod's value is put back). The Pod's own state is written back when the two differ.
+     * Only what changed on the ATProto side since the last sync (the stored baseline) counts as an edit made there,
+     * so a Settings change whose push failed is pushed again here, not overwritten by the old ATProto value; it
+     * stays pending until a push goes through. POD_LABEL_PREFERENCES_ATPROTO_SYNC=false stops both directions.
+     * The ATProto preferences are read inside the owner's lock: a snapshot read before a Settings save that holds
+     * the lock would be compared with the baseline that save's push moved, and read as an edit made over it.
+     */
+    async syncAtprotoLabelPreferencesIntoSettings(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string
+    ) {
+      if (!labelPreferencesAtprotoSync()) return { changed: false, refusedAdultEnable: false };
+      return this.withLabelPreferenceLock(webId, async () => {
+        const read = await ctx.call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', {
+          ownerUri: webId
+        });
+        const preferences = read?.preferences;
+        if (!Array.isArray(preferences)) return { changed: false, refusedAdultEnable: false };
+        const settings = await this.readLabelPreferenceSettings(ctx, webId);
+        const { sync } = settings;
+        const merged = reconcileAtprotoLabelPreferences(settings.state, preferences, sync);
+        const removed = pendingLabelRemovals(merged.state, sync);
+        const needsPush = merged.refusedAdultEnable || atprotoDiffersFrom(merged.state, preferences, removed);
+        const pushed =
+          needsPush &&
+          (await this.pushLabelPreferencesToAtproto(ctx, webId, merged.state, preferences, removed)) === 'pushed';
+        const next: LabelPreferencesSync = pushed
+          ? pushedLabelSync(sync, merged.state, new Date().toISOString())
+          : {
+              ...sync,
+              pending: needsPush,
+              ...(needsPush ? {} : { pendingLabels: [], pendingAdult: false }),
+              baseline: merged.upstream
+            };
+        // Written only when something changed: the labels, pending, or a baseline kept before (or set by a push).
+        const baselineMoved = (sync.baseline !== null || needsPush) && !sameLabelSnapshot(sync.baseline, next.baseline);
+        if (merged.changed || next.pending !== sync.pending || baselineMoved) {
+          await this.saveLabelPreferences(ctx, webId, merged.state, settings, next);
+        }
+        return { changed: merged.changed, refusedAdultEnable: merged.refusedAdultEnable };
+      });
     },
 
     /** Mutes, blocks and labelers of an account hosted on this PDS, from this Pod and the sidecar (no AppView). */
@@ -4293,8 +5735,8 @@ export const UserSettingsApiService = {
       const byDid = new Map<string, SettingsEntry[]>();
       let resolved = 0;
       for (const entry of entries) {
-        // An app's settings-only entry has no record and is never given one or removed with one.
-        if (!isAtprotoProtocol(entry?.subjectProtocol) || this.isSettingsOnlyBlock(entry)) continue;
+        // A settings-only or private entry has no record and is never given one or removed with one.
+        if (!isAtprotoProtocol(entry?.subjectProtocol) || this.isUnpublishedBlock(entry)) continue;
         let did = atprotoEntryDid(entry);
         if (!did && enforcing && resolved < 20) {
           resolved += 1;
@@ -4366,6 +5808,85 @@ export const UserSettingsApiService = {
         }
       }
       return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
+    },
+
+    /**
+     * The actor URIs of these fediverse handles, by the guarded WebFinger resolver: kept 6 h (a miss 10 min), a few
+     * looked up per call, each waited for 2 s. A lookup that doesn't answer in time keeps going (within the
+     * resolver's own deadline): its answer is kept when it comes, and meanwhile the handle waits a minute, so the
+     * next reads look up the others.
+     */
+    /** report.unresolved counts handles left unknown: not looked up this time (over budget), or the lookup didn't answer in time. */
+    async fediverseHandleActors(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      handles: string[],
+      report?: { unresolved: number }
+    ) {
+      if (!this._fediverseHandleActors) this._fediverseHandleActors = new Map();
+      const cache = this._fediverseHandleActors;
+      const keep = (handle: string, entry: { at: number; uri: string | null; pending?: boolean }) => {
+        if (!cache.has(handle) && cache.size >= FEDIVERSE_HANDLE_CACHE_MAX) {
+          cache.delete(cache.keys().next().value as string);
+        }
+        cache.set(handle, entry);
+      };
+      const now = Date.now();
+      const uris: string[] = [];
+      const lookups: string[] = [];
+      for (const handle of handles) {
+        const known = cache.get(handle);
+        const ttl = known?.pending
+          ? FEDIVERSE_HANDLE_PENDING_MS
+          : known?.uri
+            ? FEDIVERSE_HANDLE_TTL_MS
+            : FEDIVERSE_HANDLE_MISS_TTL_MS;
+        if (known && now - known.at < ttl) {
+          if (known.uri) uris.push(known.uri);
+          else if (known.pending && report) report.unresolved += 1;
+        } else if (lookups.length < NOTIFICATION_HANDLE_LOOKUPS) {
+          lookups.push(handle);
+        } else if (report) {
+          report.unresolved += 1;
+        }
+      }
+      const found = await Promise.all(
+        lookups.map(async handle => {
+          // Through the guarded resolver blocks use (HTTPS only, no private addresses, redirects checked, its own
+          // deadline): the handle is the account's own text, so it must not reach anything the provider can.
+          const lookup = ctx
+            .call<{ actorUri?: unknown } | null>('activitypub.block-enforcement.resolveSubject', {
+              subject: `@${handle}`
+            })
+            .then(
+              result => {
+                const uri = result?.actorUri;
+                const actor = typeof uri === 'string' && /^https:\/\//i.test(uri) ? uri : null;
+                keep(handle, { at: Date.now(), uri: actor });
+                return actor;
+              },
+              () => {
+                // A failed lookup isn't an answer: kept as pending (tried again soon), and push waits meanwhile.
+                if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+                if (report) report.unresolved += 1;
+                return null;
+              }
+            );
+          let timer: NodeJS.Timeout | undefined;
+          const late = Symbol('late');
+          const wait = new Promise<typeof late>(resolve => {
+            timer = setTimeout(() => resolve(late), FEDIVERSE_HANDLE_WAIT_MS);
+          });
+          const answer = await Promise.race([lookup, wait]);
+          clearTimeout(timer);
+          if (answer !== late) return answer;
+          if (!cache.get(handle)?.uri) keep(handle, { at: Date.now(), uri: null, pending: true });
+          if (report) report.unresolved += 1;
+          return null;
+        })
+      );
+      for (const uri of found) if (uri) uris.push(uri);
+      return uris;
     },
 
     /**
@@ -6742,10 +8263,12 @@ export const UserSettingsApiService = {
 
       const consent = await this.findAppConsentForClient(ctx, impersonatedUser, actingWebId);
       const permissions = [...tokenPermissions, ...this.parseConsentPermissions(consent?.permissions)];
+      // The special rights granted on the SAI screen (blocks, mutes, moderation) are read only when the token and
+      // the app consent fall short of a scope that such a right can carry.
       const needsSpecialRights =
         (!this.hasAnyConsentPermission(permissions, requiredPermissions) &&
-          requiredPermissions.some(isOwnerGrantedScope)) ||
-        want.some(permission => isOwnerGrantedScope(permission) && lacks(permissions, permission));
+          requiredPermissions.some(isSpecialRightScope)) ||
+        want.some(permission => isSpecialRightScope(permission) && lacks(permissions, permission));
       if (needsSpecialRights) {
         permissions.push(...(await this.appSpecialRightPermissions(ctx, impersonatedUser, actingWebId)));
       }
@@ -7606,8 +9129,8 @@ export const UserSettingsApiService = {
       const existingById = new Map();
       for (const item of existing) {
         if (String(item?.subjectProtocol || '').toLowerCase() !== 'atproto') continue;
-        // An app's settings-only block is not the account's: the mirror neither counts nor removes it.
-        if (container === 'blocks' && this.isSettingsOnlyBlock(item)) continue;
+        // A settings-only or private block is not in the account's repo: the mirror neither counts nor removes it.
+        if (container === 'blocks' && this.isUnpublishedBlock(item)) continue;
         const key = String(item?.subjectCanonicalId || '')
           .trim()
           .toLowerCase();
@@ -7872,7 +9395,12 @@ export const UserSettingsApiService = {
       ctx: UserSettingsCaller,
       webId: string,
       container: string,
-      options: { skipAtprotoMirror?: boolean; seedProviderDefaults?: boolean } = {}
+      options: {
+        skipAtprotoMirror?: boolean;
+        seedProviderDefaults?: boolean;
+        /** Counts the entries that couldn't be read (they are left out of the answer). */
+        unread?: { count: number };
+      } = {}
     ): Promise<SettingsEntry[]> {
       if (options.skipAtprotoMirror !== true) {
         await this.maybeSyncAtprotoModerationMirror(ctx, webId, container);
@@ -7916,6 +9444,7 @@ export const UserSettingsApiService = {
               jsonContext: CONTEXT
             });
           } catch {
+            if (options.unread) options.unread.count += 1;
             return null;
           }
         })
@@ -7960,6 +9489,10 @@ export const UserSettingsApiService = {
           if (preferences && Array.isArray(preferences.labelers)) {
             await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, preferences.labelers.filter(isDid));
           }
+          // Read again inside the owner's lock, so a Settings save running now is not overwritten by this snapshot.
+          await this.syncAtprotoLabelPreferencesIntoSettings(ctx, webId).catch(error => {
+            this.logger.warn('[ATProtoSync] Could not sync label preferences: %s', error.message);
+          });
           return;
         }
 

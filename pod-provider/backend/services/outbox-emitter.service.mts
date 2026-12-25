@@ -7,7 +7,7 @@ import { validateDeliveryPlanV1 } from '../utils/activitypub-delivery-plan.mts';
 import type { DeliveryPlanV1, DeliveryVisibility } from '../utils/activitypub-delivery-plan.mts';
 import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
 import type { PublicSearchConsent } from '../utils/search-consent.mts';
-import { readSearchConsentActor } from '../utils/search-consent-actor.mts';
+import { BACKGROUND_ATTEMPT_TIMEOUT_MS, readSearchConsentActor } from '../utils/search-consent-actor.mts';
 import { extractHashtagsFromText } from '../utils/hashtags.mts';
 import { bridgeForPostedActivity } from '../utils/protocol-bridge-metadata.mts';
 import type { ProtocolBridgeMetadata } from '../utils/protocol-bridge-metadata.mts';
@@ -296,7 +296,8 @@ export const OutboxEmitterService = {
           this.logger.warn('Failed to resolve actor search consent for outbox event', {
             actorUri,
             error: (error as Error).message
-          })
+          }),
+        BACKGROUND_ATTEMPT_TIMEOUT_MS
       );
       return resolvePublicSearchConsent(obj, { attributedToActor: actor, localActor: true, actorUnavailable: unavailable });
     },

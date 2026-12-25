@@ -13,7 +13,8 @@
  *    any other value.
  *  - the activity's @context gets the MLS context when it lacks it, so `KeyPackage` and `PrivateMessage` expand
  *    to their MLS IRIs and are not dropped.
- *  - the Pod's container for that type is made if the Pod predates it (new Pods get it at signup).
+ *  - the Pod's container for that type is made, and registered in the owner's type index, if the Pod predates it
+ *    (new Pods get both at signup).
  *
  * Anything else passes untouched, with no extra read. On by default. Off switch: MLS_OUTBOX_CHECK=false (read on
  * every call).
@@ -102,6 +103,32 @@ export function MlsOutboxMiddleware({ env = process.env }: { env?: NodeJS.Proces
     const opts = { meta: { webId: 'system' } };
     if (!(await ctx.call('ldp.container.exist', { containerUri, webId: 'system' }, opts))) {
       await ctx.call('ldp.container.createAndAttach', { containerUri, options, webId: ownerUri }, opts);
+    }
+    // A Pod provider finds the container for a Create through the owner's type index. Making the container only
+    // registers it there from an event that runs later, and a Pod older than the MLS containers may have the
+    // container without the registration, so the first Create{KeyPackage} found nothing. Register it here, before
+    // the post goes on (register adds the type to an existing registration, so a second call changes nothing).
+    if (options.typeIndex) {
+      const types = (Array.isArray(options.acceptedTypes) ? options.acceptedTypes : [options.acceptedTypes]).filter(
+        (type): type is string => typeof type === 'string'
+      );
+      const registered = (await ctx.call(
+        'type-registrations.findContainersUris',
+        { type: `mls:${mlsType}`, webId: ownerUri },
+        opts
+      )) as string[] | null;
+      if (!Array.isArray(registered) || !registered.includes(containerUri)) {
+        await ctx.call(
+          'type-registrations.register',
+          {
+            types: types.length ? types : [`mls:${mlsType}`],
+            containerUri,
+            webId: ownerUri,
+            isPrivate: options.typeIndex === 'private'
+          },
+          opts
+        );
+      }
     }
     knownContainers.add(containerUri);
   }

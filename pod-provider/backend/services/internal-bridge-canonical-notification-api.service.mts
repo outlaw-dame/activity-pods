@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
 import { didOfActorRef, splitAtprotoRecipients } from '../lib/atproto-block-enforcement.mts';
+import { isLocalAccount } from '../lib/local-account.mts';
 import { excerptOf, groupKeyFor } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 
@@ -20,6 +21,13 @@ const { MoleculerError } = moleculer.Errors;
 const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 // config/config.js is still CommonJS.
 const CONFIG = require('../config/config.js') as { BASE_URL?: string };
+
+/** An at://did/collection/rkey record URI, or null. */
+const AT_RECORD_URI_RE =
+  /^at:\/\/(did:plc:[a-z2-7]{24}|did:web:[a-zA-Z0-9.%-]{1,253})\/[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+\/[A-Za-z0-9._:~-]{1,512}$/;
+export function atRecordUri(value: unknown): string | null {
+  return typeof value === 'string' && value.length <= 2048 && AT_RECORD_URI_RE.test(value) ? value : null;
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -72,6 +80,8 @@ interface CanonicalPayload {
   canonicalIntentId?: unknown;
   kind?: unknown;
   sourceProtocol?: unknown;
+  /** The event's own id where it came from: for ATProto, the at:// URI of the like, repost, follow or post. */
+  sourceEventId?: unknown;
   actor?: unknown;
   createdAt?: unknown;
   subject?: unknown;
@@ -127,8 +137,16 @@ interface NotificationServiceThis {
     payload: CanonicalPayload,
     recipients: string[],
     actorUri: string | null,
-    owners: { replyOwner: string | null; quoteOwner: string | null }
+    owners: { replyOwner: string | null; quoteOwner: string | null; alertAccounts?: Set<string> }
   ) => { account: string; drafts: NotificationDraft[] }[];
+  recordAlerts: (
+    ctx: NotificationContext,
+    params: CanonicalPayload,
+    canonicalIntentId: string,
+    actorUri: string | null,
+    actorDid: string,
+    already: Set<string>
+  ) => Promise<void>;
   ingestDurable: (
     ctx: NotificationContext,
     params: CanonicalPayload,
@@ -514,8 +532,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
       const locals: string[] = [];
       for (const actorUri of candidates) {
         try {
-          const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri });
-          if (isLocal) locals.push(actorUri);
+          if (await isLocalAccount(ctx, actorUri, this.settings.baseUrl)) locals.push(actorUri);
         } catch (err) {
           this.logger.warn('[CanonicalNotificationApi] isLocal check failed', {
             actorUri,
@@ -738,6 +755,16 @@ export const InternalBridgeCanonicalNotificationApiService = {
         'notifications.recordIntent',
         { intentId: canonicalIntentId, perAccount }
       );
+      // A new post from someone local accounts get alerts from (Bluesky's activity subscriptions): kept apart
+      // from the receipt, which counts mentions only; a redelivery writes nothing twice.
+      if (kind === 'PostCreate' && actorDid) {
+        await this.recordAlerts(ctx, params, canonicalIntentId, actorUri, actorDid, new Set(recipients)).catch(err =>
+          this.logger.warn('[CanonicalNotificationApi] Account alerts not recorded', {
+            canonicalIntentId,
+            error: (err as ErrorLike | null | undefined)?.message
+          })
+        );
+      }
       if (duplicate) return receipt(true, recorded);
 
       // Apps subscribed to the inbox through Solid webhooks still get the stand-in activity, as before.
@@ -757,12 +784,37 @@ export const InternalBridgeCanonicalNotificationApiService = {
       return receipt(false, perAccount.length);
     },
 
+    /** Writes `status` rows for the local accounts that get alerts from this post's author and may. */
+    async recordAlerts(
+      this: NotificationServiceThis,
+      ctx: NotificationContext,
+      params: CanonicalPayload,
+      canonicalIntentId: string,
+      actorUri: string | null,
+      actorDid: string,
+      already: Set<string>
+    ) {
+      const isReply = !!params.inReplyTo && typeof params.inReplyTo === 'object';
+      const accounts = await ctx.call<string[]>('notifications.alertRecipients', { did: actorDid, actorUri, isReply });
+      let extra = (Array.isArray(accounts) ? accounts : []).filter(a => !already.has(a) && a !== actorUri);
+      if (extra.length === 0) return;
+      const { allowed } = await splitAtprotoRecipients(this.broker, this.logger, { did: actorDid, recipients: extra });
+      extra = allowed;
+      if (extra.length === 0) return;
+      const perAccount = this.buildDrafts(params, extra, actorUri, {
+        replyOwner: null,
+        quoteOwner: null,
+        alertAccounts: new Set(extra)
+      });
+      await ctx.call('notifications.recordIntent', { intentId: `${canonicalIntentId}:alerts`, perAccount });
+    },
+
     buildDrafts(
       this: NotificationServiceThis,
       payload: CanonicalPayload,
       recipients: string[],
       actorUri: string | null,
-      owners: { replyOwner: string | null; quoteOwner: string | null }
+      owners: { replyOwner: string | null; quoteOwner: string | null; alertAccounts?: Set<string> }
     ) {
       const kind = String(payload.kind);
       const createdAt = new Date(String(payload.createdAt)).toISOString();
@@ -782,7 +834,8 @@ export const InternalBridgeCanonicalNotificationApiService = {
         actorUri,
         actorDid: typeof actor.did === 'string' ? actor.did : null,
         actorHandle: typeof actor.handle === 'string' ? actor.handle : null,
-        activityUri: null,
+        // The record behind it, so Bluesky apps can be given this notification (notifications.atprotoList).
+        activityUri: atRecordUri(payload.sourceEventId),
         dedupeKey,
         createdAt
       };
@@ -817,7 +870,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
             subjectUri = this.extractObjectId(ref) ?? null;
             subjectAtUri = typeof ref?.atUri === 'string' ? ref.atUri : null;
           } else {
-            draftKind = 'mention';
+            draftKind = owners.alertAccounts?.has(account) ? 'status' : 'mention';
           }
         }
         const draft: NotificationDraft = {
@@ -846,8 +899,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
         if (did) owner = await this.resolveWebIdForDid(ctx, did);
       }
       if (!owner) return null;
-      const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: owner }).catch(() => false);
-      return isLocal ? owner : null;
+      return (await isLocalAccount(ctx, owner, this.settings.baseUrl)) ? owner : null;
     },
 
     async resolveWebIdForDid(this: NotificationServiceThis, ctx: NotificationContext, did: string) {

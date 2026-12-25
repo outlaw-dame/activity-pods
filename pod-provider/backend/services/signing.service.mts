@@ -29,9 +29,13 @@ import {
   buildServiceAuthSigningInput,
   decodeCanonicalBase64,
   PLC_UPDATE_TRANSITIONS,
-  serviceAuthAudiences
+  serviceAuthAudiences,
+  buildSpaceCredentialSigningInput,
+  buildSpaceDelegationSigningInput
 } from '../lib/atproto-signing-policy.mts';
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
+import { SPACE_MAC_PROFILES, SpaceMacRequestError, spaceMacHeaders } from '../lib/atproto-space-mac.mts';
+import type { SpaceMacCommit, SpaceMacProfile } from '../lib/atproto-space-mac.mts';
 import { validatePlcAuditLog } from '../lib/atproto-plc-log.mts';
 import type { PlcLogState } from '../lib/atproto-plc-log.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
@@ -110,6 +114,7 @@ interface IdentityBinding {
   atprotoHandle?: string | null;
   atSigningKeyRef?: string | null;
   atRotationKeyRef?: string | null;
+  atKemKeyRef?: string | null;
   atprotoSource?: unknown;
   atprotoManaged?: unknown;
   repoInitialized?: unknown;
@@ -540,6 +545,9 @@ export const SigningService = {
           'POST /atproto/provision': 'signing.provisionAtprotoIdentity',
           'POST /atproto/commit-sign': 'signing.signAtprotoCommit',
           'POST /atproto/plc-sign': 'signing.signAtprotoPlcOp',
+          'POST /atproto/service-auth-sign': 'signing.signAtprotoServiceAuth',
+          'POST /atproto/space-delegation-sign': 'signing.signAtprotoSpaceDelegation',
+          'POST /atproto/space-credential-sign': 'signing.signAtprotoSpaceCredential',
           'GET  /atproto/public-key': 'signing.getAtprotoPublicKey'
         }
       },
@@ -972,7 +980,7 @@ export const SigningService = {
       },
 
       /**
-       * A 60-second inter-service token for one chat.bsky method at one
+       * A 60-second inter-service token for one chat.bsky or app.bsky method at one
        * allowlisted service, signed with the account's ATProto key, for the
        * PDS's atproto-proxy. The signer builds the token itself.
        */
@@ -1029,6 +1037,139 @@ export const SigningService = {
           });
         }
 
+        return { token: `${signingInput}.${signature}`, exp };
+      }
+    },
+
+    signAtprotoSpaceDelegation: {
+      rest: {
+        method: 'POST',
+        path: '/api/internal/atproto/space-delegation-sign'
+      },
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', min: 1 },
+        space: { type: 'string', min: 1, max: 2048 }
+      },
+
+      /**
+       * A 60-second delegation token for one space (com.atproto.space.getDelegationToken), signed with the account's
+       * ATProto key. The signer builds the token itself from the space.
+       */
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; space: string }>
+      ) {
+        this._auth(ctx);
+        const { canonicalAccountId, did, space } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || did !== binding.atprotoDid) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atSigningKeyRef) {
+          throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
+            canonicalAccountId
+          });
+        }
+        const { signingInput, exp } = buildSpaceDelegationSigningInput({
+          iss: binding.atprotoDid,
+          space,
+          nowSeconds: Math.floor(Date.now() / 1000),
+          jti: crypto.randomBytes(16).toString('hex')
+        });
+        let keyPair: AtprotoKeyPair | null | undefined;
+        try {
+          keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT private key not available', 500, 'KEY_UNAVAILABLE', {
+            keyRef: binding.atSigningKeyRef
+          });
+        }
+        let signature: string;
+        try {
+          signature = signSecp256k1(privateKeyPem, Buffer.from(signingInput, 'utf8'));
+        } catch (e) {
+          throw new MoleculerError('Delegation token signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        return { token: `${signingInput}.${signature}`, exp };
+      }
+    },
+
+    signAtprotoSpaceCredential: {
+      rest: {
+        method: 'POST',
+        path: '/api/internal/atproto/space-credential-sign'
+      },
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', min: 1 },
+        space: { type: 'string', min: 1, max: 2048 },
+        keyId: { type: 'string', min: 1, max: 128 }
+      },
+
+      /**
+       * A 10-minute space credential (com.atproto.space.authorizeSpaceSync) for one of the account's own spaces,
+       * bound to the holder's P-256 key, signed with the account's ATProto key. The caller has decided the holder may
+       * read the space; the signer builds the token itself and signs only for a space the account is the authority of.
+       */
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; space: string; keyId: string }>
+      ) {
+        this._auth(ctx);
+        const { canonicalAccountId, did, space, keyId } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || did !== binding.atprotoDid) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atSigningKeyRef) {
+          throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
+            canonicalAccountId
+          });
+        }
+        const { signingInput, exp } = buildSpaceCredentialSigningInput({
+          iss: binding.atprotoDid,
+          space,
+          keyId,
+          nowSeconds: Math.floor(Date.now() / 1000),
+          jti: crypto.randomBytes(16).toString('hex')
+        });
+        let keyPair: AtprotoKeyPair | null | undefined;
+        try {
+          keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT private key not available', 500, 'KEY_UNAVAILABLE', {
+            keyRef: binding.atSigningKeyRef
+          });
+        }
+        let signature: string;
+        try {
+          signature = signSecp256k1(privateKeyPem, Buffer.from(signingInput, 'utf8'));
+        } catch (e) {
+          throw new MoleculerError('Space credential signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
         return { token: `${signingInput}.${signature}`, exp };
       }
     },
@@ -1183,7 +1324,7 @@ export const SigningService = {
         } catch (e) {
           throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
         }
-        let provider: { rotationKey: string; commitKey: string };
+        let provider: { rotationKey: string; commitKey: string; kemKey?: string };
         try {
           provider = {
             rotationKey: `did:key:${keyPairToMultibase(rotationKeyPair)}`,
@@ -1191,6 +1332,17 @@ export const SigningService = {
           };
         } catch (e) {
           throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE');
+        }
+        // The KEM key, when the account has one: the DID may name only this one (publish-kem-key, and a move away
+        // drops it).
+        // An unreadable KEM key only blocks its own publication: every other update (a move away above all) goes on
+        // without it.
+        if (binding.atKemKeyRef) {
+          try {
+            provider.kemKey = `did:key:${(await this._kemPublicKey(ctx, binding, binding.atKemKeyRef)).publicKeyMultibase}`;
+          } catch (e) {
+            if (transition.kind === 'publish-kem-key') throw e;
+          }
         }
 
         // A provider key rotation: the new key is one of this account's key resources, never a caller-supplied key.
@@ -1211,6 +1363,13 @@ export const SigningService = {
             throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
           }
           checkedTransition = { ...transition, newKey: `did:key:${keyPairToMultibase(newKeyPair)}` };
+        }
+        // Publishing a KEM key names the account's own key only, never a caller-supplied one.
+        if (transition.kind === 'publish-kem-key') {
+          if (!provider.kemKey) {
+            throw new MoleculerError('This account has no KEM key yet', 422, 'KEY_UNAVAILABLE', { canonicalAccountId });
+          }
+          checkedTransition = { kind: 'publish-kem-key', kemKey: provider.kemKey };
         }
 
         const current = await this._readPlcState(did);
@@ -1320,6 +1479,101 @@ export const SigningService = {
       }
     },
 
+    /**
+     * Make the account's ATProto KEM key (#atproto_kem) when it has none, and answer its public did:key. Only for a
+     * locally managed, active identity: an external or moved-away identity's DID document is not ours to change. Never
+     * replaces a key the account already has, so it is safe to call again.
+     */
+    ensureAtprotoKemKey: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 }
+      },
+
+      async handler(this: SigningThis, ctx: SigningContext<{ canonicalAccountId: string }>) {
+        this._auth(ctx);
+        const { canonicalAccountId } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (binding.atKemKeyRef)
+          return { ...(await this._kemPublicKey(ctx, binding, binding.atKemKeyRef)), created: false };
+
+        const webId = binding.webId || canonicalAccountId;
+        const dataset = new URL(webId).pathname.split('/').filter(Boolean)[0] || 'default';
+        let generated: { keyRef?: string } | null | undefined;
+        try {
+          generated = await ctx.call('keys.generateAtprotoKemKey', { webId }, { meta: { dataset, webId } });
+        } catch (e) {
+          throw new MoleculerError('KEM key generation failed', 500, 'KEY_UNAVAILABLE');
+        }
+        if (!generated?.keyRef) throw new MoleculerError('KEM key generation failed', 500, 'KEY_UNAVAILABLE');
+
+        // Another run may have made one meanwhile: keep the binding's key, never overwrite it.
+        const latest = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (latest.atKemKeyRef)
+          return { ...(await this._kemPublicKey(ctx, latest, latest.atKemKeyRef)), created: false };
+        await ctx.call('identitybindings.upsert', { canonicalAccountId, webId, atKemKeyRef: generated.keyRef });
+        return { ...(await this._kemPublicKey(ctx, latest, generated.keyRef)), created: true };
+      }
+    },
+
+    /**
+     * The MAC answer to a space read (com.atproto.space), keyed by a secret derived from the account's KEM key and the
+     * reader's key share in Accept-Signature (lib/atproto-space-mac.mts). Answers { headers } or null when the request
+     * asked for no MAC. The key and the secret never leave this service.
+     */
+    atprotoSpaceMac: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        acceptSignature: { type: 'string', min: 1, max: 4096 },
+        profile: { type: 'enum', values: SPACE_MAC_PROFILES as unknown as string[] },
+        commit: { type: 'object', optional: true },
+        record: { type: 'object', optional: true }
+      },
+
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{
+          canonicalAccountId: string;
+          acceptSignature: string;
+          profile: SpaceMacProfile;
+          commit?: SpaceMacCommit;
+          record?: { uri: string; cid: string };
+        }>
+      ) {
+        this._auth(ctx);
+        const { canonicalAccountId, acceptSignature, profile, commit, record } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        // The MAC vouches for this account's repo, so its subject must name this account's DID.
+        const subjectDid =
+          commit?.repo ?? (record ? /^at:space\/[^/]+\/[^/]+\/[^/]+\/([^/]+)\//.exec(record.uri)?.[1] : null);
+        if (!binding.atprotoDid || subjectDid !== binding.atprotoDid) {
+          throw new MoleculerError("The MAC subject is not this account's repo", 403, 'DID_MISMATCH');
+        }
+        if (!binding.atKemKeyRef) {
+          throw new MoleculerError('This account has no KEM key yet', 503, 'KEY_UNAVAILABLE', { canonicalAccountId });
+        }
+        let pair: { privateKeyPem?: string } | null | undefined;
+        try {
+          pair = await ctx.call('keys.getAtprotoKemKeyPair', { keyRef: binding.atKemKeyRef });
+        } catch (e) {
+          throw new MoleculerError('KEM key lookup failed', 500, 'KEY_UNAVAILABLE');
+        }
+        if (!pair?.privateKeyPem) throw new MoleculerError('KEM key not available', 500, 'KEY_UNAVAILABLE');
+        try {
+          const headers = await spaceMacHeaders({
+            privateKeyPem: pair.privateKeyPem,
+            acceptSignature,
+            profile,
+            commit,
+            record
+          });
+          return headers ? { headers } : null;
+        } catch (e) {
+          if (e instanceof SpaceMacRequestError) throw new MoleculerError(e.message, 400, 'InvalidSpaceMac');
+          throw new MoleculerError('Space MAC failed', 500, 'SIGNING_FAILED');
+        }
+      }
+    },
+
     getAtprotoPublicKey: {
       rest: {
         method: 'GET',
@@ -1327,12 +1581,12 @@ export const SigningService = {
       },
       params: {
         canonicalAccountId: { type: 'string', min: 1 },
-        purpose: { type: 'enum', values: ['commit', 'rotation'] }
+        purpose: { type: 'enum', values: ['commit', 'rotation', 'kem'] }
       },
 
       async handler(
         this: SigningThis,
-        ctx: SigningContext<{ canonicalAccountId: string; purpose: 'commit' | 'rotation' }>
+        ctx: SigningContext<{ canonicalAccountId: string; purpose: 'commit' | 'rotation' | 'kem' }>
       ) {
         this._auth(ctx);
 
@@ -1348,6 +1602,12 @@ export const SigningService = {
         }
         if (!binding) {
           throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
+        }
+
+        if (purpose === 'kem') {
+          // A missing KEM key is a normal state (an account made before spaces support): answered as null.
+          if (!binding.atKemKeyRef) return null;
+          return this._kemPublicKey(ctx, binding, binding.atKemKeyRef);
         }
 
         const keyRef = purpose === 'commit' ? binding.atSigningKeyRef : binding.atRotationKeyRef;
@@ -1523,6 +1783,23 @@ export const SigningService = {
      * The account's binding, refused unless it is this account's and locally
      * managed, and (when expectedStatus is given) in that status.
      */
+    async _kemPublicKey(this: SigningThis, ctx: SigningContext, binding: IdentityBinding, keyRef: string) {
+      let answer: { publicKeyMultibase?: string } | null | undefined;
+      try {
+        answer = await ctx.call('keys.getAtprotoKemPublicKey', { keyRef });
+      } catch (e) {
+        throw new MoleculerError('KEM key lookup failed', 500, 'KEY_UNAVAILABLE');
+      }
+      if (!answer?.publicKeyMultibase) throw new MoleculerError('KEM public key not available', 500, 'KEY_UNAVAILABLE');
+      const did = binding.atprotoDid || null;
+      return {
+        ...(did ? { did } : {}),
+        keyId: did ? `${did}#atproto_kem` : '#atproto_kem',
+        publicKeyMultibase: answer.publicKeyMultibase,
+        algorithm: 'p256'
+      };
+    },
+
     async _requireManagedBinding(
       this: SigningThis,
       ctx: SigningContext,

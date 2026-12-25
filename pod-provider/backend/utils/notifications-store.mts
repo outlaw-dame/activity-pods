@@ -27,6 +27,22 @@ export interface PoolLike extends Queryable {
   end?: () => Promise<void>;
 }
 
+/** A notification just written, as push needs it. */
+export interface CreatedNotification {
+  id: string;
+  account: string;
+  kind: NotificationKind;
+  protocol: string;
+  actorUri: string | null;
+  actorDid: string | null;
+  actorHandle: string | null;
+  statusUri: string | null;
+  subjectUri: string | null;
+  emoji: string | null;
+  excerpt: string | null;
+  groupKey: string;
+}
+
 export interface NotificationRow {
   id: string;
   account: string;
@@ -81,6 +97,28 @@ export interface ListOptions {
   minId?: string;
   types?: NotificationKind[];
   excludeTypes?: NotificationKind[];
+  /** The account's muted and blocked accounts: their notifications are left out everywhere, counts included. */
+  exclude?: Exclusions;
+}
+
+/** Accounts whose notifications an account doesn't see: actor URIs and DIDs, as its mutes and blocks name them. */
+export interface Exclusions {
+  actorUris: string[];
+  dids: string[];
+}
+
+/** SQL that leaves out the excluded actors, its parameters pushed onto `values`; '' when there are none. */
+function exclusionSql(exclude: Exclusions | undefined, values: unknown[]): string {
+  const clauses: string[] = [];
+  if (exclude && exclude.actorUris.length > 0) {
+    values.push(exclude.actorUris);
+    clauses.push(`(actor_uri IS NULL OR NOT (actor_uri = ANY($${values.length}::text[])))`);
+  }
+  if (exclude && exclude.dids.length > 0) {
+    values.push(exclude.dids);
+    clauses.push(`(actor_did IS NULL OR NOT (actor_did = ANY($${values.length}::text[])))`);
+  }
+  return clauses.join(' AND ');
 }
 
 const MAX_LIMIT = 80;
@@ -91,6 +129,34 @@ const SAMPLE_ACCOUNTS = 8;
 const GROUP_SCAN_FACTOR = 5;
 const SCHEMA_LOCK = 734_221_901;
 const RETENTION_LOCK = 734_221_902;
+
+/** The kinds a Bluesky app shows (as like, repost, follow, mention, reply, quote and subscribed-post). */
+export const ATPROTO_KINDS: readonly NotificationKind[] = [
+  'favourite',
+  'reblog',
+  'follow',
+  'mention',
+  'reply',
+  'quote',
+  'status'
+];
+const ATPROTO_DEFAULT_LIMIT = 50;
+const ATPROTO_MAX_LIMIT = 100;
+/** Someone with a Bluesky identity, and an at:// record to point at. */
+const ATPROTO_SHOWABLE_SQL = `actor_did IS NOT NULL AND (activity_uri LIKE 'at://%' OR (kind IN ('mention','reply','quote','status') AND status_uri LIKE 'at://%'))`;
+
+/** A notification as a Bluesky app is given it, before the sidecar adds profiles and records. */
+export interface AtprotoNotificationRow {
+  id: string;
+  kind: NotificationKind;
+  actorDid: string;
+  /** The record behind it: the like, repost or follow, or the post. */
+  uri: string;
+  /** The post it is about (liked, reposted, replied to, quoted), when there is one. */
+  reasonSubject: string | null;
+  createdAt: string;
+  isRead: boolean;
+}
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pod_notifications (
@@ -199,16 +265,25 @@ export class NotificationsStore {
     return this.ready;
   }
 
-  /** Writes drafts for one account; returns how many were new. */
-  async insert(account: string, drafts: NotificationDraft[], db: Queryable = this.pool): Promise<number> {
+  /**
+   * Writes drafts for one account; returns how many were new. `created`, when given, receives each new row
+   * (for push: a redelivery writes nothing, so it pushes nothing).
+   */
+  async insert(
+    account: string,
+    drafts: NotificationDraft[],
+    db: Queryable = this.pool,
+    created?: CreatedNotification[]
+  ): Promise<number> {
     let added = 0;
     for (const d of drafts) {
-      const res = await db.query(
+      const res = await db.query<{ id: string }>(
         `INSERT INTO pod_notifications
            (account, kind, protocol, actor_uri, actor_did, actor_handle, subject_uri, subject_at_uri, status_uri,
             activity_uri, emoji, emoji_url, excerpt, group_key, dedupe_key, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-         ON CONFLICT ON CONSTRAINT pod_notifications_account_dedupe DO NOTHING`,
+         ON CONFLICT ON CONSTRAINT pod_notifications_account_dedupe DO NOTHING
+         RETURNING id::text AS id`,
         [
           account,
           d.kind,
@@ -229,6 +304,22 @@ export class NotificationsStore {
         ]
       );
       added += res.rowCount ?? 0;
+      if (created && res.rows[0]) {
+        created.push({
+          id: res.rows[0].id,
+          account,
+          kind: d.kind,
+          protocol: d.protocol,
+          actorUri: d.actorUri ?? null,
+          actorDid: d.actorDid ?? null,
+          actorHandle: d.actorHandle ?? null,
+          statusUri: d.statusUri ?? null,
+          subjectUri: d.subjectUri ?? null,
+          emoji: d.emoji ?? null,
+          excerpt: d.excerpt ?? null,
+          groupKey: d.groupKey
+        });
+      }
     }
     return added;
   }
@@ -280,15 +371,102 @@ export class NotificationsStore {
   }
 
   /** Unread notifications after the marker, capped like Mastodon's unread_count. */
-  async unreadCount(account: string): Promise<number> {
+  async unreadCount(account: string, exclude?: Exclusions, excludeKinds?: NotificationKind[]): Promise<number> {
     const marker = await this.getMarker(account);
+    const values: unknown[] = [account, marker];
+    const clauses = [exclusionSql(exclude, values)].filter(Boolean);
+    if (excludeKinds && excludeKinds.length > 0) {
+      values.push(excludeKinds);
+      clauses.push(`NOT (kind = ANY($${values.length}::text[]))`);
+    }
+    const excluded = clauses.join(' AND ');
     const res = await this.pool.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM (
-         SELECT 1 FROM pod_notifications WHERE account = $1 AND id > $2::bigint ORDER BY id DESC LIMIT ${UNREAD_CAP}
+         SELECT 1 FROM pod_notifications WHERE account = $1 AND id > $2::bigint${excluded ? ` AND ${excluded}` : ''}
+         ORDER BY id DESC LIMIT ${UNREAD_CAP}
        ) t`,
-      [account, marker]
+      values
     );
     return Number(res.rows[0]?.n ?? 0);
+  }
+
+  /**
+   * The rows a Bluesky app can show, newest first: someone with a Bluesky identity, and an at:// record behind the
+   * notification (the like, repost or follow record, or the post itself). Same mutes, blocks and hidden kinds as
+   * the list apps read; `maxId` pages back.
+   */
+  async atprotoPage(
+    account: string,
+    options: {
+      limit?: number;
+      maxId?: string;
+      types?: NotificationKind[];
+      excludeTypes?: NotificationKind[];
+      exclude?: Exclusions;
+    }
+  ): Promise<{ rows: AtprotoNotificationRow[]; lastReadId: string }> {
+    const limit = Math.min(ATPROTO_MAX_LIMIT, Math.max(1, Math.trunc(Number(options.limit) || ATPROTO_DEFAULT_LIMIT)));
+    const values: unknown[] = [];
+    const where = this.where(account, { ...options, types: options.types ?? [...ATPROTO_KINDS] }, values);
+    const res = await this.pool.query<NotificationRow>(
+      `SELECT ${COLUMNS} FROM pod_notifications WHERE ${where} AND ${ATPROTO_SHOWABLE_SQL}
+       ORDER BY id DESC LIMIT ${limit}`,
+      values
+    );
+    const lastReadId = await this.getMarker(account);
+    return {
+      lastReadId,
+      rows: res.rows.map(row => ({
+        id: row.id,
+        kind: row.kind,
+        actorDid: row.actor_did as string,
+        uri: (row.activity_uri?.startsWith('at://') ? row.activity_uri : row.status_uri) as string,
+        reasonSubject: row.subject_at_uri,
+        createdAt: new Date(row.created_at).toISOString(),
+        isRead: BigInt(row.id) <= BigInt(lastReadId || '0')
+      }))
+    };
+  }
+
+  /** Unread rows a Bluesky app can show, capped like unreadCount. */
+  async atprotoUnreadCount(account: string, exclude?: Exclusions, excludeKinds?: NotificationKind[]): Promise<number> {
+    const marker = await this.getMarker(account);
+    const values: unknown[] = [account, marker, [...ATPROTO_KINDS]];
+    const clauses = [exclusionSql(exclude, values)].filter(Boolean);
+    if (excludeKinds && excludeKinds.length > 0) {
+      values.push(excludeKinds);
+      clauses.push(`NOT (kind = ANY($${values.length}::text[]))`);
+    }
+    const excluded = clauses.join(' AND ');
+    const res = await this.pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM (
+         SELECT 1 FROM pod_notifications
+         WHERE account = $1 AND id > $2::bigint AND kind = ANY($3::text[]) AND ${ATPROTO_SHOWABLE_SQL}${excluded ? ` AND ${excluded}` : ''}
+         ORDER BY id DESC LIMIT ${UNREAD_CAP}
+       ) t`,
+      values
+    );
+    return Number(res.rows[0]?.n ?? 0);
+  }
+
+  /** When the account last marked its notifications seen, or null. */
+  async seenAt(account: string): Promise<string | null> {
+    const res = await this.pool.query<{ updated_at: Date }>(
+      'SELECT updated_at FROM pod_notification_markers WHERE account = $1',
+      [account]
+    );
+    return res.rows[0] ? new Date(res.rows[0].updated_at).toISOString() : null;
+  }
+
+  /** Bluesky's updateSeen: everything that arrived up to `seenAt` is read. The marker only moves forward. */
+  async markSeenUntil(account: string, seenAt: Date): Promise<string> {
+    const res = await this.pool.query<{ id: string | null }>(
+      'SELECT max(id)::text AS id FROM pod_notifications WHERE account = $1 AND created_at <= $2',
+      [account, seenAt.toISOString()]
+    );
+    const id = res.rows[0]?.id;
+    if (!id) return this.getMarker(account);
+    return this.setMarker(account, id);
   }
 
   private where(account: string, options: ListOptions, values: unknown[]): string {
@@ -312,6 +490,8 @@ export class NotificationsStore {
       values.push(options.excludeTypes);
       clauses.push(`NOT (kind = ANY($${values.length}::text[]))`);
     }
+    const excluded = exclusionSql(options.exclude, values);
+    if (excluded) clauses.push(excluded);
     return clauses.join(' AND ');
   }
 
@@ -363,10 +543,13 @@ export class NotificationsStore {
     }
     if (order.length === 0) return { groups: [], nextMaxId: null, lastReadId };
 
+    const countValues: unknown[] = [account, order, lastReadId];
+    const excluded = exclusionSql(options.exclude, countValues);
     const counts = await this.pool.query<{ group_key: string; total: string; unread: string }>(
       `SELECT group_key, count(*)::text AS total, count(*) FILTER (WHERE id > $3::bigint)::text AS unread
-         FROM pod_notifications WHERE account = $1 AND group_key = ANY($2::text[]) GROUP BY group_key`,
-      [account, order, lastReadId]
+         FROM pod_notifications WHERE account = $1 AND group_key = ANY($2::text[])${excluded ? ` AND ${excluded}` : ''}
+         GROUP BY group_key`,
+      countValues
     );
     const countBy = new Map(counts.rows.map(r => [r.group_key, r]));
 
@@ -403,6 +586,39 @@ export class NotificationsStore {
     return { groups, nextMaxId: exhausted ? null : consumedMin, lastReadId };
   }
 
+  /**
+   * New posts from accounts the account gets alerts from, for Stories: the newest `perSubject` of each person
+   * within `sinceHours`, people with the newest post first, at most `people`.
+   */
+  async recentStatuses(
+    account: string,
+    options: { sinceHours: number; people: number; perSubject: number; exclude?: Exclusions }
+  ): Promise<NotificationRow[]> {
+    const values: unknown[] = [account, Math.max(1, Math.min(168, options.sinceHours))];
+    const excluded = exclusionSql(options.exclude, values);
+    const res = await this.pool.query<NotificationRow>(
+      `SELECT ${COLUMNS} FROM (
+         SELECT *, row_number() OVER (PARTITION BY COALESCE(actor_uri, actor_did) ORDER BY id DESC) AS n
+           FROM pod_notifications
+          WHERE account = $1 AND kind = 'status' AND created_at > now() - make_interval(hours => $2::int)
+                ${excluded ? `AND ${excluded}` : ''}
+          ORDER BY id DESC LIMIT 2000
+       ) t WHERE n <= ${Math.max(1, Math.min(20, options.perSubject))} ORDER BY id DESC`,
+      values
+    );
+    const people: string[] = [];
+    const out: NotificationRow[] = [];
+    for (const row of res.rows) {
+      const who = row.actor_uri ?? row.actor_did ?? '';
+      if (!people.includes(who)) {
+        if (people.length >= options.people) continue;
+        people.push(who);
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
   async dismiss(account: string, id: string): Promise<boolean> {
     const res = await this.pool.query('DELETE FROM pod_notifications WHERE account = $1 AND id = $2::bigint', [
       account,
@@ -430,7 +646,8 @@ export class NotificationsStore {
    */
   async recordIntent(
     intentId: string,
-    perAccount: { account: string; drafts: NotificationDraft[] }[]
+    perAccount: { account: string; drafts: NotificationDraft[] }[],
+    created?: CreatedNotification[]
   ): Promise<{ duplicate: boolean; recipients: number }> {
     const client = await this.pool.connect();
     try {
@@ -449,8 +666,11 @@ export class NotificationsStore {
         );
         return { duplicate: true, recipients: Number(prior.rows[0]?.recipients ?? 0) };
       }
-      for (const { account, drafts } of perAccount) await this.insert(account, drafts, client);
+      const rows: CreatedNotification[] = [];
+      for (const { account, drafts } of perAccount) await this.insert(account, drafts, client, rows);
       await client.query('COMMIT');
+      // Only once committed: a rolled-back intent pushes nothing.
+      created?.push(...rows);
       return { duplicate: false, recipients: perAccount.length };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);

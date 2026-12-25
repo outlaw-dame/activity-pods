@@ -237,6 +237,28 @@ describePg('store (Postgres)', () => {
     expect(firstOnly.nextMaxId).not.toBeNull();
   });
 
+  test('muted and blocked accounts are left out of the list, the groups, their counts and the unread count', async () => {
+    const MUTED = `${BOB}muted`;
+    const MUTED_DID = 'did:plc:mutedmutedmuted';
+    await store.insert(ALICE, [draft({ actorUri: `${BOB}1` })]);
+    await store.insert(ALICE, [draft({ actorUri: MUTED })]);
+    await store.insert(ALICE, [draft({ actorUri: null, actorDid: MUTED_DID, protocol: 'atproto' })]);
+    await store.insert(ALICE, [
+      draft({ kind: 'reply', groupKey: 'reply:m', actorUri: MUTED, statusUri: `${MUTED}/s/1` })
+    ]);
+    const exclude = { actorUris: [MUTED], dids: [MUTED_DID] };
+    expect((await store.list(ALICE)).items).toHaveLength(4);
+    expect((await store.list(ALICE, { exclude })).items.map(i => i.account.uri)).toEqual([`${BOB}1`]);
+    const { groups } = await store.grouped(ALICE, { exclude });
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ notifications_count: 1, unread_count: 1 });
+    expect(groups[0].sample_accounts.map(a => a.uri)).toEqual([`${BOB}1`]);
+    expect(await store.unreadCount(ALICE)).toBe(4);
+    expect(await store.unreadCount(ALICE, exclude)).toBe(1);
+    // Nothing is deleted: an unmute brings them back.
+    expect((await store.list(ALICE, { exclude: { actorUris: [], dids: [] } })).items).toHaveLength(4);
+  });
+
   test('Undo and Delete remove what they withdraw; dismiss and clear are per account', async () => {
     await store.insert(ALICE, [draft({ activityUri: `${BOB}/likes/x` })]);
     await store.insert(ALICE, [draft({ kind: 'reply', groupKey: 'reply:y', statusUri: `${BOB}/s/9` })]);
@@ -322,8 +344,14 @@ describe('canonical endpoint with the durable record', () => {
     broker.createService({
       name: 'activitypub.actor',
       actions: {
-        get: ctx => ({ id: ctx.params.actorUri, inbox: `${ctx.params.actorUri}/inbox` }),
-        isLocal: ctx => ctx.params.actorUri.startsWith('https://pod.example/')
+        get: ctx => ({ id: ctx.params.actorUri, inbox: `${ctx.params.actorUri}/inbox` })
+      }
+    });
+    // The Pod's accounts (SemApps' actor service has no isLocal action).
+    broker.createService({
+      name: 'auth.account',
+      actions: {
+        findByWebId: ctx => (ctx.params.webId.startsWith('https://pod.example/') ? { webId: ctx.params.webId } : null)
       }
     });
     broker.createService({ name: 'activitypub.inbox', actions: { post: ctx => void inboxPosts.push(ctx.params) } });
@@ -389,6 +417,27 @@ describe('canonical endpoint with the durable record', () => {
     });
     // Apps on Solid webhooks still get the stand-in activity.
     expect(inboxPosts).toHaveLength(1);
+  });
+
+  test('a Bluesky like keeps the like record behind it, so Bluesky apps can be given it', async () => {
+    await start();
+    await broker.call(
+      'internal-bridge-canonical-notification-api.ingest',
+      intent({
+        canonicalIntentId: 'i-like-src',
+        sourceEventId: 'at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.like/3kl'
+      }),
+      { meta: {} }
+    );
+    expect(recorded[0].perAccount[0].drafts[0].activityUri).toBe(
+      'at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.like/3kl'
+    );
+    await broker.call(
+      'internal-bridge-canonical-notification-api.ingest',
+      intent({ canonicalIntentId: 'i-like-bad', sourceEventId: 'https://evil.example/x' }),
+      { meta: {} }
+    );
+    expect(recorded[1].perAccount[0].drafts[0].activityUri).toBeNull();
   });
 
   test('a Bluesky direct message keeps its message address and excerpt', async () => {
@@ -465,6 +514,171 @@ describe('canonical endpoint with the durable record', () => {
     expect(res).toMatchObject({ ok: true, duplicate: false });
     expect(res.durable).toBeUndefined();
     expect(recorded).toEqual([]);
+  });
+});
+
+describe('whom an account doesn’t hear from', () => {
+  const make = () => {
+    const service = {
+      exclusionsCache: new Map(),
+      listMembersCache: new Map(),
+      logger: { warn: () => undefined, info: () => undefined, error: () => undefined }
+    };
+    service.listMembers = NotificationsService.methods.listMembers.bind(service);
+    service.exclusionsFor = NotificationsService.methods.exclusionsFor.bind(service);
+    return service;
+  };
+  const LIST = 'https://pod.example/alice/lists/noisy';
+  const ctxWith = (answers, calls = []) => ({
+    meta: {},
+    params: {},
+    call: async (action, params) => {
+      calls.push(action);
+      const answer = answers[action];
+      if (answer instanceof Error) throw answer;
+      return typeof answer === 'function' ? answer(params) : answer;
+    }
+  });
+
+  test('mutes, blocks and the members of muted lists, by actor URI and DID, read once per 30 s', async () => {
+    const service = make();
+    const calls = [];
+    const ctx = ctxWith(
+      {
+        'user-settings-api.notificationExclusions': {
+          actorUris: [`${BOB}1`],
+          dids: ['did:plc:a'],
+          lists: [{ protocol: 'activitypub-list', uri: LIST }]
+        },
+        'moderation-lists.membersOf': {
+          members: [
+            { subjectCanonicalId: `${BOB}2`, subjectProtocol: 'activitypub' },
+            { subjectCanonicalId: 'did:plc:b', subjectProtocol: 'atproto' }
+          ]
+        }
+      },
+      calls
+    );
+    const first = await service.exclusionsFor(ctx, ALICE);
+    expect(first.actorUris.sort()).toEqual([`${BOB}1`, `${BOB}2`]);
+    expect(first.dids.sort()).toEqual(['did:plc:a', 'did:plc:b']);
+    await service.exclusionsFor(ctx, ALICE);
+    expect(calls).toEqual(['user-settings-api.notificationExclusions', 'moderation-lists.membersOf']);
+  });
+
+  test('when Settings can’t be read, nothing is left out and nothing is kept', async () => {
+    const service = make();
+    const calls = [];
+    const ctx = ctxWith({ 'user-settings-api.notificationExclusions': new Error('down') }, calls);
+    await expect(service.exclusionsFor(ctx, ALICE)).resolves.toEqual({ actorUris: [], dids: [] });
+    await service.exclusionsFor(ctx, ALICE);
+    expect(calls).toHaveLength(2);
+  });
+
+  test('a slow list doesn’t drop the members of lists that answered, and the answer isn’t kept', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      const service = make();
+      const SLOW = 'https://pod.example/alice/lists/slow';
+      const calls = [];
+      const ctx = ctxWith(
+        {
+          'user-settings-api.notificationExclusions': {
+            actorUris: [],
+            dids: [],
+            lists: [
+              { protocol: 'activitypub-list', uri: LIST },
+              { protocol: 'activitypub-list', uri: SLOW }
+            ]
+          },
+          'moderation-lists.membersOf': params =>
+            params.uri === SLOW
+              ? new Promise(() => undefined)
+              : { members: [{ subjectCanonicalId: `${BOB}2`, subjectProtocol: 'activitypub' }] }
+        },
+        calls
+      );
+      const pending = service.exclusionsFor(ctx, ALICE);
+      await jest.advanceTimersByTimeAsync(2600);
+      await expect(pending).resolves.toEqual({ actorUris: [`${BOB}2`], dids: [] });
+      expect(service.exclusionsCache.has(ALICE)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a list that can’t be read leaves out the rest', async () => {
+    const service = make();
+    const ctx = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [`${BOB}1`],
+        dids: [],
+        lists: [{ protocol: 'activitypub-list', uri: LIST }]
+      },
+      'moderation-lists.membersOf': new Error('gone')
+    });
+    await expect(service.exclusionsFor(ctx, ALICE)).resolves.toEqual({ actorUris: [`${BOB}1`], dids: [] });
+  });
+
+  test('push hears every time that a list or an entry failed: a partial answer is never kept', async () => {
+    const service = make();
+    const failing = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [`${BOB}1`],
+        dids: [],
+        lists: [{ protocol: 'activitypub-list', uri: LIST }]
+      },
+      'moderation-lists.membersOf': new Error('gone')
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const report = { complete: true };
+      await service.exclusionsFor(failing, ALICE, report);
+      expect(report.complete).toBe(false);
+    }
+    const partly = ctxWith({
+      'user-settings-api.notificationExclusions': { actorUris: [], dids: [], complete: false }
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const report = { complete: true };
+      await service.exclusionsFor(partly, 'https://pod.example/carol', report);
+      expect(report.complete).toBe(false);
+    }
+    const partList = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [],
+        dids: [],
+        lists: [{ protocol: 'activitypub-list', uri: LIST }]
+      },
+      'moderation-lists.membersOf': {
+        members: [{ subjectCanonicalId: `${BOB}3`, subjectProtocol: 'activitypub' }],
+        complete: false
+      }
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const report = { complete: true };
+      const value = await service.exclusionsFor(partList, 'https://pod.example/erin', report);
+      expect(value.actorUris).toEqual([`${BOB}3`]);
+      expect(report.complete).toBe(false);
+    }
+    const many = ctxWith({
+      'user-settings-api.notificationExclusions': {
+        actorUris: [],
+        dids: [],
+        lists: Array.from({ length: 51 }, (_, i) => ({ protocol: 'activitypub-list', uri: `${LIST}${i}` }))
+      },
+      'moderation-lists.membersOf': { members: [], complete: true }
+    });
+    const tooMany = { complete: true };
+    await service.exclusionsFor(many, 'https://pod.example/fay', tooMany);
+    expect(tooMany.complete).toBe(false);
+    expect(service.exclusionsCache.has('https://pod.example/fay')).toBe(false);
+    const whole = { complete: true };
+    await service.exclusionsFor(
+      ctxWith({ 'user-settings-api.notificationExclusions': { actorUris: [] } }),
+      'https://pod.example/dan',
+      whole
+    );
+    expect(whole.complete).toBe(true);
   });
 });
 

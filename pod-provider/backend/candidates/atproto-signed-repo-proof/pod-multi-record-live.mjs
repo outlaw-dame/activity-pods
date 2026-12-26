@@ -59,7 +59,7 @@ export async function exercisePodMultiRecord({ accountId, did, blocks, otherBloc
       );
       assert.equal(seed.rowCount, 2);
       for (const row of seed.rows) await blocks.put(row.cid, row.block);
-      async function markProjectionApplied() {
+      const markProjectionApplied = async () => {
         // Scoped fixture acknowledgement. This test covers the block contract.
         const applied = await pool.query(
           'UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET ' +
@@ -68,7 +68,7 @@ export async function exercisePodMultiRecord({ accountId, did, blocks, otherBloc
           [accountId, did, head.commitCid]
         );
         assert.equal(applied.rowCount, 1);
-      }
+      };
       await markProjectionApplied();
       for (const { path, text } of records) {
         head = await writer.write({

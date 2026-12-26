@@ -10,7 +10,7 @@
  *   pipeline callback (internal-media-pipeline-api mergeMediaAsset) stores the
  *   result on the file -> a post attaching the file is described from it
  *   (MediaAudienceMiddleware) -> FEP-1311 normalisation
- *   (MediaAttachmentsMiddleware, utils/media-attachments.js) keeps it.
+ *   (MediaAttachmentsMiddleware, utils/media-attachments.mts) keeps it.
  */
 
 jest.mock('../config/config', () => ({
@@ -26,8 +26,8 @@ jest.mock('@semapps/ldp', () => ({
   hasType: (object, type) => [].concat(object?.type ?? object?.['@type'] ?? []).includes(type)
 }));
 
-const MediaAudienceMiddleware = require('../middlewares/media-audience');
-const MediaAttachmentsMiddleware = require('../middlewares/media-attachments');
+const { MediaAudienceMiddleware } = require('../middlewares/media-audience.mts');
+const { MediaAttachmentsMiddleware } = require('../middlewares/media-attachments.mts');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { normalizeMediaAttachment } = require('../utils/media-attachments.mts');
 

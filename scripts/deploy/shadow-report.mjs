@@ -8,7 +8,7 @@
  * The run's summary is public on a public repository, so it carries domain
  * counts only: never the fetched URLs, which could show who looked up whom.
  *
- * Line format, from pod-provider/backend/middlewares/remote-fetch-router.js:
+ * Line format, from pod-provider/backend/middlewares/remote-fetch-router.mts:
  *   [RemoteFetch] shadow difference for <url>: direct <status> / sidecar <status> (<reason>)
  */
 

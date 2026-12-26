@@ -3,6 +3,7 @@ import moleculer from 'moleculer';
 import { internalTokenMatches } from '../../lib/internal-bearer-token.mts';
 import { resolveOauthSessionSecret } from '../../lib/oauth-session-secret.mts';
 import { sanitizeErrorMessage, parseBoolean } from '../../utils/oauth-security.mts';
+import { describePermissions } from '../../utils/oauth-permissions.mts';
 import crypto from 'crypto';
 
 /** The request details the route hooks copy into ctx.meta, and the response details the actions set there. */
@@ -106,6 +107,7 @@ interface OauthApiServiceThis {
   renderAuthorizePage: (context: Record<string, unknown>, state: AuthorizePageState) => string;
   escapeHtml: (value: unknown) => string;
   describeSpaceGrants: (scope: string) => string[];
+  renderPermissions: (scope: string) => string;
   renderSpaceGrants: (scope: string) => string;
   signSessionPayload: (payload: string) => string;
   buildSessionToken: (webId: unknown, sessionId: unknown, credentialSeal: unknown) => string;
@@ -956,6 +958,7 @@ export const OauthApiService = {
       <h1>Authorize Application</h1>
       <p>Client: <code>${clientId}</code></p>
       <p>Requested scope: <code>${scope || 'atproto'}</code></p>
+      ${this.renderPermissions(String(context.scope || ''))}
       ${this.renderSpaceGrants(String(context.scope || ''))}
       <p class="muted">Login hint: ${loginHint || 'none'}</p>
       ${state.hasSession ? `<p class="muted">Signed in as <code>${webId}</code></p>` : `
@@ -1022,6 +1025,13 @@ export const OauthApiService = {
         lines.push(`Spaces of ${kind}, ${whose}: ${parts.length ? parts.join('; ') : 'nothing'}`);
       }
       return lines;
+    },
+
+    /** What the app may do outside spaces, in plain words. The sidecar enforces it (at-adapter/oauth/OAuthScopePolicy). */
+    renderPermissions(this: OauthApiServiceThis, scope: string) {
+      const lines = describePermissions(scope);
+      const items = lines.map(line => `<li>${this.escapeHtml(line)}</li>`).join('');
+      return `<p>If you approve, this app can:</p><ul>${items}</ul>`;
     },
 
     renderSpaceGrants(this: OauthApiServiceThis, scope: string) {

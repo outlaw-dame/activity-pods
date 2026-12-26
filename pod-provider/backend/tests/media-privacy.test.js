@@ -21,8 +21,8 @@ jest.mock('@semapps/ldp', () => ({
   getDatasetFromUri: () => 'alice'
 }));
 
-const MediaAudienceMiddleware = require('../middlewares/media-audience');
-const MediaFileAccessMiddleware = require('../middlewares/media-file-access');
+const { MediaAudienceMiddleware } = require('../middlewares/media-audience.mts');
+const { MediaFileAccessMiddleware } = require('../middlewares/media-file-access.mts');
 const signing = require('../utils/media-signing.mts');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding.mts');

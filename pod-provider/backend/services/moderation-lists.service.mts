@@ -37,7 +37,7 @@
  *  - An ActivityPub list: a list of this provider is read from its owner's Pod. Any other Collection is fetched from
  *    its own server, signed as the subscriber (ldp.remote.get), each address checked first (https only, never a
  *    private or local address: utils/oauth-http.mts assertSafeTarget), its pages only from the same server, at most
- *    50 pages and 5,000 members. Kept in this process for POD_MODERATION_LIST_REFRESH_MS; a refresh that fails
+ *    50 pages and 20,000 members. Kept in this process for POD_MODERATION_LIST_REFRESH_MS; a refresh that fails
  *    serves the copy it has (marked incomplete) for up to a day.
  *
  * Concurrency: the changes of one list (and the creation of an owner's lists) run one at a time across every cell
@@ -61,9 +61,10 @@
  * A member is an actor URI, @user@server, an ATProto DID, a Bluesky handle, or { subjectCanonicalId,
  * subjectProtocol }; never the owner. Writes are rate-limited per user (bucket moderation_list_write).
  *
- * Applying a subscription: a Bluesky list blocked is enforced by the owner's listblock record (the sidecar folds its
- * members into every block check); a list muted, or an ActivityPub list either way, is applied by the apps the
- * owner uses (as Bluesky apps apply mute lists), which read its members here (GET /members, or the app route).
+ * Applying a subscription: the Pod's own checks refuse the members of every list the owner blocks
+ * (services/blocked-list-members.service.mts), and a Bluesky list blocked publicly also has the owner's listblock
+ * record (the sidecar folds its members into every block check). A list muted or blocked is also applied by the apps
+ * the owner uses (as Bluesky apps apply mute lists), which read its members here (GET /members, or the app route).
  */
 
 import { randomUUID } from 'node:crypto';
@@ -1461,12 +1462,12 @@ export const ModerationListsService = {
       }
       // The list is named by its own id when it gives one on its own server (an address that redirected to it).
       const listUri = first.id && sameOrigin(first.id, uri) && isSparqlSafeIri(first.id) ? first.id : uri;
-      const actors = [...first.actors];
-      const dids = [...first.dids];
+      const actors = new Set<string>(first.actors);
+      const dids = new Set<string>(first.dids);
       let next = first.next;
       let pages = 1;
       let complete = true;
-      while (next && actors.length + dids.length < SUBSCRIBED_MEMBERS_MAX) {
+      while (next && actors.size + dids.size < SUBSCRIBED_MEMBERS_MAX) {
         if (pages >= SUBSCRIBED_PAGES_MAX || !isPageOf(next, listUri) || next === uri) {
           complete = false;
           break;
@@ -1479,13 +1480,20 @@ export const ModerationListsService = {
           break;
         }
         pages += 1;
-        for (const actor of page.actors) if (!actors.includes(actor)) actors.push(actor);
-        for (const did of page.dids) if (!dids.includes(did)) dids.push(did);
+        for (const actor of page.actors) actors.add(actor);
+        for (const did of page.dids) dids.add(did);
         next = page.next && page.next !== next ? page.next : null;
       }
       if (next) complete = false;
-      if (actors.length + dids.length > SUBSCRIBED_MEMBERS_MAX) complete = false;
-      return { listUri, name: first.name, actors, dids, complete, atprotoList: first.atprotoList };
+      if (actors.size + dids.size > SUBSCRIBED_MEMBERS_MAX) complete = false;
+      return {
+        listUri,
+        name: first.name,
+        actors: [...actors],
+        dids: [...dids],
+        complete,
+        atprotoList: first.atprotoList
+      };
     },
 
     /**

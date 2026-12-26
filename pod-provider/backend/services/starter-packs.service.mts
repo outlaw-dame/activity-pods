@@ -185,8 +185,8 @@ const { MoleculerError } = moleculer.Errors;
 const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as { BASE_URL?: string };
 
-// middlewares/trust-evaluator.js is still CommonJS (the curator's domain blocklists).
-const { findActorDomainBlock } = require('../middlewares/trust-evaluator.js') as {
+// middlewares/trust-evaluator.mts is read with require(), as before (the curator's domain blocklists).
+const { findActorDomainBlock } = require('../middlewares/trust-evaluator.mts') as {
   findActorDomainBlock: (
     ctx: unknown,
     webId: string,

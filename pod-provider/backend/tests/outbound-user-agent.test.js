@@ -1,7 +1,7 @@
 'use strict';
 
 const http = require('http');
-const { installOutboundUserAgent, resolveUserAgent, withUserAgent } = require('../utils/outbound-user-agent');
+const { installOutboundUserAgent, resolveUserAgent, withUserAgent } = require('../utils/outbound-user-agent.mts');
 
 describe('outbound User-Agent', () => {
   let server;

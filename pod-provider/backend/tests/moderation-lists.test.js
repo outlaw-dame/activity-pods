@@ -362,3 +362,21 @@ describe('atproto.block-enforcement mute-list routes', () => {
     });
   });
 });
+
+describe('large lists', () => {
+  test('a list of 20,000 is answered whole and at once, the same address in two spellings once', () => {
+    const actors = Array.from({ length: 19_999 }, (_, i) => `https://social.example/users/u${i}`);
+    const startedAt = Date.now();
+    const answer = lib.membersAnswer({
+      listUri: 'https://lists.example/1',
+      name: null,
+      protocol: 'activitypub-list',
+      actors: [...actors, 'https://SOCIAL.example/users/u0'],
+      dids: ['did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'],
+      complete: true
+    });
+    expect(answer.members).toHaveLength(20_000);
+    expect(answer.complete).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+  });
+});

@@ -1,6 +1,6 @@
 /** Disposable subprocess fixture only. No network listener or shipped service. */
 import { openHostedDatasetProvisioner } from './account-reservation-authority.mjs';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 
 if (!process.send || process.argv.length!==3) throw Error('Disposable IPC proof required');
 // Public synthetic trust key only. No operator private key in the child.

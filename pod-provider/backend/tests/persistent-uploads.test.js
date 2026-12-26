@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { ensurePersistentUploads } = require('../utils/persistent-uploads');
+const { ensurePersistentUploads } = require('../utils/persistent-uploads.mts');
 
 const quiet = { info: () => {}, warn: () => {} };
 

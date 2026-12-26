@@ -1,5 +1,5 @@
 jest.mock('@semapps/ldp', () => ({ arrayOf: value => value == null ? [] : Array.isArray(value) ? value : [value] }));
-const { hasActivityGrant } = require('../utils');
+const { hasActivityGrant } = require('../utils.mts');
 
 describe('activity grant matching', () => {
   const template = { type: 'Create' };

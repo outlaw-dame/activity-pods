@@ -44,6 +44,7 @@ import {
 } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 import { ATPROTO_KINDS, NotificationsStore, parseId } from '../utils/notifications-store.mts';
+import { isLocalAccount } from '../lib/local-account.mts';
 import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
 import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.mts';
 import { alertDid, alertUri, ALERT_DELIVERIES, AlertsStore } from '../utils/alerts-store.mts';
@@ -1086,6 +1087,10 @@ const NotificationsService = {
                 // An app's device gets pushes only while the app may still read the account's notifications.
                 const allowed = await this.appMayRead(sub.client, account);
                 if (allowed === false) {
+                  this.logger.warn('[notifications] Device dropped: its app may no longer read notifications', {
+                    account,
+                    client: sub.client
+                  });
                   await pushStore.failed(sub.id, true);
                   continue;
                 }
@@ -1115,7 +1120,18 @@ const NotificationsService = {
                     topic: topicOf(row)
                   },
                   keys,
-                  this.settings.vapidSubject
+                  this.settings.vapidSubject,
+                  undefined,
+                  failure =>
+                    this.logger.warn('[notifications] Push refused', {
+                      account,
+                      kind: row.kind,
+                      host: failure.host,
+                      status: failure.status,
+                      reason: failure.reason,
+                      error: failure.error,
+                      dropped: failure.outcome === 'gone'
+                    })
                 );
                 if (outcome === 'sent') await pushStore.delivered(sub.id);
                 else await pushStore.failed(sub.id, outcome === 'gone');
@@ -1257,9 +1273,7 @@ const NotificationsService = {
     async localAccountFor(this: NotificationsServiceThis, ctx: ApiContext, uri: string | null, did: string | null) {
       const base = this.settings.baseUrl;
       if (uri && base && uri.startsWith(`${base}/`)) {
-        const isLocal = await this.cached(`islocal ${uri}`, () =>
-          ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: uri }).catch(() => false)
-        );
+        const isLocal = await this.cached(`islocal ${uri}`, () => isLocalAccount(ctx, uri, base));
         if (isLocal) return uri;
       }
       if (did) {

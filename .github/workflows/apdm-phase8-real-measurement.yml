@@ -20,7 +20,7 @@ on:
       - apdm/phase-8-real-measurement-runner
     paths:
       - '.github/workflows/apdm-phase8-real-measurement.yml'
-      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.js'
+      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'

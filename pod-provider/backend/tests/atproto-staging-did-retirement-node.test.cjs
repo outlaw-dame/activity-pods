@@ -175,7 +175,7 @@ before(async () => {
   process.env.ACTIVITYPODS_TOKEN = TOKEN;
   m = {
     atprotoCrypto: require('@atproto/crypto'),
-    releaseMode: require('../utils/paper-release-mode'),
+    releaseMode: require('../utils/paper-release-mode.mts').default,
     policy: require('../lib/atproto-signing-policy.mts'),
     log: require('../lib/atproto-plc-log.mts'),
     retirement: require('../lib/atproto-staging-did-retirement.mts'),

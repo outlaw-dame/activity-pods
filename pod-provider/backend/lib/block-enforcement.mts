@@ -23,6 +23,8 @@ interface WarnEntry {
 export interface Split {
   allowed: string[];
   blocked: string[];
+  /** Recipients whose blocks could not be read: neither delivered to nor dropped, asked again by a retry. */
+  unknown: string[];
 }
 
 export const ENV = 'POD_BLOCK_ENFORCEMENT';
@@ -355,13 +357,59 @@ export async function boundedMap<T, R>(
   return results;
 }
 
+/** How long a check that could not run waits before each further try, before its answer is "unknown". */
+export const RETRY_DELAYS_MS: readonly number[] = process.env.NODE_ENV === 'test' ? [1] : [250, 1000];
+
+const MAX_RETRY_AFTER_MS = 3000;
+
+/**
+ * Ask a block check, and again after a moment for the recipients it could not answer for (a triplestore or a
+ * sidecar that restarts). `ask` answers { blocked, unknown } for the recipients it is given; when it throws, all
+ * of them are unknown.
+ */
+export async function splitWithRetries(
+  list: string[],
+  ask: (recipients: string[]) => Promise<unknown>,
+  onFailure: (error: unknown, unknown: string[]) => void
+): Promise<Split> {
+  const blocked = new Set<string>();
+  let pending = list;
+  let failure: unknown = null;
+  const startedAt = Date.now();
+  for (let attempt = 0; pending.length > 0 && attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    // A check that took long already waited for what it asks (a list read for the first time): the retry comes later.
+    if (attempt > 0 && Date.now() - startedAt > MAX_RETRY_AFTER_MS) break;
+    // eslint-disable-next-line no-await-in-loop
+    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
+    failure = null;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const answer = (await ask(pending)) as { blocked?: unknown; unknown?: unknown } | null | undefined;
+      const unknown = new Set<unknown>(Array.isArray(answer?.unknown) ? answer.unknown : []);
+      const found = new Set<unknown>(Array.isArray(answer?.blocked) ? answer.blocked : []);
+      for (const uri of pending) if (found.has(uri)) blocked.add(uri);
+      pending = pending.filter(uri => unknown.has(uri) && !found.has(uri));
+    } catch (error) {
+      failure = error;
+    }
+  }
+  if (pending.length > 0) onFailure(failure || new Error('the blocks of a recipient could not be read'), pending);
+  const unknown = new Set(pending);
+  return {
+    allowed: list.filter(uri => !blocked.has(uri) && !unknown.has(uri)),
+    blocked: list.filter(uri => blocked.has(uri)),
+    unknown: pending
+  };
+}
+
 const SYSTEM_META = { meta: { webId: 'system', dataset: undefined } };
 
 /**
  * Split recipients into those that get the activity and those that blocked its actor (or the author of what
- * it carries). Never throws: when the check cannot run, every recipient gets the activity (fail open, so no
- * mail is lost) and a warning is logged (at most once a minute). `caller` is a broker (or anything with
- * call()); a broker call does not merge meta back into a parent ctx.
+ * it carries). Never throws: a recipient whose blocks can't be read, even after a moment, is `unknown`. The caller
+ * then holds the activity for them and has it sent again, so that a block is not passed by and no mail is lost. A
+ * warning is logged (at most once a minute). `caller` is a broker (or anything with call()); a broker call does not
+ * merge meta back into a parent ctx.
  */
 export async function splitRecipients(
   caller: Caller,
@@ -369,31 +417,41 @@ export async function splitRecipients(
   { activity, recipients }: { activity: unknown; recipients: unknown }
 ): Promise<Split> {
   const list: string[] = Array.isArray(recipients) ? [...new Set<string>(recipients.filter(Boolean))] : [];
-  if (!isEnabled() || list.length === 0) return { allowed: list, blocked: [] };
+  if (!isEnabled() || list.length === 0) return { allowed: list, blocked: [], unknown: [] };
   const actorUris = actorsToCheck(activity);
-  if (actorUris.length === 0) return { allowed: list, blocked: [] };
+  if (actorUris.length === 0) return { allowed: list, blocked: [], unknown: [] };
   const objectUri = objectToDereference(activity);
-  try {
-    const result = (await caller.call(
-      `${SERVICE}.filterRecipients`,
-      { actorUri: actorUris[0], actorUris, recipients: list, ...(objectUri ? { objectUri } : {}) },
-      SYSTEM_META
-    )) as { blocked?: unknown } | null | undefined;
-    const blocked = new Set<unknown>(Array.isArray(result?.blocked) ? result.blocked : []);
-    return { allowed: list.filter(uri => !blocked.has(uri)), blocked: list.filter(uri => blocked.has(uri)) };
-  } catch (error) {
-    warnThrottled(logger, 'split-recipients', '[block-enforcement] blocked-actor check failed, delivering normally', {
-      actorUri: actorUris[0],
-      error: errorMessage(error)
-    });
-    return { allowed: list, blocked: [] };
-  }
+  return splitWithRetries(
+    list,
+    asked =>
+      caller.call(
+        `${SERVICE}.filterRecipients`,
+        { actorUri: actorUris[0], actorUris, recipients: asked, ...(objectUri ? { objectUri } : {}) },
+        SYSTEM_META
+      ),
+    (error, unknown) =>
+      warnThrottled(logger, 'split-recipients', '[block-enforcement] blocked-actor check failed, activity held', {
+        actorUri: actorUris[0],
+        recipients: unknown.length,
+        error: errorMessage(error)
+      })
+  );
+}
+
+/** Whether an activity addresses the public collection: anyone may read it. */
+export function isPublic(activity: unknown): boolean {
+  if (!isObject(activity)) return false;
+  return [activity, activity.object].some(
+    node => isObject(node) && ADDRESS_FIELDS.some(field => idsOf(node[field]).some(id => PUBLIC_ADDRESSES.has(id)))
+  );
 }
 
 /**
  * Drop, from the recipients of an activity by a local actor, the actors that actor blocked, unless the
  * activity names them directly (a Block, an Undo(Follow) or a Reject sent to them; a mention). A blocked
- * follower so never gets a followers-only or public post, even if severing the follow failed. Never throws.
+ * follower so never gets a followers-only or public post, even if severing the follow failed. Never throws: the
+ * activity is already stored, and an error here would leave it undelivered. When the blocks can't be read, even
+ * after a moment, a public activity still goes to everyone, and any other is kept from those not named directly.
  */
 export async function filterOutboundRecipients(
   caller: Caller,
@@ -406,29 +464,29 @@ export async function filterOutboundRecipients(
   const explicit = new Set(explicitAddressees(activity));
   const candidates = [...new Set(list.filter(uri => typeof uri === 'string' && !explicit.has(uri)))];
   if (candidates.length === 0) return list;
-  try {
-    const result = (await caller.call(
-      `${SERVICE}.blockedByOwner`,
-      { ownerUri, actorUris: candidates },
-      SYSTEM_META
-    )) as { blocked?: unknown } | null | undefined;
-    const blocked = new Set<unknown>(Array.isArray(result?.blocked) ? result.blocked : []);
-    if (blocked.size === 0) return list;
-    if (logger && typeof logger.info === 'function') {
-      logger.info('[block-enforcement] outbound delivery skipped for actors the sender blocked', {
+  const open = isPublic(activity);
+  const { blocked, unknown } = await splitWithRetries(
+    candidates as string[],
+    asked => caller.call(`${SERVICE}.blockedByOwner`, { ownerUri, actorUris: asked }, SYSTEM_META),
+    (error, left) =>
+      warnThrottled(logger, 'outbound-recipients', '[block-enforcement] outbound blocked-actor filter failed', {
         activityId: idOf(activity),
         actorUri: ownerUri,
-        skipped: blocked.size
-      });
-    }
-    return list.filter(uri => !blocked.has(uri));
-  } catch (error) {
-    warnThrottled(logger, 'outbound-recipients', '[block-enforcement] outbound blocked-actor filter failed', {
+        recipients: left.length,
+        delivered: open,
+        error: errorMessage(error)
+      })
+  );
+  const skipped = new Set<unknown>(open ? blocked : [...blocked, ...unknown]);
+  if (skipped.size === 0) return list;
+  if (blocked.length > 0 && logger && typeof logger.info === 'function') {
+    logger.info('[block-enforcement] outbound delivery skipped for actors the sender blocked', {
+      activityId: idOf(activity),
       actorUri: ownerUri,
-      error: errorMessage(error)
+      skipped: blocked.length
     });
-    return list;
   }
+  return list.filter(uri => !skipped.has(uri));
 }
 
 /**

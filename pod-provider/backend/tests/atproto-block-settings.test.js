@@ -1024,6 +1024,7 @@ describe('ATProto interactions across a block do not reach the owner', () => {
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       broker: { call: jest.fn(filterAnswer) },
       processedIds: new Set(),
+      heldSince: new Map(),
       ...canonicalNotifications.methods
     };
     return service;
@@ -1033,7 +1034,7 @@ describe('ATProto interactions across a block do not reach the owner', () => {
     return {
       meta: {},
       call: jest.fn(async action => {
-        if (action === 'activitypub.actor.isLocal') return true;
+        if (action === 'auth.account.findByWebId') return { webId: ALICE };
         if (action === 'internal-identity-projection.getByDid') return null;
         if (action === 'activitypub.actor.get') return { id: ALICE, inbox: `${ALICE}/inbox` };
         if (action === 'activitypub.inbox.post') return undefined;
@@ -1063,7 +1064,7 @@ describe('ATProto interactions across a block do not reach the owner', () => {
     expect(ctx.call).not.toHaveBeenCalledWith('activitypub.inbox.post', expect.anything(), expect.anything());
   });
 
-  test('delivered when there is no block, and when the check fails (fail open)', async () => {
+  test('delivered when there is no block; held (503) while the check fails', async () => {
     const clear = ingestService(async () => ({ blocked: [] }));
     const ctx = ingestCtx();
     expect(await canonicalNotifications.actions.ingest.handler.call(clear, { ...ctx, params: follow })).toMatchObject({
@@ -1075,12 +1076,14 @@ describe('ATProto interactions across a block do not reach the owner', () => {
       throw new Error('service unavailable');
     });
     const ctx2 = ingestCtx();
-    expect(
-      await canonicalNotifications.actions.ingest.handler.call(broken, {
+    await expect(
+      canonicalNotifications.actions.ingest.handler.call(broken, {
         ...ctx2,
         params: { ...follow, canonicalIntentId: 'intent-2' }
       })
-    ).toMatchObject({ delivered: true });
+    ).rejects.toMatchObject({ code: 503 });
+    expect(ctx2.call).not.toHaveBeenCalledWith('activitypub.inbox.post', expect.anything(), expect.anything());
+    expect(broken.processedIds.has('intent-2')).toBe(false);
     expect(broken.logger.warn).toHaveBeenCalled();
   });
 });

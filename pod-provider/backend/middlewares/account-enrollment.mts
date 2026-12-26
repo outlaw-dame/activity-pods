@@ -103,7 +103,7 @@ function denyUnscopedIdentityWrite(): never {
 }
 
 export function AccountEnrollmentMiddleware({
-  signupReleased = () => require('../utils/paper-release-mode.js').providerSignupReleased() as boolean
+  signupReleased = () => require('../utils/paper-release-mode.mts').default.providerSignupReleased() as boolean
 }: { signupReleased?: () => boolean } = {}) {
   // Capture the production boundary once at construction. Never let
   // runtime environment mutation, broker-call metadata or action params

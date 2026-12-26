@@ -1,7 +1,7 @@
 /** Nonactivated ordinary-provider RPC clients. No helper config, SQL pool,
  * signing private key, storage administrator or caller-provided destination.
  */
-import peerChannel from '../../utils/paper-hosted-peer-channel.js';
+import peerChannel from '../../utils/paper-hosted-peer-channel.mts';
 import {makeHostedPeerClient} from './hosted-peer-https.mjs';
 import {createHostedReserveRequest,verifyHostedReserveResponse,createHostedConsumeRequest,
   verifyHostedConsumeResponse} from './hosted-coordinator-protocol.mjs';

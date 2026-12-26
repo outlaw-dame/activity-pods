@@ -26,6 +26,16 @@ deployments use it by digest.
   - in RocksDB itself, 8 and 16 lock stripes instead of 128 for each column family's blob and table caches;
   - optional: bloom filters on every table (`ROCKSDB_BLOOM_BITS`) and one memtable budget for all stores
     (`WRITE_BUFFER_MANAGER_SIZE`, bytes).
+- `patches/0004-atomic-dataset-publication.patch`: a new dataset is initialized in a hidden scratch directory and
+  renamed into place (see "Crash-consistent dataset publication" below).
+- `patches/0005-backup-completion-line.patch`: `GET /<dataset>/data?backup=1` dumps the whole dataset as N-Quads
+  from one snapshot and ends with `# complete quads=<n>` only once every quad was written. Upstream's response ends
+  normally even when a dump fails half-way, so without this line a truncated backup looked complete. Other formats
+  or a single graph with `backup=1` are refused (400); without `backup=1` nothing changes. The line is an N-Quads
+  comment, so the dump loads back as it is. The backend's backup service (`backend/services/backup.service.mts`)
+  refuses any dump without it. A backup dump opens the dataset writable (with the read-only reopen of patch 0001, a
+  plain GET opens it read-only), so a write arriving during the nightly dump does not wait up to 60 s for the
+  read-only instance to be upgraded.
 - `prepare-source.sh DIR`: fetches the pinned source, vendors and checks the crate, applies the patches. Then
   `docker build DIR`.
 - `smoke-test.sh IMAGE`: what CI checks before publishing.
@@ -40,23 +50,26 @@ is deployed.
 To upgrade upstream: change the commit in `source.env`, rebase the patches on it and let CI run the smoke test and the
 backend proofs (`.github/workflows/triplestore-both-stores.yml`) on the result.
 
-`pod-provider/docker-compose.yml` defines the pinned `oxigraph` service on `127.0.0.1:3031`. The base Compose
-file still supports existing Fuseki installations and compatibility tests; it must not be interpreted as a requirement
-to run both stores. For a **new, empty** installation start only the intended services (from `pod-provider`):
+`pod-provider/docker-compose.yml` starts the pinned `oxigraph` service by default, on `127.0.0.1:3030`; it is the
+default store. Legacy Fuseki starts only with `docker compose --profile fuseki`, on `127.0.0.1:3031`, for existing
+Fuseki installations and the compatibility tests. From `pod-provider`:
 
 ```sh
-docker compose --profile oxigraph up -d traefik domain-guard oxigraph redis mailcatcher
+docker compose up -d
+./scripts/fuseki-bootstrap.sh   # creates the settings dataset; Oxigraph takes the same admin API
 ```
 
-The `redis` service name is retained for compatibility but runs Valkey. Configure the backend's effective
-`SEMAPPS_TRIPLESTORE_URL` (or `SEMAPPS_SPARQL_ENDPOINT`, not conflicting values) to `http://localhost:3031/`
-when the backend runs on the host, or `http://oxigraph:3030/` on the Compose network. Use the same unique secret
-as the Oxigraph container. Leave `SEMAPPS_TRIPLESTORE_MIRROR_URL` unset or empty. The legacy TripleAdmin Compose
-service still depends on Fuseki; do not start it with this profile until its Oxigraph compatibility is qualified.
-Existing installations must verify dataset inventory, whole RDF dataset fingerprints including named graphs and ACLs,
-and application compatibility before moving authority; never point an existing provider at an unverified empty store.
-Do not change the base Compose default silently for existing installations. After a new image is published, update the
-digest from the workflow's job summary.
+The `redis` service name is retained for compatibility but runs Valkey. Point the backend's effective
+`SEMAPPS_TRIPLESTORE_URL` (or `SEMAPPS_SPARQL_ENDPOINT`, not conflicting values) at `http://localhost:3030/` when the
+backend runs on the host, or `http://oxigraph:3030/` on the Compose network, with the same secret as the container.
+Leave `SEMAPPS_TRIPLESTORE_MIRROR_URL` unset or empty. TripleAdmin (`--profile admin`) now points at Oxigraph.
+
+An existing installation whose Pods are in Fuseki must not simply restart on this file: the default store would be a
+new, empty Oxigraph. Either keep Fuseki (`--profile fuseki`, backend pointed at port 3031) or move the Pods with the
+triplestore mirror (`docs/deploy/staging-and-production.md`, "Moving Pods between stores"), which copies every Pod,
+compares the copies quad for quad and only then lets you switch.
+
+After a new image is published, update the digest from the workflow's job summary.
 
 ### Crash-consistent dataset publication
 

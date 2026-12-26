@@ -11,7 +11,7 @@ const {
   createPhase8Tier1Instrumentation,
   normalizeUrl,
   targetMatchesFuseki
-} = require('../lib/apdm-phase8-tier1-instrumentation');
+} = require('../lib/apdm-phase8-tier1-instrumentation.mts');
 
 function readRecords(file) {
   return fs

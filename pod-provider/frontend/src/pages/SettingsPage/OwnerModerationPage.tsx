@@ -79,7 +79,7 @@ const OwnerModerationPage: React.FC = () => {
               identity show up here too. Apps can also read the same pod-backed state through the moderation API.
             </Typography>
           </Box>
-          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} flexShrink={0}>
             <Button variant="outlined" onClick={() => navigate('/settings/moderation')}>
               Open moderation lists
             </Button>

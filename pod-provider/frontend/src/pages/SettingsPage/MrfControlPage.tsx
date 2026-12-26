@@ -621,7 +621,7 @@ const MrfControlPage = () => {
 
       {!loading && (
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} alignItems="flex-start">
-          <Box minWidth={{ xs: '100%', md: 280 }} width={{ xs: '100%', md: 320 }}>
+          <Box width={{ xs: '100%', md: 280 }} flexShrink={0}>
             <Typography variant="subtitle1" fontWeight={600} mb={1}>
               Post filters
             </Typography>
@@ -649,7 +649,7 @@ const MrfControlPage = () => {
             </List>
           </Box>
 
-          <Box flex={1} width="100%">
+          <Box flex={1} width="100%" minWidth={0}>
             {modules.length === 0 ? (
               <Alert severity="info">No post filters are available for this account yet.</Alert>
             ) : !descriptor || !moduleState ? (
@@ -753,7 +753,13 @@ const MrfControlPage = () => {
                   </Alert>
                 )}
 
-                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
+                <Stack
+                  direction={{ xs: 'column', sm: 'row' }}
+                  spacing={2}
+                  useFlexGap
+                  flexWrap="wrap"
+                  alignItems={{ xs: 'stretch', sm: 'flex-start' }}
+                >
                   <FormControlLabel
                     control={<Switch checked={enabled} onChange={e => setEnabled(e.target.checked)} />}
                     label="Turn this filter on"
@@ -775,7 +781,7 @@ const MrfControlPage = () => {
                     value={priority}
                     onChange={e => setPriority(Number(e.target.value))}
                     inputProps={{ min: 0, max: 10000, step: 1 }}
-                    sx={{ width: 140 }}
+                    sx={{ width: 220 }}
                     helperText="Informational — execution order is managed by the filtering service"
                   />
                   <FormControlLabel

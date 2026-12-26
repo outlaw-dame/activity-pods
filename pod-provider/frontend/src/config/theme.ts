@@ -142,7 +142,9 @@ const theme = createTheme({
       styleOverrides: {
         root: {
           borderRadius: radii.control,
-          height: 36,
+          // Grows with a label that wraps, but isn't stretched by a taller neighbour in the same row.
+          height: 'fit-content',
+          minHeight: 36,
           minWidth: 64
         },
         contained: {
@@ -194,6 +196,34 @@ const theme = createTheme({
         }
       }
     },
+    MuiPaper: {
+      styleOverrides: {
+        outlined: {
+          borderRadius: radii.control
+        }
+      }
+    },
+    MuiAccordion: {
+      styleOverrides: {
+        rounded: {
+          '&:first-of-type': {
+            borderTopLeftRadius: radii.control,
+            borderTopRightRadius: radii.control
+          },
+          '&:last-of-type': {
+            borderBottomLeftRadius: radii.control,
+            borderBottomRightRadius: radii.control
+          }
+        }
+      }
+    },
+    MuiOutlinedInput: {
+      styleOverrides: {
+        root: {
+          borderRadius: radii.control
+        }
+      }
+    },
     MuiInputLabel: {
       styleOverrides: {
         root: {
@@ -225,6 +255,9 @@ const theme = createTheme({
     },
     MuiAlert: {
       styleOverrides: {
+        root: {
+          borderRadius: radii.control
+        },
         message: {
           paddingTop: 11
         }

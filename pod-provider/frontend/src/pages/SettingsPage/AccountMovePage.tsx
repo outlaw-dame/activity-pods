@@ -154,6 +154,7 @@ const AccountMovePage = () => {
                   variant="contained"
                   onClick={addAlias}
                   disabled={busy || alias.trim().length === 0}
+                  sx={{ mt: '10px' }}
                   endIcon={busy && <CircularProgress size={16} />}
                 >
                   {translate('app.fediverse_move.add_alias')}

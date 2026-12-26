@@ -7,7 +7,7 @@ import https from 'node:https';
 import {createRequire} from 'node:module';
 import fetchPackage from 'node-fetch';
 import {loadHostedStorageRoleConfig} from './hosted-storage-role-config.mjs';
-import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import transportLoader from '../../utils/paper-hosted-helper-transport.mts';
 import {makePrivateResolver} from './hosted-private-resolver.mjs';
 const require=createRequire(import.meta.url);
 const {Parser}=createRequire(require.resolve('@semapps/triplestore'))('sparqljs');

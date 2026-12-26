@@ -3,21 +3,21 @@ name: ActivityPods native SAI owner-consent UI
 on:
   pull_request:
     paths:
-      - 'pod-provider/frontend/src/pages/LoginPage.js'
+      - 'pod-provider/frontend/src/pages/LoginPage.tsx'
       - 'pod-provider/frontend/src/pages/loginNavigationPolicy*'
       - 'pod-provider/frontend/src/pages/AuthorizePage/**'
-      - 'pod-provider/frontend/src/hooks/useGetAppStatus.js'
-      - 'pod-provider/frontend/src/config/messages/en.js'
-      - 'pod-provider/frontend/src/config/messages/fr.js'
+      - 'pod-provider/frontend/src/hooks/useGetAppStatus.ts'
+      - 'pod-provider/frontend/src/config/messages/en.ts'
+      - 'pod-provider/frontend/src/config/messages/fr.ts'
       - '.github/workflows/paper-sai-owner-consent-ui.yml'
   push:
     branches: [master]
     paths:
-      - 'pod-provider/frontend/src/pages/LoginPage.js'
+      - 'pod-provider/frontend/src/pages/LoginPage.tsx'
       - 'pod-provider/frontend/src/pages/loginNavigationPolicy*'
       - 'pod-provider/frontend/src/pages/AuthorizePage/**'
-      - 'pod-provider/frontend/src/config/messages/en.js'
-      - 'pod-provider/frontend/src/config/messages/fr.js'
+      - 'pod-provider/frontend/src/config/messages/en.ts'
+      - 'pod-provider/frontend/src/config/messages/fr.ts'
       - '.github/workflows/paper-sai-owner-consent-ui.yml'
   workflow_dispatch:
 
@@ -63,16 +63,16 @@ jobs:
           const path = require('node:path');
           const parser = require(path.join(process.env.JSX_PARSER_ROOT, '@babel/parser'));
           for (const source of [
-            'pod-provider/frontend/src/pages/AuthorizePage/AuthorizePage.js',
-            'pod-provider/frontend/src/hooks/useGetAppStatus.js',
-            'pod-provider/frontend/src/pages/AuthorizePage/RegistrationScreen.js',
-            'pod-provider/frontend/src/pages/AuthorizePage/UpgradeScreen.js',
-            'pod-provider/frontend/src/config/messages/en.js',
-            'pod-provider/frontend/src/config/messages/fr.js'
+            'pod-provider/frontend/src/pages/AuthorizePage/AuthorizePage.tsx',
+            'pod-provider/frontend/src/hooks/useGetAppStatus.ts',
+            'pod-provider/frontend/src/pages/AuthorizePage/RegistrationScreen.tsx',
+            'pod-provider/frontend/src/pages/AuthorizePage/UpgradeScreen.tsx',
+            'pod-provider/frontend/src/config/messages/en.ts',
+            'pod-provider/frontend/src/config/messages/fr.ts'
           ]) {
             parser.parse(fs.readFileSync(source, 'utf8'), {
               sourceType: 'unambiguous',
-              plugins: ['jsx']
+              plugins: ['jsx', 'typescript']
             });
           }
           console.log('Owner-consent JSX and translation syntax verified');

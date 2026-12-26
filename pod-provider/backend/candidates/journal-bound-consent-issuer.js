@@ -1,5 +1,5 @@
 'use strict';
-const { isHostedStaging } = require('../utils/paper-release-mode');
+const { isHostedStaging } = require('../utils/paper-release-mode.mts');
 
 // NONACTIVATED provider-held restricted PostgreSQL issuer. Only an owner-
 // claimed HttpOnly browser enrollment session can reserve a new PENDING

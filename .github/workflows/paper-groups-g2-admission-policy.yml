@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'pod-provider/backend/services/utils/collective-admission-policy.mts'
-      - 'pod-provider/backend/tests/collective-admission-policy.test.js'
+      - 'pod-provider/backend/tests/collective-admission-policy.test.ts'
       - '.github/workflows/paper-groups-g2-admission-policy.yml'
   workflow_dispatch:
 
@@ -23,11 +23,12 @@ jobs:
       - name: Check standalone policy syntax
         run: |
           node -e "require('./pod-provider/backend/services/utils/collective-admission-policy.mts')"
-          node --check pod-provider/backend/tests/collective-admission-policy.test.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/tests/collective-admission-policy.test.ts
+          node --check /tmp/chk.cjs
       - name: Verify consent and role transition matrix
         run: |
           set -euo pipefail
           NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
             --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node --runTestsByPath \
-            pod-provider/backend/tests/collective-admission-policy.test.js
+            pod-provider/backend/tests/collective-admission-policy.test.ts

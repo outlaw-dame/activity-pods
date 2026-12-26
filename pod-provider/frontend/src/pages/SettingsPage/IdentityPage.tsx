@@ -35,7 +35,7 @@ interface Notice {
 }
 
 const IdentityPage = () => {
-  useCheckAuthenticated();
+  useCheckAuthenticated(undefined);
   const translate = useTranslate();
   const [status, setStatus] = useState<IdentityStatus | null>(null);
   const [notices, setNotices] = useState<Notice[]>([]);

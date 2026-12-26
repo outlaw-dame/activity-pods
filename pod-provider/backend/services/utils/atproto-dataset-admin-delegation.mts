@@ -1,8 +1,5 @@
-import paperDeploymentScope from '../../utils/paper-deployment-scope.js';
+import { deploymentScope } from '../../utils/paper-deployment-scope.mts';
 import { ownerWebId } from './disposable-provider-identity.mts';
-
-// utils/paper-deployment-scope.js is still CommonJS; deploymentScope refuses (throws) rather than return nothing.
-const { deploymentScope } = paperDeploymentScope as unknown as { deploymentScope: () => { providerOrigin: string } };
 
 /**
  * Candidate ordinary-provider client for a separate dataset administrator.

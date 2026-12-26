@@ -1,7 +1,7 @@
 'use strict';
 
 const { Errors: { MoleculerError } } = require('moleculer');
-const { isHostedStaging } = require('../utils/paper-release-mode');
+const { isHostedStaging } = require('../utils/paper-release-mode.mts');
 const { assertHostedGroupApproval } = require('./hosted-sai-manifest');
 const unifiedAccountApi = require('../services/unified-account-api.service.mts').UnifiedAccountApiService;
 const { makeLocalSignupVerifier } = require('./local-browser-signup-verifier');

@@ -28,7 +28,7 @@ import {
 } from './atproto-signing-policy.mts';
 import { validatePlcAuditLog, plcOperationCid } from './atproto-plc-log.mts';
 import { fetchPlcAuditLog, type FetchLike } from '../utils/atproto-plc-submission.mts';
-import paperReleaseMode from '../utils/paper-release-mode.js';
+import paperReleaseMode from '../utils/paper-release-mode.mts';
 
 const { MoleculerError } = moleculer.Errors;
 

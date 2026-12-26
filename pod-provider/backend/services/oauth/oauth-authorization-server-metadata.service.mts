@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { withoutTrailingSlash } from '../../utils/oauth-security.mts';
 
 /** The parts of the service the action uses. */
 interface AuthorizationServerMetadataServiceThis {
@@ -20,7 +21,11 @@ const require = createRequire(import.meta.url);
 const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
 
 const baseUrl = process.env.SEMAPPS_HOME_URL || CONFIG.BASE_URL || '';
-const normalizedBaseUrl = String(baseUrl).replace(/\/+$/, '');
+const normalizedBaseUrl = withoutTrailingSlash(baseUrl);
+
+// The fixed scopes, and the widest form of each granular one this server takes (https://atproto.com/specs/permission).
+// Granular rpc: and space: scopes are taken too, but have no single widest form to list.
+const DEFAULT_SCOPES = 'atproto,transition:generic,transition:chat.bsky,repo:*,blob:*/*,identity:*';
 
 function joinUrl(base: unknown, path: unknown) {
   const cleanBase = String(base || '').replace(/\/+$/, '');
@@ -32,13 +37,13 @@ export const OauthAuthorizationServerMetadataService = {
   name: 'oauth-authorization-server-metadata',
 
   settings: {
-    issuer: process.env.OAUTH_ISSUER || normalizedBaseUrl,
+    issuer: withoutTrailingSlash(process.env.OAUTH_ISSUER || normalizedBaseUrl),
     authorizationEndpoint: process.env.OAUTH_AUTHORIZATION_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/authorize'),
     tokenEndpoint: process.env.OAUTH_TOKEN_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/token'),
     parEndpoint: process.env.OAUTH_PAR_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/par'),
     revocationEndpoint: process.env.OAUTH_REVOCATION_ENDPOINT || '',
     dpopNonceEndpoint: process.env.OAUTH_DPOP_NONCE_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/dpop-nonce'),
-    scopesSupported: String(process.env.OAUTH_SCOPES_SUPPORTED || 'atproto').split(',').map(v => v.trim()).filter(Boolean)
+    scopesSupported: String(process.env.OAUTH_SCOPES_SUPPORTED || DEFAULT_SCOPES).split(',').map(v => v.trim()).filter(Boolean)
   },
 
   actions: {
@@ -69,6 +74,9 @@ export const OauthAuthorizationServerMetadataService = {
           revocation_endpoint: this.settings.revocationEndpoint || undefined,
           dpop_nonce_endpoint: this.settings.dpopNonceEndpoint,
           response_types_supported: ['code'],
+          response_modes_supported: ['query', 'fragment'],
+          require_pushed_authorization_requests: true,
+          authorization_response_iss_parameter_supported: true,
           grant_types_supported: ['authorization_code', 'refresh_token'],
           code_challenge_methods_supported: ['S256'],
           token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],

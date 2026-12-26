@@ -9,7 +9,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /node-runtime/ /opt/paper/node-lib/
 RUN printf '%s\n' "$NODE_IMAGE" | grep -Eq '^(docker.io/library/)?node@sha256:[a-f0-9]{64}$' && LD_LIBRARY_PATH=/opt/paper/node-lib /usr/local/bin/node --version
 WORKDIR /app/backend
-COPY backend/utils/paper-release-mode.js ./utils/
+COPY backend/utils/paper-release-mode.mts ./utils/
 COPY backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs backend/candidates/atproto-signed-repo-proof/authorized-snapshot-execution.mjs backend/candidates/atproto-signed-repo-proof/authorized-snapshot-once.mjs ./candidates/atproto-signed-repo-proof/
 RUN chmod -R a-w /app/backend && test ! -e /app/backend/node_modules
 ENTRYPOINT ["/usr/bin/env","-i","NODE_ENV=production","LD_LIBRARY_PATH=/opt/paper/node-lib","/usr/local/bin/node","/app/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-once.mjs"]

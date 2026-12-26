@@ -5,11 +5,11 @@ on:
     paths:
       - 'pod-provider/backend/utils/collective-membership-page-index.mts'
       - 'pod-provider/backend/utils/collective-membership-rdf.mts'
-      - 'pod-provider/backend/tests/collective-membership-page-index.test.js'
+      - 'pod-provider/backend/tests/collective-membership-page-index.test.ts'
       - 'pod-provider/backend/utils/collective-membership-delta-merge.mts'
       - 'pod-provider/backend/utils/collective-membership-delta-snapshot.mts'
-      - 'pod-provider/backend/tests/collective-membership-delta-snapshot.test.js'
-      - 'pod-provider/backend/tests/collective-membership-delta-merge.test.js'
+      - 'pod-provider/backend/tests/collective-membership-delta-snapshot.test.ts'
+      - 'pod-provider/backend/tests/collective-membership-delta-merge.test.ts'
       - 'pod-provider/backend/scripts/proof-collective-indexed-membership-fuseki.js'
       - '.github/workflows/paper-groups-g2-indexed-membership.yml'
   workflow_dispatch:
@@ -34,11 +34,14 @@ jobs:
           set -euo pipefail
           node -e "require('./backend/utils/collective-membership-page-index.mts')"
           node -e "require('./backend/utils/collective-membership-rdf.mts')"
-          node --check backend/tests/collective-membership-page-index.test.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/tests/collective-membership-page-index.test.ts
+          node --check /tmp/chk.cjs
           node -e "require('./backend/utils/collective-membership-delta-merge.mts')"
           node -e "require('./backend/utils/collective-membership-delta-snapshot.mts')"
-          node --check backend/tests/collective-membership-delta-snapshot.test.js
-          node --check backend/tests/collective-membership-delta-merge.test.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/tests/collective-membership-delta-snapshot.test.ts
+          node --check /tmp/chk.cjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/tests/collective-membership-delta-merge.test.ts
+          node --check /tmp/chk.cjs
           node --check backend/scripts/proof-collective-indexed-membership-fuseki.js
       - name: Run isolated index and delta correctness regressions
         run: |
@@ -47,9 +50,9 @@ jobs:
           NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
             --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node --runTestsByPath \
-            pod-provider/backend/tests/collective-membership-page-index.test.js \
-            pod-provider/backend/tests/collective-membership-delta-merge.test.js \
-            pod-provider/backend/tests/collective-membership-delta-snapshot.test.js
+            pod-provider/backend/tests/collective-membership-page-index.test.ts \
+            pod-provider/backend/tests/collective-membership-delta-merge.test.ts \
+            pod-provider/backend/tests/collective-membership-delta-snapshot.test.ts
       - name: Run isolated authoritative TDB2 cardinalities on one runner
         env:
           FUSEKI_URL: http://127.0.0.1:3040

@@ -1,7 +1,7 @@
 **
 !backend/
 !backend/utils/
-!backend/utils/paper-release-mode.js
+!backend/utils/paper-release-mode.mts
 !backend/candidates/
 !backend/candidates/atproto-signed-repo-proof/
 !backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs

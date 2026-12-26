@@ -25,13 +25,13 @@ Groups must not regress any of those invariants.
 | Area | Current contract | Evidence / limitations |
 |---|---|---|
 | Reservation insert | One deterministic, subject-bound TDB2 conditional INSERT in the provider `settings` dataset; no provider account-population scan | Real Fuseki G1 proof with races/restart |
-| Reservation read | Subject-bound SELECT with LIMIT 2; no OFFSET or unbounded Group enumeration | `collective-reservations.test.js` + Fuseki proof |
+| Reservation read | Subject-bound SELECT with LIMIT 2; no OFFSET or unbounded Group enumeration | `collective-reservations.test.ts` + Fuseki proof |
 | SAI consent | Account check, registration lookup and app-filtered special rights. Per-Pod records are read from their owning Pod dataset | Live provider HTTP SAI and two-dataset persisted proof |
 | Revocation | Durable settings-dataset pending marker preempts Group reservation commit; revisions prevent stale idempotent replay | Native SAI grant/revoke/regrant/unregister and real Fuseki proof |
 | Work-count growth | Independent 3,000-record fixture must not increase per-request Moleculer call counts or broaden reservation SELECT | Unit Tier-A **work-efficiency guard**, not capacity benchmark |
 | Distributed runtime | Existing Redis-backed Pod/SemApps cell retains prefer-local behavior; no new separate Group Pod, actor issuer, queue or delivery authority | Existing ADSP P1 locality and P2 horizontal/node-loss CI |
 | OIDC discovery | Existing native Solid-OIDC issuer and same canonical HTTPS app URI for client and SAI. No new auth or passkey system | Real native PKCE/JOSE HTTP proof |
-| Remote Client ID fetch | 6-second request timeout, 64 KiB body bound, no redirects, public-network DNS/socket validation and capped socket concurrency | `collective-oidc-client-document.test.js` and disposable provider |
+| Remote Client ID fetch | 6-second request timeout, 64 KiB body bound, no redirects, public-network DNS/socket validation and capped socket concurrency | `collective-oidc-client-document.test.ts` and disposable provider |
 | Bootstrap/recovery | Initialization is one-time and fail closed; offline recovery is revision-CAS and never silently grants rights | Real Fuseki proof and offline recovery tests |
 
 **Important:** A live SAI check is intentionally repeated around the

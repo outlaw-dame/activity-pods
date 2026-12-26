@@ -6,7 +6,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const {execFileSync}=require('node:child_process');
-const mode=require('../utils/paper-release-mode');
+const mode=require('../utils/paper-release-mode.mts').default;
 const {privateKey,publicKey}=crypto.generateKeyPairSync('ed25519');
 const trust=[publicKey.export({type:'spki',format:'der'}).toString('base64')];
 const hash=x=>crypto.createHash('sha256').update(x).digest('hex');

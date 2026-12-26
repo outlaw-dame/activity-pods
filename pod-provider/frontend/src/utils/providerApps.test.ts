@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { fetchProviderApps, getAppLaunchUrl, mergeApps } from './providerApps';
+import { fetchProviderApps, getAppLaunchUrl, getAppThumbnail, mergeApps } from './providerApps';
 
 const URI = 'https://api.example/activitypods/app';
 const paper = {
@@ -60,5 +60,18 @@ describe('getAppLaunchUrl', () => {
     expect(
       getAppLaunchUrl({ ...paper, 'oidc:initiate_login_uri': 'javascript:alert(1)' }, 'https://pod.example/')
     ).toBe('https://paper.example/');
+  });
+});
+
+describe('getAppThumbnail', () => {
+  it('reads a logo given as a link object or as plain text', () => {
+    const logo = 'https://paper.example/logo192.png';
+    expect(getAppThumbnail({ 'interop:applicationThumbnail': { id: logo } })).toBe(logo);
+    expect(getAppThumbnail({ 'interop:applicationThumbnail': logo })).toBe(logo);
+  });
+
+  it('gives no address for an app without a logo', () => {
+    expect(getAppThumbnail({})).toBeUndefined();
+    expect(getAppThumbnail({ 'interop:applicationThumbnail': {} })).toBeUndefined();
   });
 });

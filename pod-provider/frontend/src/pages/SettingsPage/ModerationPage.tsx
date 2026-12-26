@@ -1108,7 +1108,7 @@ const ModerationPage = () => {
             Your direct muted and blocked accounts now live in a dedicated list-first manager.
           </Typography>
         </Box>
-        <Button variant="outlined" onClick={() => navigate('/settings/moderation')}>
+        <Button variant="outlined" sx={{ flexShrink: 0 }} onClick={() => navigate('/settings/moderation')}>
           Open moderation lists
         </Button>
       </Stack>

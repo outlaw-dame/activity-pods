@@ -393,7 +393,12 @@ const ModerationListsPage = () => {
               </Alert>
             </Box>
 
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} alignItems={{ xs: 'stretch', sm: 'center' }}>
+            <Stack
+              direction={{ xs: 'column', sm: 'row' }}
+              spacing={1}
+              alignItems={{ xs: 'stretch', sm: 'center' }}
+              flexShrink={0}
+            >
               <Button
                 variant={sharingState?.public ? 'outlined' : 'contained'}
                 color={sharingState?.public ? 'warning' : 'primary'}
@@ -615,7 +620,12 @@ const ModerationListsPage = () => {
             is pod-wide, shared with the apps you allow.
           </Typography>
         </Box>
-        <Button variant="outlined" startIcon={<SettingsIcon />} onClick={() => navigate('/settings/moderation/rules')}>
+        <Button
+          variant="outlined"
+          startIcon={<SettingsIcon />}
+          sx={{ flexShrink: 0 }}
+          onClick={() => navigate('/settings/moderation/rules')}
+        >
           Moderation rules
         </Button>
       </Stack>

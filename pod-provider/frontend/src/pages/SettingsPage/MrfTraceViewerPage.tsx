@@ -379,12 +379,19 @@ const MrfTraceViewerPage = () => {
       </Typography>
 
       <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
-        <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} alignItems={{ md: 'flex-end' }}>
+        <Stack
+          direction={{ xs: 'column', md: 'row' }}
+          spacing={2}
+          useFlexGap
+          flexWrap="wrap"
+          alignItems={{ md: 'center' }}
+        >
           <TextField
             label="Filter ID"
             size="small"
             value={filters.moduleId}
             onChange={e => setFilters(prev => ({ ...prev, moduleId: e.target.value.trim() }))}
+            sx={{ minWidth: 200 }}
           />
 
           <FormControl size="small" sx={{ minWidth: 160 }}>
@@ -408,6 +415,7 @@ const MrfTraceViewerPage = () => {
             size="small"
             value={filters.originHost}
             onChange={e => setFilters(prev => ({ ...prev, originHost: e.target.value.trim() }))}
+            sx={{ minWidth: 200 }}
           />
 
           <TextField

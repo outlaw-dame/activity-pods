@@ -8,7 +8,7 @@ import CloudOffIcon from '@mui/icons-material/CloudOff';
 import LoopIcon from '@mui/icons-material/Loop';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { arraysEqual, getLangString } from '../../utils';
-import { getAppLaunchUrl, isAppDescription } from '../../utils/providerApps';
+import { getAppLaunchUrl, getAppThumbnail, isAppDescription } from '../../utils/providerApps';
 import AppSettingsDialog from './AppSettingsDialog';
 import type { JsonLdDocument } from '../../hooks/useAccessNeeds';
 
@@ -92,7 +92,6 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
   // The Pod's stored copy of a registered app may be old: show the app's current name, picture and address.
   // isAppDescription is only true for a description whose id matches, so remoteApp is set there.
   const shownApp: JsonLdDocument = isAppDescription(remoteApp, app.id) ? remoteApp! : app;
-  const thumbnail = shownApp['interop:applicationThumbnail'];
   // Where the app opens, which can be another address than its description's.
   const appDomain = new URL(shownApp['oidc:client_uri'] || app.id, app.id).host;
   const name = getLangString(shownApp['interop:applicationName'], locale);
@@ -105,7 +104,7 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
 
   return (
     <Card className={classes.card}>
-      <img src={thumbnail?.id || thumbnail} alt={name} className={classes.logo} />
+      <img src={getAppThumbnail(shownApp)} alt={name} className={classes.logo} />
       <Typography variant="h4" className={classes.title}>
         {name}
       </Typography>

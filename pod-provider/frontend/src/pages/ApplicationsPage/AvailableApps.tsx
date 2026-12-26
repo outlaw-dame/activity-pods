@@ -1,7 +1,6 @@
 import React from 'react';
 import { useTranslate } from 'react-admin';
-import { Box, Typography, Grid, useMediaQuery } from '@mui/material';
-import type { Theme } from '@mui/material/styles';
+import { Box, Typography, Grid } from '@mui/material';
 import type { JsonLdDocument } from '../../hooks/useAccessNeeds';
 import ApplicationCard from './ApplicationCard';
 
@@ -12,7 +11,6 @@ interface AvailableAppsProps {
 
 const AvailableApps = ({ registeredApps, trustedApps }: AvailableAppsProps) => {
   const translate = useTranslate();
-  const xs = useMediaQuery((theme: Theme) => theme.breakpoints.down('sm'), { noSsr: true });
 
   // Filter out applications which are already registered
   const availableApps = trustedApps.filter(
@@ -24,11 +22,11 @@ const AvailableApps = ({ registeredApps, trustedApps }: AvailableAppsProps) => {
 
   return (
     <>
-      <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
+      <Typography variant="h2" component="h2" noWrap>
         {translate('app.page.available_apps')}
       </Typography>
       <Box mt={1}>
-        <Grid container spacing={xs ? 1 : 3}>
+        <Grid container spacing={1}>
           {availableApps.map((app: JsonLdDocument) => (
             <Grid item xs={12} sm={6} key={app.id}>
               <ApplicationCard app={app} isTrustedApp isRegistered={false} />

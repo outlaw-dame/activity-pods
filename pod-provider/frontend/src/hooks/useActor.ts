@@ -43,4 +43,6 @@ const useActor = (actorUri: string | undefined, options: UseActorOptions = {}) =
   };
 };
 
+export type Actor = ReturnType<typeof useActor>;
+
 export default useActor;

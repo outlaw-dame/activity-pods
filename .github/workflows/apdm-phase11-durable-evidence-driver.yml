@@ -11,7 +11,7 @@ on:
       - '.github/workflows/apdm-phase11-run-locator.yml'
       - 'pod-provider/backend/lib/apdm-phase11-query-attribution.mts'
       - 'pod-provider/backend/scripts/apdm-phase11-*.js'
-      - 'pod-provider/backend/tests/apdm-phase11-*.test.js'
+      - 'pod-provider/backend/tests/apdm-phase11-*.test.[jt]s'
       - 'pod-provider/backend/docs/apdm-phase11-query-attribution.md'
   workflow_run:
     workflows: ['APDM Phase 11 query attribution']

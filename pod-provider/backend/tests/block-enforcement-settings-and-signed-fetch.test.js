@@ -47,7 +47,7 @@ function createCtx({ params, entry, blockSync } = {}) {
         if (blockSync) return blockSync(action, callParams);
         return { sent: true };
       }
-      // ATProto side (see atproto-block-settings.test.js): no linked account here.
+      // ATProto side (see atproto-block-settings.test.ts): no linked account here.
       if (action === 'atproto.block-enforcement.findLinkedSubject') return null;
       if (action.startsWith('atproto.block-enforcement.')) return { written: true };
       throw new Error(`unexpected call ${action}`);

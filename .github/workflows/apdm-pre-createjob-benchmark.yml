@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'pod-provider/backend/scripts/apdm-pre-createjob-benchmark.js'
-      - 'pod-provider/backend/tests/apdm-pre-createjob-benchmark.test.js'
+      - 'pod-provider/backend/tests/apdm-pre-createjob-benchmark.test.ts'
       - '.github/workflows/apdm-pre-createjob-benchmark.yml'
   workflow_dispatch:
 
@@ -51,7 +51,7 @@ jobs:
             --package=jest@29.7.0 \
             -- \
             jest --testEnvironment=node \
-              pod-provider/backend/tests/apdm-pre-createjob-benchmark.test.js \
+              pod-provider/backend/tests/apdm-pre-createjob-benchmark.test.ts \
               --runInBand
 
       - name: Run planning-tail benchmark

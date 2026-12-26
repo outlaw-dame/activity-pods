@@ -1,0 +1,232 @@
+/**
+ * App ATProto record writes (/api/atproto/records): who may write, what may be written, and that the write goes to
+ * the sidecar's own XRPC with a session minted for the account, never for an account the app names.
+ */
+const {
+  AppAtprotoRecordsApiService: service,
+  validateTarget,
+  validateRecord,
+  upstreamFromEnv
+} = require('../services/app-atproto-records-api.service.mts');
+
+interface WriterMethods {
+  resolveWriter(ctx: unknown): Promise<string>;
+}
+
+interface CtxOptions {
+  webId: string;
+  impersonatedUser?: string;
+  registered?: boolean;
+  rights?: string[];
+  params?: Record<string, unknown>;
+}
+
+interface CtxMeta {
+  webId: string;
+  impersonatedUser?: string;
+  $statusCode?: number;
+}
+
+interface FetchCall {
+  url: string;
+  init: { headers: Record<string, string> };
+  body: unknown;
+}
+
+const BASE = 'https://pod.example';
+const ALICE = `${BASE}/alice`;
+const APP = 'https://memory.example/activitypods/app';
+
+const instance = (overrides: Record<string, unknown> = {}) => {
+  const self = {
+    settings: {
+      ...service.settings,
+      baseUrl: BASE,
+      upstream: 'http://sidecar.internal:8080',
+      token: 'internal',
+      ...overrides
+    },
+    logger: { warn: jest.fn() }
+  };
+  for (const [name, fn] of Object.entries<(...args: any[]) => unknown>(service.methods)) {
+    (self as Record<string, unknown>)[name] = fn.bind(self);
+  }
+  // The loop above copies the service methods, resolveWriter among them, onto the instance.
+  return self as typeof self & WriterMethods;
+};
+
+const ctxFor = ({
+  webId,
+  impersonatedUser,
+  registered = true,
+  rights = ['apods:PostOutbox'],
+  params = {}
+}: CtxOptions) => ({
+  params,
+  meta: { webId, impersonatedUser } as CtxMeta,
+  call: jest.fn(async action => {
+    if (action === 'app-registrations.isRegistered') return registered;
+    if (action === 'access-authorizations.getSpecialRights') return rights;
+    return undefined;
+  })
+});
+
+describe('validateTarget and validateRecord', () => {
+  test('accept a post, like or repost with a valid record key', () => {
+    for (const collection of [
+      'app.bsky.feed.post',
+      'app.bsky.feed.like',
+      'app.bsky.feed.repost',
+      'app.bsky.graph.follow'
+    ]) {
+      expect(validateTarget({ collection, rkey: '3lbbbbbbbbbb2' })).toEqual({ collection, rkey: '3lbbbbbbbbbb2' });
+    }
+  });
+
+  test('refuse other collections and bad record keys', () => {
+    expect(() => validateTarget({ collection: 'app.bsky.actor.profile', rkey: 'self' })).toThrow('cannot be written');
+    expect(() => validateTarget({ collection: 'app.bsky.graph.block', rkey: 'a' })).toThrow('cannot be written');
+    for (const rkey of ['', '..', '.', 'a/b', 'a b', 'x'.repeat(513)]) {
+      expect(() => validateTarget({ collection: 'app.bsky.feed.like', rkey })).toThrow('Invalid record key');
+    }
+  });
+
+  test('require a record whose $type is the collection', () => {
+    expect(() => validateRecord('app.bsky.feed.like', null)).toThrow('object');
+    expect(() => validateRecord('app.bsky.feed.like', { $type: 'app.bsky.feed.post' })).toThrow('$type');
+    expect(validateRecord('app.bsky.feed.like', { $type: 'app.bsky.feed.like' })).toEqual({
+      $type: 'app.bsky.feed.like'
+    });
+  });
+
+  test('a follow needs a DID subject and a date', () => {
+    const at = '2026-12-23T04:40:00.000Z';
+    const ok = { $type: 'app.bsky.graph.follow', subject: 'did:plc:abcdefghijklmnopqrstuvwx', createdAt: at };
+    expect(validateRecord('app.bsky.graph.follow', ok)).toEqual(ok);
+    expect(validateRecord('app.bsky.graph.follow', { ...ok, subject: 'did:web:alice.example' })).toBeTruthy();
+    for (const subject of [
+      undefined,
+      '',
+      'alice.bsky.social',
+      'https://x.example/alice',
+      'did:plc:short',
+      'did:key:z6Mk'
+    ]) {
+      expect(() => validateRecord('app.bsky.graph.follow', { ...ok, subject })).toThrow('subject');
+    }
+    expect(() => validateRecord('app.bsky.graph.follow', { ...ok, createdAt: 'soon' })).toThrow('createdAt');
+  });
+
+  test('use the sidecar default upstream and refuse a non-http one', () => {
+    expect(upstreamFromEnv({})).toBe('http://fedify-sidecar:8080');
+    expect(() => upstreamFromEnv({ ATPROTO_XRPC_UPSTREAM_URL: 'ftp://x' })).toThrow();
+  });
+});
+
+describe('resolveWriter', () => {
+  test('lets the account write for itself', async () => {
+    await expect(instance().resolveWriter(ctxFor({ webId: ALICE }))).resolves.toBe(ALICE);
+  });
+
+  test('lets a registered app with PostOutbox write for the user behind its token', async () => {
+    const ctx = ctxFor({ webId: APP, impersonatedUser: ALICE });
+    await expect(instance().resolveWriter(ctx)).resolves.toBe(ALICE);
+    expect(ctx.call).toHaveBeenCalledWith('app-registrations.isRegistered', { appUri: APP, podOwner: ALICE });
+  });
+
+  test('refuses an unregistered app, an app without PostOutbox, anonymous and other providers’ accounts', async () => {
+    await expect(
+      instance().resolveWriter(ctxFor({ webId: APP, impersonatedUser: ALICE, registered: false }))
+    ).rejects.toThrow('registered');
+    await expect(instance().resolveWriter(ctxFor({ webId: APP, impersonatedUser: ALICE, rights: [] }))).rejects.toThrow(
+      'PostOutbox'
+    );
+    await expect(instance().resolveWriter(ctxFor({ webId: 'anon' }))).rejects.toThrow('Authentication');
+    await expect(instance().resolveWriter(ctxFor({ webId: 'https://elsewhere.example/bob' }))).rejects.toThrow(
+      'provider'
+    );
+    await expect(instance().resolveWriter(ctxFor({ webId: `${BASE}x/alice` }))).rejects.toThrow('provider');
+  });
+});
+
+describe('create', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  test('mints a session for the token’s account and writes to its own repo through XRPC', async () => {
+    const calls: FetchCall[] = [];
+    global.fetch = jest.fn(async (url, init) => {
+      // The service sends JSON string bodies with plain-object headers.
+      calls.push({ url: String(url), init: init as FetchCall['init'], body: JSON.parse(init!.body as string) });
+      if (String(url).endsWith('/api/internal/atproto/session')) {
+        return new Response(JSON.stringify({ accessJwt: 'jwt', did: 'did:plc:alice' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ uri: 'at://did:plc:alice/app.bsky.feed.like/3lbbbbbbbbbb2', cid: 'bafy' }), {
+        status: 200
+      });
+    });
+    const self = instance();
+    const record = { $type: 'app.bsky.feed.like', subject: { uri: 'at://did:plc:bob/app.bsky.feed.post/1', cid: 'c' } };
+    const ctx = ctxFor({
+      webId: APP,
+      impersonatedUser: ALICE,
+      params: { collection: 'app.bsky.feed.like', rkey: '3lbbbbbbbbbb2', record, repo: 'did:plc:someone-else' }
+    });
+    const result = await service.actions.create.handler.call(self, ctx);
+    expect(result).toEqual({ uri: 'at://did:plc:alice/app.bsky.feed.like/3lbbbbbbbbbb2', cid: 'bafy' });
+    expect(calls[0]).toMatchObject({
+      url: 'http://sidecar.internal:8080/api/internal/atproto/session',
+      body: { canonicalAccountId: ALICE }
+    });
+    expect(calls[0]!.init.headers.authorization).toBe('Bearer internal');
+    expect(calls[1]).toMatchObject({
+      url: 'http://sidecar.internal:8080/xrpc/com.atproto.repo.createRecord',
+      body: { repo: 'did:plc:alice', collection: 'app.bsky.feed.like', rkey: '3lbbbbbbbbbb2', record }
+    });
+    expect(calls[1]!.init.headers.authorization).toBe('Bearer jwt');
+  });
+
+  test('refuses a follow of the account itself before writing', async () => {
+    const calls: string[] = [];
+    global.fetch = jest.fn(async url => {
+      calls.push(String(url));
+      return new Response(JSON.stringify({ accessJwt: 'jwt', did: 'did:plc:abcdefghijklmnopqrstuvwx' }), {
+        status: 200
+      });
+    });
+    const record = {
+      $type: 'app.bsky.graph.follow',
+      subject: 'did:plc:abcdefghijklmnopqrstuvwx',
+      createdAt: '2026-12-23T04:40:00.000Z'
+    };
+    const ctx = ctxFor({
+      webId: ALICE,
+      params: { collection: 'app.bsky.graph.follow', rkey: '3lbbbbbbbbbb2', record }
+    });
+    await expect(service.actions.create.handler.call(instance(), ctx)).rejects.toThrow('itself');
+    expect(calls.every(url => url.endsWith('/api/internal/atproto/session'))).toBe(true);
+  });
+
+  test('passes the sidecar’s refusal on with its status', async () => {
+    global.fetch = jest.fn(async url =>
+      String(url).endsWith('/session')
+        ? new Response(JSON.stringify({ accessJwt: 'jwt', did: 'did:plc:alice' }), { status: 200 })
+        : new Response(JSON.stringify({ error: 'WriteNotAllowed', message: 'no' }), { status: 400 })
+    );
+    const ctx = ctxFor({ webId: ALICE, params: { collection: 'app.bsky.feed.repost', rkey: 'r1' } });
+    const result = await service.actions.remove.handler.call(instance(), ctx);
+    expect(ctx.meta.$statusCode).toBe(400);
+    expect(result).toEqual({ error: 'WriteNotAllowed', message: 'no' });
+  });
+
+  test('answers 404 for an account with no ATProto identity and 503 with no internal token', async () => {
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ error: 'not found' }), { status: 404 }));
+    const ctx = ctxFor({ webId: ALICE, params: { collection: 'app.bsky.feed.repost', rkey: 'r1' } });
+    await expect(service.actions.remove.handler.call(instance(), ctx)).rejects.toMatchObject({ code: 404 });
+    await expect(service.actions.remove.handler.call(instance({ token: '' }), ctx)).rejects.toMatchObject({
+      code: 503
+    });
+  });
+});

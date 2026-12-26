@@ -36,7 +36,7 @@ describe('Fuseki runtime scalability contract', () => {
   });
 
   test('compacts grown TDB2 datasets before Fuseki starts, on by default with an off switch', () => {
-    // The hardened entrypoint (fuseki-exposure-guard.test.js) hands over to the compaction wrapper.
+    // The hardened entrypoint (fuseki-exposure-guard.test.ts) hands over to the compaction wrapper.
     expect(COMPOSE_SOURCE).toContain('FUSEKI_IMAGE_ENTRYPOINT: /fuseki-maintenance/entrypoint-with-compaction.sh');
     expect(COMPOSE_SOURCE).toContain("command: ['/jena-fuseki/fuseki-server'");
     expect(COMPOSE_SOURCE).toContain('./docker/fuseki:/fuseki-maintenance:ro');
@@ -44,7 +44,7 @@ describe('Fuseki runtime scalability contract', () => {
   });
 
   test('recovery always runs, a compaction problem never stops Fuseki, and the image entrypoint still runs', () => {
-    // Behaviour is covered in fuseki-compaction-recovery.test.js; this pins the wiring.
+    // Behaviour is covered in fuseki-compaction-recovery.test.ts; this pins the wiring.
     expect(WRAPPER_SOURCE).toContain('"${COMPACT}" --recover-only');
     expect(WRAPPER_SOURCE).toContain('exec ${FUSEKI_INNER_ENTRYPOINT:-/docker-entrypoint.sh} "$@"');
   });

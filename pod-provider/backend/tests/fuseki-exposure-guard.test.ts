@@ -37,7 +37,7 @@ describe('compose port exposure', () => {
     const fuseki = text.slice(text.indexOf('\n  fuseki:'), text.indexOf('\n  oxigraph:'));
     expect(fuseki).toContain("profiles: ['fuseki']");
     expect(fuseki).toContain("entrypoint: ['/bin/sh', '/opt/apods/hardened-entrypoint.sh']");
-    // fuseki-server, optionally with Jetty settings (fuseki-runtime-contract.test.js pins those).
+    // fuseki-server, optionally with Jetty settings (fuseki-runtime-contract.test.ts pins those).
     expect(fuseki).toContain("command: ['/jena-fuseki/fuseki-server'");
     expect(fuseki).toContain('./docker/fuseki/hardened-entrypoint.sh:/opt/apods/hardened-entrypoint.sh:ro');
     expect(fuseki).toMatch(/ADMIN_PASSWORD: \$\{SEMAPPS_TRIPLESTORE_PASSWORD:-\$\{SEMAPPS_JENA_PASSWORD:\?/);

@@ -10,7 +10,7 @@ on:
       - 'pod-provider/backend/scripts/proof-adsp-p1-prefer-local.js'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
-      - 'pod-provider/backend/tests/moleculer-fabric.test.js'
+      - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
       - 'pod-provider/docker-compose-test.yml'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker-compose-adsp-p1-locality.yml'

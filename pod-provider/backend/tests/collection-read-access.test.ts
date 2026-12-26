@@ -20,7 +20,7 @@ const oxigraph = require('oxigraph');
 const { ServiceBroker } = require('moleculer');
 const { getDatasetFromUri } = require('@semapps/ldp');
 
-const semapps = file => require(path.join(__dirname, '../node_modules/@semapps', file));
+const semapps = (file: string) => require(path.join(__dirname, '../node_modules/@semapps', file));
 const getCollection = semapps('activitypub/dist/services/activitypub/subservices/collection/actions/get.js').default;
 const WebAclResource = semapps('webacl/dist/services/resource/index.js').default;
 const WebAclCache = semapps('webacl/dist/services/cache/index.js').default;
@@ -55,8 +55,8 @@ const PREFIXES = `
   PREFIX acl: <http://www.w3.org/ns/auth/acl#>
   PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 `;
-const aclUri = uri => uri.replace(BASE, `${BASE}_acl/`);
-const readRight = (uri, agent, on = 'accessTo') =>
+const aclUri = (uri: string) => uri.replace(BASE, `${BASE}_acl/`);
+const readRight = (uri: string, agent: string, on = 'accessTo') =>
   `<${aclUri(uri)}#${on === 'default' ? 'Default' : ''}Read> a acl:Authorization ;
      acl:${on} <${uri}> ; acl:mode acl:Read ; ${agent} .`;
 const PUBLIC = 'acl:agentClass foaf:Agent';
@@ -87,10 +87,22 @@ function aliceData() {
   }`;
 }
 
-let broker;
-let stores;
-let queries;
-let accounts;
+// Moleculer params, metadata and action results are free-form in these stubs.
+interface StubContext {
+  params: any;
+  meta: any;
+}
+
+interface Account {
+  username: string;
+  webId: string;
+  deletedAt?: string;
+}
+
+let broker: any;
+let stores: Record<string, any>;
+let queries: string[];
+let accounts: Account[];
 
 beforeEach(async () => {
   stores = { alice: new oxigraph.Store(), bob: new oxigraph.Store() };
@@ -102,13 +114,15 @@ beforeEach(async () => {
 
 // Starting a broker takes a second, so the tests share one; the data and the cache are new for each.
 beforeAll(async () => {
-  const storeOf = ctx => {
+  const storeOf = (ctx: StubContext) => {
     const store = stores[ctx.params.dataset || ctx.meta.dataset];
     if (!store) throw new Error(`No dataset ${ctx.params.dataset || ctx.meta.dataset}`);
     return store;
   };
-  const ask = (ctx, uri, extra = '') =>
-    storeOf({ params: { dataset: getDatasetFromUri(uri) }, meta: {} }).query(`${PREFIXES} ASK { <${uri}> a ?t . ${extra} }`);
+  const ask = (_ctx: StubContext, uri: string, extra = '') =>
+    storeOf({ params: { dataset: getDatasetFromUri(uri) }, meta: {} }).query(
+      `${PREFIXES} ASK { <${uri}> a ?t . ${extra} }`
+    );
 
   broker = new ServiceBroker({
     logger: false,
@@ -123,29 +137,39 @@ beforeAll(async () => {
   });
   const services = {
     triplestore: {
-      query(ctx) {
+      query(ctx: StubContext) {
         queries.push(ctx.params.query);
         const result = storeOf(ctx).query(`${PREFIXES}${ctx.params.query}`);
         if (typeof result === 'boolean') return result;
-        return result.map(row =>
+        return result.map((row: Map<string, { value: string; datatype?: unknown }>) =>
           Object.fromEntries([...row.entries()].map(([k, v]) => [k, { value: v.value, datatype: v.datatype }]))
         );
       },
-      insert: ctx => storeOf(ctx).update(`INSERT DATA { GRAPH <${ctx.params.graphName}> { ${ctx.params.resource} } }`),
-      update: ctx => storeOf(ctx).update(ctx.params.query)
+      insert: (ctx: StubContext) =>
+        storeOf(ctx).update(`INSERT DATA { GRAPH <${ctx.params.graphName}> { ${ctx.params.resource} } }`),
+      update: (ctx: StubContext) => storeOf(ctx).update(ctx.params.query)
     },
-    'ldp.container': { exist: ctx => ask(ctx, ctx.params.containerUri, `<${ctx.params.containerUri}> a ldp:Container`) },
-    'ldp.resource': { exist: ctx => ask(ctx, ctx.params.resourceUri), get: ctx => ({ id: ctx.params.resourceUri }) },
-    'ldp.remote': { isRemote: ctx => !ctx.params.resourceUri.startsWith(BASE), getGraph: () => 'default' },
+    'ldp.container': {
+      exist: (ctx: StubContext) => ask(ctx, ctx.params.containerUri, `<${ctx.params.containerUri}> a ldp:Container`)
+    },
+    'ldp.resource': {
+      exist: (ctx: StubContext) => ask(ctx, ctx.params.resourceUri),
+      get: (ctx: StubContext) => ({ id: ctx.params.resourceUri })
+    },
+    'ldp.remote': {
+      isRemote: (ctx: StubContext) => !ctx.params.resourceUri.startsWith(BASE),
+      getGraph: () => 'default'
+    },
     'ldp.link-header': { register: () => {} },
     jsonld: {},
     'jsonld.context': { get: () => 'https://www.w3.org/ns/activitystreams' },
-    'jsonld.parser': { compact: ctx => ctx.params.input },
+    'jsonld.parser': { compact: (ctx: StubContext) => ctx.params.input },
     'activitypub.actor': {},
     'auth.account': { find: () => accounts },
-    'app-registrations': { isRegistered: ctx => [APP, INBOX_APP].includes(ctx.params.appUri) },
+    'app-registrations': { isRegistered: (ctx: StubContext) => [APP, INBOX_APP].includes(ctx.params.appUri) },
     'access-authorizations': {
-      getSpecialRights: ctx => (ctx.params.appUri === INBOX_APP ? ['apods:ReadInbox', 'apods:ReadOutbox'] : [])
+      getSpecialRights: (ctx: StubContext) =>
+        ctx.params.appUri === INBOX_APP ? ['apods:ReadInbox', 'apods:ReadOutbox'] : []
     }
   };
   for (const [name, actions] of Object.entries(services)) broker.createService({ name, actions });
@@ -166,11 +190,14 @@ beforeAll(async () => {
 
 afterAll(() => broker.stop());
 
-const read = (resourceUri, webId, { params, meta } = {}) =>
-  broker.call('activitypub.collection.get', { resourceUri, ...params }, { meta: { webId, ...meta } });
+const read = (
+  resourceUri: string,
+  webId?: string,
+  { params, meta }: { params?: Record<string, unknown>; meta?: Record<string, unknown> } = {}
+) => broker.call('activitypub.collection.get', { resourceUri, ...params }, { meta: { webId, ...meta } });
 
 /** What PUT /api/mute-lists/muted/visibility does to the list's rights. */
-const share = isPublic =>
+const share = (isPublic: boolean) =>
   ActivityPubMutedCollectionService.methods.ensurePublicReadOnMutedCollection.call(
     { resolveActorDataset: async () => 'alice' },
     broker,
@@ -214,11 +241,14 @@ describe('a collection nobody was given access to', () => {
       await expect(read(PAGED, BOB, { meta: { queryString: { beforeEq: cursor } } })).rejects.toMatchObject(FORBIDDEN);
     }
     expect(queries.some(query => query.includes('itemExists'))).toBe(false);
-    await expect(read(PAGED, ALICE, { params: { afterEq: BOB } })).resolves.toMatchObject({ partOf: PAGED, items: [BOB] });
+    await expect(read(PAGED, ALICE, { params: { afterEq: BOB } })).resolves.toMatchObject({
+      partOf: PAGED,
+      items: [BOB]
+    });
   });
 
   test('is served with a capability for it from its owner, and only that', async () => {
-    const capability = (issuer, uri, mode = 'acl:Read') => ({
+    const capability = (issuer: string, uri: string, mode = 'acl:Read') => ({
       meta: {
         authorization: {
           capabilityPresentation: {
@@ -260,11 +290,11 @@ describe('other collections', () => {
   });
 
   test("rights are looked up in the collection's Pod, and the caller's Pod is kept", async () => {
-    const seen = [];
+    const seen: unknown[] = [];
     broker.createService({
       name: 'caller',
       actions: {
-        async read(ctx) {
+        async read(ctx: StubContext & { call: (action: string, params: unknown) => Promise<unknown> }) {
           const result = await ctx.call('activitypub.collection.get', { resourceUri: `${ALICE}/followers` });
           seen.push(ctx.meta.dataset);
           return result;
@@ -288,7 +318,7 @@ describe('other collections', () => {
   });
 
   test('the views of a collection follow its rights', async () => {
-    const view = webId =>
+    const view = (webId: string) =>
       broker.call(
         'fep-5bf0-collection-views.getView',
         { resourceUri: `${ALICE}/inbox/streams/likes`, webId },
@@ -347,7 +377,7 @@ describe('collections without rights', () => {
         opened: 2,
         failed: ['broken']
       });
-      const lines = error.mock.calls.map(([message]) => message);
+      const lines = error.mock.calls.map(([message]) => String(message));
       expect(lines.some(line => line.includes('gone'))).toBe(false);
       expect(lines.at(-1)).toContain('in 1 of 2 Pods. 1 failed, run this again for: broken');
     } finally {

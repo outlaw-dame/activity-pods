@@ -50,7 +50,7 @@ describe('user-settings hashtag follows', () => {
       return preferenceResource['@id'];
     };
 
-    const ctx = {
+    const ctx: { meta: Record<string, unknown>; params: object; call: jest.Mock } = {
       meta: {
         webId: 'http://localhost:3000/alice/profile/card#me'
       },
@@ -180,16 +180,16 @@ describe('user-settings hashtag follows', () => {
     const ALICE = 'http://localhost:3000/alice/profile/card#me';
     const APP = 'https://memory.example/app';
 
-    function createAppContext(scope) {
+    function createAppContext(scope: string) {
       const { service, ctx } = createServiceContext();
-      const owners = [];
+      const owners: string[] = [];
       const list = service.listByContainer;
-      service.listByContainer = async (c, webId, container, options) => {
+      service.listByContainer = async (c: unknown, webId: string, container: string, options: unknown) => {
         owners.push(webId);
         return list(c, webId, container, options);
       };
       const create = service.createSettingsResource;
-      service.createSettingsResource = async (c, webId, container, data) => {
+      service.createSettingsResource = async (c: unknown, webId: string, container: string, data: unknown) => {
         owners.push(webId);
         return create(c, webId, container, data);
       };
@@ -209,11 +209,11 @@ describe('user-settings hashtag follows', () => {
       expect(followed.data.canonicalAccountId).toBe(ALICE);
       ctx.params = {};
       const listed = await serviceDefinition.actions.listFollowedHashtags.call(service, ctx);
-      expect(listed.data.hashtags.map(item => item.tag)).toEqual(['jazz', 'vinyl']);
+      expect(listed.data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['jazz', 'vinyl']);
       ctx.params = {};
       ctx.meta.$query = { tag: 'jazz' };
       const left = await serviceDefinition.actions.unfollowHashtag.call(service, ctx);
-      expect(left.data.hashtags.map(item => item.tag)).toEqual(['vinyl']);
+      expect(left.data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['vinyl']);
 
       expect(new Set(owners)).toEqual(new Set([ALICE]));
       for (const [action, params] of ctx.call.mock.calls) {
@@ -244,10 +244,10 @@ describe('user-settings hashtag follows', () => {
 
   test('two changes made at once both count', async () => {
     const { service, ctx } = createServiceContext();
-    const follow = tag =>
+    const follow = (tag: string) =>
       serviceDefinition.actions.followHashtag.call(service, { ...ctx, params: { data: { tag } } });
     await Promise.all([follow('jazz'), follow('vinyl'), follow('blues')]);
     const listed = await serviceDefinition.actions.listFollowedHashtags.call(service, { ...ctx, params: {} });
-    expect(listed.data.hashtags.map(item => item.tag)).toEqual(['blues', 'jazz', 'vinyl']);
+    expect(listed.data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['blues', 'jazz', 'vinyl']);
   });
 });

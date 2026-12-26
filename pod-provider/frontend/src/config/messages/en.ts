@@ -24,6 +24,7 @@ export default {
       ignore_contact_request: 'Ignore contact request',
       login: 'Login with an account',
       open_app: 'Open application',
+      app_settings: 'Application settings',
       link_atproto_account: 'Link your ATProto account',
       delete_app: 'Delete application',
       open: 'Open',
@@ -196,6 +197,7 @@ export default {
     authorization: {
       required: 'Required access',
       optional: 'Optional access',
+      toggle_permission: 'Allow %{permission}',
       read: 'Read',
       append: 'Append',
       write: 'Write',

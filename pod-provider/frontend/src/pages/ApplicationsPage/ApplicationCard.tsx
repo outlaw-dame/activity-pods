@@ -44,8 +44,10 @@ const useStyles = makeStyles((theme: Theme) => ({
   appChip: {
     // backgroundColor: '#8bd78b',
     marginTop: 6,
+    marginRight: 8,
     [theme.breakpoints.up('sm')]: {
       marginTop: 0,
+      marginRight: 0,
       position: 'absolute',
       top: 16,
       right: 16

@@ -299,7 +299,7 @@ describe('links from an actor profile', () => {
       getBlockedCollectionSharingStateByCollectionUri: jest.fn(async () => ({ public: false }))
     };
     const ctx = {
-      call: jest.fn(async (action: string, _params?: any) => {
+      call: jest.fn(async (...[action]: [action: string, params?: any]) => {
         if (action === 'auth.account.findByWebId') return { username: 'alice' };
         if (action === 'activitypub.actor.get') {
           return { id: ALICE, blocked: 'http://localhost:3000/bob/blocked', blocks: `${ALICE}/blocks` };

@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const glob: typeof import('glob') = require('glob');
+// The backend's glob (7.x) ships no types; this is the one call the test makes.
+const glob: { sync(pattern: string, options: { cwd: string; nodir: boolean }): string[] } = require('glob');
 const { createMoleculerFabricConfig } = require('../config/moleculer-fabric');
 
 // The data migrations call repair.* actions without checking that the service exists. The repair service sat under

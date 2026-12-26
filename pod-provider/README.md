@@ -61,6 +61,10 @@ Example:
 export PROVIDER_ACTORS="alice,https://example.org/bob"
 ```
 
+#### Disabling a Pod
+
+A provider can disable a Pod, and enable it again, on Settings > Pods (`POST /api/dashboard/provider/pods/disable` and `/enable`, with `{ "webId": "..." }`). While a Pod is disabled its owner can't sign in, and apps can't act for them over ActivityPub, Solid or ATProto. Nothing is deleted: the profile and posts stay up and other servers can still deliver to it. A provider's own Pod and groups can't be disabled, and with `PROVIDER_ACTORS=*` nobody's can, because everyone is a provider. See `backend/middlewares/pod-access.mts`.
+
 ### Launch the frontend
 
 ```bash

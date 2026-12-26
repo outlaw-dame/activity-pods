@@ -1,10 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { useLocaleState, useTranslate } from 'react-admin';
-import { useQuery } from 'react-query';
+import { useLocaleState, useNotify, useTranslate } from 'react-admin';
+import { useMutation, useQuery, useQueryClient } from 'react-query';
 import {
   Alert,
   Box,
+  Button,
   CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
   Table,
   TableBody,
   TableCell,
@@ -18,6 +24,7 @@ import PageHeader from '../../layout/PageHeader';
 import SearchField from '../../layout/SearchField';
 import SurfaceCard from '../../layout/SurfaceCard';
 import { colors } from '../../config/tokens';
+import { timeAgo } from '../../utils/timeAgo';
 import { dashboardApi } from './dashboardApi';
 
 type Pod = {
@@ -25,17 +32,36 @@ type Pod = {
   username?: string;
   email?: string;
   createdAt?: string;
+  /** Set on the account itself, which this page can't change. */
   suspended?: boolean;
+  /** Disabled from this page; null when the server couldn't tell. */
+  disabled?: boolean | null;
+  /** False for a provider's own Pod and for a group. */
+  canDisable?: boolean;
+  /** When the owner or one of their apps last used the Pod; null when nothing was recorded yet. */
+  lastActiveAt?: string | null;
+  openIncidents?: number;
 };
 
-type SortKey = 'username' | 'email' | 'createdAt' | 'suspended';
+type SortKey = 'status' | 'lastActiveAt' | 'username' | 'email' | 'createdAt' | 'openIncidents';
 
 const COLUMNS: { key: SortKey; label: string }[] = [
-  { key: 'suspended', label: 'Status' },
-  { key: 'username', label: 'Name' },
-  { key: 'email', label: 'Email' },
-  { key: 'createdAt', label: 'Created' }
+  { key: 'status', label: 'pod_status' },
+  { key: 'lastActiveAt', label: 'pod_last_activity' },
+  { key: 'username', label: 'pod_name' },
+  { key: 'email', label: 'pod_email' },
+  { key: 'createdAt', label: 'pod_created' },
+  { key: 'openIncidents', label: 'pod_incidents' }
 ];
+
+const statusOf = (pod: Pod) => {
+  if (pod.disabled) return 'pod_disabled';
+  return pod.suspended ? 'pod_suspended' : 'pod_active';
+};
+
+const nameOf = (pod: Pod) => pod.username || pod.webId;
+
+const sortValue = (pod: Pod, key: SortKey) => String((key === 'status' ? statusOf(pod) : pod[key]) ?? '');
 
 export const ProviderPodsPage: React.FC = () => {
   const translate = useTranslate();
@@ -47,13 +73,34 @@ export const ProviderPodsPage: React.FC = () => {
     () => dashboardApi.listProviderPods(),
     { retry: false }
   );
+  const notify = useNotify();
+  const queryClient = useQueryClient();
+  // The Pod stays set while the dialog closes, so its name doesn't vanish from the title.
+  const [toDisable, setToDisable] = useState<Pod | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const change = useMutation<unknown, Error, { pod: Pod; disabled: boolean }>(
+    ({ pod, disabled }) => dashboardApi.setProviderPodDisabled(pod.webId, disabled),
+    {
+      onSuccess: (_result, { pod, disabled }) =>
+        notify(disabled ? 'app.dashboard.pod_now_disabled' : 'app.dashboard.pod_now_enabled', {
+          type: 'success',
+          messageArgs: { name: nameOf(pod) }
+        }),
+      onError: err => notify(err.message, { type: 'error' }),
+      // Whatever came back, show what the server now says.
+      onSettled: () => {
+        setConfirming(false);
+        return queryClient.invalidateQueries('providerPods');
+      }
+    }
+  );
 
   const pods = useMemo(() => {
     const query = search.trim().toLowerCase();
     return (data?.data ?? [])
       .filter(pod => [pod.webId, pod.username, pod.email].some(value => (value ?? '').toLowerCase().includes(query)))
       .sort((a, b) => {
-        const result = String(a[sort.key] ?? '').localeCompare(String(b[sort.key] ?? ''), locale, { numeric: true });
+        const result = sortValue(a, sort.key).localeCompare(sortValue(b, sort.key), locale, { numeric: true });
         return sort.order === 'asc' ? result : -result;
       });
   }, [data, search, sort, locale]);
@@ -63,7 +110,7 @@ export const ProviderPodsPage: React.FC = () => {
 
   let emptyMessage = null;
   if (!isLoading && !error && pods.length === 0) {
-    emptyMessage = search ? translate('app.dashboard.no_results') : 'No pods found.';
+    emptyMessage = search ? translate('app.dashboard.no_results') : translate('app.dashboard.no_pods');
   }
 
   return (
@@ -114,10 +161,11 @@ export const ProviderPodsPage: React.FC = () => {
                         direction={sort.key === key ? sort.order : 'asc'}
                         onClick={() => toggleSort(key)}
                       >
-                        {label}
+                        {translate(`app.dashboard.${label}`)}
                       </TableSortLabel>
                     </TableCell>
                   ))}
+                  <TableCell>{translate('app.dashboard.pod_actions')}</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -130,11 +178,14 @@ export const ProviderPodsPage: React.FC = () => {
                             width: 10,
                             height: 10,
                             borderRadius: '50%',
-                            backgroundColor: pod.suspended ? colors.danger : colors.success
+                            backgroundColor: pod.disabled || pod.suspended ? colors.danger : colors.success
                           }}
                         />
-                        {pod.suspended ? 'Suspended' : 'Active'}
+                        {translate(`app.dashboard.${statusOf(pod)}`)}
                       </Box>
+                    </TableCell>
+                    <TableCell title={pod.lastActiveAt ? new Date(pod.lastActiveAt).toLocaleString(locale) : undefined}>
+                      {timeAgo(pod.lastActiveAt, locale) ?? '—'}
                     </TableCell>
                     <TableCell>
                       <Typography
@@ -151,11 +202,46 @@ export const ProviderPodsPage: React.FC = () => {
                           '&:hover': { textDecoration: 'underline' }
                         }}
                       >
-                        {pod.username || pod.webId}
+                        {nameOf(pod)}
                       </Typography>
                     </TableCell>
                     <TableCell>{pod.email ?? '—'}</TableCell>
                     <TableCell>{pod.createdAt ? new Date(pod.createdAt).toLocaleDateString(locale) : '—'}</TableCell>
+                    <TableCell>
+                      <Box
+                        component="span"
+                        sx={pod.openIncidents ? { fontWeight: 500, color: colors.dangerText } : undefined}
+                      >
+                        {pod.openIncidents ?? 0}
+                      </Box>
+                    </TableCell>
+                    <TableCell>
+                      {pod.disabled === true && (
+                        <Button
+                          size="small"
+                          aria-label={translate('app.dashboard.pod_enable_named', { name: nameOf(pod) })}
+                          disabled={change.isLoading}
+                          onClick={() => change.mutate({ pod, disabled: false })}
+                          sx={{ minHeight: 32, color: colors.successText }}
+                        >
+                          {translate('app.dashboard.pod_enable')}
+                        </Button>
+                      )}
+                      {pod.disabled === false && pod.canDisable && (
+                        <Button
+                          size="small"
+                          aria-label={translate('app.dashboard.pod_disable_named', { name: nameOf(pod) })}
+                          disabled={change.isLoading}
+                          onClick={() => {
+                            setToDisable(pod);
+                            setConfirming(true);
+                          }}
+                          sx={{ minHeight: 32, color: colors.dangerText }}
+                        >
+                          {translate('app.dashboard.pod_disable')}
+                        </Button>
+                      )}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -163,6 +249,35 @@ export const ProviderPodsPage: React.FC = () => {
           </TableContainer>
         </SurfaceCard>
       )}
+
+      <Dialog
+        open={confirming}
+        onClose={() => !change.isLoading && setConfirming(false)}
+        aria-labelledby="disable-pod-title"
+        aria-describedby="disable-pod-help"
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle id="disable-pod-title">
+          {translate('app.dashboard.pod_disable_title', { name: toDisable ? nameOf(toDisable) : '' })}
+        </DialogTitle>
+        <DialogContent>
+          <DialogContentText id="disable-pod-help">{translate('app.dashboard.pod_disable_help')}</DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setConfirming(false)} disabled={change.isLoading}>
+            {translate('ra.action.cancel')}
+          </Button>
+          <Button
+            variant="contained"
+            color="error"
+            disabled={change.isLoading}
+            onClick={() => toDisable && change.mutate({ pod: toDisable, disabled: true })}
+          >
+            {translate('app.dashboard.pod_disable')}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </>
   );
 };

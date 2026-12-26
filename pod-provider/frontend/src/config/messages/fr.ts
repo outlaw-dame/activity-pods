@@ -198,7 +198,6 @@ export default {
     authorization: {
       required: 'Accès requis',
       optional: 'Accès optionnel',
-      toggle_permission: 'Autoriser %{permission}',
       read: 'Lire',
       append: 'Enrichir',
       write: 'Écrire',

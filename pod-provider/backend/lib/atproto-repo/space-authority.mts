@@ -171,13 +171,13 @@ function storedPolicy(db: Database, space: string): Policy | null {
 
 /**
  * The policy of a space this account governs, or SpaceNotFound when it has none (or was deleted). A space the
- * provider's moderators hid answers SpaceTakendown, except where `allowHidden` (its authority reading it).
+ * provider's moderators hid answers the lexicon's RepoTakendown, except where `allowHidden` (its authority reading it).
  */
 export function activePolicy(db: Database, space: string, { allowHidden = false } = {}): Policy {
   const row = spaceRow(db, space);
   const policy = storedPolicy(db, space);
   if (!row || row.deleted_at || !policy) throw repoError('Space not found', 400, 'SpaceNotFound');
-  if (row.hidden_at && !allowHidden) throw repoError('Space has been taken down', 400, 'SpaceTakendown');
+  if (row.hidden_at && !allowHidden) throw repoError('Space has been taken down', 400, 'RepoTakendown');
   return policy;
 }
 

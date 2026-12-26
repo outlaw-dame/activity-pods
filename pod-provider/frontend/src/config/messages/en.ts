@@ -218,10 +218,10 @@ export default {
         'A mute works as if I made it in Settings: it stays on my Pod and applies in every app. The muted account is not told. The app can also remove any of my mutes.',
       read_moderation: 'See my filters, mutes, blocks and moderation settings',
       read_moderation_help:
-        'The app uses them to hide what I asked to hide, the same way my other apps do. It cannot change them.',
+        'The app uses them to hide what I asked to hide, the same way my other apps do. It also sees the hashtags and feeds I follow. It cannot change any of these.',
       write_moderation: 'Change my filters and moderation settings, and mute accounts for me',
       write_moderation_help:
-        'The app can read my filters, mutes, blocks and moderation settings, add, change and remove filters and settings, and mute accounts for me (a mute applies in every app). A block it adds stays in Settings only, and it can remove a block or mute only if I also let it block or mute for me.',
+        'The app can read my filters, mutes, blocks and moderation settings, add, change and remove filters and settings, and mute accounts for me (a mute applies in every app). A block it adds stays in Settings only, and it can remove a block or mute only if I also let it block or mute for me. It can also see, follow and unfollow hashtags and feeds for me.',
       unknown: 'Unknown special right "%{key}"'
     },
     card: {

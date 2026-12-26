@@ -113,6 +113,44 @@ describe('user-settings saved feeds', () => {
     expect(none.call).not.toHaveBeenCalledWith('atproto.block-enforcement.getSavedFeeds', expect.anything());
   });
 
+  it('an app the owner approved for its preferences reads and pins feeds, each with its own right', async () => {
+    const appCtx = (data?: Record<string, unknown>) => ({
+      meta: {
+        webId: 'https://memory.example/app',
+        impersonatedUser: ALICE,
+        tokenPayload: { scope: 'openid profile offline_access webid' }
+      },
+      params: data ? { data } : {},
+      call: jest.fn(async () => ({ items: [], changed: true }))
+    });
+    const holding = (...scopes: string[]) => {
+      const service = createService();
+      service.findAppConsentForClient = jest.fn(async () => null);
+      service.appSpecialRightPermissions = jest.fn(async () => scopes);
+      return service;
+    };
+    const pin = { type: 'feed', value: FEED, pinned: true };
+
+    const reads = appCtx();
+    await serviceDefinition.actions.listSavedFeeds.call(holding('read:moderation'), reads);
+    expect(reads.call).toHaveBeenCalledWith('atproto.block-enforcement.getSavedFeeds', { ownerUri: ALICE });
+
+    const pins = appCtx(pin);
+    await serviceDefinition.actions.updateSavedFeed.call(holding('write:moderation'), pins);
+    expect(pins.call).toHaveBeenCalledWith(
+      'atproto.block-enforcement.updateSavedFeed',
+      expect.objectContaining({ ownerUri: ALICE, pinned: true })
+    );
+
+    for (const scope of ['read:moderation', 'write:blocks', 'write:mutes']) {
+      const refused = appCtx(pin);
+      await expect(serviceDefinition.actions.updateSavedFeed.call(holding(scope), refused)).rejects.toMatchObject({
+        code: 403
+      });
+      expect(refused.call).not.toHaveBeenCalled();
+    }
+  });
+
   it('the owner can grant an app the feed permissions in its app consent', async () => {
     expect(KNOWN_CONSENT_SCOPES.has('read:feeds')).toBe(true);
     expect(KNOWN_CONSENT_SCOPES.has('write:feeds')).toBe(true);

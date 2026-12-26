@@ -10,10 +10,11 @@
  * request. This is a safe subset of the ATProto create/put/delete lexicons,
  * NOT a full PDS or a deployed HTTP gateway.
  */
+import { isRecordCollectionNsid } from './record-collection-nsid.mjs';
+
 const DID=/^did:plc:[a-z2-7]{24}$/u;
 const CID=/^bafyre[a-z2-7]{53}$/u;
 const REV=/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u;
-const COLL=/^[a-z][a-z0-9]*(?:\.[a-z0-9][a-z0-9-]*){2,}$/u;
 const RKEY=/^[A-Za-z0-9._~:-]{1,512}$/u;
 const MAX_BODY=96*1024;
 const METHODS=new Map([
@@ -67,7 +68,7 @@ function requestShape(body,action){
   const allowed=new Set(['repo','collection','rkey','record','swapCommit','swapRecord']);
   if(Object.keys(body).some(k=>!allowed.has(k)) ||
      typeof body.repo!=='string'||!DID.test(body.repo) ||
-     typeof body.collection!=='string'||!COLL.test(body.collection)||
+     typeof body.collection!=='string'||!isRecordCollectionNsid(body.collection)||
      typeof body.rkey!=='string'||!RKEY.test(body.rkey)||
      typeof body.swapCommit!=='string'||!CID.test(body.swapCommit)||
      (body.swapRecord!==undefined&&body.swapRecord!==null&&

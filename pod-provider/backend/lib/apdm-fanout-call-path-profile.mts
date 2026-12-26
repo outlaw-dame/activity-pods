@@ -35,6 +35,8 @@ const { classifyQueryOperation, normalizeQueryShape } = require('./apdm-phase11-
 export interface FanoutCallPathProfileOptions {
   enabled?: unknown;
   rootAction?: string;
+  /** More root actions to trace besides rootAction, e.g. the settings API calls that block or mute. */
+  extraRootActions?: string[];
   outputPath?: string;
   maxPaths?: number;
   maxContexts?: number;
@@ -139,7 +141,7 @@ export function createFanoutCallPathProfile(options: FanoutCallPathProfileOption
 
   const traceStorage = new AsyncLocalStorage<Trace>();
   const pathStorage = new AsyncLocalStorage<string>();
-  const rootAction = options.rootAction || DEFAULT_ROOT_ACTION;
+  const rootActions = new Set([options.rootAction || DEFAULT_ROOT_ACTION, ...(options.extraRootActions || [])]);
   const outputPath = path.resolve(options.outputPath || './apdm-fanout-call-path-profile.jsonl');
   const maxPaths = Number.isInteger(options.maxPaths) && options.maxPaths! > 0 ? options.maxPaths! : DEFAULT_MAX_PATHS;
   const maxContexts =
@@ -318,7 +320,7 @@ export function createFanoutCallPathProfile(options: FanoutCallPathProfileOption
       const actionName = safeActionName(action && action.name);
       return async function apdmFanoutProfiledAction(ctx) {
         const currentTrace = traceStorage.getStore();
-        const isRoot = actionName === rootAction && !currentTrace;
+        const isRoot = rootActions.has(actionName) && !currentTrace;
         const trace = currentTrace || (isRoot ? newTrace(ctx) : undefined);
         if (!trace) return next(ctx);
 

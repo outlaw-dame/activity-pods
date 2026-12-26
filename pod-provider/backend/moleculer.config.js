@@ -138,7 +138,8 @@ function createPodCellMiddlewares() {
     outputPath: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT,
     recipientCount: CONFIG.APDM_PHASE8_RECIPIENT_COUNT,
     caseLabel: CONFIG.APDM_PHASE8_CASE_LABEL,
-    variant: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_VARIANT
+    variant: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_VARIANT,
+    extraRootActions: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_ROOTS
   });
 
   // In a replicated Pod cell, SemApps' ontology registry is broker-local

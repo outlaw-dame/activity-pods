@@ -47,22 +47,27 @@ describe('check-no-new-javascript', () => {
   });
 
   test('reports added and TypeScript-to-JavaScript renamed files outside the allow list', () => {
+    // git diff -z: each field ends with NUL; a rename has its status, then the old and the new path.
     const nameStatus = [
-      'A\tpod-provider/backend/utils/new-helper.js',
-      'A\tpod-provider/backend/utils/new-helper.mts',
-      'A\tpod-provider/frontend/src/NewPage.jsx',
-      'A\tapp-framework/app/services/upstream.js',
-      'A\tpod-provider/frontend/dist/bundle.js',
-      'A\teslint.config.mjs',
-      'R100\tpod-provider/backend/old-name.js\tpod-provider/backend/new-name.js',
-      'R087\tpod-provider/backend/utils/converted.mts\tpod-provider/backend/utils/converted.js',
-      'R100\tpod-provider/backend/utils/x.js\tpod-provider/backend/utils/x.mts',
-      ''
-    ].join('\n');
+      ['A', 'pod-provider/backend/utils/new-helper.js'],
+      ['A', 'pod-provider/backend/utils/new-helper.mts'],
+      ['A', 'pod-provider/frontend/src/NewPage.jsx'],
+      ['A', 'app-framework/app/services/upstream.js'],
+      ['A', 'pod-provider/frontend/dist/bundle.js'],
+      ['A', 'eslint.config.mjs'],
+      ['R100', 'pod-provider/backend/old-name.js', 'pod-provider/backend/new-name.js'],
+      ['R087', 'pod-provider/backend/utils/converted.mts', 'pod-provider/backend/utils/converted.js'],
+      ['R100', 'pod-provider/backend/utils/x.js', 'pod-provider/backend/utils/x.mts'],
+      ['A', 'pod-provider/backend/utils/café\ttab "quoted".js']
+    ]
+      .flat()
+      .map(field => `${field}\0`)
+      .join('');
     expect(newJavaScriptFiles(nameStatus, allowList)).toEqual([
       'pod-provider/backend/utils/new-helper.js',
       'pod-provider/frontend/src/NewPage.jsx',
-      'pod-provider/backend/utils/converted.js'
+      'pod-provider/backend/utils/converted.js',
+      'pod-provider/backend/utils/café\ttab "quoted".js'
     ]);
   });
 

@@ -75,18 +75,25 @@ export const isAllowed = (file: string, patterns: readonly RegExp[]): boolean =>
   patterns.some(pattern => pattern.test(file));
 
 /**
- * The JavaScript files a change adds, outside the allow list, from `git diff --name-status -M --diff-filter=AR`:
- * an added file, or a rename whose new name is JavaScript and whose old name was not.
+ * The JavaScript files a change adds, outside the allow list, from `git diff -z --name-status -M --diff-filter=AR`:
+ * an added file, or a rename whose new name is JavaScript and whose old name was not. The output is NUL-delimited
+ * (status, then one path, or two for a rename or copy), so a path with non-ASCII characters, tabs or quotes is read
+ * as it is instead of in Git's quoted form.
  */
 export const newJavaScriptFiles = (nameStatus: string, patterns: readonly RegExp[]): string[] => {
   const added: string[] = [];
-  for (const line of nameStatus.split('\n')) {
-    if (line.trim() === '') continue;
-    const [status = '', first = '', second] = line.split('\t');
+  const fields = nameStatus.split('\0');
+  let index = 0;
+  while (index < fields.length) {
+    const status = (fields[index++] ?? '').trim();
+    if (status === '') continue;
+    const twoPaths = status.startsWith('R') || status.startsWith('C');
+    const first = fields[index++] ?? '';
+    const second = twoPaths ? (fields[index++] ?? '') : undefined;
     let file: string | undefined;
     if (status === 'A') file = first;
     else if (status.startsWith('R') && second !== undefined && !isJavaScript(first)) file = second;
-    if (file !== undefined && isJavaScript(file) && !isAllowed(file, patterns)) added.push(file);
+    if (file !== undefined && file !== '' && isJavaScript(file) && !isAllowed(file, patterns)) added.push(file);
   }
   return added;
 };
@@ -104,7 +111,7 @@ const main = (args: readonly string[]) => {
     (process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF}` : 'origin/master');
   const allowListFile = path.resolve(root, argument(args, '--allowlist') || '.github/javascript-allowlist.txt');
   const patterns = parseAllowList(fs.readFileSync(allowListFile, 'utf8'));
-  const nameStatus = git('-C', root, 'diff', '--name-status', '-M', '--diff-filter=AR', `${base}...HEAD`);
+  const nameStatus = git('-C', root, 'diff', '-z', '--name-status', '-M', '--diff-filter=AR', `${base}...HEAD`);
   const added = newJavaScriptFiles(nameStatus, patterns);
   if (added.length === 0) {
     console.log(`No new JavaScript files since ${base}.`);

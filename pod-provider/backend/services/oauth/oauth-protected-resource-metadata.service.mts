@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { withoutTrailingSlash } from '../../utils/oauth-security.mts';
 
 /** The parts of the service the action uses. */
 interface ProtectedResourceMetadataServiceThis {
@@ -17,8 +18,11 @@ export const OauthProtectedResourceMetadataService = {
   name: 'oauth-protected-resource-metadata',
 
   settings: {
-    resource: process.env.OAUTH_PROTECTED_RESOURCE_URL || baseUrl,
-    authorizationServer: process.env.OAUTH_AUTHORIZATION_SERVER_URL || process.env.OAUTH_ISSUER || baseUrl
+    // Origins without a trailing slash: ATProto clients refuse an issuer that ends in one, and stop signing in.
+    resource: withoutTrailingSlash(process.env.OAUTH_PROTECTED_RESOURCE_URL || baseUrl),
+    authorizationServer: withoutTrailingSlash(
+      process.env.OAUTH_AUTHORIZATION_SERVER_URL || process.env.OAUTH_ISSUER || baseUrl
+    )
   },
 
   actions: {

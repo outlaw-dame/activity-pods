@@ -49,7 +49,7 @@ to Oxigraph, which has no permission layer at all.
 
 ## Tests
 
-- `backend/tests/ldp-write-permissions.test.js`: modes, owner rule (a WebID that only shares a prefix is not the owner),
+- `backend/tests/ldp-write-permissions.test.ts`: modes, owner rule (a WebID that only shares a prefix is not the owner),
   applications, PATCH body parsing, off switch.
 - `backend/scripts/proof-ldp-write-permissions.js` (`yarn proof:ldp-write-permissions`, run by the Backend workflow
   against `semapps/jena-fuseki-webacl`): the control run must show the gap, the protected run must refuse every attack

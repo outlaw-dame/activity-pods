@@ -5,7 +5,7 @@
 // the caller sets no User-Agent. Front doors that block scripted clients refuse that name: flipboard.social
 // answered 403 to every fetch of a sender's key, signed or not, so none of its deliveries could be checked.
 //
-// With this patch node-fetch sends the name utils/outbound-user-agent.js resolves for the Pod provider
+// With this patch node-fetch sends the name utils/outbound-user-agent.mts resolves for the Pod provider
 // ("ActivityPods/<version> (+<provider origin>/)", the way Mastodon names itself) whenever the caller set none.
 // ACTIVITYPODS_OUTBOUND_USER_AGENT=off leaves node-fetch's own name in place.
 const fs = require('fs');

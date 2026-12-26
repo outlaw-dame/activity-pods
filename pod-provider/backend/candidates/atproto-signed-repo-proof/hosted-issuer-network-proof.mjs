@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import { openHostedIssuerClient } from './hosted-issuer-https.mjs';
 
 const digest = cert => crypto.createHash('sha256').update(new crypto.X509Certificate(cert).raw).digest('hex');
@@ -55,7 +55,7 @@ export async function proveHostedIssuerNetwork({directory, certificateDirectory,
       ...transport,coordinatorCertSha256:digest(certs.alternate.certPem)
     });
     const authorityUrl=new URL('./account-reservation-authority.mjs',import.meta.url).href;
-    const modeUrl=new URL('../../utils/paper-release-mode.js',import.meta.url).href;
+    const modeUrl=new URL('../../utils/paper-release-mode.mts',import.meta.url).href;
     // Synthetic trust is injected only into this disposable CI child. Its
     // environment is otherwise the exact helper allowlist, with separate files.
     child=spawn(process.execPath,['--input-type=module','--eval',

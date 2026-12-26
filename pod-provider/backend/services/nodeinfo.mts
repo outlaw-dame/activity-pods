@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { NodeinfoService } from '@semapps/nodeinfo';
-import paperReleaseMode from '../utils/paper-release-mode.js';
+import paperReleaseMode from '../utils/paper-release-mode.mts';
 import { invitationRequired } from '../utils/provider-invitations.mts';
 
 // config/config.js is still CommonJS, and package.json is read as require() reads it.

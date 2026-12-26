@@ -1,0 +1,63 @@
+name: Backups
+
+# The backup service and the restore tool (pod-provider/backend/services/backup.service.mts, lib/backup/,
+# scripts/backup-restore.mts): their unit tests only, against a stub Oxigraph server, a stub S3 endpoint and
+# in-memory storage, in about a minute. The Oxigraph side (patch 0005's completion line) is checked by the image
+# smoke test in oxigraph-image.yml, which runs on any change under pod-provider/oxigraph/.
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/services/backup.service.mts'
+      - 'pod-provider/backend/lib/backup/**'
+      - 'pod-provider/backend/scripts/backup-restore.mts'
+      - 'pod-provider/backend/tests/backup-*.test.[jt]s'
+      - 'pod-provider/backend/lib/atproto-repo/sqlite-repo-store.mts'
+      - 'pod-provider/oxigraph/patches/0005-backup-completion-line.patch'
+      - '.github/workflows/backup-restore.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+
+      - name: Install backend dependencies (no build scripts but better-sqlite3's)
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          yarn install --frozen-lockfile --ignore-scripts --non-interactive
+          npm rebuild better-sqlite3
+
+      - name: Load the service and the restore tool in plain Node
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node -e "require('./services/backup.service.mts')"
+          node scripts/backup-restore.mts --help
+
+      - name: Backup and restore tests
+        run: |
+          npm exec --yes \
+            --package=jest@29.7.0 \
+            --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 \
+            -- \
+            jest --testEnvironment=node \
+              --roots=pod-provider/backend/tests \
+              --testPathPattern='backup|repair-service-loaded'

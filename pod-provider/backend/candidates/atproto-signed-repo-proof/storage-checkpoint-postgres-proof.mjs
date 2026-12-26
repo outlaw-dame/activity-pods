@@ -6,7 +6,7 @@ import {Buffer} from 'node:buffer';
 import {spawn} from 'node:child_process';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
-import tls from '../../utils/paper-postgres-tls.js';
+import tls from '../../utils/paper-postgres-tls.mts';
 import {openDisposableVerifiedCheckpointStore} from './storage-checkpoint-postgres-session.mjs';
 import {proveSignedCheckpointPersistence} from './storage-checkpoint-signed-persistence-proof.mjs';
 import pg from 'pg';

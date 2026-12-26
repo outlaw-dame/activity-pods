@@ -10,8 +10,8 @@
  * This candidate uses real PostgreSQL 18 and real Fuseki HTTP only in a
  * strictly disposable local CI fixture. No production service registration.
  */
-import releaseMode from '../../utils/paper-release-mode.js';
-import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+import releaseMode from '../../utils/paper-release-mode.mts';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.mts';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
 import { signScopedDatasetClaim, verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';

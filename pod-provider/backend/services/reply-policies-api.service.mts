@@ -1,6 +1,10 @@
 import moleculer from 'moleculer';
+import { resolveActingAccount, type ActingAccountContext } from '../utils/app-acting-account.mts';
 
 const { MoleculerError } = moleculer.Errors;
+
+/** This provider's base address. */
+const providerBase = () => String(process.env.SEMAPPS_HOME_URL || '');
 
 /** The fields of an error from reply-policies that toApiError reads. */
 interface ReplyPoliciesError {
@@ -11,7 +15,7 @@ interface ReplyPoliciesError {
 /** The parts of a Moleculer Context the actions use. */
 interface ReplyPoliciesApiContext {
   params: { objectUri: string; content: string; isPublic?: boolean };
-  meta: { webId?: string; $statusCode?: number };
+  meta: { webId?: string; impersonatedUser?: string; $statusCode?: number };
   call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
 }
 /** The parts of the service the actions and started() use. */
@@ -24,6 +28,16 @@ interface ReplyPoliciesApiServiceThis {
 /** Maximum allowed byte length for reply content (synced with the Elysia client validator). */
 const CONTENT_MAX_LENGTH = 5000;
 
+/** Whether a URL is under this provider's own base address. */
+const isOwnObject = (url: URL) => {
+  try {
+    const base = new URL(providerBase());
+    return url.origin === base.origin && url.pathname.startsWith(base.pathname.replace(/\/?$/u, '/'));
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Returns a validated, normalised https:// IRI string, or null if the input
  * is not a well-formed absolute HTTPS URL. Rejects:
@@ -32,6 +46,8 @@ const CONTENT_MAX_LENGTH = 5000;
  *   - any scheme other than https
  *   - URLs with userinfo (potential SSRF confusion)
  *   - private/loopback addresses that could enable SSRF
+ * An object of this provider is read from its own store and never fetched, so it is let through whatever the
+ * provider's address is (http://localhost:3000 in development).
  */
 const validateObjectUri = (value: unknown) => {
   if (typeof value !== 'string') return null;
@@ -43,8 +59,9 @@ const validateObjectUri = (value: unknown) => {
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
+  if (isOwnObject(parsed)) return parsed.href;
+  if (parsed.protocol !== 'https:') return null;
   // Block private/loopback ranges (SSRF guard): resolved at DNS is server-side
   // concern; we block obvious cases here.
   const host = parsed.hostname.toLowerCase();
@@ -75,6 +92,13 @@ const sanitizeContent = (raw: unknown) => {
   // eslint-disable-next-line no-control-regex
   return raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '').trim();
 };
+
+/**
+ * The account that replies. An app's requests carry the app's URI as `webId`, which has no outbox and no reply rights
+ * of its own: the reply is the user's, under the same right as any post of theirs (apods:PostOutbox).
+ */
+const actingAccount = (ctx: ReplyPoliciesApiContext): Promise<string> =>
+  resolveActingAccount(ctx as unknown as ActingAccountContext, providerBase());
 
 export const ReplyPoliciesApiService = {
   name: 'reply-policies-api',
@@ -108,10 +132,7 @@ export const ReplyPoliciesApiService = {
         objectUri: { type: 'string', trim: true, max: 2048 }
       },
       async handler(this: ReplyPoliciesApiServiceThis, ctx: ReplyPoliciesApiContext) {
-        const replierActorUri = ctx.meta.webId;
-        if (!replierActorUri || replierActorUri === 'anon') {
-          throw new MoleculerError('Authentication required to resolve reply policy', 401, 'UNAUTHORIZED');
-        }
+        const replierActorUri = await actingAccount(ctx);
 
         const objectUri = validateObjectUri(ctx.params.objectUri);
         if (!objectUri) {
@@ -137,10 +158,7 @@ export const ReplyPoliciesApiService = {
         isPublic: { type: 'boolean', optional: true }
       },
       async handler(this: ReplyPoliciesApiServiceThis, ctx: ReplyPoliciesApiContext) {
-        const replierActorUri = ctx.meta.webId;
-        if (!replierActorUri || replierActorUri === 'anon') {
-          throw new MoleculerError('Authentication required to submit replies', 401, 'UNAUTHORIZED');
-        }
+        const replierActorUri = await actingAccount(ctx);
 
         const objectUri = validateObjectUri(ctx.params.objectUri);
         if (!objectUri) {

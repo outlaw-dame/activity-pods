@@ -476,20 +476,36 @@ export const InternalMediaPipelineApiService = {
         return 'image/webp';
       if (b.length >= 12 && b.subarray(4, 8).toString('ascii') === 'ftyp') {
         const brand = b.subarray(8, 12).toString('ascii');
+        if (brand === 'avif' || brand === 'avis') return 'image/avif';
+        if (brand === 'M4A ' || brand === 'M4B ') return 'audio/mp4';
         return brand === 'qt  ' ? 'video/quicktime' : 'video/mp4';
       }
       if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'video/webm';
+      if (b.length >= 12) {
+        const start = b.subarray(0, 4).toString('latin1');
+        const form = b.subarray(8, 12).toString('latin1');
+        if (start === 'OggS') return 'audio/ogg';
+        if (start === 'fLaC') return 'audio/flac';
+        if (start === 'RIFF' && form === 'WAVE') return 'audio/wav';
+        if (start === 'FORM' && (form === 'AIFF' || form === 'AIFC')) return 'audio/aiff';
+        if (start.startsWith('ID3')) return 'audio/mpeg';
+        // The first frame of a stream without tags: AAC (ADTS), or MPEG audio layer 3.
+        if (b[0] === 0xff && (b[1]! & 0xf6) === 0xf0) return 'audio/aac';
+        if (b[0] === 0xff && (b[1]! & 0xe6) === 0xe2) return 'audio/mpeg';
+      }
       return null;
     },
 
     chooseMediaMimeType(headerMime: string | null | undefined, sniffedMime: string | null) {
+      // MP4 and WebM hold sound alone as well as video, and their first bytes don't say which.
+      if (headerMime?.startsWith('audio/') && sniffedMime === headerMime.replace('audio/', 'video/')) return headerMime;
       if (sniffedMime && headerMime && headerMime !== 'application/octet-stream' && sniffedMime !== headerMime) {
         return null;
       }
 
       const candidate = sniffedMime || headerMime;
       if (!candidate) return null;
-      return /^(image|video)\//.test(candidate) ? candidate : null;
+      return /^(image|video|audio)\//.test(candidate) ? candidate : null;
     },
 
     normalizeAssetPayload(
@@ -718,7 +734,7 @@ export const InternalMediaPipelineApiService = {
         next['apods:mediaPipelineVisibility'] = incomingVisibility;
         // An animated GIF the pipeline published as a short silent MP4: the
         // file now serves video, to be shown like a GIF. Its posts go out as a
-        // Video with presentation "gif" (middlewares/media-audience.js). The
+        // Video with presentation "gif" (middlewares/media-audience.mts). The
         // poster (`icon`) is the pipeline's too, so it goes with it.
         const wasGifVideo = PRESENTATION_KEYS.some(key => existing?.[key] !== undefined);
         for (const key of PRESENTATION_KEYS) delete next[key];

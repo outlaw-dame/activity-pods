@@ -2,7 +2,7 @@
  * physical commit receipt. No SQL, HTTP, storage admin or archive client.
  */
 import crypto from 'node:crypto';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import {recoverExpiredScopedDatasetClaim} from './dataset-claim-codec.mjs';
 import {verifyNativeLocalEvent} from './dataset-native-local-event.mjs';
 import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';

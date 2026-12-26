@@ -182,7 +182,8 @@ const AppAtprotoRecordsApiService = {
         const record = validateRecord(collection, ctx.params.record);
         const account = await this.resolveWriter(ctx);
         const session = await this.mintSession(account);
-        // putRecord makes a record that isn't there: an edit must not bring a deleted post back.
+        // A post that is gone answers a plain 404. One deleted after this look isn't brought back either: for a post,
+        // the sidecar's putRecord commits an update, which the repository refuses when the record isn't there.
         if (!(await this.recordExists(session.did, collection, rkey))) {
           throw new MoleculerError('There is no such post', 404, 'RecordNotFound');
         }

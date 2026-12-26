@@ -1,6 +1,5 @@
 import React, { useEffect, useCallback, useState } from 'react';
 import { useGetIdentity, useGetList, useGetOne, useNotify, useTranslate } from 'react-admin';
-import type { GetListParams, RaRecord } from 'react-admin';
 import { Alert } from '@mui/material';
 import { useSearchParams } from 'react-router-dom';
 import { useCheckAuthenticated } from '@semapps/auth-provider';
@@ -11,14 +10,10 @@ import RegistrationScreen from './RegistrationScreen';
 import UpgradeScreen from './UpgradeScreen';
 import { trustedAppAuthorizationCallback } from './authorizationNavigationPolicy.mjs';
 
-// react-admin's useGetList reads `pagination`, not top-level `page` and `perPage`, so these two keys are ignored.
-type ListParamsWithTopLevelPaging = Partial<GetListParams> & { page: number; perPage: number };
-
 const AuthorizePage = () => {
   useCheckAuthenticated(undefined);
   const [screen, setScreen] = useState<'error' | 'register' | 'upgrade'>();
-  // useTrustedApps gives each trusted app's apods:baseUrl (a string), not its record.
-  const trustedApps: Array<string | RaRecord> = useTrustedApps();
+  const trustedApps = useTrustedApps();
   const [searchParams] = useSearchParams();
   const getAppStatus = useGetAppStatus();
   const { data: identity } = useGetIdentity();
@@ -26,16 +21,12 @@ const AuthorizePage = () => {
   const translate = useTranslate();
 
   const appUri = searchParams.get('client_id');
-  const isTrustedApp =
-    (appUri !== null && getProviderAppUris().includes(appUri)) ||
-    trustedApps?.some(trustedApp => typeof trustedApp !== 'string' && trustedApp.id === appUri) ||
-    false;
+  const isTrustedApp = appUri !== null && (getProviderAppUris().includes(appUri) || trustedApps.includes(appUri));
 
   const { data: application } = useGetOne('App', { id: appUri });
   const { data: appRegistrations, isLoading } = useGetList('AppRegistration', {
-    page: 1,
-    perPage: Infinity
-  } as ListParamsWithTopLevelPaging);
+    pagination: { page: 1, perPage: Infinity }
+  });
 
   const accessApp = useCallback(async () => {
     try {

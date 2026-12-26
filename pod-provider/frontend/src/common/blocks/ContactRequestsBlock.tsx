@@ -98,7 +98,7 @@ const ContactRequest = ({ activity, refetch }: { activity: ContactRequestActivit
                 activity={activity}
                 refetch={refetch}
                 variant="contained"
-                color="grey"
+                color="inherit"
                 className={classes.button}
               >
                 {translate('app.action.ignore')}
@@ -108,7 +108,7 @@ const ContactRequest = ({ activity, refetch }: { activity: ContactRequestActivit
                 activity={activity}
                 refetch={refetch}
                 variant="contained"
-                color="grey"
+                color="inherit"
                 className={classes.button}
               >
                 {translate('app.action.reject')}

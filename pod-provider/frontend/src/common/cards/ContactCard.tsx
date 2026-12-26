@@ -118,7 +118,7 @@ const ContactCard = ({ actor, publicProfileOnly }: ContactCardProps) => {
                 activity={contactRequest}
                 refetch={refetchAll}
                 variant="contained"
-                color="grey"
+                color="inherit"
                 fullWidth
               />
             ) : (
@@ -126,7 +126,7 @@ const ContactCard = ({ actor, publicProfileOnly }: ContactCardProps) => {
                 activity={contactRequest}
                 refetch={refetchAll}
                 variant="contained"
-                color="grey"
+                color="inherit"
                 fullWidth
               />
             )}

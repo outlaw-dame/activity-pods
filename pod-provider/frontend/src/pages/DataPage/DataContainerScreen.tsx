@@ -49,7 +49,7 @@ const useOptionalCompactPredicate = useCompactPredicate as (
 
 // ResourceCard reads labelPredicate as a key, so it also takes none; its type wants one.
 const ResourceCardWithOptionalLabel = ResourceCard as (props: {
-  resource: JsonLdResource;
+  resource: JsonLdResource | null | undefined;
   labelPredicate?: string;
 }) => ReturnType<typeof ResourceCard>;
 
@@ -135,8 +135,8 @@ const DataContainerScreen = ({ containerData }: DataContainerScreenProps) => {
       </Box>
       {xs && (
         <Dialog fullWidth open={!!selected} onClose={() => setSelected(null)}>
-          {/* The dialog shows its content while a resource is selected (and while it closes, after the selection is cleared). */}
-          <ResourceCardWithOptionalLabel resource={selected!} /*typeRegistration={typeRegistration}*/ />
+          {/* While the dialog closes the selection is already cleared; ResourceCard then renders nothing. */}
+          <ResourceCardWithOptionalLabel resource={selected} /*typeRegistration={typeRegistration}*/ />
         </Dialog>
       )}
     </ListView>

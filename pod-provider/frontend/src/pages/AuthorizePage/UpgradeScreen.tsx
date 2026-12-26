@@ -1,6 +1,15 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { useNotify, useTranslate } from 'react-admin';
-import { Box, Button, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions } from '@mui/material';
+import {
+  Alert,
+  Box,
+  Button,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogContentText,
+  DialogActions
+} from '@mui/material';
 import WarningIcon from '@mui/icons-material/Warning';
 import SimpleBox from '../../layout/SimpleBox';
 import useAccessNeeds from '../../hooks/useAccessNeeds';
@@ -42,7 +51,7 @@ const UpgradeScreen = ({ application, accessApp, isTrustedApp }: UpgradeScreenPr
 
   const { requiredAccessNeeds, optionalAccessNeeds, loaded: accessNeedsLoaded } = useAccessNeeds(application);
 
-  const { grants, loaded: grantsLoaded } = useGrants(application.id);
+  const { grants, loaded: grantsLoaded, error: grantsError } = useGrants(application.id);
 
   useEffect(() => {
     (async () => {
@@ -152,6 +161,10 @@ const UpgradeScreen = ({ application, accessApp, isTrustedApp }: UpgradeScreenPr
     }
   }, [removeApp, notify, application]);
 
+  // Without the app's current grants, or after a failed upgrade, there is nothing to wait for.
+  if (step === 'error' || grantsError) {
+    return <Alert severity="error">{translate('app.message.authorization_verification_failed')}</Alert>;
+  }
   if (step !== 'ask') return <ProgressMessage message="app.notification.app_upgrade_progress" />;
 
   return (

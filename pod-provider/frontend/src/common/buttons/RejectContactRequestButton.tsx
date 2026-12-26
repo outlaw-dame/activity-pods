@@ -28,7 +28,7 @@ const RejectContactRequestButton = ({ activity, refetch, children, ...rest }: Co
   if (!activity) return null;
 
   return (
-    <Button onClick={reject} {...(rest as ButtonProps)}>
+    <Button onClick={reject} {...rest}>
       {children || translate('app.action.reject_contact_request')}
     </Button>
   );

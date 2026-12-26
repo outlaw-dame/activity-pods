@@ -35,6 +35,7 @@ const SettingsOwnerDashboardPage = () => {
 
   const { data } = useGetList('Location');
   const { contactLink, status: contactLinkStatus } = useContactLink();
+  const loadedContactLink = contactLinkStatus === 'loaded' && contactLink ? contactLink : undefined;
 
   useEffect(() => {
     authProvider.getAccountSettings().then((res: { email?: string }) => setAccountSettings(res));
@@ -106,25 +107,30 @@ const SettingsOwnerDashboardPage = () => {
             value={translate('app.setting.mastodon_import_description')}
             actionIcon={<ArrowForwardIosIcon />}
           />
-          {/* Until the link has loaded there is no text to copy, and CopyToClipboard is given undefined. */}
-          <CopyToClipboard text={(contactLinkStatus === 'loaded' ? contactLink : undefined) as string}>
+          {/* Until the link has loaded there is nothing to copy, so the item copies nothing and keeps the clipboard. */}
+          {loadedContactLink ? (
+            <CopyToClipboard text={loadedContactLink}>
+              <SettingsItem
+                onClick={() => notify('app.notification.contact_link_copied', { type: 'success' })}
+                icon={<LinkIcon />}
+                label="app.card.share_contact"
+                value={loadedContactLink}
+                actionIcon={<FileCopyIcon />}
+              />
+            </CopyToClipboard>
+          ) : (
             <SettingsItem
-              onClick={() =>
-                contactLinkStatus === 'loaded' && notify('app.notification.contact_link_copied', { type: 'success' })
-              }
+              onClick={() => undefined}
               icon={<LinkIcon />}
               label="app.card.share_contact"
-              value={
-                (contactLinkStatus === 'loaded' && contactLink) ||
-                translate(
-                  // false only once loaded without a link, which this branch isn't reached with.
-                  ((contactLinkStatus === 'loading' && 'app.message.loading_invite_link') ||
-                    (contactLinkStatus === 'error' && 'app.message.loading_invite_link_failed')) as string
-                )
-              }
+              value={translate(
+                contactLinkStatus === 'loading'
+                  ? 'app.message.loading_invite_link'
+                  : 'app.message.loading_invite_link_failed'
+              )}
               actionIcon={<FileCopyIcon />}
             />
-          </CopyToClipboard>
+          )}
 
           <Typography variant="overline" color="text.secondary" sx={{ pl: 2, pt: 1 }}>
             Moderation

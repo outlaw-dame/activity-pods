@@ -1090,6 +1090,13 @@ export const MANAGEDSPACE_CHECK_LXM = 'com.atproto.managedspace.checkAccess';
 const SERVICE_REF_AUD_RE =
   /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})#[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
+/**
+ * app.bsky.feed.getFeedSkeleton: a custom feed that picks posts for its reader ("Mutuals", "For You") is told who
+ * reads by a token addressed to the feed's own server, which the AppView hands on (reference PDS: getFeed). Anyone may
+ * run a feed, so this one method is signed for any bare DID. All such a token can do is ask that server for a feed.
+ */
+export const FEED_SKELETON_LXM = 'app.bsky.feed.getFeedSkeleton';
+
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
   if (raw === undefined || raw.trim() === '') return [...SERVICE_AUTH_DEFAULT_AUDIENCES];
@@ -1105,7 +1112,7 @@ export function serviceAuthAudiences(env: Record<string, string | undefined> = p
 
 /**
  * The exact bytes to sign for an inter-service token: the signer builds them
- * itself from an allowlisted audience and a chat.bsky or app.bsky method, so the internal
+ * itself from an allowlisted audience and a chat.bsky or app.bsky method (or one of the exceptions above), so the internal
  * API never signs a caller's bytes with a Pod's key. Same header and claims as
  * the reference PDS: { typ: JWT, alg: ES256K } and iat, iss, aud, exp, lxm, jti.
  */
@@ -1132,6 +1139,10 @@ export function buildServiceAuthSigningInput({
   } else if (lxm === MANAGEDSPACE_CHECK_LXM) {
     if (typeof aud !== 'string' || !SERVICE_REF_AUD_RE.test(aud) || aud.length > 400) {
       fail('A managed space access check is signed only for a did#serviceId service', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else if (lxm === FEED_SKELETON_LXM) {
+    if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud) || aud === SERVICE_AUTH_CHAT_AUDIENCE) {
+      fail('A feed token is signed only for the DID of a feed server', 'SERVICE_NOT_ALLOWED', 403);
     }
   } else {
     if (typeof aud !== 'string' || !audiences.includes(aud)) {

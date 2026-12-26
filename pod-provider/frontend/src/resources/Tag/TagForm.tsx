@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useCallback } from 'react';
 import {
-  SimpleForm as RaSimpleForm,
+  SimpleForm,
   TextInput,
   Datagrid,
   ListContextProvider,
@@ -26,18 +26,9 @@ import { arrayOf } from '../../utils';
 import UsernameField from '../../common/fields/UsernameField';
 import ResourceSelectWithTags from '../../common/tags/ResourceSelectWithTags';
 import type { Identifier, ListControllerProps } from 'react-admin';
-import type { ComponentType, CSSProperties } from 'react';
+
 import type { SimpleFormProps } from 'react-admin';
 
-// react-admin 4's SimpleForm has no redirect prop (a react-admin 3 one; redirection is set on Create and Edit).
-// It is still passed, as before, so it is typed here. So is the style below, whose MuiIconButtonRoot key is not a
-// CSS property: the browser ignores it.
-const SimpleForm = RaSimpleForm as ComponentType<
-  Omit<SimpleFormProps, 'style'> & {
-    redirect?: string;
-    style?: CSSProperties & { MuiIconButtonRoot?: CSSProperties };
-  }
->;
 import type { Theme } from '@mui/material/styles';
 
 // arr2 is set whenever the lengths match and arr1 has items.
@@ -65,11 +56,9 @@ export const TagFormContent = () => {
   // Watch out: group['vcard:hasMember'] contains the actor URIs, not the profile URIs.
   const [memberIds, setMemberIds] = React.useState<string[]>(arrayOf(group?.['vcard:hasMember']));
 
-  // react-admin 4's list controller has no page prop (it starts on page 1); it is still passed, as before.
-  const listControllerOptions: ListControllerProps & { page: number } = {
+  const listControllerOptions: ListControllerProps = {
     resource: 'Profile',
     disableSyncWithLocation: true,
-    page: 1,
     perPage: Infinity
   };
   const listControllerProps = useListController(listControllerOptions);
@@ -197,11 +186,7 @@ export const TagFormContent = () => {
 };
 
 const TagForm = (props: Omit<SimpleFormProps, 'children'>) => (
-  <SimpleForm
-    redirect="list"
-    style={{ MuiIconButtonRoot: { paddingRight: '8px', backgroundColor: 'inherit' } }}
-    {...props}
-  >
+  <SimpleForm {...props}>
     <TagFormContent />
   </SimpleForm>
 );

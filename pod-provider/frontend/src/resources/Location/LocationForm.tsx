@@ -1,8 +1,8 @@
 import React from 'react';
-import { required, SimpleForm as RaSimpleForm, TextInput, useTranslate } from 'react-admin';
+import { required, SimpleForm, TextInput, useTranslate } from 'react-admin';
 import { extractContext, LocationInput as SemappsLocationInput } from '@semapps/geo-components';
 import type { ComponentType } from 'react';
-import type { SimpleFormProps, TextInputProps } from 'react-admin';
+import type { TextInputProps } from 'react-admin';
 
 /** A Mapbox geocoding feature, as LocationInput passes it to parse. */
 interface MapboxFeature {
@@ -23,14 +23,10 @@ interface LocationInputProps extends Omit<TextInputProps, 'parse'> {
 // @semapps/geo-components declares LocationInput only by its defaultProps, with no call signature.
 const LocationInput = SemappsLocationInput as unknown as ComponentType<LocationInputProps>;
 
-// react-admin 4's SimpleForm has no redirect prop (a react-admin 3 one; redirection is set on Create and Edit).
-// It is still passed, as before, so it is typed here.
-const SimpleForm = RaSimpleForm as ComponentType<SimpleFormProps & { redirect?: string }>;
-
 export const LocationForm = ({ defaultValues }: { defaultValues?: Record<string, unknown> }) => {
   const translate = useTranslate();
   return (
-    <SimpleForm redirect="list" defaultValues={defaultValues}>
+    <SimpleForm defaultValues={defaultValues}>
       <TextInput source="vcard:given-name" fullWidth />
       <LocationInput
         mapboxConfig={{

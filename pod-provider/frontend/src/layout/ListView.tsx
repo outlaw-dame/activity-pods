@@ -7,22 +7,23 @@ import type { SplitViewProps } from './SplitView';
 
 export interface ListViewProps {
   asides?: SplitViewProps['asides'];
-  /** Buttons shown beside the title, in black. */
+  /** Buttons shown beside the title. */
   actions?: ReactElement[];
   /** Defaults to the list's default title. */
   title?: ReactNode;
   children?: ReactNode;
-  /** Passed by List, but not read here: the actions are shown as given. */
+  /** Whether the default Create button shows; List sets it from the resource and the user's rights. */
   hasCreate?: boolean;
 }
 
-const ListView = ({ asides, actions = [<CreateButton />], title, children }: ListViewProps) => {
+const ListView = ({ asides, actions, title, children, hasCreate }: ListViewProps) => {
+  const shownActions = actions ?? (hasCreate ? [<CreateButton />] : []);
   const { defaultTitle } = useListContext();
   return (
     <SplitView asides={asides}>
       <PageHeader
         title={title || defaultTitle}
-        actions={<>{actions.map((action, key) => React.cloneElement(action, { key }))}</>}
+        actions={<>{shownActions.map((action, key) => React.cloneElement(action, { key }))}</>}
       />
       {children}
     </SplitView>

@@ -9,7 +9,8 @@ export const LocationCreate = () => {
   const translate = useTranslate();
   if (!identity) return null;
   return (
-    <Create>
+    // After adding an address, go back to the list of addresses.
+    <Create redirect="list">
       <LocationForm
         defaultValues={{ 'vcard:given-name': translate('app.user.location', { name: identity?.fullName }) }}
       />

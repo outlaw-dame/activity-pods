@@ -107,23 +107,30 @@ const SettingsOwnerDashboardPage = () => {
             value={translate('app.setting.mastodon_import_description')}
             actionIcon={<ArrowForwardIosIcon />}
           />
-          {/* Until the link has loaded there is nothing to copy. */}
-          <CopyToClipboard text={loadedContactLink ?? ''}>
+          {/* Until the link has loaded there is nothing to copy, so the item copies nothing and keeps the clipboard. */}
+          {loadedContactLink ? (
+            <CopyToClipboard text={loadedContactLink}>
+              <SettingsItem
+                onClick={() => notify('app.notification.contact_link_copied', { type: 'success' })}
+                icon={<LinkIcon />}
+                label="app.card.share_contact"
+                value={loadedContactLink}
+                actionIcon={<FileCopyIcon />}
+              />
+            </CopyToClipboard>
+          ) : (
             <SettingsItem
-              onClick={() => loadedContactLink && notify('app.notification.contact_link_copied', { type: 'success' })}
+              onClick={() => undefined}
               icon={<LinkIcon />}
               label="app.card.share_contact"
-              value={
-                loadedContactLink ??
-                translate(
-                  contactLinkStatus === 'loading'
-                    ? 'app.message.loading_invite_link'
-                    : 'app.message.loading_invite_link_failed'
-                )
-              }
+              value={translate(
+                contactLinkStatus === 'loading'
+                  ? 'app.message.loading_invite_link'
+                  : 'app.message.loading_invite_link_failed'
+              )}
               actionIcon={<FileCopyIcon />}
             />
-          </CopyToClipboard>
+          )}
 
           <Typography variant="overline" color="text.secondary" sx={{ pl: 2, pt: 1 }}>
             Moderation

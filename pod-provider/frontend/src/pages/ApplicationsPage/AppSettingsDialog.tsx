@@ -37,7 +37,7 @@ const AppSettingsDialog = ({ application, open, onClose }: AppSettingsDialogProp
     loaded: accessNeedsLoaded,
     error: accessNeedsError
   } = useAccessNeeds(application);
-  const { grants, loaded: grantsLoaded } = useGrants(application.id);
+  const { grants, loaded: grantsLoaded, error: grantsError } = useGrants(application.id);
   const removeApp = useRemoveApp();
   const upgradeApp = useUpgradeApp();
 
@@ -122,6 +122,9 @@ const AppSettingsDialog = ({ application, open, onClose }: AppSettingsDialogProp
       <DialogContent sx={{ pb: 0 }}>
         {accessNeedsError ? (
           <Alert severity="warning">{translate('app.helper.cannot_show_permissions_of_offline_app')}</Alert>
+        ) : grantsError ? (
+          // Without the app's current grants the switches can't show or change them.
+          <Alert severity="error">{translate('ra.notification.http_error')}</Alert>
         ) : newAccessNeedsUris ? (
           <>
             <AccessNeedsList

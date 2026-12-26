@@ -168,6 +168,8 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
       {openSettings && (
         <AppSettingsDialog
           // Offline, or until the app's own description has loaded and matches, show the locally-stored app.
+          // The dialog loads an app's access needs once, so it starts afresh when the description arrives.
+          key={isOffline || shownApp === app ? 'stored' : 'remote'}
           application={isOffline ? app : shownApp}
           open={openSettings}
           onClose={() => setOpenSettings(false)}

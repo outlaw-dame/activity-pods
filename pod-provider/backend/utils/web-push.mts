@@ -121,3 +121,22 @@ export function vapidAuthorization(endpoint: string, keys: VapidKeys, subject: s
   const signature = crypto.sign('sha256', Buffer.from(`${header}.${claims}`), { key, dsaEncoding: 'ieee-p1363' });
   return `vapid t=${header}.${claims}.${b64url(signature)}, k=${keys.publicKey}`;
 }
+
+/** How long one signed VAPID header is reused for a push service: Apple asks for no new token more than hourly. */
+export const VAPID_REUSE_MS = 55 * 60 * 1000;
+const vapidCache = new Map<string, { header: string; at: number }>();
+
+/**
+ * vapidAuthorization, reused for VAPID_REUSE_MS per push service, subject and key. Apple's push service asks
+ * servers not to refresh the JWT more often than once an hour; a fresh one per message is what we sent before.
+ * The header carries 12 hours of validity, so a reused one is always well inside it.
+ */
+export function cachedVapidAuthorization(endpoint: string, keys: VapidKeys, subject: string, now = Date.now()): string {
+  const key = `${new URL(endpoint).origin} ${subject} ${keys.publicKey}`;
+  const hit = vapidCache.get(key);
+  if (hit && now - hit.at >= 0 && now - hit.at < VAPID_REUSE_MS) return hit.header;
+  const header = vapidAuthorization(endpoint, keys, subject, now);
+  if (vapidCache.size > 64) vapidCache.clear();
+  vapidCache.set(key, { header, at: now });
+  return header;
+}

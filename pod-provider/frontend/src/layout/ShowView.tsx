@@ -28,7 +28,9 @@ const ShowView = ({ asides, title, actions, children }: ShowViewProps) => {
             ) : (
               <>
                 <ListButton />
-                {permissions && permissions.some((p: { 'acl:mode': string }) => p['acl:mode'] === 'acl:Write') && <EditButton />}
+                {permissions && permissions.some((p: { 'acl:mode': string }) => p['acl:mode'] === 'acl:Write') && (
+                  <EditButton />
+                )}
               </>
             )}
           </>

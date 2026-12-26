@@ -30,7 +30,7 @@ const RegisteredApps = ({ registeredApps, trustedApps }: RegisteredAppsProps) =>
         {registeredApps?.length === 0 && <Typography mb={5}>{translate('app.message.no_app_registration')}</Typography>}
         <Grid container spacing={1}>
           {registeredApps?.map((registeredApp: JsonLdDocument) => {
-            const isTrustedApp = 
+            const isTrustedApp =
               trustedApps?.some((trustedApp: JsonLdDocument) => trustedApp.id === registeredApp.id) || false;
             return (
               <Grid key={registeredApp.id} item xs={12} sm={6}>

@@ -33,7 +33,7 @@ on:
       - 'pod-provider/backend/services/mail-notifications.mts'
       - 'pod-provider/backend/tests/activitypub-collection-dataset-context.test.ts'
       - 'pod-provider/backend/tests/apdm-phase8-*.test.[jt]s'
-      - 'pod-provider/backend/tests/mail-notifications-actor-uri.test.js'
+      - 'pod-provider/backend/tests/mail-notifications-actor-uri.test.ts'
       - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker-compose-test.yml'

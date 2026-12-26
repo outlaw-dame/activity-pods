@@ -24,6 +24,7 @@ export default {
       ignore_contact_request: 'Ignorer la demande',
       login: 'Se connecter',
       open_app: "Ouvrir l'appli",
+      app_settings: "Paramètres de l'appli",
       link_atproto_account: 'Lier votre compte ATProto',
       delete_app: "Supprimer l'appli",
       reject: 'Refuser',
@@ -197,6 +198,7 @@ export default {
     authorization: {
       required: 'Accès requis',
       optional: 'Accès optionnel',
+      toggle_permission: 'Autoriser %{permission}',
       read: 'Lire',
       append: 'Enrichir',
       write: 'Écrire',

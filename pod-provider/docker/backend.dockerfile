@@ -21,7 +21,7 @@ ADD docker/ecosystem.config.js /app/backend
 # The APDM/ADSP SemApps compatibility patchers and the oidc-provider Solid-OIDC patcher (every script in the
 # postinstall chain, and the local helpers they require) must be present before dependency installation so
 # production images patch the exact pinned artifacts and fail closed if their reviewed contracts drift.
-# tests/docker-postinstall-patchers.test.js checks this list against package.json.
+# tests/docker-postinstall-patchers.test.ts checks this list against package.json.
 # See https://making.close.com/posts/reduce-docker-image-size
 ADD backend/package.json /app/backend
 ADD backend/yarn.lock /app/backend

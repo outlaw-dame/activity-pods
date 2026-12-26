@@ -11,7 +11,7 @@ on:
       - 'pod-provider/backend/services/backup.service.mts'
       - 'pod-provider/backend/lib/backup/**'
       - 'pod-provider/backend/scripts/backup-restore.mts'
-      - 'pod-provider/backend/tests/backup-*.test.js'
+      - 'pod-provider/backend/tests/backup-*.test.[jt]s'
       - 'pod-provider/backend/lib/atproto-repo/sqlite-repo-store.mts'
       - 'pod-provider/oxigraph/patches/0005-backup-completion-line.patch'
       - '.github/workflows/backup-restore.yml'

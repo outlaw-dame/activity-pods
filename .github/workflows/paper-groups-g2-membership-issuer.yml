@@ -6,9 +6,9 @@ on:
       - 'pod-provider/backend/services/collective-reservations-api.service.mts'
       - 'pod-provider/backend/services/collective-memberships.service.mts'
       - 'pod-provider/backend/services/utils/collective-membership-grant.mts'
-      - 'pod-provider/backend/tests/collective-membership-issuer.test.js'
-      - 'pod-provider/backend/tests/collective-memberships.test.js'
-      - 'pod-provider/backend/tests/collective-reservations-api.test.js'
+      - 'pod-provider/backend/tests/collective-membership-issuer.test.ts'
+      - 'pod-provider/backend/tests/collective-memberships.test.ts'
+      - 'pod-provider/backend/tests/collective-reservations-api.test.ts'
       - '.github/workflows/paper-groups-g2-membership-issuer.yml'
   workflow_dispatch:
 
@@ -31,7 +31,8 @@ jobs:
         run: |
           set -euo pipefail
           node -e "require('./pod-provider/backend/services/utils/collective-membership-grant.mts')"
-          node --check pod-provider/backend/tests/collective-membership-issuer.test.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/tests/collective-membership-issuer.test.ts
+          node --check /tmp/chk.cjs
 
       - name: Install backend dependency graph without unrelated native postinstalls
         working-directory: pod-provider/backend
@@ -59,6 +60,6 @@ jobs:
             --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node \
             --runTestsByPath \
-            pod-provider/backend/tests/collective-membership-issuer.test.js \
-            pod-provider/backend/tests/collective-memberships.test.js \
-            pod-provider/backend/tests/collective-reservations-api.test.js
+            pod-provider/backend/tests/collective-membership-issuer.test.ts \
+            pod-provider/backend/tests/collective-memberships.test.ts \
+            pod-provider/backend/tests/collective-reservations-api.test.ts

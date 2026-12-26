@@ -1374,7 +1374,8 @@ export const UserSettingsApiService = {
     },
 
     async dashboardRole(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      return this.actions.whoami(ctx);
+      // parentCtx carries the signed-in user: without it whoami answers 401.
+      return this.actions.whoami({}, { parentCtx: ctx });
     },
 
     async mrfRegistryList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2203,7 +2204,7 @@ export const UserSettingsApiService = {
     async listProviderInboxEvents(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
-      return this.actions.listProviderInboxEventsInternal(ctx);
+      return this.actions.listProviderInboxEventsInternal(ctx.params, { parentCtx: ctx });
     },
 
     async listModerationDecisions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {

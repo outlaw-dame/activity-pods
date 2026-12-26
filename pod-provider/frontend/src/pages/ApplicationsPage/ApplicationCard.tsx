@@ -14,9 +14,7 @@ import type { JsonLdDocument } from '../../hooks/useAccessNeeds';
 
 const useStyles = makeStyles((theme: Theme) => ({
   card: {
-    backgroundColor: 'white',
     padding: 16,
-    boxShadow: '0px 2px 1px -1px rgb(0 0 0 / 20%), 0px 1px 1px 0px rgb(0 0 0 / 14%), 0px 1px 3px 0px rgb(0 0 0 / 12%)',
     position: 'relative',
     paddingLeft: 82
   },
@@ -151,7 +149,7 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
       <Button
         component={isOffline ? 'button' : 'a'}
         variant="contained"
-        color="secondary"
+        color="primary"
         disabled={isOffline}
         href={isOffline ? undefined : getAppLaunchUrl(shownApp, CONFIG.BACKEND_URL)}
         target="_blank"

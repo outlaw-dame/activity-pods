@@ -3,18 +3,9 @@ import type { FormEvent, ReactNode } from 'react';
 import urlJoin from 'url-join';
 import { useLocaleState, useTranslate, useLogin, useNotify } from 'react-admin';
 import { useSearchParams, Link, useNavigate } from 'react-router-dom';
-import {
-  Box,
-  Button,
-  Chip,
-  TextField,
-  Typography,
-  Paper,
-  CircularProgress,
-  InputAdornment,
-  IconButton
-} from '@mui/material';
-import ArrowBackIcon from '@mui/icons-material/ArrowBack';
+import { Box, Button, Chip, TextField, Typography, CircularProgress, InputAdornment, IconButton } from '@mui/material';
+import { alpha } from '@mui/material/styles';
+import KeyIcon from '@mui/icons-material/Key';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import CancelOutlinedIcon from '@mui/icons-material/CancelOutlined';
 import BlockOutlinedIcon from '@mui/icons-material/BlockOutlined';
@@ -22,6 +13,10 @@ import Visibility from '@mui/icons-material/Visibility';
 import VisibilityOff from '@mui/icons-material/VisibilityOff';
 import SignupConsent from './SignupConsent';
 import Header from '../common/Header';
+import { FooterCard } from '../layout/Sidebar';
+import SurfaceCard from '../layout/SurfaceCard';
+import Wordmark from '../layout/Wordmark';
+import { colors, fieldSx } from '../config/tokens';
 import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
 import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
@@ -34,92 +29,54 @@ interface PageShellProps {
   titleKey: string;
 }
 
-const PageShell = ({ children, titleKey }: PageShellProps) => {
-  const translate = useTranslate();
-  return (
-    <>
-      <Header title={titleKey} />
-      <Box
-        sx={{
-          minHeight: '100vh',
-          backgroundColor: '#F0EDE8',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center'
-        }}
-      >
-        {/* Top bar */}
-        <Box
-          sx={{
-            width: '100%',
-            backgroundColor: 'rgba(255,255,255,0.75)',
-            backdropFilter: 'blur(4px)',
-            borderBottom: '1px solid rgba(0,0,0,0.07)',
-            py: { xs: 1, sm: 1.5 },
-            px: { xs: 1.25, sm: 0 },
-            display: 'grid',
-            gridTemplateColumns: 'auto 1fr auto',
-            alignItems: 'center',
-            mb: 7
-          }}
-        >
-          <Box sx={{ justifySelf: 'start' }}>
-            <Link to="/" style={{ textDecoration: 'none' }}>
-              <Button
-                variant="text"
-                startIcon={<ArrowBackIcon sx={{ fontSize: 16 }} />}
-                sx={{ color: '#555', textTransform: 'none', fontSize: 13, minWidth: 0, px: 0.5 }}
-              >
-                Back
-              </Button>
-            </Link>
-          </Box>
-          <Typography
-            sx={{
-              fontWeight: 600,
-              fontSize: { xs: 12, sm: 15 },
-              color: '#2D2D2D',
-              letterSpacing: 0.2,
-              textAlign: 'center',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              minWidth: 0,
-              px: 1
-            }}
-          >
-            Memory ActivityPods
-          </Typography>
-          <Box sx={{ width: { xs: 8, sm: 24 }, justifySelf: 'end' }} />
-        </Box>
-
+const PageShell = ({ children, titleKey }: PageShellProps) => (
+  <>
+    <Header title={titleKey} />
+    <Box
+      component="main"
+      sx={{
+        minHeight: '100vh',
+        boxSizing: 'border-box',
+        backgroundColor: colors.page,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        px: 2,
+        pt: { xs: 8, sm: '172px' },
+        pb: 4
+      }}
+    >
+      <Wordmark component={Link} to="/" sx={{ mb: '32px' }}>
+        welcome.
+      </Wordmark>
+      <Box sx={{ width: '100%', maxWidth: 357, display: 'flex', flexDirection: 'column', gap: 1 }}>
         {children}
+        <FooterCard />
       </Box>
-    </>
-  );
-};
+    </Box>
+  </>
+);
 
-// ─── Shared field style ───────────────────────────────────────────────────────
+// ─── Shared styles ────────────────────────────────────────────────────────────
 
-const fieldSx = {
-  '& .MuiOutlinedInput-root': {
-    borderRadius: '10px',
-    backgroundColor: '#f7f5f2',
-    fontSize: 14,
-    '& fieldset': { borderColor: '#e0dbd4' },
-    '&:hover fieldset': { borderColor: '#bbb' },
-    '&.Mui-focused fieldset': { borderColor: '#5B57E5', borderWidth: 1.5 }
-  },
-  '& .MuiInputLabel-root': { fontSize: 13 },
-  '& .MuiInputLabel-root.Mui-focused': { color: '#5B57E5' }
-};
+const titleSx = { fontSize: 20, fontWeight: 500, lineHeight: 1.2 };
+
+const subtitleSx = { fontSize: 14, lineHeight: 1.4, color: colors.muted, mb: 3 };
+
+const labelSx = { fontSize: 14, color: colors.muted, px: '4px', mb: '4px' };
+
+const centeredButtonSx = { display: 'flex', mx: 'auto', mb: 1 };
+
+const linkStyle = { color: colors.dark, fontSize: 14, fontWeight: 500, textDecoration: 'none' };
+
+const mutedLinkStyle = { color: colors.muted, fontSize: 14 };
 
 const errorFieldSx = {
   ...fieldSx,
   '& .MuiOutlinedInput-root': {
     ...fieldSx['& .MuiOutlinedInput-root'],
-    backgroundColor: '#fff0f0',
-    '& fieldset': { borderColor: '#ffbdbd' }
+    backgroundColor: colors.danger10,
+    '& fieldset': { borderColor: colors.danger }
   }
 };
 
@@ -127,7 +84,7 @@ const validFieldSx = {
   ...fieldSx,
   '& .MuiOutlinedInput-root': {
     ...fieldSx['& .MuiOutlinedInput-root'],
-    '& fieldset': { borderColor: '#4CAF50', borderWidth: 1.5 }
+    '& fieldset': { borderColor: colors.success }
   }
 };
 
@@ -189,6 +146,7 @@ interface SignUpErrors {
   username?: string;
   email?: string;
   password?: string;
+  passwordConfirmation?: string;
   invitationCode?: string;
 }
 
@@ -220,6 +178,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
   const [invitationRequired, setInvitationRequired] = useState(false);
   const [invitationCode, setInvitationCode] = useState('');
   const [password, setPassword] = useState('');
+  const [passwordConfirmation, setPasswordConfirmation] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errors, setErrors] = useState<SignUpErrors>({});
@@ -333,6 +292,9 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
       errs.username = 'Username not available';
     }
     if (!password || password.length < 8) errs.password = 'Password must be at least 8 characters';
+    else if (!verifiedTransaction && password !== passwordConfirmation) {
+      errs.passwordConfirmation = 'Passwords do not match';
+    }
     if (invitationRequired && !verifiedTransaction && !invitationCode.trim()) {
       errs.invitationCode = 'An invitation code is required to sign up here';
     } else if (invitationRequired && !verifiedTransaction && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(invitationCode.trim())) {
@@ -435,24 +397,16 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
   return (
     <PageShell titleKey="app.titles.signup">
-      <Paper
-        elevation={0}
-        component="form"
-        onSubmit={handleSubmit}
-        sx={{
-          width: '100%',
-          maxWidth: 380,
-          borderRadius: '18px',
-          p: '32px 36px 28px',
-          backgroundColor: '#fff',
-          boxShadow: '0 4px 32px rgba(0,0,0,0.08)'
-        }}
-      >
-        <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Sign-Up</Typography>
-        <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>Create your personal space.</Typography>
+      <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
+        <Typography component="h1" sx={titleSx}>
+          Sign-Up
+        </Typography>
+        <Typography sx={subtitleSx}>Create your personal space.</Typography>
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Username</Typography>
+        <Typography sx={labelSx}>Username</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           placeholder="username"
@@ -462,7 +416,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           helperText={errors.username || 'Use only local username (no @), e.g. myname'}
           sx={{
             ...(errors.username ? errorFieldSx : usernameStatus === 'available' ? validFieldSx : fieldSx),
-            mb: suggestions.length > 0 ? 0.75 : 2
+            mb: 1
           }}
           inputProps={{ 'aria-label': 'Username', autoComplete: 'off', spellCheck: false }}
           InputProps={{
@@ -479,7 +433,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
         {suggestions.length > 0 && (
           <Box sx={{ mb: 2 }}>
-            <Typography sx={{ fontSize: 11, color: '#888', mb: 0.75 }}>Try one of these:</Typography>
+            <Typography sx={{ fontSize: 11, color: colors.muted, mb: 0.75 }}>Try one of these:</Typography>
             <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
               {suggestions.map(s => (
                 <Chip
@@ -490,11 +444,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
                   sx={{
                     fontSize: 12,
                     height: 26,
-                    cursor: 'pointer',
-                    backgroundColor: '#f0effc',
-                    color: '#5B57E5',
-                    border: '1px solid #d5d3f8',
-                    '&:hover': { backgroundColor: '#e0defa' }
+                    cursor: 'pointer'
                   }}
                 />
               ))}
@@ -502,8 +452,10 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           </Box>
         )}
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>E-Mail</Typography>
+        <Typography sx={labelSx}>E-Mail</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           type="email"
@@ -516,8 +468,10 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           inputProps={{ 'aria-label': 'E-Mail' }}
         />
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Password</Typography>
+        <Typography sx={labelSx}>Password</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           type={showPassword ? 'text' : 'password'}
@@ -526,12 +480,17 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           onChange={e => setPassword(e.target.value)}
           error={!!errors.password}
           helperText={errors.password}
-          sx={{ ...fieldSx, mb: 3.5 }}
+          sx={{ ...(errors.password ? errorFieldSx : fieldSx), mb: verifiedTransaction ? 3 : '4px' }}
           inputProps={{ 'aria-label': 'Password' }}
           InputProps={{
             endAdornment: (
               <InputAdornment position="end">
-                <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+                <IconButton
+                  size="small"
+                  onClick={() => setShowPassword(v => !v)}
+                  edge="end"
+                  aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+                >
                   {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
                 </IconButton>
               </InputAdornment>
@@ -539,12 +498,31 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           }}
         />
 
+        {!verifiedTransaction && (
+          <TextField
+            variant="outlined"
+            margin="none"
+            fullWidth
+            size="small"
+            type={showPassword ? 'text' : 'password'}
+            placeholder="••••••••••"
+            value={passwordConfirmation}
+            onChange={e => setPasswordConfirmation(e.target.value)}
+            error={!!errors.passwordConfirmation}
+            helperText={errors.passwordConfirmation}
+            sx={{ ...(errors.passwordConfirmation ? errorFieldSx : fieldSx), mb: 3 }}
+            inputProps={{ 'aria-label': 'Confirm password', autoComplete: 'new-password' }}
+          />
+        )}
+
         {invitationRequired && !verifiedTransaction && (
           <>
-            <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Invitation code</Typography>
+            <Typography sx={labelSx}>Invitation code</Typography>
             {/* A plain text field: as a second password field, browsers (Safari's suggested strong password,
                 password managers) fill it with the new account's password, and the masked value hides that. */}
             <TextField
+              variant="outlined"
+              margin="none"
               fullWidth
               size="small"
               type="text"
@@ -571,6 +549,8 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
         )}
         {verifiedTransaction && (
           <TextField
+            variant="outlined"
+            margin="none"
             label="Local signup invitation"
             type="password"
             fullWidth
@@ -582,34 +562,17 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
             sx={{ mb: 2 }}
           />
         )}
-        <Button
-          type="submit"
-          fullWidth
-          variant="contained"
-          disabled={loading}
-          sx={{
-            backgroundColor: '#5B57E5',
-            color: '#fff',
-            borderRadius: 50,
-            py: 1.25,
-            textTransform: 'none',
-            fontWeight: 600,
-            fontSize: 14,
-            mb: 2.5,
-            boxShadow: 'none',
-            '&:hover': { backgroundColor: '#4a46d4', boxShadow: 'none' }
-          }}
-        >
+        <Button type="submit" variant="contained" disabled={loading} sx={centeredButtonSx}>
           {loading ? <CircularProgress size={20} sx={{ color: '#fff' }} /> : 'Sign-Up'}
         </Button>
 
-        <Typography sx={{ fontSize: 13, color: '#888', textAlign: 'center' }}>
+        <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
           Have an account already?{' '}
-          <Link to={loginHref} style={{ color: '#5B57E5', fontWeight: 600, textDecoration: 'none' }}>
+          <Link to={loginHref} style={linkStyle}>
             Log-In
           </Link>
         </Typography>
-      </Paper>
+      </SurfaceCard>
     </PageShell>
   );
 };
@@ -714,7 +677,12 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
         navigate(redirectTargetResolved.url, { replace: true });
       }
     } catch (err) {
-      setPasswordError('Invalid username/email or password.');
+      // fetch throws a TypeError when it gets no answer: then nothing is known about the password.
+      setPasswordError(
+        err instanceof TypeError
+          ? 'Unable to log in right now. Check your connection and try again.'
+          : 'Invalid username/email or password.'
+      );
     } finally {
       setLoading(false);
     }
@@ -764,21 +732,11 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
 
   return (
     <PageShell titleKey="app.titles.login">
-      <Paper
-        elevation={0}
-        component="form"
-        onSubmit={handleSubmit}
-        sx={{
-          width: '100%',
-          maxWidth: 380,
-          borderRadius: '18px',
-          p: '32px 36px 28px',
-          backgroundColor: '#fff',
-          boxShadow: '0 4px 32px rgba(0,0,0,0.08)'
-        }}
-      >
-        <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Log-In</Typography>
-        <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>Create your personal space.</Typography>
+      <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
+        <Typography component="h1" sx={titleSx}>
+          Log-In
+        </Typography>
+        <Typography sx={subtitleSx}>Join back in where you left off.</Typography>
 
         {podSession && (
           <>
@@ -788,32 +746,34 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
               variant="contained"
               onClick={handleContinue}
               disabled={loading || passkeyLoading}
-              sx={{ ...primaryButtonSx, mb: 1.5 }}
+              sx={{ mb: 1 }}
             >
               Continue as {podSession.username}
             </Button>
-            <Typography sx={{ fontSize: 13, color: '#888', mb: 2, textAlign: 'center' }}>
+            <Typography sx={{ fontSize: 14, color: colors.muted, mb: 2, textAlign: 'center' }}>
               or use another account
             </Typography>
           </>
         )}
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>
-          Username or E-Mail Address
-        </Typography>
+        <Typography sx={labelSx}>Username or E-Mail Address</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           placeholder="username or email"
           value={identifier}
           onChange={e => setIdentifier(e.target.value)}
-          sx={{ ...fieldSx, mb: 2 }}
+          sx={{ ...fieldSx, mb: 1 }}
           inputProps={{ 'aria-label': 'Username or E-Mail' }}
           autoComplete="username"
         />
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Password</Typography>
+        <Typography sx={labelSx}>Password</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           type={showPassword ? 'text' : 'password'}
@@ -822,13 +782,18 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
           onChange={e => setPassword(e.target.value)}
           error={!!passwordError}
           helperText={passwordError}
-          sx={passwordError ? { ...errorFieldSx, mb: 3 } : { ...fieldSx, mb: 3 }}
+          sx={passwordError ? { ...errorFieldSx, mb: '4px' } : { ...fieldSx, mb: '4px' }}
           inputProps={{ 'aria-label': 'Password' }}
           autoComplete="current-password"
           InputProps={{
             endAdornment: (
               <InputAdornment position="end">
-                <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+                <IconButton
+                  size="small"
+                  onClick={() => setShowPassword(v => !v)}
+                  edge="end"
+                  aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+                >
                   {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
                 </IconButton>
               </InputAdornment>
@@ -836,83 +801,43 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
           }}
         />
 
-        <Box sx={{ display: 'flex', gap: 1.5, mb: 2 }}>
+        <Link to="/login?reset_password=1" style={{ ...mutedLinkStyle, padding: '0 4px' }}>
+          Forgot password?
+        </Link>
+
+        <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1, mt: 3, mb: 1 }}>
           <Button
-            fullWidth
-            variant="outlined"
             onClick={handlePasskey}
             disabled={loading || passkeyLoading}
+            startIcon={<KeyIcon />}
             sx={{
-              borderColor: '#ddd',
-              color: '#555',
-              borderRadius: 50,
-              textTransform: 'none',
-              fontWeight: 500,
-              fontSize: 13,
-              py: 1.1,
-              backgroundColor: '#f5f5f5',
-              '&:hover': { backgroundColor: '#eee', borderColor: '#ccc' }
+              px: 1.5,
+              color: 'primary.dark',
+              border: '1px solid',
+              borderColor: theme => alpha(theme.palette.primary.main, 0.25),
+              backgroundColor: theme => alpha(theme.palette.primary.main, 0.1),
+              '&:hover': { backgroundColor: theme => alpha(theme.palette.primary.main, 0.18) }
             }}
           >
             {passkeyLoading ? 'Waiting for passkey…' : 'Use Passkey'}
           </Button>
-          <Button
-            type="submit"
-            fullWidth
-            variant="contained"
-            disabled={loading || passkeyLoading}
-            sx={{
-              backgroundColor: '#5B57E5',
-              color: '#fff',
-              borderRadius: 50,
-              textTransform: 'none',
-              fontWeight: 600,
-              fontSize: 13,
-              py: 1.1,
-              boxShadow: 'none',
-              '&:hover': { backgroundColor: '#4a46d4', boxShadow: 'none' }
-            }}
-          >
+          <Button type="submit" variant="contained" disabled={loading || passkeyLoading}>
             {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Log-In'}
           </Button>
         </Box>
 
-        <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
-          <Link to="/login?reset_password=1" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
-            Reset password
-          </Link>
-          <Typography sx={{ color: '#aaa', fontSize: 13 }}>·</Typography>
-          <Link to={signupHref} style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
+        <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
+          New here?{' '}
+          <Link to={signupHref} style={linkStyle}>
             Sign-Up
           </Link>
-        </Box>
-      </Paper>
+        </Typography>
+      </SurfaceCard>
     </PageShell>
   );
 };
 
 // ─── Password reset ───────────────────────────────────────────────────────────
-
-const primaryButtonSx = {
-  backgroundColor: '#5B57E5',
-  color: '#fff',
-  borderRadius: 50,
-  textTransform: 'none',
-  fontWeight: 600,
-  fontSize: 13,
-  py: 1.1,
-  boxShadow: 'none',
-  '&:hover': { backgroundColor: '#4a46d4', boxShadow: 'none' }
-};
-
-const cardSx = {
-  width: '100%',
-  maxWidth: 380,
-  borderRadius: '18px',
-  p: '32px 36px 28px',
-  backgroundColor: '#fff',
-  boxShadow: '0 4px 32px rgba(0,0,0,0.08)'
-};
 
 const RESET_MIN_PASSWORD_LENGTH = 8;
 
@@ -962,20 +887,22 @@ const ResetRequestForm = () => {
 
   return (
     <PageShell titleKey="app.titles.login">
-      <Paper elevation={0} component="form" onSubmit={handleSubmit} sx={cardSx}>
-        <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Reset password</Typography>
+      <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
+        <Typography component="h1" sx={titleSx}>
+          Reset password
+        </Typography>
         {sent ? (
-          <Typography sx={{ fontSize: 14, color: '#444', mb: 3 }}>
+          <Typography sx={{ fontSize: 14, lineHeight: 1.4, mb: 3 }}>
             If an account uses that address, we have emailed it a link to set a new password. The link works once, for
             one hour.
           </Typography>
         ) : (
           <>
-            <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>
-              We will email you a link to set a new password.
-            </Typography>
-            <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>E-Mail Address</Typography>
+            <Typography sx={subtitleSx}>We will email you a link to set a new password.</Typography>
+            <Typography sx={labelSx}>E-Mail Address</Typography>
             <TextField
+              variant="outlined"
+              margin="none"
               fullWidth
               size="small"
               type="email"
@@ -988,17 +915,17 @@ const ResetRequestForm = () => {
               inputProps={{ 'aria-label': 'E-Mail' }}
               autoComplete="email"
             />
-            <Button type="submit" fullWidth variant="contained" disabled={loading} sx={{ ...primaryButtonSx, mb: 2 }}>
+            <Button type="submit" variant="contained" disabled={loading} sx={centeredButtonSx}>
               {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Email me a link'}
             </Button>
           </>
         )}
         <Box sx={{ display: 'flex', justifyContent: 'center' }}>
-          <Link to="/login" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
+          <Link to="/login" style={mutedLinkStyle}>
             Back to log-in
           </Link>
         </Box>
-      </Paper>
+      </SurfaceCard>
     </PageShell>
   );
 };
@@ -1055,7 +982,12 @@ const NewPasswordForm = ({ token }: { token: string }) => {
   const passwordAdornment = {
     endAdornment: (
       <InputAdornment position="end">
-        <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+        <IconButton
+          size="small"
+          onClick={() => setShowPassword(v => !v)}
+          edge="end"
+          aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+        >
           {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
         </IconButton>
       </InputAdornment>
@@ -1064,37 +996,45 @@ const NewPasswordForm = ({ token }: { token: string }) => {
 
   return (
     <PageShell titleKey="app.titles.login">
-      <Paper elevation={0} component="form" onSubmit={handleSubmit} sx={cardSx}>
-        <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Set a new password</Typography>
-        <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>Use the email address the link was sent to.</Typography>
+      <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
+        <Typography component="h1" sx={titleSx}>
+          Set a new password
+        </Typography>
+        <Typography sx={subtitleSx}>Use the email address the link was sent to.</Typography>
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>E-Mail Address</Typography>
+        <Typography sx={labelSx}>E-Mail Address</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           type="email"
           value={email}
           onChange={e => setEmail(e.target.value)}
-          sx={{ ...fieldSx, mb: 2 }}
+          sx={{ ...fieldSx, mb: 1 }}
           inputProps={{ 'aria-label': 'E-Mail' }}
           autoComplete="email"
         />
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>New password</Typography>
+        <Typography sx={labelSx}>New password</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           type={showPassword ? 'text' : 'password'}
           value={password}
           onChange={e => setPassword(e.target.value)}
-          sx={{ ...fieldSx, mb: 2 }}
+          sx={{ ...fieldSx, mb: 1 }}
           inputProps={{ 'aria-label': 'New password' }}
           autoComplete="new-password"
           InputProps={passwordAdornment}
         />
 
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Repeat the new password</Typography>
+        <Typography sx={labelSx}>Repeat the new password</Typography>
         <TextField
+          variant="outlined"
+          margin="none"
           fullWidth
           size="small"
           type={showPassword ? 'text' : 'password'}
@@ -1107,23 +1047,23 @@ const NewPasswordForm = ({ token }: { token: string }) => {
           autoComplete="new-password"
         />
 
-        <Button type="submit" fullWidth variant="contained" disabled={loading} sx={{ ...primaryButtonSx, mb: 2 }}>
+        <Button type="submit" variant="contained" disabled={loading} sx={centeredButtonSx}>
           {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Set password'}
         </Button>
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
           {linkInvalid && (
             <>
-              <Link to="/login?reset_password=1" style={{ color: '#5B57E5', fontSize: 13, textDecoration: 'none' }}>
+              <Link to="/login?reset_password=1" style={linkStyle}>
                 Send a new link
               </Link>
-              <Typography sx={{ color: '#aaa', fontSize: 13 }}>·</Typography>
+              <Typography sx={{ color: colors.muted, fontSize: 14 }}>·</Typography>
             </>
           )}
-          <Link to="/login" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
+          <Link to="/login" style={mutedLinkStyle}>
             Back to log-in
           </Link>
         </Box>
-      </Paper>
+      </SurfaceCard>
     </PageShell>
   );
 };

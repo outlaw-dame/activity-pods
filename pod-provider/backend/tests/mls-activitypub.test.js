@@ -328,6 +328,42 @@ describe('activitypub.mls collections', () => {
     ]);
   });
 
+  test('a message sent or received is announced to the account’s open screens, without saying whose it is', async () => {
+    const self = instance();
+    const ctx = fakeCtx();
+    const message = { id: `${BOB}/activities/1`, type: 'Create', to: [ALICE], object: privateMessage() };
+    await handler('createMlsMessage', 'onReceive').call(self, ctx, message, ALICE);
+    await handler('createMlsMessage', 'onEmit').call(self, ctx, { ...message, id: `${ALICE}/a1`, to: [BOB] }, ALICE);
+    // not one of the account's messages, so nothing to say
+    await handler('createMlsMessage', 'onReceive').call(self, ctx, { ...message, to: [`${BOB}/followers`] }, ALICE);
+    const words = ctx.calls.filter(c => c[0] === 'realtime-private-emitter.publish').map(c => c[1]);
+    expect(words).toHaveLength(2);
+    for (const word of words) {
+      expect(word).toMatchObject({ topic: 'notifications', event: 'notification', principal: ALICE });
+      expect(word.payload).toEqual({ type: 'chat' });
+      expect(word.id).toMatch(/^chat:[0-9a-f]{64}$/);
+    }
+    // the message is stored first, so a screen that reads at once finds it
+    const actions = ctx.calls.map(c => c[0]);
+    expect(actions.indexOf('activitypub.collection.add')).toBeLessThan(
+      actions.indexOf('realtime-private-emitter.publish')
+    );
+  });
+
+  test('a message is kept when its announcement fails', async () => {
+    const self = instance();
+    const ctx = fakeCtx();
+    const { call } = ctx;
+    ctx.call = jest.fn(async (action, params) => {
+      if (action === 'realtime-private-emitter.publish') throw new Error('Valkey is away');
+      return call(action, params);
+    });
+    const message = { id: `${BOB}/activities/1`, type: 'Create', to: [ALICE], object: privateMessage() };
+    await handler('createMlsMessage', 'onReceive').call(self, ctx, message, ALICE);
+    expect(ctx.calls.filter(c => c[0] === 'activitypub.collection.add')).toHaveLength(1);
+    expect(self.logger.warn).toHaveBeenCalledTimes(1);
+  });
+
   test('a published KeyPackage goes in keyPackages; Add only for the actor’s own, Remove takes it out', async () => {
     const self = instance();
     const ctx = fakeCtx({ exists: true });

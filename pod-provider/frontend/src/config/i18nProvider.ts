@@ -41,6 +41,9 @@ const getResourcesMessages = (lang: string): StringMap =>
     Object.entries(resourceDefinitions).map(([k, v]) => [k, v.translations ? v.translations[lang] : {}])
   );
 
+// The configured default locale, when the app has messages for it; English otherwise.
+const fallbackLocale = availableLocales.some(l => l.locale === CONFIG.DEFAULT_LOCALE) ? CONFIG.DEFAULT_LOCALE : 'en';
+
 const getMessages = (locale: string): TranslationMessages => {
   if (availableLocales.some(l => l.locale === locale)) {
     return {
@@ -49,12 +52,12 @@ const getMessages = (locale: string): TranslationMessages => {
     };
   } else {
     return {
-      ...messages[CONFIG.DEFAULT_LOCALE],
-      resources: getResourcesMessages(CONFIG.DEFAULT_LOCALE)
+      ...messages[fallbackLocale],
+      resources: getResourcesMessages(fallbackLocale)
     };
   }
 };
 
-const i18nProvider = polyglotI18nProvider(getMessages, resolveBrowserLocale(CONFIG.DEFAULT_LOCALE), availableLocales);
+const i18nProvider = polyglotI18nProvider(getMessages, resolveBrowserLocale(fallbackLocale), availableLocales);
 
 export default i18nProvider;

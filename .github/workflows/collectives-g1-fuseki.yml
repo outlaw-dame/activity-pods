@@ -8,15 +8,15 @@ on:
       - 'pod-provider/backend/services/sai/access-authorizations.mts'
       - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/utils/collective-release-gate.mts'
-      - 'pod-provider/backend/tests/collective-consent-fence.test.js'
-      - 'pod-provider/backend/tests/collective-release-gate.test.js'
+      - 'pod-provider/backend/tests/collective-consent-fence.test.ts'
+      - 'pod-provider/backend/tests/collective-release-gate.test.ts'
       - 'pod-provider/backend/services/collective-provisioning-leases.service.mts'
       - 'pod-provider/backend/services/utils/collective-worker-lease.mts'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
       - 'pod-provider/backend/scripts/recover-collective-consent-offline.js'
       - 'pod-provider/backend/services/utils/collective-consent-recovery.mts'
-      - 'pod-provider/backend/tests/collective-consent-recovery.test.js'
+      - 'pod-provider/backend/tests/collective-consent-recovery.test.ts'
       - '.github/workflows/collectives-g1-fuseki.yml'
   workflow_dispatch:
 

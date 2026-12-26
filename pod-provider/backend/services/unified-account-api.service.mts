@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import crypto from 'crypto';
 import moleculer from 'moleculer';
-import paperReleaseMode from '../utils/paper-release-mode.js';
+import paperReleaseMode from '../utils/paper-release-mode.mts';
 import { assertUnifiedRequest } from '../utils/unified-identity-policy.mts';
 import {coordinatedDisposableSignup}
   from './utils/atproto-account-coordinated-signup.mts';

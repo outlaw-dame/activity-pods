@@ -76,7 +76,7 @@ So the provider compose compacts at start, while Fuseki is stopped (`docker/fuse
 
 Cost: Fuseki is unavailable while it compacts, about 0.15 s per grown Pod (measured: 100 Pods in 15 s). Reclaiming disk therefore means a planned Fuseki restart, for example in a quiet window (`docker compose restart fuseki`). Use `FUSEKI_COMPACT_MAX_DATABASES` to cap the pause; the largest Pods go first. Set `FUSEKI_COMPACT_ON_START=false` to turn it off.
 
-Test and measure: `scripts/fuseki-compaction-test.sh` (workflow `Fuseki compaction at start`) checks roll-back of killed, failed and mismatched copies with compaction switched off, identical quads per Pod, one generation per database, reclaimed disk and working writes. `backend/tests/fuseki-compaction-recovery.test.js` covers the ledger cases without Docker.
+Test and measure: `scripts/fuseki-compaction-test.sh` (workflow `Fuseki compaction at start`) checks roll-back of killed, failed and mismatched copies with compaction switched off, identical quads per Pod, one generation per database, reclaimed disk and working writes. `backend/tests/fuseki-compaction-recovery.test.ts` covers the ledger cases without Docker.
 
 Newer Jena releases make the online path sufficient: later Fuseki versions accept `deleteOld=true` on `/$/compact` (JENA-2096), and the Jena 6 release notes add releasing database files promptly on deletion, including after compaction (apache/jena#3240). After such an upgrade, compaction can run online without a restart.
 

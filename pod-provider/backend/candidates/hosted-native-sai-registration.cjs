@@ -5,7 +5,7 @@
  * MUST be composed against the current reservation's storage and settings
  * authority. The composition is an explicit release prerequisite.
  */
-const mode = require('../utils/paper-release-mode');
+const mode = require('../utils/paper-release-mode.mts').default;
 const { assertHostedGroupApproval } = require('./hosted-sai-manifest');
 const { accessAuthorizationRecord, applicationRegistrationRecord } = require('../services/utils/sai-native-records.mts');
 const { MIME_TYPES } = require('@semapps/mime-types');

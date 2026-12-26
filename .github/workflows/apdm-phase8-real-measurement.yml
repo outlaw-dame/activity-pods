@@ -20,7 +20,7 @@ on:
       - apdm/phase-8-real-measurement-runner
     paths:
       - '.github/workflows/apdm-phase8-real-measurement.yml'
-      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.js'
+      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'
@@ -31,9 +31,9 @@ on:
       - 'pod-provider/backend/services/activitypub-blocked-collection.service.mts'
       - 'pod-provider/backend/services/activitypub-muted-collection.service.mts'
       - 'pod-provider/backend/services/mail-notifications.mts'
-      - 'pod-provider/backend/tests/activitypub-collection-dataset-context.test.js'
-      - 'pod-provider/backend/tests/apdm-phase8-*.test.js'
-      - 'pod-provider/backend/tests/mail-notifications-actor-uri.test.js'
+      - 'pod-provider/backend/tests/activitypub-collection-dataset-context.test.ts'
+      - 'pod-provider/backend/tests/apdm-phase8-*.test.[jt]s'
+      - 'pod-provider/backend/tests/mail-notifications-actor-uri.test.ts'
       - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker-compose-test.yml'
@@ -69,7 +69,7 @@ jobs:
       # guards that fix has actually landed on this measurement branch.
       - name: Require ActivityPub collection-context regression
         run: |
-          test -f backend/tests/activitypub-collection-dataset-context.test.js || {
+          test -f backend/tests/activitypub-collection-dataset-context.test.ts || {
             echo 'Phase 8 blocked: merge the production collection-context fix/regression before measuring.' >&2
             exit 1
           }

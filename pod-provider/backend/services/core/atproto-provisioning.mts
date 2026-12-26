@@ -9,7 +9,7 @@ import { requireVerifiedManagedRepoProof } from '../../utils/atproto-managed-rep
 import type { VerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
 import { callRepo } from '../../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
-import paperReleaseMode from '../../utils/paper-release-mode.js';
+import paperReleaseMode from '../../utils/paper-release-mode.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -17,7 +17,7 @@ const { MoleculerError } = moleculer.Errors;
  * The production lock on new ATProto identities. Outside production it is open (development and tests). In production
  * it is open only for the ordinary provider on a verified hosted-staging deployment: PAPER_RELEASE_MODE=hosted-staging
  * with an unexpired staging authorization signed by the staging operator key for this exact Railway project and
- * environment (utils/paper-release-mode.js isHostedStagingProvider, re-checked on every call). That check allows the
+ * environment (utils/paper-release-mode.mts isHostedStagingProvider, re-checked on every call). That check allows the
  * provider's own triplestore admin password, which the normal backend needs to create each Pod's dataset; every other
  * hosted-staging refusal applies. Every other production deployment stays locked until the production release
  * (firehose) phase.

@@ -18,6 +18,7 @@
  * The checks of what a device posts (media type, base64, size, addressed only to actors) are in
  * middlewares/mls-outbox.mts, before anything is stored.
  */
+import { createHash } from 'crypto';
 import urlJoin from 'url-join';
 import { ActivitiesHandlerMixin, ACTIVITY_TYPES } from '@semapps/activitypub';
 import { getDatasetFromUri } from '@semapps/ldp';
@@ -72,6 +73,7 @@ interface MlsServiceThis {
   knownCollections: Set<string>;
   logger: { warn: (message: string, detail?: Record<string, unknown>) => void };
   noteConversation: (ctx: Caller, ownerUri: string, activity: ApObject) => Promise<void>;
+  announce: (ctx: Caller, ownerUri: string, activityUri: string) => Promise<void>;
   systemOpts: (actorUri: string) => CallOpts;
   collectionUri: (actorUri: string, kind: 'messages' | 'keyPackages') => string;
   ensureCollection: (ctx: Caller, actorUri: string, kind: 'messages' | 'keyPackages') => Promise<string>;
@@ -250,6 +252,7 @@ const ActivityPubMlsService = {
         const activityUri = idOf(activity);
         if (activityUri) await this.addItem(ctx, emitterUri, 'messages', activityUri);
         await this.noteConversation(ctx, emitterUri, activity);
+        if (activityUri) await this.announce(ctx, emitterUri, activityUri);
       },
       async onReceive(this: MlsServiceThis, ctx: Caller, activity: ApObject, recipientUri: string) {
         const activityUri = idOf(activity);
@@ -260,6 +263,7 @@ const ActivityPubMlsService = {
         if (!checkMlsObject(activity.object).ok) return;
         await this.addItem(ctx, recipientUri, 'messages', activityUri);
         await this.noteConversation(ctx, recipientUri, activity);
+        await this.announce(ctx, recipientUri, activityUri);
       }
     },
     createKeyPackage: {
@@ -328,6 +332,30 @@ const ActivityPubMlsService = {
       } catch (error) {
         this.logger.warn('[activitypub.mls] could not number a conversation message', {
           activity: idOf(activity),
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+    },
+    /**
+     * Tells the account's open screens that its messages changed, on the private realtime channel its notifications use
+     * (services/notifications.service.mts): never who wrote or what, only that there is something to read. A failure
+     * only loses the word: screens still read on a timer.
+     */
+    async announce(this: MlsServiceThis, ctx: Caller, ownerUri: string, activityUri: string) {
+      try {
+        await ctx.call(
+          'realtime-private-emitter.publish',
+          {
+            topic: 'notifications',
+            event: 'notification',
+            principal: ownerUri,
+            id: `chat:${createHash('sha256').update(activityUri).digest('hex')}`,
+            payload: { type: 'chat' }
+          },
+          this.systemOpts(ownerUri)
+        );
+      } catch (error) {
+        this.logger.warn('[activitypub.mls] live word of a message not sent', {
           error: error instanceof Error ? error.message : String(error)
         });
       }

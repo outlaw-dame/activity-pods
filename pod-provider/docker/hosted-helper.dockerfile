@@ -21,7 +21,7 @@ RUN apk add --no-cache python3 \
     && test ! -e /usr/local/lib/node_modules/npm
 WORKDIR /app/backend
 COPY --from=dependencies /build/runtime/node_modules ./node_modules
-COPY backend/utils/paper-release-mode.js backend/utils/paper-postgres-tls.js backend/utils/paper-deployment-scope.js backend/utils/paper-hosted-helper-config.js backend/utils/paper-hosted-helper-transport.js backend/utils/paper-hosted-peer-channel.js ./utils/
+COPY backend/utils/paper-release-mode.mts backend/utils/paper-postgres-tls.mts backend/utils/paper-deployment-scope.mts backend/utils/paper-hosted-helper-config.mts backend/utils/paper-hosted-helper-transport.mts backend/utils/paper-hosted-peer-channel.mts ./utils/
 COPY backend/services/utils/atproto-account-coordinator-client.mts backend/services/utils/atproto-dataset-admin-delegation.mts backend/services/utils/disposable-provider-identity.mts ./services/utils/
 COPY backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs backend/candidates/atproto-signed-repo-proof/account-reservation-issuer.mjs backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs ./candidates/atproto-signed-repo-proof/
 COPY backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs backend/candidates/atproto-signed-repo-proof/hosted-private-resolver.mjs backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol.mjs backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol.mjs ./candidates/atproto-signed-repo-proof/

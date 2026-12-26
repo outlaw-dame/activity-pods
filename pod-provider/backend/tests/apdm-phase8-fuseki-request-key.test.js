@@ -7,7 +7,7 @@ const path = require('path');
 const {
   createPhase8Tier1Instrumentation,
   getRequestMethod
-} = require('../lib/apdm-phase8-tier1-instrumentation');
+} = require('../lib/apdm-phase8-tier1-instrumentation.mts');
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address())));

@@ -1,14 +1,17 @@
-'use strict';
-
 // Nonactivated service-local configuration for isolated hosted helpers.
 // Credentials are never accepted via URLs supplied by a caller or ambient
 // environment variables. The signed service authorization pins both the
 // PostgreSQL trust anchor and the dataset claim issuer public key.
-const crypto = require('node:crypto');
-const { pinnedPostgresTls } = require('./paper-postgres-tls');
-const { hostedHelperAuthorization, readOwnerOnlyFile } = require('./paper-release-mode');
+import crypto from 'node:crypto';
+import { pinnedPostgresTls } from './paper-postgres-tls.mts';
+import { hostedHelperAuthorization, readOwnerOnlyFile } from './paper-release-mode.mts';
 
-const ROLE_CONFIG = Object.freeze({
+type Authorization = ReturnType<typeof hostedHelperAuthorization>;
+/** The parsed owner-only configuration file: checked field by field below. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- parsed JSON, read before each field is checked
+type RawConfig = any;
+
+const ROLE_CONFIG: Readonly<Record<string, Readonly<{ login: string; fields: string[] }>>> = Object.freeze({
   coordinator: Object.freeze({
     login: 'paper_account_hosted_coordinator_login',
     fields: ['providerMacKey', 'issuerMacKey', 'claimIssuerPublicKeyPem']
@@ -28,25 +31,25 @@ const ROLE_CONFIG = Object.freeze({
 });
 const COMMON = ['postgresDsn', 'postgresCaPem'];
 
-function refuse() {
-  const error = new Error('Hosted helper configuration refused');
+function refuse(): never {
+  const error = new Error('Hosted helper configuration refused') as Error & { code?: string };
   error.code = 'HOSTED_HELPER_CONFIG_REFUSED';
   throw error;
 }
-function sha256(bytes) {
+function sha256(bytes: crypto.BinaryLike): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
-function exact(value, fields) {
-  return value && Object.getPrototypeOf(value) === Object.prototype &&
-    Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
+function exact(value: unknown, fields: readonly string[]): boolean {
+  return (value && Object.getPrototypeOf(value) === Object.prototype &&
+    Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key))) as boolean;
 }
-function macKey(value) {
+function macKey(value: unknown): string {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) refuse();
   const bytes = Buffer.from(value, 'base64url');
   if (bytes.length !== 32 || bytes.toString('base64url') !== value) refuse();
   return value;
 }
-function secret(value) {
+function secret(value: unknown): string {
   if (typeof value !== 'string' || value.length < 24 || value.length > 256) refuse();
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -54,7 +57,7 @@ function secret(value) {
   }
   return value;
 }
-function claimKey(pem, isPrivate, digest) {
+function claimKey(pem: unknown, isPrivate: boolean, digest: unknown): crypto.KeyObject {
   if (typeof pem !== 'string' || pem.length > 2048) refuse();
   const label = isPrivate ? 'PRIVATE KEY' : 'PUBLIC KEY';
   if (!pem.startsWith('-----BEGIN ' + label + '-----\n') ||
@@ -66,7 +69,7 @@ function claimKey(pem, isPrivate, digest) {
       sha256(publicKey.export({ type: 'spki', format: 'der' })) !== digest) refuse();
   return key;
 }
-function postgresConfig(config, authorization, login, now) {
+function postgresConfig(config: RawConfig, authorization: Authorization, login: string, now: number) {
   if (typeof config.postgresDsn !== 'string' || config.postgresDsn.length > 2048 ||
       typeof config.postgresCaPem !== 'string' || config.postgresCaPem.length > 4096) refuse();
   const url = new URL(config.postgresDsn);
@@ -94,17 +97,17 @@ function postgresConfig(config, authorization, login, now) {
  * replacement or scope changes require a restart with fresh admission.
  * This helper does not create a pool, start a listener, or enable signup.
  */
-function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now() } = {}) {
+export function loadHostedHelperConfig(role: string, { env = process.env, now = () => Date.now() }: { env?: NodeJS.ProcessEnv; now?: () => number } = {}) {
   try {
     if (!Object.hasOwn(ROLE_CONFIG, role)) refuse();
     const authorization = hostedHelperAuthorization(role, { env, now });
     const raw = readOwnerOnlyFile(env.PAPER_HELPER_CONFIG_FILE);
-    const config = JSON.parse(raw);
-    const policy = ROLE_CONFIG[role];
+    const config: RawConfig = JSON.parse(raw);
+    const policy = ROLE_CONFIG[role] as { login: string; fields: string[] };
     const canonicalEnabled=role==='coordinator'&&Object.hasOwn(config,'canonicalSignup');
     if (!exact(config, [...COMMON, ...policy.fields,...(canonicalEnabled?['canonicalSignup']:[])])) refuse();
     const postgres = postgresConfig(config, authorization, policy.login, now());
-    let credentials;
+    let credentials: Record<string, unknown>;
     if (role === 'coordinator') {
       const providerMacKey = macKey(config.providerMacKey);
       const issuerMacKey = macKey(config.issuerMacKey);
@@ -155,4 +158,5 @@ function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now(
   } catch { refuse(); }
 }
 
-module.exports = { loadHostedHelperConfig };
+// The candidate proofs import this module whole (import helperConfig from ...), as they did the CommonJS module.
+export default { loadHostedHelperConfig };

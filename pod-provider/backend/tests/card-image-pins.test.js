@@ -20,7 +20,7 @@ jest.mock('../utils/opengraph.mts', () => ({
 }));
 
 const { CardImagePins } = require('../utils/card-image-pins.mts');
-const LinkPreviewMiddleware = require('../middlewares/link-preview');
+const { LinkPreviewMiddleware } = require('../middlewares/link-preview.mts');
 
 const LINK = 'https://media.example/media/proxy/sig/aHR0cHM6Ly9uZXdzLmV4YW1wbGUvb2cuanBn';
 const settings = { enabled: true, pipelineOrigin: 'http://pipeline:8090', token: 't' };

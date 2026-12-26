@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import {recoverExpiredScopedDatasetClaim} from './dataset-claim-codec.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 function deny(){throw Error('Authorized snapshot execution refused');}

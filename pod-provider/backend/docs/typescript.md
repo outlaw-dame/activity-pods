@@ -15,8 +15,13 @@ runs in production is the code in the repository.
   (`import legacy from './legacy.js'`).
 - **Named exports only.** Unconverted CommonJS code loads a converted module with
   `require('./name.mts')` and gets its named exports. A default export would arrive
-  as `.default` instead, so do not use one. Moleculer services are the one exception
-  (see below).
+  as `.default` instead, so do not use one. Moleculer services are one exception
+  (see below). The other is a module that plain-Node scripts import whole
+  (`import mode from '../../utils/paper-release-mode.mts'`, as the candidate proofs and the
+  hosted images do): it also exports, as its default, one object holding the same functions,
+  as `module.exports` did. CommonJS code that uses such a module as one object, or stands it in
+  for a test, takes `require('./name.mts').default`, so a test that replaces one of its
+  functions (`t.mock.method(mode, ...)`) still reaches every caller of that object.
 - **Only erasable syntax.** Node removes types; it does not compile. Enums,
   namespaces with values, parameter properties and `import x = require()` are
   refused by the compiler (`erasableSyntaxOnly`). Use union types and plain objects.
@@ -92,6 +97,15 @@ A converted service must not be part of an import cycle with CommonJS project co
 Node refuses to `require()` an ES module that is still loading
 (`ERR_REQUIRE_CYCLE_MODULE`). A service that imports, directly or through other
 modules, CommonJS code that requires it back stays JavaScript until the cycle is gone.
+
+## No new JavaScript
+
+A pull request may not add a `.js`, `.cjs`, `.mjs` or `.jsx` file, or rename a TypeScript file to
+JavaScript, outside the allow list in `.github/javascript-allowlist.txt` (configuration files that
+their tools read only as JavaScript, the upstream `app-framework/`, build output). The **No new
+JavaScript** workflow runs `scripts/check-no-new-javascript.mts`; to run it locally against
+master: `node pod-provider/backend/scripts/check-no-new-javascript.mts --base origin/master`.
+JavaScript files that already exist are not affected.
 
 ## Checking types
 

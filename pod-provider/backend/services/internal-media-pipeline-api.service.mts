@@ -718,7 +718,7 @@ export const InternalMediaPipelineApiService = {
         next['apods:mediaPipelineVisibility'] = incomingVisibility;
         // An animated GIF the pipeline published as a short silent MP4: the
         // file now serves video, to be shown like a GIF. Its posts go out as a
-        // Video with presentation "gif" (middlewares/media-audience.js). The
+        // Video with presentation "gif" (middlewares/media-audience.mts). The
         // poster (`icon`) is the pipeline's too, so it goes with it.
         const wasGifVideo = PRESENTATION_KEYS.some(key => existing?.[key] !== undefined);
         for (const key of PRESENTATION_KEYS) delete next[key];

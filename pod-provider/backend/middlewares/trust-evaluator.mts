@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * TrustEvaluatorMiddleware
  *
@@ -22,10 +20,49 @@
  * never block on their own.
  */
 
-const { Errors } = require('moleculer');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks.mts');
+import moleculer from 'moleculer';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { parseDomainPattern, hostOf, domainPatternMatchesHost } from '../utils/domain-blocks.mts';
+
+const { Errors } = moleculer;
+
+type JsonRecord = Record<string, unknown>;
+type Loose = JsonRecord | null | undefined;
+/** A trust source as ldp.resource.get returns it, compacted with CONTEXT. */
+type TrustSource = JsonRecord;
+/** The parts of a Moleculer broker the helpers use. */
+export interface TrustBroker {
+  call: (action: string, params: JsonRecord) => Promise<unknown>;
+}
+interface Logger {
+  info: (message: string, details?: unknown) => void;
+  warn: (message: string, details?: unknown) => void;
+  debug: (message: string, details?: unknown) => void;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface TrustContext {
+  params: JsonRecord;
+  broker: TrustBroker & { emit: (event: string, payload: unknown) => void; logger: Logger };
+}
+type ActionHandler = (ctx: TrustContext) => unknown;
+interface TrustMatch {
+  trustSourceUri: unknown;
+  source: unknown;
+  sourceType: unknown;
+  weight: number;
+  matchedScopes: string[];
+  evaluated: boolean;
+}
+export interface TrustEvaluation {
+  activityId: unknown;
+  actorUri: unknown;
+  activityType: string | null;
+  recipientWebId: string;
+  matches: TrustMatch[];
+  enabledCount: number;
+  shouldBlock: boolean;
+}
 
 const TRUST_SOURCE_CLASS = 'https://activitypods.org/ns/core#TrustSource';
 
@@ -45,20 +82,21 @@ const CONTEXT = {
 
 // --- JSON-LD normalization helpers ------------------------------------
 
-const scalarValue = val => (val && typeof val === 'object' && '@value' in val ? val['@value'] : val);
+const scalarValue = (val: unknown): unknown =>
+  val && typeof val === 'object' && '@value' in val ? (val as JsonRecord)['@value'] : val;
 
-const normalizeBoolean = val => {
+const normalizeBoolean = (val: unknown) => {
   const s = scalarValue(val);
   return s === true || s === 'true';
 };
 
-const normalizeNumber = (val, fallback = 1) => {
+const normalizeNumber = (val: unknown, fallback = 1) => {
   const s = scalarValue(val);
   const n = typeof s === 'number' ? s : Number(s);
   return Number.isFinite(n) ? n : fallback;
 };
 
-const normalizeScopes = val => {
+const normalizeScopes = (val: unknown): string[] => {
   if (!val) return [];
   const s = scalarValue(val);
   if (Array.isArray(s)) return s.map(v => String(scalarValue(v)));
@@ -66,7 +104,7 @@ const normalizeScopes = val => {
   return [];
 };
 
-const normalizeType = val => {
+const normalizeType = (val: unknown): string | null => {
   if (!val) return null;
   if (Array.isArray(val)) return normalizeType(val[0]);
   return String(val);
@@ -74,7 +112,7 @@ const normalizeType = val => {
 
 // --- Activity-to-scope mapping ----------------------------------------
 
-const CONTENT_OBJECT_TYPES = new Set([
+const CONTENT_OBJECT_TYPES = new Set<unknown>([
   'Note',
   'Article',
   'Video',
@@ -93,18 +131,20 @@ const CONTENT_OBJECT_TYPES = new Set([
   'as:Question'
 ]);
 
-const FILTER_SCOPES = new Set(['filter:content', 'filter:actor']);
+const FILTER_SCOPES = new Set<string>(['filter:content', 'filter:actor']);
 
 /**
  * Returns the set of trust-source scopes relevant to an activity.
  */
-const activityRelevantScopes = activity => {
+const activityRelevantScopes = (activity: JsonRecord) => {
   const type = normalizeType(activity.type || activity['@type']);
   const objectType = normalizeType(
-    activity.object && typeof activity.object === 'object' ? activity.object.type || activity.object['@type'] : null
+    activity.object && typeof activity.object === 'object'
+      ? (activity.object as JsonRecord).type || (activity.object as JsonRecord)['@type']
+      : null
   );
 
-  const scopes = new Set();
+  const scopes = new Set<string>();
 
   if (type === 'Create' || type === 'Update') {
     if (CONTENT_OBJECT_TYPES.has(objectType)) {
@@ -143,14 +183,18 @@ const activityRelevantScopes = activity => {
  * account move following a new account) must fail closed rather than act on
  * a partial list.
  */
-async function loadEnabledTrustSources(broker, webId, { strict = false } = {}) {
+export async function loadEnabledTrustSources(
+  broker: TrustBroker,
+  webId: string,
+  { strict = false }: { strict?: boolean } = {}
+): Promise<TrustSource[]> {
   const u = new URL(webId);
   u.hash = '';
   const base = u.toString().replace(/\/?$/, '/');
   const dataBase = `${base}data/`;
   const dataset = getDatasetFromUri(webId);
 
-  const rows = await broker.call('triplestore.query', {
+  const rows = (await broker.call('triplestore.query', {
     query: sanitizeSparqlQuery`
       SELECT DISTINCT ?resource
       WHERE {
@@ -160,7 +204,7 @@ async function loadEnabledTrustSources(broker, webId, { strict = false } = {}) {
     `,
     dataset,
     webId: 'system'
-  });
+  })) as { resource?: { value?: string } }[] | null | undefined;
 
   if (!rows || rows.length === 0) return [];
 
@@ -169,15 +213,15 @@ async function loadEnabledTrustSources(broker, webId, { strict = false } = {}) {
   const trustSources = (
     await Promise.all(
       uris.map(async resourceUri => {
-        let trustSource = null;
-        let failure = null;
+        let trustSource: TrustSource | null = null;
+        let failure: unknown = null;
         try {
-          trustSource = await broker.call('ldp.resource.get', {
+          trustSource = (await broker.call('ldp.resource.get', {
             resourceUri,
             webId: 'system',
             accept: 'application/ld+json',
             jsonContext: CONTEXT
-          });
+          })) as TrustSource | null;
         } catch (error) {
           failure = error;
         }
@@ -192,7 +236,7 @@ async function loadEnabledTrustSources(broker, webId, { strict = false } = {}) {
         return trustSource;
       })
     )
-  ).filter(Boolean);
+  ).filter(Boolean) as TrustSource[];
 
   return trustSources.filter(ts => normalizeBoolean(ts.enabled));
 }
@@ -202,7 +246,7 @@ async function loadEnabledTrustSources(broker, webId, { strict = false } = {}) {
  *   applies    the source's verdict concerns this actor
  *   evaluated  membership was actually checked here (only then may it block)
  */
-const sourceMembership = (trustSource, actorHost) => {
+const sourceMembership = (trustSource: TrustSource, actorHost: string | null) => {
   const sourceType = scalarValue(trustSource.sourceType);
   if (sourceType === 'domain-blocklist') {
     const source = scalarValue(trustSource.source);
@@ -220,7 +264,12 @@ const sourceMembership = (trustSource, actorHost) => {
  * reach a domain its owner blocked, so by default it reads the sources in
  * strict mode: an unreadable source throws instead of reading as "not blocked".
  */
-async function findActorDomainBlock(broker, webId, actorUri, { strict = true } = {}) {
+export async function findActorDomainBlock(
+  broker: TrustBroker,
+  webId: string,
+  actorUri: unknown,
+  { strict = true }: { strict?: boolean } = {}
+): Promise<TrustSource | null> {
   const host = hostOf(actorUri);
   if (!host) return null;
   const sources = await loadEnabledTrustSources(broker, webId, { strict });
@@ -234,7 +283,8 @@ async function findActorDomainBlock(broker, webId, actorUri, { strict = true } =
   );
 }
 
-const resolveTrustEvalMode = (value = process.env.TRUST_EVAL_MODE) => (value === 'enforce' ? 'enforce' : 'observe');
+export const resolveTrustEvalMode = (value = process.env.TRUST_EVAL_MODE): 'enforce' | 'observe' =>
+  value === 'enforce' ? 'enforce' : 'observe';
 
 // --- Core evaluation --------------------------------------------------
 
@@ -248,7 +298,7 @@ const resolveTrustEvalMode = (value = process.env.TRUST_EVAL_MODE) => (value ===
  *   shouldBlock: boolean
  * }|null>}
  */
-async function evaluateActivity(ctx, blockThreshold) {
+export async function evaluateActivity(ctx: TrustContext, blockThreshold: number): Promise<TrustEvaluation | null> {
   const { collectionUri, ...activity } = ctx.params;
   // The trust sources are the recipient's: the owner of the inbox. ctx.meta.webId is the sender once an
   // HTTP signature is verified, a remote actor with no dataset here.
@@ -257,7 +307,10 @@ async function evaluateActivity(ctx, blockThreshold) {
   if (typeof webId !== 'string' || !/^https?:\/\//u.test(webId)) return null;
 
   const activityId = activity.id || activity['@id'];
-  const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id || activity.actor?.['@id'];
+  const actorUri =
+    typeof activity.actor === 'string'
+      ? activity.actor
+      : (activity.actor as Loose)?.id || (activity.actor as Loose)?.['@id'];
   const activityType = normalizeType(activity.type || activity['@type']);
   const actorHost = hostOf(actorUri);
 
@@ -266,7 +319,7 @@ async function evaluateActivity(ctx, blockThreshold) {
 
   const relevantScopes = activityRelevantScopes(activity);
 
-  const matches = enabledSources.flatMap(ts => {
+  const matches = enabledSources.flatMap((ts): TrustMatch[] => {
     const tsScopes = normalizeScopes(ts.scopes);
     const hit = tsScopes.filter(s => relevantScopes.has(s));
     if (hit.length === 0) return [];
@@ -302,24 +355,24 @@ async function evaluateActivity(ctx, blockThreshold) {
 
 // --- Middleware --------------------------------------------------------
 
-const TrustEvaluatorMiddleware = ({
+export const TrustEvaluatorMiddleware = ({
   mode = process.env.TRUST_EVAL_MODE || 'observe',
   blockThreshold = Number(process.env.TRUST_EVAL_BLOCK_THRESHOLD) || 0.9
-} = {}) => ({
+}: { mode?: string; blockThreshold?: number } = {}) => ({
   name: 'TrustEvaluatorMiddleware',
 
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     if (action.name !== 'activitypub.inbox.post') return next;
 
     const isEnforce = mode === 'enforce';
 
-    return async ctx => {
-      let evalResult = null;
+    return async (ctx: TrustContext) => {
+      let evalResult: TrustEvaluation | null = null;
 
       try {
         evalResult = await evaluateActivity(ctx, blockThreshold);
       } catch (err) {
-        ctx.broker.logger.warn('[TrustEval] evaluation error (non-fatal)', { error: err.message });
+        ctx.broker.logger.warn('[TrustEval] evaluation error (non-fatal)', { error: (err as Error).message });
       }
 
       // In enforce mode: block BEFORE storing the activity
@@ -368,9 +421,3 @@ const TrustEvaluatorMiddleware = ({
     };
   }
 });
-
-module.exports = TrustEvaluatorMiddleware;
-module.exports.evaluateActivity = evaluateActivity;
-module.exports.loadEnabledTrustSources = loadEnabledTrustSources;
-module.exports.findActorDomainBlock = findActorDomainBlock;
-module.exports.resolveTrustEvalMode = resolveTrustEvalMode;

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Single source of truth for the hosted staging signup mode.
  *
@@ -30,15 +28,49 @@
  * reason never includes file contents, keys or environment values.
  */
 
-const fs = require('node:fs');
-const crypto = require('node:crypto');
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+
+type Env = NodeJS.ProcessEnv;
+/** Options of the verify* functions; `trustedKeys` and `now` exist for tests. */
+export interface VerifyOptions {
+  env?: Env;
+  trustedKeys?: readonly string[];
+  now?: () => number;
+}
+/** Options of the functions that read the owner-only file themselves. */
+export interface ReadOptions {
+  env?: Env;
+  now?: () => number;
+}
+/** A dataset-reconciler authorization's scope (verifyHostedHelperAuthorization, V4). */
+interface Reconciliation {
+  appScope: string;
+  reservationId: string;
+  ticketSha256: string;
+}
+/** The fields a peer link reads from either base document: a provider's or a helper's authorization. */
+interface BaseAuthorization {
+  railwayProjectId: string;
+  railwayEnvironmentId: string;
+  railwayServiceId?: string;
+  origins: Readonly<Record<string, string>>;
+  postgres: Readonly<{ host: string; database: string }>;
+  postgresCaSha256?: string;
+  fuseki: string;
+  claimIssuerKeySha256?: string;
+  transport?: Readonly<Record<string, string>>;
+  fusekiTls?: Readonly<Record<string, string>>;
+  notBefore: number;
+  expiresAt: number;
+}
 
 // Ed25519 public keys allowed to sign staging authorizations, as base64
 // SPKI DER. Adding or removing a key is a reviewed source change; each key's
 // SHA-256 fingerprint is also recorded in the federation repository's
 // deploy/paper-staging/lock.json. The private key is held offline by the
 // staging operator (age-encrypted) and never stored in CI, GitHub or Railway.
-const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([
+export const TRUSTED_STAGING_AUTHORIZATION_KEYS: readonly string[] = Object.freeze([
   // Paper staging operator key, generated 2026-12-03.
   // sha256:d29b8ec9c8f23da813ce8f8af2fd9c93a6b7c2a8769a13d6fa5a055248d76051
   'MCowBQYDK2VwAyEAOVcGXzAyDz4mhnvMOGWH6xmk9BBk0nqE3nSF3jjL/gk='
@@ -49,7 +81,7 @@ const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([
 // cannot be pointed at production names.
 const PUBLIC_HOST_SUFFIX = '.up.railway.app';
 const PRIVATE_HOST_SUFFIX = '.railway.internal';
-const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app', 'bsky.network']);
+const FORBIDDEN_HOSTS: readonly string[] = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app', 'bsky.network']);
 
 // The ordinary provider on hosted staging registers its did:plc identities in
 // the public PLC directory and nowhere else: its signed authorization names
@@ -58,19 +90,19 @@ const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app
 // origin, a Railway-hosted PLC included, refuses the provider authorization.
 // The candidate and helper documents keep their own Railway PLC origin rule;
 // they never submit for the ordinary provider.
-const HOSTED_STAGING_PLC_DIRECTORY = 'https://plc.directory';
+export const HOSTED_STAGING_PLC_DIRECTORY = 'https://plc.directory';
 
 // Its handles live under one signed DNS name (origins.handleDomain), which
 // APODS_ATPROTO_HANDLE_DOMAIN must equal. Reserved and special-use TLDs (the
 // ATProto handle specification's list) and names the public network owns are
 // refused, as are Railway's own suffixes, where no wildcard DNS can be set.
-const RESERVED_HANDLE_TLDS = Object.freeze([
+const RESERVED_HANDLE_TLDS: readonly string[] = Object.freeze([
   'alt', 'arpa', 'example', 'internal', 'invalid', 'local', 'localhost', 'onion', 'test'
 ]);
-const FORBIDDEN_HANDLE_SUFFIXES = Object.freeze([
+const FORBIDDEN_HANDLE_SUFFIXES: readonly string[] = Object.freeze([
   ...FORBIDDEN_HOSTS, 'up.railway.app', 'railway.app', 'railway.internal'
 ]);
-const PROVIDER_ORIGIN_KEYS = Object.freeze(['provider', 'frontend', 'callback', 'plc', 'handleDomain']);
+const PROVIDER_ORIGIN_KEYS: readonly string[] = Object.freeze(['provider', 'frontend', 'callback', 'plc', 'handleDomain']);
 
 // A hosted provider is NOT an administrator or claim issuer. These names
 // identify privileges that belong only in independently restricted workers.
@@ -78,7 +110,7 @@ const PROVIDER_ORIGIN_KEYS = Object.freeze(['provider', 'frontend', 'callback', 
 // downstream coordinator/delegation code has a chance to reject the process.
 // Do not infer safety from empty values: an empty credential cannot work, but
 // a nonempty privileged credential is an immediate release refusal.
-const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
+const HOSTED_PROVIDER_PRIVILEGED_ENV: readonly string[] = Object.freeze([
   'SEMAPPS_JENA_PASSWORD',
   'SEMAPPS_TRIPLESTORE_PASSWORD',
   'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD',
@@ -108,8 +140,8 @@ const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
 // The mirror's password and URL are the next exception, below. When the password is present,
 // the primary triplestore URL must be the Fuseki named in the signed
 // authorization, so the credential can only go to that deployment's store.
-const PROVIDER_TRIPLESTORE_ADMIN_ENV = Object.freeze(['SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD']);
-const PROVIDER_TRIPLESTORE_URL_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_URL', 'SEMAPPS_SPARQL_ENDPOINT']);
+const PROVIDER_TRIPLESTORE_ADMIN_ENV: readonly string[] = Object.freeze(['SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD']);
+const PROVIDER_TRIPLESTORE_URL_ENV: readonly string[] = Object.freeze(['SEMAPPS_TRIPLESTORE_URL', 'SEMAPPS_SPARQL_ENDPOINT']);
 
 // The second exception, also only for the ordinary provider on hosted staging: the
 // Oxigraph mirror (mixins/triplestore-mirror.mts) that copies every Pod while Pods
@@ -119,37 +151,38 @@ const PROVIDER_TRIPLESTORE_URL_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_URL', '
 // never takes this exception. Both variables are allowed together and only when the
 // mirror is another private Railway service (http, *.railway.internal, a port, path
 // "/", nothing else) and not the signed Fuseki, beside an authorized triplestore login.
-const PROVIDER_MIRROR_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_MIRROR_URL', 'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD']);
+const PROVIDER_MIRROR_ENV: readonly string[] = Object.freeze(['SEMAPPS_TRIPLESTORE_MIRROR_URL', 'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD']);
 
 const MAX_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
 const CLOCK_SKEW_SECONDS = 60;
 const MAX_FILE_BYTES = 8192;
-const ORIGIN_KEYS = Object.freeze(['provider', 'frontend', 'callback', 'plc']);
-const PAYLOAD_KEYS = Object.freeze([
+const ORIGIN_KEYS: readonly string[] = Object.freeze(['provider', 'frontend', 'callback', 'plc']);
+const PAYLOAD_KEYS: readonly string[] = Object.freeze([
   'v', 'mode', 'railwayProjectId', 'railwayEnvironmentId', 'origins', 'postgres', 'fuseki', 'notBefore', 'expiresAt'
 ]);
 
-class HostedStagingRefused extends Error {
+export class HostedStagingRefused extends Error {
+  declare code: string;
   constructor() {
     super('Hosted staging authorization refused');
     this.code = 'HOSTED_STAGING_AUTHORIZATION_REFUSED';
   }
 }
-function refuse() { throw new HostedStagingRefused(); }
+function refuse(): never { throw new HostedStagingRefused(); }
 
-function exactKeys(value, keys) {
+function exactKeys(value: unknown, keys: readonly string[]): boolean {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value as object, key));
 }
 
-function railwayId(value) {
+function railwayId(value: unknown): boolean {
   return typeof value === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
 }
 
-function stagingOrigin(value) {
+function stagingOrigin(value: unknown): boolean {
   if (typeof value !== 'string' || value.length > 253 + 8) return false;
-  let url;
+  let url: URL;
   try { url = new URL(value); } catch { return false; }
   const host = url.hostname;
   return url.protocol === 'https:' && url.origin === value && !url.port &&
@@ -165,18 +198,19 @@ function stagingOrigin(value) {
  * 244-character ATProto limit, a TLD that does not start with a digit and
  * is not reserved, and no name the public network or Railway owns.
  */
-function stagingHandleDomain(value) {
+export function stagingHandleDomain(value: unknown): boolean {
   if (typeof value !== 'string' || value.length < 5 || value.length > 200) return false;
   const labels = value.split('.');
   if (labels.length < 3 || !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return false;
-  const tld = labels[labels.length - 1];
+  const tld = labels[labels.length - 1] as string;
   if (/^[0-9]/.test(tld) || RESERVED_HANDLE_TLDS.includes(tld)) return false;
   return !FORBIDDEN_HANDLE_SUFFIXES.some(name => value === name || value.endsWith('.' + name));
 }
 
 // The ordinary provider's origins: the three Railway staging origins, the
 // public PLC directory and the signed handle domain.
-function providerOrigins(origins) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- a verified payload's origins, parsed JSON
+function providerOrigins(origins: any): boolean {
   return exactKeys(origins, PROVIDER_ORIGIN_KEYS) &&
     ['provider', 'frontend', 'callback'].every(name => stagingOrigin(origins[name])) &&
     origins.plc === HOSTED_STAGING_PLC_DIRECTORY && stagingHandleDomain(origins.handleDomain);
@@ -184,24 +218,24 @@ function providerOrigins(origins) {
 
 // Private Railway services are reached over Railway's encrypted private
 // network by plain HTTP with an explicit port, e.g. http://fuseki.railway.internal:3030
-function privateServiceUrl(value, protocol = 'http:') {
+function privateServiceUrl(value: unknown, protocol = 'http:'): boolean {
   if (typeof value !== 'string' || value.length > 200) return false;
-  let url;
+  let url: URL;
   try { url = new URL(value); } catch { return false; }
   return url.protocol === protocol && url.origin === value && url.port !== '' &&
     /^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname);
 }
 
-function canonicalBase64url(value, length) {
+function canonicalBase64url(value: unknown, length?: number): Buffer | null {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
   const bytes = Buffer.from(value, 'base64url');
   if (bytes.toString('base64url') !== value || (length && bytes.length !== length)) return null;
   return bytes;
 }
 
-function readOwnerOnlyFile(filename) {
+export function readOwnerOnlyFile(filename: unknown): string {
   if (typeof filename !== 'string' || !filename.startsWith('/')) refuse();
-  let fd;
+  let fd: number;
   try {
     fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   } catch { refuse(); }
@@ -210,7 +244,7 @@ function readOwnerOnlyFile(filename) {
     const stat = fs.fstatSync(fd);
     // Owner-only and owned by the runtime user, like the local runtime's
     // private configuration. Group or world access refuses.
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) ||
+    if (!stat.isFile() || stat.uid !== (process.getuid as () => number)() || (stat.mode & 0o077) ||
         stat.size < 2 || stat.size > MAX_FILE_BYTES) refuse();
     const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
     if (length !== stat.size) refuse();
@@ -223,7 +257,7 @@ function readOwnerOnlyFile(filename) {
 
 // Distinct signed role documents use exactly the same envelope, time and
 // deployment checks. A provider authorization is never a helper capability.
-function verifySignedPayload(text, trustedKeys) {
+function verifySignedPayload(text: unknown, trustedKeys: readonly string[] | undefined) {
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES ||
       !Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
 
@@ -233,7 +267,7 @@ function verifySignedPayload(text, trustedKeys) {
   const signature = canonicalBase64url(envelope.signature, 64);
   if (!payloadBytes || payloadBytes.length > 4096 || !signature) refuse();
 
-  const verified = trustedKeys.some(spki => {
+  const verified = (trustedKeys as readonly string[]).some(spki => {
     try {
       const key = crypto.createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' });
       return key.asymmetricKeyType === 'ed25519' && crypto.verify(null, payloadBytes, key, signature);
@@ -244,7 +278,8 @@ function verifySignedPayload(text, trustedKeys) {
   return JSON.parse(payloadBytes.toString('utf8'));
 }
 
-function verifyDeploymentPayload(payload, env, now, fusekiProtocol = 'http:', ordinaryProvider = false) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- a verified payload, parsed JSON
+function verifyDeploymentPayload(payload: any, env: Env, now: () => number, fusekiProtocol = 'http:', ordinaryProvider = false): void {
   if (!railwayId(payload.railwayProjectId) || !railwayId(payload.railwayEnvironmentId) ||
       env.RAILWAY_PROJECT_ID !== payload.railwayProjectId ||
       env.RAILWAY_ENVIRONMENT_ID !== payload.railwayEnvironmentId) refuse();
@@ -269,21 +304,22 @@ function verifyDeploymentPayload(payload, env, now, fusekiProtocol = 'http:', or
       nowSeconds + CLOCK_SKEW_SECONDS < notBefore || nowSeconds >= expiresAt) refuse();
 }
 
-const HELPER_ROLES = Object.freeze(['coordinator', 'issuer', 'dataset-admin', 'dataset-reconciler']);
-const HELPER_PAYLOAD_KEYS = Object.freeze([...PAYLOAD_KEYS,
+const HELPER_ROLES: readonly string[] = Object.freeze(['coordinator', 'issuer', 'dataset-admin', 'dataset-reconciler']);
+const HELPER_PAYLOAD_KEYS: readonly string[] = Object.freeze([...PAYLOAD_KEYS,
   'role', 'railwayServiceId', 'privateDomain', 'postgresCaSha256', 'claimIssuerKeySha256']);
 // Network-capable helper authorizations bind both ends of the one allowed
 // coordinator-to-issuer channel. V1 remains service-local only.
-const TRANSPORT_KEYS = Object.freeze([
+const TRANSPORT_KEYS: readonly string[] = Object.freeze([
   'coordinatorDomain', 'issuerDomain', 'coordinatorCertSha256', 'issuerCertSha256', 'caSha256'
 ]);
-function privateDomain(value) {
+function privateDomain(value: unknown): boolean {
   return typeof value === 'string' && /^[a-z0-9-]{1,63}\.railway\.internal$/.test(value);
 }
-function digestHex(value) {
+function digestHex(value: unknown): boolean {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 }
-function verifyHelperTransport(payload) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- a verified payload, parsed JSON
+function verifyHelperTransport(payload: any): void {
   const transport = payload.transport;
   if (!['coordinator', 'issuer'].includes(payload.role) ||
       !exactKeys(transport, TRANSPORT_KEYS) ||
@@ -298,14 +334,15 @@ function verifyHelperTransport(payload) {
 }
 // V3 is a dataset-admin-only storage identity. It does not authorize a
 // coordinator/admin RPC listener or extend the legacy HTTP origin.
-function verifyFusekiTransport(payload) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- a verified payload, parsed JSON
+function verifyFusekiTransport(payload: any): void {
   const trust = payload.fusekiTls;
   if (payload.role !== 'dataset-admin' || !exactKeys(trust, ['caSha256', 'certSha256']) ||
       !digestHex(trust.caSha256) || !digestHex(trust.certSha256) ||
       trust.caSha256 === trust.certSha256 ||
       new URL(payload.fuseki).hostname === payload.postgres.host) refuse();
 }
-const HELPER_ENV_KEYS = Object.freeze([
+const HELPER_ENV_KEYS: readonly string[] = Object.freeze([
   'NODE_ENV', 'PAPER_RELEASE_MODE', 'PAPER_HELPER_AUTHORIZATION_FILE', 'PAPER_HELPER_CONFIG_FILE',
   'PAPER_HELPER_TRANSPORT_FILE', 'PAPER_HOSTED_PEER_CHANNEL_FILE',
   'RAILWAY_PROJECT_ID', 'RAILWAY_ENVIRONMENT_ID', 'RAILWAY_SERVICE_ID', 'RAILWAY_PRIVATE_DOMAIN'
@@ -319,9 +356,9 @@ const HELPER_ENV_KEYS = Object.freeze([
  * are required; no ambient DB, provider, issuer or admin secrets enter
  * this process. The deployment must still prove independent service custody.
  */
-function verifyHostedHelperAuthorization(text, expectedRole, {
+export function verifyHostedHelperAuthorization(text: unknown, expectedRole: string, {
   env = process.env, trustedKeys = TRUSTED_STAGING_AUTHORIZATION_KEYS, now = () => Date.now()
-} = {}) {
+}: VerifyOptions = {}) {
   try {
     if (!HELPER_ROLES.includes(expectedRole) || env.NODE_ENV !== 'production' ||
         env.PAPER_RELEASE_MODE !== 'hosted-staging-helper' ||
@@ -388,9 +425,9 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
 // A separate exact-version observation authorization, linked to a current
 // V4 reconciliation document. This does not grant storage or SQL writes,
 // qualify a storage-native event, or authorize completion.
-function verifyHostedArchiveAuthorization(text,baseText,{
+export function verifyHostedArchiveAuthorization(text: unknown,baseText: string,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
-}={}){
+}: VerifyOptions={}){
   try{
     const base=verifyHostedHelperAuthorization(baseText,'dataset-reconciler',{env,trustedKeys,now});
     const payload=verifySignedPayload(text,trustedKeys);
@@ -399,8 +436,8 @@ function verifyHostedArchiveAuthorization(text,baseText,{
       'receiptSha256','storageEventSha256','archive','notBefore','expiresAt'];
     if(!exactKeys(payload,fields)||payload.v!==1||payload.mode!=='hosted-dataset-archive-observation'||
        payload.reconcilerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
-       payload.reservationId!==base.reconciliation.reservationId||
-       payload.ticketSha256!==base.reconciliation.ticketSha256)refuse();
+       payload.reservationId!==(base.reconciliation as Reconciliation).reservationId||
+       payload.ticketSha256!==(base.reconciliation as Reconciliation).ticketSha256)refuse();
     for(const name of ['assemblerSha256','witnessKeySha256','receiptSha256','storageEventSha256'])
       if(!digestHex(payload[name]))refuse();
     for(const name of ['reservationId','storageServiceId','storageGenerationId'])
@@ -414,7 +451,7 @@ function verifyHostedArchiveAuthorization(text,baseText,{
        typeof a.endpoint!=='string'||a.endpoint.length>256||
        typeof a.bucket!=='string'||!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(a.bucket)||
        typeof a.versionId!=='string'||a.versionId.length<1||a.versionId.length>512||a.versionId==='null'||
-       Array.from(a.versionId).some(c=>c.codePointAt(0)<=32||c.codePointAt(0)===127)||
+       Array.from(a.versionId as string).some(c=>(c.codePointAt(0) as number)<=32||c.codePointAt(0)===127)||
        !Number.isSafeInteger(a.minRetentionDays)||a.minRetentionDays<365||a.minRetentionDays>3000||
        !Number.isSafeInteger(a.minRemainingDays)||a.minRemainingDays<1||a.minRemainingDays>a.minRetentionDays)refuse();
     const url=new URL(a.endpoint);
@@ -428,27 +465,27 @@ function verifyHostedArchiveAuthorization(text,baseText,{
       claimIssuerKeySha256:base.claimIssuerKeySha256});
   }catch{refuse();}
 }
-function hostedArchiveAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+export function hostedArchiveAuthorization(text: unknown,baseText: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   return verifyHostedArchiveAuthorization(text,baseText,{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
 // Separate scoped observation authorization. This pins an observer identity,
 // not proof of independently administered custody or physical commit.
-function verifyHostedLocalObservationAuthorization(text,baseText,{
+export function verifyHostedLocalObservationAuthorization(text: unknown,baseText: string,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
-}={}){
+}: VerifyOptions={}){
   try{
     const base=verifyHostedHelperAuthorization(baseText,'dataset-reconciler',{env,trustedKeys,now});
     const p=verifySignedPayload(text,trustedKeys);
-    const envelope=JSON.parse(text);
+    const envelope=JSON.parse(text as string);
     if(JSON.stringify(envelope)!==text||Buffer.from(JSON.stringify(p)).toString('base64url')!==envelope.payload)refuse();
     if(!exactKeys(p,['v','mode','reconcilerBaseSha256','reservationId','ticketSha256',
       'storageServiceId','storageGenerationId','snapshotId','challenge','assemblerSha256',
       'observerKeySha256','notBefore','expiresAt'])||
       p.v!==1||p.mode!=='hosted-dataset-local-observation'||
       p.reconcilerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
-      p.reservationId!==base.reconciliation.reservationId||p.ticketSha256!==base.reconciliation.ticketSha256)refuse();
+      p.reservationId!==(base.reconciliation as Reconciliation).reservationId||p.ticketSha256!==(base.reconciliation as Reconciliation).ticketSha256)refuse();
     const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
     const identities=[p.storageServiceId,p.storageGenerationId,p.snapshotId,p.reservationId];
     if(!identities.every(id=>typeof id==='string'&&uuid.test(id))||
@@ -462,22 +499,22 @@ function verifyHostedLocalObservationAuthorization(text,baseText,{
        p.notBefore<base.notBefore||p.expiresAt>base.expiresAt||p.notBefore>seconds||
        p.expiresAt<=seconds||p.expiresAt-p.notBefore>900)refuse();
     return Object.freeze({...p,providerOrigin:base.origins.provider,claimIssuerKeySha256:base.claimIssuerKeySha256,
-      observationAuthorizationSha256:crypto.createHash('sha256').update(text,'utf8').digest('hex')});
+      observationAuthorizationSha256:crypto.createHash('sha256').update(text as string,'utf8').digest('hex')});
   }catch{refuse();}
 }
-function hostedLocalObservationAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+export function hostedLocalObservationAuthorization(text: unknown,baseText: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   return verifyHostedLocalObservationAuthorization(text,baseText,{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
 // Separate operator grant for a scoped snapshot acquisition statement.
 // Volume identity is an operator pin, not a provider-authenticated fact.
-function verifyHostedSnapshotAcquisitionAuthorization(text,observationText,baseText,{
+export function verifyHostedSnapshotAcquisitionAuthorization(text: unknown,observationText: unknown,baseText: string,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
-}={}){
+}: VerifyOptions={}){
   try{
     const observation=verifyHostedLocalObservationAuthorization(observationText,baseText,{env,trustedKeys,now});
-    const p=verifySignedPayload(text,trustedKeys),envelope=JSON.parse(text);
+    const p=verifySignedPayload(text,trustedKeys),envelope=JSON.parse(text as string);
     if(JSON.stringify(envelope)!==text||Buffer.from(JSON.stringify(p)).toString('base64url')!==envelope.payload||
        !exactKeys(p,['v','mode','observationAuthorizationSha256','sourceVolumeIdentitySha256',
          'destinationIdentitySha256','acquirerKeySha256','notBefore','expiresAt'])||
@@ -491,17 +528,17 @@ function verifyHostedSnapshotAcquisitionAuthorization(text,observationText,baseT
     if(!Number.isSafeInteger(p.notBefore)||!Number.isSafeInteger(p.expiresAt)||
        p.notBefore<observation.notBefore||p.expiresAt>observation.expiresAt||
        p.notBefore<=0||p.expiresAt<=p.notBefore||seconds<p.notBefore||seconds>=p.expiresAt)refuse();
-    return Object.freeze({...p,acquisitionAuthorizationSha256:crypto.createHash('sha256').update(text,'utf8').digest('hex'),
+    return Object.freeze({...p,acquisitionAuthorizationSha256:crypto.createHash('sha256').update(text as string,'utf8').digest('hex'),
       observation});
   }catch{refuse();}
 }
-function hostedSnapshotAcquisitionAuthorization(text,observationText,baseText,{env=process.env,now=()=>Date.now()}={}){
+export function hostedSnapshotAcquisitionAuthorization(text: unknown,observationText: unknown,baseText: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   return verifyHostedSnapshotAcquisitionAuthorization(text,observationText,baseText,{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
 // Do not cache helper authorization, even across requests in the same process.
-function hostedHelperAuthorization(expectedRole, { env = process.env, now = () => Date.now() } = {}) {
+export function hostedHelperAuthorization(expectedRole: string, { env = process.env, now = () => Date.now() }: ReadOptions = {}) {
   const text = readOwnerOnlyFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
   return verifyHostedHelperAuthorization(text, expectedRole, {
     env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
@@ -513,7 +550,7 @@ function hostedHelperAuthorization(expectedRole, { env = process.env, now = () =
  * description of the hosted deployment, or throws HostedStagingRefused.
  * `trustedKeys` and `now` exist for tests; production callers use defaults.
  */
-function verifyHostedStagingAuthorization(text, options = {}) {
+export function verifyHostedStagingAuthorization(text: unknown, options: VerifyOptions = {}) {
   return verifyHostedStaging(text, options, false);
 }
 
@@ -532,35 +569,35 @@ function verifyHostedStagingAuthorization(text, options = {}) {
  * A document for the candidate paths (Railway PLC, no handle domain) is not a
  * provider document, and the reverse.
  */
-function verifyHostedStagingProviderAuthorization(text, options = {}) {
+export function verifyHostedStagingProviderAuthorization(text: unknown, options: VerifyOptions = {}) {
   return verifyHostedStaging(text, options, true);
 }
 
-function hasValue(env, name) {
+function hasValue(env: Env, name: string): boolean {
   return typeof env[name] === 'string' && env[name].length > 0;
 }
 
-function providerTriplestoreIsAuthorized(env, fuseki) {
+function providerTriplestoreIsAuthorized(env: Env, fuseki: unknown): boolean {
   const configured = PROVIDER_TRIPLESTORE_URL_ENV.filter(name => hasValue(env, name));
   return configured.length > 0 && configured.every(name => {
-    let url;
-    try { url = new URL(env[name]); } catch { return false; }
+    let url: URL;
+    try { url = new URL(env[name] as string); } catch { return false; }
     return url.origin === fuseki && url.pathname === '/' && !url.username && !url.password &&
       !url.search && !url.hash;
   });
 }
 
-function providerMirrorIsAllowed(env, fuseki) {
+function providerMirrorIsAllowed(env: Env, fuseki: unknown): boolean {
   if (!PROVIDER_MIRROR_ENV.every(name => hasValue(env, name))) return false;
-  let url;
-  try { url = new URL(env.SEMAPPS_TRIPLESTORE_MIRROR_URL); } catch { return false; }
+  let url: URL;
+  try { url = new URL(env.SEMAPPS_TRIPLESTORE_MIRROR_URL as string); } catch { return false; }
   return url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash &&
     privateServiceUrl(url.origin) && url.origin !== fuseki;
 }
 
-function verifyHostedStaging(text, {
+function verifyHostedStaging(text: unknown, {
   env = process.env, trustedKeys = TRUSTED_STAGING_AUTHORIZATION_KEYS, now = () => Date.now()
-} = {}, providerTriplestore) {
+}: VerifyOptions = {}, providerTriplestore: boolean) {
   try {
     if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
     // Never mix the test fuses with hosted staging.
@@ -616,21 +653,22 @@ function verifyHostedStaging(text, {
 // Independent, signed link authorization. It never substitutes for either
 // endpoint's existing release authorization; the exact base document is
 // hashed, so replacing that document requires a freshly signed link.
-const PEER_CHANNELS=Object.freeze({coordinator:'coordinator',dataset:'dataset-admin'});
-function peerChannelFile(channel,role,env=process.env){
+const PEER_CHANNELS: Readonly<Record<string, string>>=Object.freeze({coordinator:'coordinator',dataset:'dataset-admin'});
+export function peerChannelFile(channel: string,role: string,env: Env=process.env){
   if(!Object.hasOwn(PEER_CHANNELS,channel))refuse();
   if(role==='provider')return env[channel==='coordinator'?'PAPER_PROVIDER_COORDINATOR_CHANNEL_FILE':'PAPER_PROVIDER_DATASET_CHANNEL_FILE'];
   if(role!==PEER_CHANNELS[channel])refuse();
   return env.PAPER_HOSTED_PEER_CHANNEL_FILE;
 }
-function verifyHostedPeerAuthorization(text,baseText,channel,role,{
+export function verifyHostedPeerAuthorization(text: unknown,baseText: string,channel: string,role: string,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
-}={}){
+}: VerifyOptions={}){
   try{
     if(!Object.hasOwn(PEER_CHANNELS,channel)||
        (role!=='provider'&&role!==PEER_CHANNELS[channel]))refuse();
-    const base=role==='provider'?verifyHostedStagingAuthorization(baseText,{env,trustedKeys,now}):
-      verifyHostedHelperAuthorization(baseText,role,{env,trustedKeys,now});
+    // Either document, read through the fields both may carry.
+    const base=(role==='provider'?verifyHostedStagingAuthorization(baseText,{env,trustedKeys,now}):
+      verifyHostedHelperAuthorization(baseText,role,{env,trustedKeys,now})) as BaseAuthorization;
     // Older policy-only documents cannot be promoted to a network role.
     if(!base.postgresCaSha256||(role==='coordinator'&&!base.transport)||
        (role==='dataset-admin'&&!base.fusekiTls))refuse();
@@ -667,7 +705,7 @@ function verifyHostedPeerAuthorization(text,baseText,channel,role,{
     return Object.freeze({...link,provider:Object.freeze({...link.provider}),helper:Object.freeze({...link.helper})});
   }catch{refuse();}
 }
-function hostedPeerAuthorization(text,channel,role,{env=process.env,now=()=>Date.now()}={}){
+export function hostedPeerAuthorization(text: unknown,channel: string,role: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   const base=readOwnerOnlyFile(role==='provider'?env.PAPER_STAGING_AUTHORIZATION_FILE:env.PAPER_HELPER_AUTHORIZATION_FILE);
   return verifyHostedPeerAuthorization(text,base,channel,role,{env,now,trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
@@ -675,9 +713,9 @@ function hostedPeerAuthorization(text,channel,role,{env=process.env,now=()=>Date
 // A separate, operator-signed protected RDF endpoint grant bound to the
 // exact provider deployment. Neither the ordinary Pod password nor a
 // dataset-admin/helper authorization can admit this storage channel.
-function verifyHostedStorageRoleAuthorization(text,baseText,role,{
+function verifyHostedStorageRoleAuthorization(text: unknown,baseText: string,role: string,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
-}={}){
+}: VerifyOptions={}){
   try{
     if(!['projector','attestor','native-pod-data','native-sai-reader'].includes(role))refuse();
     const reader=role==='native-sai-reader',native=role==='native-pod-data'||reader;
@@ -708,24 +746,24 @@ function verifyHostedStorageRoleAuthorization(text,baseText,role,{
     return Object.freeze({...p,providerOrigin:base.origins.provider});
   }catch{refuse();}
 }
-function verifyHostedProtectedRdfAuthorization(text,baseText,role,options){
+export function verifyHostedProtectedRdfAuthorization(text: unknown,baseText: string,role: string,options?: VerifyOptions){
   if(!['projector','attestor'].includes(role))refuse();
   return verifyHostedStorageRoleAuthorization(text,baseText,role,options);
 }
-function hostedNativePodAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+export function hostedNativePodAuthorization(text: unknown,baseText: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   return verifyHostedStorageRoleAuthorization(text,baseText,'native-pod-data',{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
-function hostedNativeSaiReaderAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+export function hostedNativeSaiReaderAuthorization(text: unknown,baseText: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   return verifyHostedStorageRoleAuthorization(text,baseText,'native-sai-reader',{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
-function hostedProtectedRdfAuthorization(text,baseText,role,{env=process.env,now=()=>Date.now()}={}){
+export function hostedProtectedRdfAuthorization(text: unknown,baseText: string,role: string,{env=process.env,now=()=>Date.now()}: ReadOptions={}){
   return verifyHostedProtectedRdfAuthorization(text,baseText,role,{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
-let testTrustedKeys;
+let testTrustedKeys: readonly string[] | undefined;
 
 /**
  * Returns the verified hosted-staging authorization, or null when the
@@ -737,7 +775,7 @@ let testTrustedKeys;
  * The bounded local file read and Ed25519 check only run on this opt-in
  * staging path; invalid/missing files fail closed.
  */
-function hostedStagingAuthorization({ env = process.env, now = () => Date.now() } = {}) {
+export function hostedStagingAuthorization({ env = process.env, now = () => Date.now() }: ReadOptions = {}) {
   if (env.PAPER_RELEASE_MODE === undefined) return null;
   if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
   const text = readOwnerOnlyFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
@@ -746,7 +784,7 @@ function hostedStagingAuthorization({ env = process.env, now = () => Date.now() 
   });
 }
 /** True only for a verified, unexpired hosted-staging deployment. Never throws. */
-function isHostedStaging(options) {
+export function isHostedStaging(options?: ReadOptions): boolean {
   try { return hostedStagingAuthorization(options) !== null; } catch { return false; }
 }
 
@@ -755,7 +793,7 @@ function isHostedStaging(options) {
  * its own triplestore admin password (verifyHostedStagingProviderAuthorization).
  * Re-read and re-verified on every call, like hostedStagingAuthorization.
  */
-function hostedStagingProviderAuthorization({ env = process.env, now = () => Date.now() } = {}) {
+export function hostedStagingProviderAuthorization({ env = process.env, now = () => Date.now() }: ReadOptions = {}) {
   if (env.PAPER_RELEASE_MODE === undefined) return null;
   if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
   const text = readOwnerOnlyFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
@@ -770,7 +808,7 @@ function hostedStagingProviderAuthorization({ env = process.env, now = () => Dat
  * still means "no storage credential in this process" for the candidate
  * paths. Never throws.
  */
-function isHostedStagingProvider(options) {
+export function isHostedStagingProvider(options?: ReadOptions): boolean {
   try { return hostedStagingProviderAuthorization(options) !== null; } catch { return false; }
 }
 
@@ -779,22 +817,31 @@ function isHostedStagingProvider(options) {
  * outside production (development and tests), and in production only on a
  * verified hosted-staging provider. Every other production deployment is closed.
  */
-function providerSignupReleased({ env = process.env, now } = {}) {
+export function providerSignupReleased({ env = process.env, now }: ReadOptions = {}): boolean {
   if (env.NODE_ENV !== 'production') return true;
   return isHostedStagingProvider({ env, ...(now ? { now } : {}) });
 }
 
-function releaseMode(env = process.env) {
+export function releaseMode(env: Env = process.env): 'hosted-staging' | 'test-disposable' | 'closed' {
   if (isHostedStaging({ env })) return 'hosted-staging';
   if (env.NODE_ENV === 'test') return 'test-disposable';
   return 'closed';
 }
 
-function stagingKeyFingerprint(spkiBase64) {
+export function stagingKeyFingerprint(spkiBase64: string): string {
   return 'sha256:' + crypto.createHash('sha256').update(Buffer.from(spkiBase64, 'base64')).digest('hex');
 }
 
-module.exports = {
+// Test-only: optionally trusts a
+// throwaway key generated inside the test process. Code running in the same
+// process is already trusted; nothing outside the process can reach this.
+export function _resetForTests({ trustedKeys }: { trustedKeys?: readonly string[] } = {}): void {
+  testTrustedKeys = trustedKeys ? Object.freeze([...trustedKeys]) : undefined;
+}
+
+// The candidate proofs and the hosted images import this module whole (import mode from ...): the same functions as
+// the named exports above, in the order module.exports listed them.
+export default {
   TRUSTED_STAGING_AUTHORIZATION_KEYS,
   HOSTED_STAGING_PLC_DIRECTORY,
   stagingHandleDomain,
@@ -824,10 +871,5 @@ module.exports = {
   providerSignupReleased,
   releaseMode,
   stagingKeyFingerprint,
-  // Test-only: optionally trusts a
-  // throwaway key generated inside the test process. Code running in the same
-  // process is already trusted; nothing outside the process can reach this.
-  _resetForTests({ trustedKeys } = {}) {
-    testTrustedKeys = trustedKeys ? Object.freeze([...trustedKeys]) : undefined;
-  }
+  _resetForTests
 };

@@ -36,7 +36,7 @@ const SPECIFIERS=[
   '../../utils/account-signup-rollback-policy.mts',
   '../../utils/credential-fence.mts',
   '../../utils/jwt-key-dir.mts',
-  '../../utils/paper-release-mode.js',
+  '../../utils/paper-release-mode.mts',
   '../../utils/password-reset.mts',
   '../../utils/provider-invitations.mts',
   '../utils/atproto-account-coordinator-client.mts',

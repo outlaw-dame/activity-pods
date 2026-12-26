@@ -9,7 +9,7 @@ const {
   createPhase8Tier1Instrumentation,
   evidenceFusekiPath,
   normalizeUrl
-} = require('../lib/apdm-phase8-tier1-instrumentation');
+} = require('../lib/apdm-phase8-tier1-instrumentation.mts');
 
 describe('APDM Phase 8 hardening', () => {
   test('chains and restores pre-existing local delivery observers', async () => {

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Keeps uploaded files (avatars, banners, post media) on persistent storage.
  *
@@ -20,16 +18,27 @@
  * Off switch: POD_UPLOADS_DIR unset or empty (the old in-place directory).
  */
 
-const fs = require('node:fs');
-const path = require('node:path');
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface PersistentUploadsOptions {
+  cwd?: string;
+  target?: string | undefined;
+  logger?: { info: (message: string) => void; warn?: (message: string) => void };
+}
+export interface PersistentUploadsResult {
+  status: 'disabled' | 'linked' | 'already-linked';
+  target?: string;
+  copied?: boolean;
+}
 
 const LINK_NAME = 'uploads';
 
-/**
- * @param {{ cwd?: string, target?: string|undefined, logger?: { info: Function, warn: Function } }} [options]
- * @returns {{ status: 'disabled'|'linked'|'already-linked', target?: string, copied?: boolean }}
- */
-function ensurePersistentUploads({ cwd = process.cwd(), target = process.env.POD_UPLOADS_DIR, logger = console } = {}) {
+export function ensurePersistentUploads({
+  cwd = process.cwd(),
+  target = process.env.POD_UPLOADS_DIR,
+  logger = console
+}: PersistentUploadsOptions = {}): PersistentUploadsResult {
   if (typeof target !== 'string' || target.trim() === '') return { status: 'disabled' };
   const resolvedTarget = path.resolve(cwd, target.trim());
   const linkPath = path.join(cwd, LINK_NAME);
@@ -40,11 +49,11 @@ function ensurePersistentUploads({ cwd = process.cwd(), target = process.env.POD
 
   fs.mkdirSync(resolvedTarget, { recursive: true });
 
-  let existing = null;
+  let existing: fs.Stats | null = null;
   try {
     existing = fs.lstatSync(linkPath);
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 
   if (existing?.isSymbolicLink()) {
@@ -67,5 +76,3 @@ function ensurePersistentUploads({ cwd = process.cwd(), target = process.env.POD
   logger.info(`[uploads] Uploaded files are kept in ${resolvedTarget}`);
   return { status: 'linked', target: resolvedTarget, copied: false };
 }
-
-module.exports = { ensurePersistentUploads };

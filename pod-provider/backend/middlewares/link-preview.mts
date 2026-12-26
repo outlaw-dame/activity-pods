@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * LinkPreviewMiddleware
  *
@@ -23,9 +21,41 @@
  * networks. A Delete releases the post's images.
  */
 
-const { hasType } = require('@semapps/ldp');
-const { fetchOpenGraph } = require('../utils/opengraph.mts');
-const { CardImagePins } = require('../utils/card-image-pins.mts');
+import { hasType } from '@semapps/ldp';
+import { fetchOpenGraph } from '../utils/opengraph.mts';
+import type { OpenGraphCard } from '../utils/opengraph.mts';
+import { CardImagePins } from '../utils/card-image-pins.mts';
+
+type JsonRecord = Record<string, unknown>;
+/** The OpenGraph data a card is built from (utils/opengraph.mts), as callers may give it. */
+export interface LinkPreviewData {
+  uri: string;
+  title: string;
+  description?: string;
+  thumbUrl?: string;
+  authorName?: string;
+  authorUrl?: string;
+  authors?: unknown[];
+}
+/** The parts of CardImagePins the middleware uses. */
+interface CardPins {
+  enabled: boolean;
+  pin: (imageUrl: unknown, holder: unknown) => Promise<string | null>;
+  release: (holder: unknown) => Promise<void>;
+}
+/** A card image pinned under a placeholder holder, to move onto the post's id once it is stored. */
+interface PendingPin {
+  holder: string;
+  image: string;
+  storing?: boolean;
+  storedObjectId?: string | null;
+}
+/** The parts of a Moleculer Context the middleware reads and writes. */
+interface PreviewContext {
+  params: JsonRecord;
+  meta?: Record<string, unknown> | null;
+}
+type ActionHandler = (ctx: PreviewContext) => Promise<unknown>;
 
 // ---------------------------------------------------------------------------
 // URL extraction helpers
@@ -40,7 +70,7 @@ const RAW_URL_RE = /https?:\/\/[^\s"'<>)\]]+/g;
  */
 const SKIP_PATH_RE = /\/tags\/|\/users\/|\/@|\/actor\/|\/profile\//;
 
-const isValidHttpUrl = url => {
+const isValidHttpUrl = (url: string) => {
   try {
     const p = new URL(url);
     return p.protocol === 'http:' || p.protocol === 'https:';
@@ -57,14 +87,14 @@ const isValidHttpUrl = url => {
  * @param {object} noteObject - ActivityStreams Note
  * @returns {string | null}
  */
-const extractFirstPreviewUrl = noteObject => {
+export const extractFirstPreviewUrl = (noteObject: JsonRecord): string | null => {
   const explicitAttachmentUrl = findExplicitPreviewAttachmentUrl(noteObject);
   if (explicitAttachmentUrl) return explicitAttachmentUrl;
 
   // 1. Source content (plain text / Markdown) — most reliable
-  const src = noteObject.source;
+  const src = noteObject.source as JsonRecord | null | undefined;
   if (src && typeof src.content === 'string') {
-    const mt = src.mediaType || '';
+    const mt = (src.mediaType as string) || '';
     if (!mt || mt === 'text/plain' || mt.includes('markdown')) {
       const matches = [...src.content.matchAll(RAW_URL_RE)].map(m => m[0]);
       const url = matches.find(u => !SKIP_PATH_RE.test(u) && isValidHttpUrl(u));
@@ -75,9 +105,9 @@ const extractFirstPreviewUrl = noteObject => {
   // 2. Rendered HTML — extract from <a href="..."> anchors
   if (typeof noteObject.content === 'string') {
     const hrefRe = /href="(https?:\/\/[^"]+)"/gi;
-    let m;
+    let m: RegExpExecArray | null;
     while ((m = hrefRe.exec(noteObject.content)) !== null) {
-      const u = m[1];
+      const u = m[1] as string;
       if (!SKIP_PATH_RE.test(u) && isValidHttpUrl(u)) return u;
     }
   }
@@ -86,16 +116,17 @@ const extractFirstPreviewUrl = noteObject => {
 };
 
 /** Strip common trailing punctuation that accidentally gets captured by the URL regex. */
-const cleanUrlTrailingPunct = url => url.replace(/[.,;:!?)\]]+$/, '');
+const cleanUrlTrailingPunct = (url: string) => url.replace(/[.,;:!?)\]]+$/, '');
 
 // ---------------------------------------------------------------------------
 // AP object enrichment
 // ---------------------------------------------------------------------------
 
-const toArray = v => (Array.isArray(v) ? v : v ? [v] : []);
-const asRecord = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const toArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : v ? [v] : []);
+const asRecord = (value: unknown): JsonRecord | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : null;
 
-const sanitizeHttpUrl = value => {
+const sanitizeHttpUrl = (value: unknown): string | null => {
   if (!value || typeof value !== 'string') return null;
 
   try {
@@ -109,7 +140,7 @@ const sanitizeHttpUrl = value => {
   }
 };
 
-const isLinkPreviewAttachment = attachment => {
+const isLinkPreviewAttachment = (attachment: unknown) => {
   const record = asRecord(attachment);
   if (!record) return false;
 
@@ -132,7 +163,7 @@ const isLinkPreviewAttachment = attachment => {
   );
 };
 
-const findExistingLinkAttachmentIndex = (noteObject, href) => {
+const findExistingLinkAttachmentIndex = (noteObject: JsonRecord, href: unknown) => {
   const targetHref = sanitizeHttpUrl(href);
   if (!targetHref) return -1;
 
@@ -146,7 +177,7 @@ const findExistingLinkAttachmentIndex = (noteObject, href) => {
   });
 };
 
-const findExplicitPreviewAttachmentUrl = noteObject => {
+const findExplicitPreviewAttachmentUrl = (noteObject: JsonRecord) => {
   for (const attachment of toArray(noteObject?.attachment)) {
     if (!isLinkPreviewAttachment(attachment)) continue;
     const record = asRecord(attachment);
@@ -158,7 +189,7 @@ const findExplicitPreviewAttachmentUrl = noteObject => {
   return null;
 };
 
-const hasExplicitPreviewClaims = noteObject =>
+const hasExplicitPreviewClaims = (noteObject: JsonRecord) =>
   toArray(noteObject?.attachment).some(attachment => {
     if (!isLinkPreviewAttachment(attachment)) return false;
     const record = asRecord(attachment);
@@ -179,8 +210,8 @@ const hasExplicitPreviewClaims = noteObject =>
  * }} ogData
  * @returns {object}
  */
-const buildLinkPreviewAttachment = ogData => {
-  const preview = {
+export const buildLinkPreviewAttachment = (ogData: LinkPreviewData): JsonRecord => {
+  const preview: JsonRecord = {
     type: 'Article',
     name: ogData.title
   };
@@ -197,11 +228,12 @@ const buildLinkPreviewAttachment = ogData => {
   const previewAuthors =
     Array.isArray(ogData.authors) && ogData.authors.length > 0
       ? ogData.authors
-          .map(author => {
+          .map(input => {
+            const author = input as { name?: unknown; url?: unknown; account?: { avatarUrl?: unknown } } | null;
             const name = typeof author?.name === 'string' ? author.name.trim() : '';
             if (!name) return null;
 
-            const entry = {
+            const entry: JsonRecord = {
               type: 'Person',
               name
             };
@@ -228,7 +260,7 @@ const buildLinkPreviewAttachment = ogData => {
     };
   }
 
-  const attachment = {
+  const attachment: JsonRecord = {
     type: 'Link',
     mediaType: 'text/html',
     href: ogData.uri,
@@ -273,7 +305,7 @@ const buildLinkPreviewAttachment = ogData => {
  * }} ogData
  * @returns {object}
  */
-const enrichNoteWithLinkPreview = (noteObject, ogData) => {
+export const enrichNoteWithLinkPreview = (noteObject: JsonRecord, ogData: LinkPreviewData): JsonRecord => {
   const existing = toArray(noteObject.attachment);
   const previewAttachment = buildLinkPreviewAttachment(ogData);
   const existingIndex = findExistingLinkAttachmentIndex(noteObject, ogData.uri);
@@ -304,7 +336,7 @@ const enrichNoteWithLinkPreview = (noteObject, ogData) => {
 // Activity-level enrichment
 // ---------------------------------------------------------------------------
 
-const shouldEnrich = activity =>
+const shouldEnrich = (activity: JsonRecord) =>
   activity &&
   typeof activity === 'object' &&
   (hasType(activity, 'Create') || hasType(activity, 'Update')) &&
@@ -312,14 +344,15 @@ const shouldEnrich = activity =>
   typeof activity.object === 'object' &&
   hasType(activity.object, 'Note');
 
-const actorOf = activity => {
-  const actor = activity?.actor;
+const actorOf = (activity: JsonRecord) => {
+  const actor = activity?.actor as JsonRecord | string | null | undefined;
   if (typeof actor === 'string') return actor;
   return typeof actor?.id === 'string' ? actor.id : null;
 };
 
-const idOf = value => {
-  if (typeof value === 'string') return value;
+const idOf = (input: unknown): string | null => {
+  if (typeof input === 'string') return input;
+  const value = input as JsonRecord | null | undefined;
   return typeof value?.id === 'string' ? value.id : null;
 };
 
@@ -328,19 +361,23 @@ const idOf = value => {
  * image was pinned under a placeholder holder because the post has no id yet,
  * { holder, image } to move onto the post's id once it is stored.
  */
-const enrichActivity = async (activity, pins, collectionUri) => {
+export const enrichActivity = async (
+  activity: JsonRecord,
+  pins: CardPins | null | undefined,
+  collectionUri?: unknown
+): Promise<{ activity: JsonRecord; pending?: PendingPin }> => {
   if (!shouldEnrich(activity)) return { activity };
 
-  const note = activity.object;
+  const note = activity.object as JsonRecord;
   if (hasExplicitPreviewClaims(note)) return { activity };
 
   const url = extractFirstPreviewUrl(note);
   if (!url) return { activity };
 
-  let ogData = await fetchOpenGraph(url);
+  let ogData: OpenGraphCard | null = await fetchOpenGraph(url);
   if (!ogData) return { activity };
 
-  let pending;
+  let pending: PendingPin | undefined;
   if (ogData.thumbUrl && pins?.enabled) {
     const noteId = idOf(note);
     // A Create may leave out its actor (the outbox fills it in): the outbox's
@@ -348,7 +385,7 @@ const enrichActivity = async (activity, pins, collectionUri) => {
     const holder = noteId || CardImagePins.pendingHolder(actorOf(activity) || collectionUri);
     const link = holder ? await pins.pin(ogData.thumbUrl, holder) : null;
     if (link) {
-      if (!noteId) pending = { holder, image: ogData.thumbUrl };
+      if (!noteId) pending = { holder: holder as string, image: ogData.thumbUrl };
       ogData = { ...ogData, thumbUrl: link };
     }
   }
@@ -356,7 +393,7 @@ const enrichActivity = async (activity, pins, collectionUri) => {
   return {
     activity: {
       ...activity,
-      object: enrichNoteWithLinkPreview(note, ogData)
+      object: enrichNoteWithLinkPreview(note, ogData as LinkPreviewData)
     },
     pending
   };
@@ -365,8 +402,8 @@ const enrichActivity = async (activity, pins, collectionUri) => {
 const PENDING_META = 'linkPreviewPendingCardPin';
 
 /** After the post is stored: pin its card image under its id, drop the placeholder. */
-const settlePendingPin = async (pins, pending, result) => {
-  const objectId = idOf(result?.object) || pending.storedObjectId;
+const settlePendingPin = async (pins: CardPins, pending: PendingPin, result: unknown) => {
+  const objectId = idOf((result as JsonRecord | null | undefined)?.object) || pending.storedObjectId;
   if (!objectId) return; // keep the placeholder pin rather than lose the image
   // The placeholder is released only once the post id holds the image, so
   // the stored card never names an image nobody holds.
@@ -382,26 +419,26 @@ const settlePendingPin = async (pins, pending, result) => {
 // Moleculer middleware
 // ---------------------------------------------------------------------------
 
-const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
+export const LinkPreviewMiddleware = ({ pins: pinsOverride }: { pins?: CardPins } = {}) => {
   let pins = pinsOverride;
-  const cardPins = () => {
+  const cardPins = (): CardPins => {
     pins ||= new CardImagePins();
     return pins;
   };
   return {
     name: 'LinkPreviewMiddleware',
-    localAction: (next, action) => {
+    localAction: (next: ActionHandler, action: { name: string }) => {
       // The outbox stores the post's object here, before its side effects run.
       // Noting its id (and that storing began) tells a failed post apart from
       // one whose object was stored anyway: SemApps rolls back only the
       // activity, never the object, so that object still names our image.
       if (action.name === 'activitypub.object.process') {
-        return async ctx => {
-          const pending = ctx.meta?.[PENDING_META];
+        return async (ctx: PreviewContext) => {
+          const pending = ctx.meta?.[PENDING_META] as PendingPin | undefined;
           if (!pending) return next(ctx);
           pending.storing = true;
           const processed = await next(ctx);
-          pending.storedObjectId = idOf(processed?.object) || pending.storedObjectId;
+          pending.storedObjectId = idOf((processed as JsonRecord | null | undefined)?.object) || pending.storedObjectId;
           return processed;
         };
       }
@@ -410,7 +447,7 @@ const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
         return next;
       }
 
-      return async ctx => {
+      return async (ctx: PreviewContext) => {
         if (!ctx.params || typeof ctx.params !== 'object') {
           return next(ctx);
         }
@@ -425,7 +462,7 @@ const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
           ctx.meta ||= {};
           ctx.meta[PENDING_META] = pending;
         }
-        let result;
+        let result: unknown;
         try {
           result = await next(ctx);
         } catch (error) {
@@ -433,38 +470,32 @@ const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
             if (pending.storedObjectId) {
               // The object was stored before the failure and is still there:
               // its id takes over the pin, as for a post that went out.
-              settlePendingPin(cardPins(), pending, null).catch(() => {});
+              settlePendingPin(cardPins(), pending, null).catch(() => undefined);
             } else if (!pending.storing) {
               // Nothing was stored: nothing should hold its card image.
               cardPins()
                 .release(pending.holder)
-                .catch(() => {});
+                .catch(() => undefined);
             }
             // Storing began but its id is unknown: the placeholder keeps the
             // image rather than risk a stored post naming one nobody holds.
           }
           throw error;
         } finally {
-          if (pending) delete ctx.meta[PENDING_META];
+          if (pending) delete (ctx.meta as Record<string, unknown>)[PENDING_META];
         }
 
         // Neither of these holds up the post; both log their own failures.
-        if (pending) settlePendingPin(cardPins(), pending, result).catch(() => {});
+        if (pending) settlePendingPin(cardPins(), pending, result).catch(() => undefined);
         if (hasType(activity, 'Delete')) {
           const deletedId = idOf(activity.object);
           if (deletedId)
             cardPins()
               .release(deletedId)
-              .catch(() => {});
+              .catch(() => undefined);
         }
         return result;
       };
     }
   };
 };
-
-module.exports = LinkPreviewMiddleware;
-module.exports.extractFirstPreviewUrl = extractFirstPreviewUrl;
-module.exports.enrichNoteWithLinkPreview = enrichNoteWithLinkPreview;
-module.exports.buildLinkPreviewAttachment = buildLinkPreviewAttachment;
-module.exports.enrichActivity = enrichActivity;

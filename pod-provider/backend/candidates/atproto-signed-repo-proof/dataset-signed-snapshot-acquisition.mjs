@@ -3,7 +3,7 @@
  * this does not verify provider ownership, physical commit or custody.
  */
 import crypto from 'node:crypto';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';
 import {verifyExpiredScopedDatasetClaim,verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');

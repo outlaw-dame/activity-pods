@@ -1,6 +1,7 @@
 import React from 'react';
 import { ListButton, EditButton, useShowContext, usePermissions } from 'react-admin';
-import { Box, Typography, Grid } from '@mui/material';
+import { Box } from '@mui/material';
+import PageHeader from './PageHeader';
 import SplitView from './SplitView';
 import type { ReactElement, ReactNode } from 'react';
 import type { SplitViewProps } from './SplitView';
@@ -8,7 +9,7 @@ import type { SplitViewProps } from './SplitView';
 export interface ShowViewProps {
   asides?: SplitViewProps['asides'];
   title?: ReactNode;
-  /** Buttons shown beside the title, in black; defaults to the list button and, for writers, the edit button. */
+  /** Buttons shown beside the title; defaults to the list button and, for writers, the edit button. */
   actions?: ReactElement[];
   children?: ReactNode;
 }
@@ -18,30 +19,24 @@ const ShowView = ({ asides, title, actions, children }: ShowViewProps) => {
   const { permissions } = usePermissions(record?.id);
   return (
     <SplitView asides={asides}>
-      <Grid container sx={{ mt: 2 }}>
-        <Grid item xs={8}>
-          <Typography variant="h2" component="h1" noWrap>
-            {title}
-          </Typography>
-        </Grid>
-        <Grid item xs={4}>
-          <Box display="flex" alignItems="middle" justifyContent="right">
+      <PageHeader
+        title={title}
+        actions={
+          <>
             {actions ? (
-              actions.map((action, i) => React.cloneElement(action, { color: 'black', key: i }))
+              actions.map((action, i) => React.cloneElement(action, { key: i }))
             ) : (
               <>
-                <ListButton color="black" />
+                <ListButton />
                 {permissions && permissions.some((p: { 'acl:mode': string }) => p['acl:mode'] === 'acl:Write') && (
-                  <EditButton color="black" />
+                  <EditButton />
                 )}
               </>
             )}
-          </Box>
-        </Grid>
-      </Grid>
-      <Box mt={1} mb={3}>
-        {children}
-      </Box>
+          </>
+        }
+      />
+      <Box mb={3}>{children}</Box>
     </SplitView>
   );
 };

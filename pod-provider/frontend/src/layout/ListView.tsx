@@ -1,13 +1,13 @@
 import React from 'react';
 import { CreateButton, useListContext } from 'react-admin';
-import { Box, Typography, Grid } from '@mui/material';
+import PageHeader from './PageHeader';
 import SplitView from './SplitView';
 import type { ReactElement, ReactNode } from 'react';
 import type { SplitViewProps } from './SplitView';
 
 export interface ListViewProps {
   asides?: SplitViewProps['asides'];
-  /** Buttons shown beside the title, in black. */
+  /** Buttons shown beside the title. */
   actions?: ReactElement[];
   /** Defaults to the list's default title. */
   title?: ReactNode;
@@ -21,18 +21,10 @@ const ListView = ({ asides, actions, title, children, hasCreate }: ListViewProps
   const { defaultTitle } = useListContext();
   return (
     <SplitView asides={asides}>
-      <Grid container sx={{ mt: 2 }}>
-        <Grid item xs={8} sm={7}>
-          <Typography variant="h2" component="h1" noWrap>
-            {title || defaultTitle}
-          </Typography>
-        </Grid>
-        <Grid item xs={4} sm={5}>
-          <Box display="flex" alignItems="middle" justifyContent="right">
-            {shownActions.map((action, key) => React.cloneElement(action, { key, color: 'black' }))}
-          </Box>
-        </Grid>
-      </Grid>
+      <PageHeader
+        title={title || defaultTitle}
+        actions={<>{shownActions.map((action, key) => React.cloneElement(action, { key }))}</>}
+      />
       {children}
     </SplitView>
   );

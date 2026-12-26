@@ -59,7 +59,7 @@ const ContactField = ({ source, context }: ContactFieldProps) => {
 
   return (
     <Form onSubmit={onSubmit}>
-      {!isOwner && !isContactsLoading && !contacts.includes(record[source]) && (
+      {!isOwner && !isContactsLoading && !contacts?.includes(record[source]) && (
         <Box mb={1}>
           <Alert severity="warning">
             {translate('app.helper.message_profile_show_right', { username: actor.name })}
@@ -70,14 +70,14 @@ const ContactField = ({ source, context }: ContactFieldProps) => {
         source="content"
         label={translate('app.input.message')}
         className={classes.input}
-        variant="filled"
+        variant="outlined"
         margin="dense"
         fullWidth
         multiline
-        minRows={4}
+        minRows={2}
       />
       <Box mt={1}>
-        <Button type="submit" variant="contained" color="secondary" size="medium" endIcon={<SendIcon />}>
+        <Button type="submit" variant="contained" color="primary" size="medium" endIcon={<SendIcon />}>
           {translate('app.action.send')}
         </Button>
       </Box>

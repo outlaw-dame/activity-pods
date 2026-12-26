@@ -1,8 +1,6 @@
 import { ActivitiesHandlerMixin, ACTIVITY_TYPES, ACTOR_TYPES, matchActivity } from '@semapps/activitypub';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
-import { providerBaseUrl } from '../lib/local-account.mts';
-import { actorListCollectionOwner } from '../utils/actor-list-collection-uri.mts';
 
 /** An RDF/JS term, as the local term factories make them. */
 interface Term {
@@ -47,7 +45,6 @@ interface MutedCollectionContext {
 /** The parts of the service the lifecycle handler, the actions, the activity handlers and the methods use. */
 interface MutedCollectionServiceThis {
   settings: {
-    baseUrl: string;
     mutedCollectionOptions: Record<string, unknown>;
     mutedFollowersCollectionOptions: { path: string; permissions: Record<string, unknown> };
   };
@@ -62,7 +59,6 @@ interface MutedCollectionServiceThis {
   extractFollowTargetCollectionUri: (activityLike: unknown) => string | null;
   isMutedCollectionUri: (uri: unknown) => boolean;
   getMutedCollectionOwnerUri: (collectionUri: string) => string | null;
-  resolveCollectionOwner: (ctx: Caller, collectionUri: string) => Promise<{ actorUri: string; dataset: string }>;
   resolveActorDataset: (ctx: Caller, actorUri: string) => Promise<string>;
   getLocalActor: (ctx: Caller, actorUri: string, dataset?: string) => Promise<ApObject | null>;
   runMatcher: (matcher: Matcher, activity: ApObject, fetcher?: Fetcher) => Promise<MatchResult>;
@@ -114,6 +110,7 @@ const AS_ATTRIBUTED_TO_PREDICATE = 'https://www.w3.org/ns/activitystreams#attrib
 const AS_FOLLOWERS_PREDICATE = 'https://www.w3.org/ns/activitystreams#followers';
 const XSD_BOOLEAN = 'http://www.w3.org/2001/XMLSchema#boolean';
 const PATCHED_PROCESSOR_FLAG = '__activitypodsMutedCollectionProcessorPatched';
+const MUTED_COLLECTION_PATH_RE = /^\/users\/([A-Za-z0-9._-]{1,128})\/muted$/;
 const MUTED_BOOTSTRAP_MARKER = 'urn:activitypods:migration:muted-collections-v1';
 const DEFAULT_GRAPH = {
   termType: 'DefaultGraph',
@@ -194,7 +191,6 @@ export const ActivityPubMutedCollectionService = {
   name: 'activitypub.muted',
   mixins: [ActivitiesHandlerMixin],
   settings: {
-    baseUrl: providerBaseUrl(),
     mutedCollectionOptions: {
       path: '/muted',
       attachToTypes: Object.values(ACTOR_TYPES),
@@ -428,18 +424,23 @@ export const ActivityPubMutedCollectionService = {
 
       return null;
     },
-    isMutedCollectionUri(this: MutedCollectionServiceThis, uri: unknown) {
-      return actorListCollectionOwner(uri, 'muted', this.settings.baseUrl) !== null;
+    isMutedCollectionUri(uri: unknown) {
+      if (typeof uri !== 'string' || uri.length === 0) {
+        return false;
+      }
+
+      try {
+        const parsed = new URL(uri);
+        return MUTED_COLLECTION_PATH_RE.test(parsed.pathname);
+      } catch {
+        return false;
+      }
     },
     getMutedCollectionOwnerUri(this: MutedCollectionServiceThis, collectionUri: string) {
-      return actorListCollectionOwner(collectionUri, 'muted', this.settings.baseUrl);
-    },
-    async resolveCollectionOwner(this: MutedCollectionServiceThis, ctx: Caller, collectionUri: string) {
-      const actorUri = this.getMutedCollectionOwnerUri(collectionUri);
-      if (!actorUri) {
-        throw new Error(`[activitypub.muted] Unable to resolve dataset owner for collection ${collectionUri}`);
+      if (!this.isMutedCollectionUri(collectionUri)) {
+        return null;
       }
-      return { actorUri, dataset: await this.resolveActorDataset(ctx, actorUri) };
+      return collectionUri.replace(/\/muted$/, '');
     },
     async resolveActorDataset(ctx: Caller, actorUri: string) {
       const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId: actorUri });
@@ -570,12 +571,12 @@ export const ActivityPubMutedCollectionService = {
       const actor = await this.getLocalActor(ctx, actorUri, dataset);
       if (!actor || typeof actor !== 'object') return null;
 
-      const mutedCollectionUri =
+      return (
         normalizeResourceUri(actor.muted) ||
         normalizeResourceUri(actor['apods:muted']) ||
-        normalizeResourceUri(actor[MUTED_PREDICATE]);
-      // The link is in a profile its owner can edit: never follow it to someone else's list
-      return mutedCollectionUri === `${actorUri}/muted` ? mutedCollectionUri : null;
+        normalizeResourceUri(actor[MUTED_PREDICATE]) ||
+        null
+      );
     },
     async ensureCollectionsForActor(this: MutedCollectionServiceThis, ctx: Caller, actorUri: string) {
       const dataset = await this.resolveActorDataset(ctx, actorUri);
@@ -693,8 +694,7 @@ export const ActivityPubMutedCollectionService = {
       return followersCollectionUri;
     },
     async detachMutedFollowersCollection(this: MutedCollectionServiceThis, ctx: Caller, mutedCollectionUri: string) {
-      const owner = await this.resolveCollectionOwner(ctx, mutedCollectionUri);
-      const state = await this.getMutedCollectionSharingStateByCollectionUri(ctx, mutedCollectionUri, owner.dataset);
+      const state = await this.getMutedCollectionSharingStateByCollectionUri(ctx, mutedCollectionUri);
       if (!state.followersCollectionUri) {
         return null;
       }
@@ -703,7 +703,6 @@ export const ActivityPubMutedCollectionService = {
         'ldp.resource.patch',
         {
           resourceUri: mutedCollectionUri,
-          webId: owner.actorUri,
           triplesToRemove: [
             quad(
               namedNode(mutedCollectionUri),
@@ -714,7 +713,6 @@ export const ActivityPubMutedCollectionService = {
         },
         {
           meta: {
-            dataset: owner.dataset,
             skipObjectsWatcher: true
           }
         }
@@ -722,17 +720,10 @@ export const ActivityPubMutedCollectionService = {
 
       return state.followersCollectionUri;
     },
-    async setMutedCollectionPublicFlag(
-      this: MutedCollectionServiceThis,
-      ctx: Caller,
-      mutedCollectionUri: string,
-      isPublic: boolean
-    ) {
-      const owner = await this.resolveCollectionOwner(ctx, mutedCollectionUri);
+    async setMutedCollectionPublicFlag(ctx: Caller, mutedCollectionUri: string, isPublic: boolean) {
       const trueLiteral = literal('true', namedNode(XSD_BOOLEAN));
       const patch: Record<string, unknown> = {
         resourceUri: mutedCollectionUri,
-        webId: owner.actorUri,
         triplesToRemove: [quad(namedNode(mutedCollectionUri), namedNode(APODS_PUBLIC_MUTED_COLLECTION), trueLiteral)]
       };
 
@@ -744,7 +735,6 @@ export const ActivityPubMutedCollectionService = {
 
       await ctx.call('ldp.resource.patch', patch, {
         meta: {
-          dataset: owner.dataset,
           skipObjectsWatcher: true
         }
       });
@@ -856,14 +846,12 @@ export const ActivityPubMutedCollectionService = {
       const mutedCollectionUri = (await this.resolveMutedCollectionUri(ctx, actorUri)) || `${actorUri}/muted`;
       if (isPublic) {
         await this.ensureMutedFollowersCollection(ctx, mutedCollectionUri, actorUri);
-        await this.setMutedCollectionPublicFlag(ctx, mutedCollectionUri, true);
-        await this.ensurePublicReadOnMutedCollection(ctx, mutedCollectionUri, actorUri, true);
       } else {
-        // Take the public read right away first: if a later step fails, the list is already closed
-        await this.ensurePublicReadOnMutedCollection(ctx, mutedCollectionUri, actorUri, false);
-        await this.setMutedCollectionPublicFlag(ctx, mutedCollectionUri, false);
         await this.detachMutedFollowersCollection(ctx, mutedCollectionUri);
       }
+
+      await this.setMutedCollectionPublicFlag(ctx, mutedCollectionUri, isPublic);
+      await this.ensurePublicReadOnMutedCollection(ctx, mutedCollectionUri, actorUri, isPublic);
 
       return this.getMutedCollectionSharingStateByCollectionUri(ctx, mutedCollectionUri);
     }

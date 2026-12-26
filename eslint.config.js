@@ -133,9 +133,9 @@ module.exports = tsEslint.config(
   // Keep this exception here: CRA's separate ESLint configuration lacks import-x.
   {
     files: [
-      'pod-provider/frontend/src/common/inputs/QuickCreateLocationInput/AddLocationButton.js',
-      'pod-provider/frontend/src/resources/Location/LocationForm.js',
-      'pod-provider/frontend/src/config/i18nProvider.js'
+      'pod-provider/frontend/src/common/inputs/QuickCreateLocationInput/AddLocationButton.tsx',
+      'pod-provider/frontend/src/resources/Location/LocationForm.tsx',
+      'pod-provider/frontend/src/config/i18nProvider.ts'
     ],
     rules: { 'import-x/named': 'off' }
   },

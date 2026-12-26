@@ -76,7 +76,7 @@ export function frontendConfigScript(config: typeof CONFIG): string {
     DEFAULT_LOCALE: setting(config.DEFAULT_LOCALE),
     ENABLE_GROUPS: config.ENABLE_GROUPS === true,
     BACKEND_URL: setting(config.BASE_URL),
-    // The address the app lives at. An app opened anywhere else moves there (frontend/src/canonicalAddress.js).
+    // The address the app lives at. An app opened anywhere else moves there (frontend/src/canonicalAddress.ts).
     APP_URL: setting(config.FRONTEND_URL),
     PROVIDER_APPS: appUris(config.PROVIDER_APPS),
     MAPBOX_ACCESS_TOKEN: setting(config.MAPBOX_ACCESS_TOKEN),

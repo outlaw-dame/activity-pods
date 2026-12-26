@@ -16,6 +16,7 @@ const GroupSettingsPage = () => {
   const navigate = useNavigate();
   const { isLoading, data } = useGroupContext();
 
+  // Once loaded, the group's data is set (this page reads it straight away).
   if (isLoading) return null;
 
   return (
@@ -23,7 +24,7 @@ const GroupSettingsPage = () => {
       <Header
         title="app.titles.group_settings"
         titleVariables={{
-          groupName: data.fullName
+          groupName: data!.fullName
         }}
       />
       <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
@@ -32,19 +33,19 @@ const GroupSettingsPage = () => {
       <Box>
         <List>
           <SettingsItem
-            onClick={() => navigate(`/group/${data.webfingerId}/settings/profile`)}
+            onClick={() => navigate(`/group/${data!.webfingerId}/settings/profile`)}
             icon={<GroupIcon />}
             label="app.setting.public_profile"
-            value={data.fullName}
+            value={data!.fullName}
           />
           <SettingsItem
-            onClick={() => navigate(`/group/${data.webfingerId}/settings/export`)}
+            onClick={() => navigate(`/group/${data!.webfingerId}/settings/export`)}
             icon={<StorageIcon />}
             label="app.setting.export"
             actionIcon={<DownloadIcon />}
           />
           <SettingsItem
-            onClick={() => navigate(`/group/${data.webfingerId}/settings/delete`)}
+            onClick={() => navigate(`/group/${data!.webfingerId}/settings/delete`)}
             icon={<DeleteIcon color="error" />}
             label="app.setting.delete"
             actionIcon={<HighlightOffIcon color="error" />}

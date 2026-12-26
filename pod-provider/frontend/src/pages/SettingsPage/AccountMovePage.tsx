@@ -25,7 +25,7 @@ type MoveStatus = {
 };
 
 const AccountMovePage = () => {
-  useCheckAuthenticated();
+  useCheckAuthenticated(undefined);
   const translate = useTranslate();
   const notify = useNotify();
   const [status, setStatus] = useState<MoveStatus | null>(null);

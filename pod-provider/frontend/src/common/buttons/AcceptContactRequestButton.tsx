@@ -16,16 +16,11 @@ export interface ContactRequestActivity {
 }
 
 /** Props shared by the Accept, Ignore and Reject contact request buttons. Any other prop goes to MUI's Button. */
-export interface ContactRequestButtonProps extends Omit<ButtonProps, 'color'> {
+export interface ContactRequestButtonProps extends ButtonProps {
   activity: ContactRequestActivity;
   /** Called 3 seconds after the activity is posted. */
   refetch: () => unknown;
   children?: ReactNode;
-  /**
-   * 'grey' is passed by the contact request cards but is not a colour MUI's Button knows (the theme's grey palette
-   * has no main shade), so the button keeps its default colour for it.
-   */
-  color?: ButtonProps['color'] | 'grey';
 }
 import { useOutbox, ACTIVITY_TYPES } from '@semapps/activitypub-components';
 
@@ -52,7 +47,7 @@ const AcceptContactRequestButton = ({ activity, refetch, children, ...rest }: Co
   if (!activity) return null;
 
   return (
-    <Button onClick={accept} {...(rest as ButtonProps)}>
+    <Button onClick={accept} {...rest}>
       {children || translate('app.action.accept_contact_request')}
     </Button>
   );

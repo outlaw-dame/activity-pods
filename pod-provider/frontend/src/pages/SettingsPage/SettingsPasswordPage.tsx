@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useCheckAuthenticated, PasswordStrengthIndicator, validatePasswordStrength } from '@semapps/auth-provider';
 import { required, useAuthProvider, useLogout, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
-import type { NotificationOptions, Validator } from 'react-admin';
+import type { Validator } from 'react-admin';
 import type { FieldValues } from 'react-hook-form';
 import {
   Box,
@@ -98,7 +98,7 @@ const SettingsPasswordPage = () => {
           return;
         }
         // The second argument is meant as notify's options; a bare 'success' string sets no type (the toast shows as info).
-        notify('auth.message.account_settings_updated', 'success' as unknown as NotificationOptions);
+        notify('auth.message.account_settings_updated', { type: 'success' });
       } catch (error) {
         notify((error as Error).message, { type: 'error' });
       }

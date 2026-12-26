@@ -8,15 +8,13 @@ import CloudOffIcon from '@mui/icons-material/CloudOff';
 import LoopIcon from '@mui/icons-material/Loop';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { arraysEqual, getLangString } from '../../utils';
-import { getAppLaunchUrl, isAppDescription } from '../../utils/providerApps';
+import { getAppLaunchUrl, getAppThumbnail, isAppDescription } from '../../utils/providerApps';
 import AppSettingsDialog from './AppSettingsDialog';
 import type { JsonLdDocument } from '../../hooks/useAccessNeeds';
 
 const useStyles = makeStyles((theme: Theme) => ({
   card: {
-    backgroundColor: 'white',
     padding: 16,
-    boxShadow: '0px 2px 1px -1px rgb(0 0 0 / 20%), 0px 1px 1px 0px rgb(0 0 0 / 14%), 0px 1px 3px 0px rgb(0 0 0 / 12%)',
     position: 'relative',
     paddingLeft: 82
   },
@@ -46,8 +44,10 @@ const useStyles = makeStyles((theme: Theme) => ({
   appChip: {
     // backgroundColor: '#8bd78b',
     marginTop: 6,
+    marginRight: 8,
     [theme.breakpoints.up('sm')]: {
       marginTop: 0,
+      marginRight: 0,
       position: 'absolute',
       top: 16,
       right: 16
@@ -92,7 +92,6 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
   // The Pod's stored copy of a registered app may be old: show the app's current name, picture and address.
   // isAppDescription is only true for a description whose id matches, so remoteApp is set there.
   const shownApp: JsonLdDocument = isAppDescription(remoteApp, app.id) ? remoteApp! : app;
-  const thumbnail = shownApp['interop:applicationThumbnail'];
   // Where the app opens, which can be another address than its description's.
   const appDomain = new URL(shownApp['oidc:client_uri'] || app.id, app.id).host;
   const name = getLangString(shownApp['interop:applicationName'], locale);
@@ -105,7 +104,7 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
 
   return (
     <Card className={classes.card}>
-      <img src={thumbnail?.id || thumbnail} alt={name} className={classes.logo} />
+      <img src={getAppThumbnail(shownApp)} alt={name} className={classes.logo} />
       <Typography variant="h4" className={classes.title}>
         {name}
       </Typography>
@@ -151,7 +150,7 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
       <Button
         component={isOffline ? 'button' : 'a'}
         variant="contained"
-        color="secondary"
+        color="primary"
         disabled={isOffline}
         href={isOffline ? undefined : getAppLaunchUrl(shownApp, CONFIG.BACKEND_URL)}
         target="_blank"
@@ -167,8 +166,10 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
       )}
       {openSettings && (
         <AppSettingsDialog
-          // remoteApp is unset until the app's description has loaded; the dialog reads application.id straight away.
-          application={isOffline ? app : remoteApp!} // If the app is offline, show permissions from the locally-stored app
+          // Offline, or until the app's own description has loaded and matches, show the locally-stored app.
+          // The dialog loads an app's access needs once, so it starts afresh when the description arrives.
+          key={isOffline || shownApp === app ? 'stored' : 'remote'}
+          application={isOffline ? app : shownApp}
           open={openSettings}
           onClose={() => setOpenSettings(false)}
         />

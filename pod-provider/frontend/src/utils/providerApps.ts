@@ -34,6 +34,12 @@ export const isAppDescription = (
   Boolean(app['interop:applicationName']) &&
   isWebUrl(app['oidc:client_uri']);
 
+/** The address of an app's logo, which its description gives as a link object or as plain text. */
+export const getAppThumbnail = (app: Partial<AppDescription>): string | undefined => {
+  const thumbnail = app['interop:applicationThumbnail'] as string | { id?: string } | null | undefined;
+  return (typeof thumbnail === 'string' ? thumbnail : thumbnail?.id) || undefined;
+};
+
 /** Reads each app's description; an app that cannot be read, or describes something else, is left out. */
 export const fetchProviderApps = async (
   appUris: string[],

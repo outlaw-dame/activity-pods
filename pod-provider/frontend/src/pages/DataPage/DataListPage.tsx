@@ -1,29 +1,22 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslate, useLocaleState } from 'react-admin';
-import {
-  Badge,
-  Box,
-  Typography,
-  List,
-  ListItem,
-  ListItemButton,
-  Avatar,
-  ListItemAvatar,
-  ListItemText
-} from '@mui/material';
+import { Badge, Box, List, ListItem, ListItemButton, Avatar, ListItemAvatar, ListItemText } from '@mui/material';
 import makeStyles from '@mui/styles/makeStyles';
 import FolderIcon from '@mui/icons-material/Folder';
 import SettingsIcon from '@mui/icons-material/Settings';
+import PageHeader from '../../layout/PageHeader';
+import { surfaceSx } from '../../config/tokens';
 import { useCheckAuthenticated } from '@semapps/auth-provider';
 import { useContainers, useGetPrefixFromUri } from '@semapps/semantic-data-provider';
 
 const useStyles = makeStyles(() => ({
   listItem: {
-    backgroundColor: 'white',
+    ...surfaceSx,
+    borderRadius: 16,
     padding: 0,
     marginBottom: 8,
-    boxShadow: '0px 2px 1px -1px rgb(0 0 0 / 20%), 0px 1px 1px 0px rgb(0 0 0 / 14%), 0px 1px 3px 0px rgb(0 0 0 / 12%)'
+    overflow: 'hidden'
   },
   listItemText: {
     overflow: 'hidden',
@@ -45,11 +38,9 @@ const DataListPage = () => {
 
   return (
     <>
-      <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
-        {translate('app.page.data')}
-      </Typography>
+      <PageHeader title={translate('app.dashboard.page_data')} />
       <Box>
-        <List>
+        <List disablePadding>
           {containers
             ?.filter(container => !container.private || developerMode)
             .map(container => (

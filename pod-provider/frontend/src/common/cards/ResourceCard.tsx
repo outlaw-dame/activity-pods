@@ -32,7 +32,7 @@ const useStyles = makeStyles((theme: Theme) => ({
 
 interface ResourceCardProps {
   /** A resource as listed by useResourcesByType or fetched by useResource (JSON-LD, so any predicate may be set). */
-  resource: Record<string, any>;
+  resource: Record<string, any> | null | undefined;
   labelPredicate: string;
 }
 
@@ -40,10 +40,11 @@ const ResourceCard = ({ resource, labelPredicate }: ResourceCardProps) => {
   const translate = useTranslate();
   const classes = useStyles();
 
-  const actor = useActor(resource['dc:creator']);
+  // Hooks run before the check below, so a cleared resource (as in a closing dialog) is read safely.
+  const actor = useActor(resource?.['dc:creator']);
 
-  const created = resource['dc:created'] && new Date(resource['dc:created']);
-  const modified = resource['dc:modified'] && new Date(resource['dc:modified']);
+  const created = resource?.['dc:created'] && new Date(resource['dc:created']);
+  const modified = resource?.['dc:modified'] && new Date(resource['dc:modified']);
   const dateTimeFormat = new Intl.DateTimeFormat(CONFIG.DEFAULT_LOCALE);
 
   if (!resource) return null;

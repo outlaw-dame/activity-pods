@@ -3,7 +3,9 @@ import { useLocaleState, useTranslate } from 'react-admin';
 import DoneIcon from '@mui/icons-material/Done';
 import { Typography, Box, Chip } from '@mui/material';
 import makeStyles from '@mui/styles/makeStyles';
+import { colors, radii } from '../../config/tokens';
 import { getLangString } from '../../utils';
+import { getAppThumbnail } from '../../utils/providerApps';
 import type { JsonLdDocument } from '../../hooks/useAccessNeeds';
 
 const useStyles = makeStyles(() => ({
@@ -11,7 +13,8 @@ const useStyles = makeStyles(() => ({
     padding: 15,
     paddingLeft: 70,
     position: 'relative',
-    border: '1px solid lightgrey'
+    border: `1px solid ${colors.dark10}`,
+    borderRadius: radii.control
   },
   appIcon: {
     position: 'absolute',
@@ -25,12 +28,11 @@ const useStyles = makeStyles(() => ({
     marginBottom: 8
   },
   appChip: {
-    marginTop: 8,
-    backgroundColor: '#8bd78b'
+    marginTop: 8
   },
   appUrl: {
     marginTop: 5,
-    color: 'grey',
+    color: colors.text,
     fontStyle: 'italic'
   },
   button: {
@@ -48,17 +50,14 @@ const AppHeader = ({ application, isTrustedApp }: AppHeaderProps) => {
   const classes = useStyles();
   const translate = useTranslate();
   const [locale] = useLocaleState();
+  const name = getLangString(application['interop:applicationName'], locale);
 
   return (
     <Box pt={1} pb={0}>
       <div className={classes.app}>
-        <img
-          src={application['interop:applicationThumbnail']}
-          alt={application['interop:applicationName']}
-          className={classes.appIcon}
-        />
+        <img src={getAppThumbnail(application)} alt={name} className={classes.appIcon} />
         <Typography variant="h4" className={classes.appTitle}>
-          {application['interop:applicationName']}
+          {name}
         </Typography>
         <Typography variant="body2">{getLangString(application['interop:applicationDescription'], locale)}</Typography>
         <Typography variant="body2" className={classes.appUrl}>
@@ -68,9 +67,8 @@ const AppHeader = ({ application, isTrustedApp }: AppHeaderProps) => {
           <Chip
             size="small"
             label={translate('app.message.verified_app')}
-            color="primary"
-            onDelete={() => {}}
-            deleteIcon={<DoneIcon />}
+            color="success"
+            icon={<DoneIcon />}
             className={classes.appChip}
           />
         )}

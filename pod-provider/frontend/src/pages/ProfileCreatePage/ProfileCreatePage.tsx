@@ -3,7 +3,7 @@ import { useGetIdentity, EditBase, useNotify, useRedirect } from 'react-admin';
 import { useSearchParams } from 'react-router-dom';
 import ProfileCreatePageView from './ProfileCreatePageView';
 import ProgressMessage from '../../common/ProgressMessage';
-import { isURL, isPath } from '../../utils';
+import { redirectAfterCreation } from './redirectAfterCreation';
 
 const getWebIdFromToken = () => {
   try {
@@ -60,11 +60,10 @@ const ProfileCreatePage = () => {
           // The redirect query param should be a local path or an URL in the backend (typically /.oidc/auth/auth/{interactionId})
           // If it is not, this is maybe a phishing attack so we shouldn't use it
           redirect(
-            isPath(searchParams.get('redirect')) ||
-              (isURL(searchParams.get('redirect')) && searchParams.get('redirect')!.startsWith(CONFIG.BACKEND_URL))
-              ? // isPath and isURL are only true for a string.
-                searchParams.get('redirect')!
-              : '/'
+            redirectAfterCreation(searchParams.get('redirect'), {
+              backendUrl: CONFIG.BACKEND_URL,
+              frontendOrigin: window.location.origin
+            })
           );
         }
       }}

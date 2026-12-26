@@ -57,7 +57,7 @@ export interface ResourceSelectWithTagsProps
  * @property {string} tagResource The resource name of the tags that can be selected.
  * @property {string} resourceName Display name of the resource, used for grouping.
  * @property {string} tagName Display name of the tag, used for grouping.
- * @property {(ids: import('react-admin').Identifier[]) => void} onSelectionChange
+ * @property {({ ids }: { ids: import('react-admin').Identifier[] }) => void} onSelectionChange
  *   Called, when a new set of resources is selected. Includes the ids of all selected resources (not tags):
  * @property {import('react-admin').Identifier[]} excludeIds Ids of resources and tags that won't not be shown.
  *  This is for example useful, when a tag's owners are to be edited with this component.
@@ -152,8 +152,9 @@ const ResourceSelectWithTags = (props: ResourceSelectWithTagsProps) => {
     reason: AutocompleteChangeReason,
     details?: AutocompleteChangeDetails<Identifier>
   ) => {
-    // MUI passes the details for every change this select allows (it has no clear button).
-    const { option: optionId } = details!;
+    // A clear (for example with Escape) comes without details: nothing to add or remove then.
+    if (!details) return;
+    const { option: optionId } = details;
     // Collect what resources to remove / add.
     const newSelectedResourceIds: Identifier[] = [];
     const deselectedResourceIds: Identifier[] = [];

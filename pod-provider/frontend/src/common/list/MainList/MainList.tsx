@@ -36,7 +36,7 @@ const MainList = ({ children, divider, Label = LargeLabel }: MainListProps) => {
   return (
     <Box>
       {React.Children.map(children, field =>
-        field && record[field.props.source] && React.isValidElement(field) ? (
+        React.isValidElement<MainListField['props']>(field) && record[field.props.source] ? (
           <div key={field.props.source} className={divider ? classes.divider : undefined}>
             {field.props.label !== false ? (
               <>

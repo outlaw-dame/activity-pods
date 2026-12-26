@@ -14,6 +14,7 @@ import BlockIcon from '@mui/icons-material/Block';
 import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import ShieldIcon from '@mui/icons-material/Shield';
 import { arrayOf } from '../../utils';
+import { accessNeedName } from '../../utils/accessNeedName';
 import useFetchShapeTree from '../../hooks/useFetchShapeTree';
 import type { Dispatch, ElementType, ReactNode, SetStateAction } from 'react';
 import type { AccessNeed, JsonLdDocument } from '../../hooks/useAccessNeeds';
@@ -26,6 +27,8 @@ interface SpecialRight {
 
 interface ParsedAccessNeed {
   label: ReactNode;
+  /** The label as plain text, which names the switch for screen readers. */
+  name: string;
   help?: string;
   icon: ElementType;
   accessNeed: AccessNeed;
@@ -118,15 +121,19 @@ const AccessNeedsList = ({
       if (typeof accessNeed === 'string') {
         const specialRight: SpecialRight | undefined = specialRights[accessNeed];
         if (specialRight) {
+          const label = translate(specialRight.label);
           return {
-            label: translate(specialRight.label),
+            label,
+            name: label,
             help: specialRight.help ? translate(specialRight.help) : undefined,
             icon: specialRight.icon,
             accessNeed
           };
         } else {
+          const label = translate('app.authorization.unknown', { key: accessNeed });
           return {
-            label: translate('app.authorization.unknown', { key: accessNeed }),
+            label,
+            name: label,
             icon: HelpOutlineIcon,
             accessNeed
           };
@@ -159,6 +166,7 @@ const AccessNeedsList = ({
               )}
             </span>
           ),
+          name: accessNeedName(accessRights, shapeTree, locale),
           icon: hasAppend || hasWrite ? CreateNewFolderIcon : FolderIcon,
           accessNeed
         };
@@ -197,7 +205,7 @@ const AccessNeedsList = ({
         </ListSubheader>
       }
     >
-      {parsedAccessNeeds.map(({ label, help, icon, accessNeed }, i) => {
+      {parsedAccessNeeds.map(({ label, name, help, icon, accessNeed }, i) => {
         const checked = arrayOf(allowedAccessNeeds).some(
           (a: string) => a === accessNeed || a === (accessNeed as JsonLdDocument)?.id
         );
@@ -210,13 +218,7 @@ const AccessNeedsList = ({
               onChange={() => toggle(accessNeed, checked)}
               checked={checked}
               disabled={required}
-              aria-label={
-                typeof label === 'string'
-                  ? label
-                  : translate('app.authorization.toggle_permission', {
-                      permission: (accessNeed as JsonLdDocument)['apods:registeredClass'] || accessNeed
-                    })
-              }
+              inputProps={{ 'aria-label': name }}
             />
           </ListItem>
         );

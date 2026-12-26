@@ -50,7 +50,7 @@ describe('disabling a Pod', () => {
     const log: string[] = [];
     const failing = new Set<string>();
     const service = {
-      settings: { auditLogMaxEntries: 500 },
+      settings: { auditLogMaxEntries: 500, podDisableSettleMs: 0 },
       logger: { warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
       _auditLog: [] as { action: string }[],
       _moderationCases: [],

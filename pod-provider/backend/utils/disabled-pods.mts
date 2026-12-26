@@ -9,11 +9,7 @@
  * (middlewares/account-enrollment.mts).
  */
 import crypto from 'node:crypto';
-import { createRequire } from 'node:module';
 import { retryWithBackoff } from './backoff.mts';
-
-const require = createRequire(import.meta.url);
-const CONFIG = require('../config/config.js') as Record<string, string | undefined>;
 
 const APODS = 'http://activitypods.org/ns/core#';
 const literal = (value: unknown) => JSON.stringify(String(value));
@@ -23,8 +19,7 @@ export type TriplestoreCall = (action: string, params: Record<string, unknown>) 
 export interface DisabledPod { webId: string; disabledAt: string }
 
 function recordUri(webId: string): string {
-  const digest = crypto.createHash('sha256').update(webId).digest('hex');
-  return `${String(CONFIG.BASE_URL || 'urn:activitypods').replace(/\/$/, '')}/_disabled-pods/${digest}`;
+  return `urn:activitypods:disabled-pod:${crypto.createHash('sha256').update(webId).digest('hex')}`;
 }
 
 function isRetryable(error: unknown): boolean {

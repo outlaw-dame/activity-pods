@@ -56,7 +56,15 @@ const COLUMNS: { key: SortKey; label: string }[] = [
 
 const statusOf = (pod: Pod) => {
   if (pod.disabled) return 'pod_disabled';
+  if (pod.disabled === null) return 'unavailable';
   return pod.suspended ? 'pod_suspended' : 'pod_active';
+};
+
+const DOT_COLORS = {
+  pod_active: colors.success,
+  pod_disabled: colors.danger,
+  pod_suspended: colors.danger,
+  unavailable: colors.dark50
 };
 
 const nameOf = (pod: Pod) => pod.username || pod.webId;
@@ -178,7 +186,7 @@ export const ProviderPodsPage: React.FC = () => {
                             width: 10,
                             height: 10,
                             borderRadius: '50%',
-                            backgroundColor: pod.disabled || pod.suspended ? colors.danger : colors.success
+                            backgroundColor: DOT_COLORS[statusOf(pod)]
                           }}
                         />
                         {translate(`app.dashboard.${statusOf(pod)}`)}

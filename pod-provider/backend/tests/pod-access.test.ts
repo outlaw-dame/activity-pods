@@ -2,13 +2,12 @@
  * Disabling a Pod keeps its owner and their apps out on both networks, and lifting it lets them back in; and each
  * accepted sign-in or token notes that the Pod was used.
  */
-process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
-process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 const { PodAccessMiddleware } = require('../middlewares/pod-access.mts');
 const { createActivityRecorder, readLastActivity, POD_ACTIVITY_KEY } = require('../utils/pod-activity.mts');
 
 const ALICE = 'https://pods.example.org/alice';
 const BOB = 'https://pods.example.org/bob';
+const APP = 'https://app.example/app';
 
 interface TestContext {
   params?: Record<string, unknown>;
@@ -22,7 +21,8 @@ function setup() {
   const used: string[] = [];
   const state = { queries: 0, down: false, gate: null as Promise<void> | null };
   const broker = {
-    async call(action: string, params: { dataset?: string }) {
+    async call(action: string, params: { dataset?: string; appUri?: string }) {
+      if (action === 'app-registrations.getForApp') return params.appUri === APP ? { id: 'registration' } : undefined;
       if (action !== 'triplestore.query' || params.dataset !== 'settings') throw new Error(`unexpected ${action}`);
       state.queries += 1;
       if (state.down) throw new Error('refused');
@@ -93,6 +93,27 @@ describe('PodAccessMiddleware', () => {
     await expect(post(ctx)).rejects.toMatchObject({ code: 403, type: 'POD_DISABLED' });
     await expect(post({ ...ctx, params: { username: 'bob' } })).resolves.toBe('written');
     await expect(post({ ...ctx, meta: { webId: 'system' } })).resolves.toBe('written');
+  });
+
+  test("such an app reads a disabled Pod as anyone would, and other readers are unaffected", async () => {
+    const t = setup();
+    const service = { getUriFromSlugParts: (_parts: unknown, username: string) => `https://pods.example.org/${username}` };
+    const get = t.wrap('ldp.api.get', ctx => ctx.meta!.webId, service);
+    const as = (webId: string) => get({ params: { username: 'alice' }, meta: { webId } });
+    await expect(as(APP)).resolves.toBe(APP);
+    await t.disable(ALICE);
+    await expect(as(APP)).resolves.toBe('anon');
+    await expect(as('https://remote.example/users/carol')).resolves.toBe('https://remote.example/users/carol');
+    await expect(as('system')).resolves.toBe('system');
+  });
+
+  test('a sign-in sees a Pod disabled through another instance at once', async () => {
+    const t = setup();
+    await t.wrap('auth.jwt.verifyServerSignedToken', () => ({ webId: ALICE }))();
+    t.disabled.add(ALICE);
+    await expect(t.wrap('auth.account.verify', () => ({ webId: ALICE }))()).rejects.toMatchObject({ type: 'POD_DISABLED' });
+    await expect(t.wrap('app-passwords-api.matchForWebId', () => ({ id: 'x' }))({ params: { webId: ALICE } }))
+      .resolves.toBeNull();
   });
 
   test('leaves a refused token refused, and other actions alone', async () => {

@@ -6,16 +6,17 @@
  * - auth.jwt.generateServerSignedToken / verifyServerSignedToken: provider sessions, passkey sign-ins included;
  * - jwk.verifyToken: Solid-OIDC ID tokens, which apps send;
  * - app-passwords-api.matchForWebId, oauth-session-registry.verify, oauth-token.introspectAccessToken: ATProto apps;
- * - app-registrations.isRegistered and ldp.api writes: apps that sign requests with their own key instead of holding
- *   the owner's token.
+ * - app-registrations.isRegistered and the LDP API (ldp.api.*): apps that sign requests with their own key instead of
+ *   holding the owner's token. They can't write, and read only what anyone can.
  *
  * ATProto sessions already open live in the sidecar; disabling a Pod signs them out
  * (user-settings-api.providerDisablePod). Federation is untouched: nothing here sees other servers' reads or
  * deliveries.
  *
  * The disabled Pods are read as one list, kept for a few seconds, so this adds one small query every 15 seconds and
- * not one per request. A change on this instance clears it at once; other instances see it within that time. When the
- * list cannot be read, one up to five minutes old is used; after that, sign-ins and tokens are refused, as they are
+ * not one per request. A change on this instance clears it at once; other instances see it within that time. A sign-in
+ * reads the list anew instead, so that no instance starts a session once a Pod is disabled: an ATProto session started
+ * then would outlive the sign-out. When the list cannot be read, one up to five minutes old is used; after that, sign-ins and tokens are refused, as they are
  * when the account itself cannot be read (middlewares/session-lifetime.mts).
  */
 import moleculer from 'moleculer';
@@ -27,6 +28,7 @@ const { Errors: { MoleculerError } } = moleculer;
 const DEFAULT_CACHE_MS = 15_000;
 const DEFAULT_STALE_MS = 5 * 60_000;
 const LDP_WRITES = new Set(['ldp.api.post', 'ldp.api.put', 'ldp.api.patch', 'ldp.api.delete']);
+const LDP_READS = new Set(['ldp.api.get', 'ldp.api.head']);
 const CHANGES = new Set(['user-settings-api.providerDisablePod', 'user-settings-api.providerEnablePod']);
 
 interface AccessContext {
@@ -58,8 +60,9 @@ export function PodAccessMiddleware({
   // Counts the changes, so a read that one overtook is not kept.
   let generation = 0;
 
-  const load = (ctx: AccessContext): Promise<Set<string>> => {
-    if (loading) return loading;
+  const load = (ctx: AccessContext, fresh = false): Promise<Set<string>> => {
+    // A read already on its way may have started before the change a sign-in must see.
+    if (loading && !fresh) return loading;
     const startedIn = generation;
     const at = now();
     const reading: Promise<Set<string>> = listDisabledPods((action, params) =>
@@ -86,13 +89,13 @@ export function PodAccessMiddleware({
     }
   };
 
-  /** For a sign-in: throws when the Pod is disabled, or when that is unknown. */
-  const requireEnabled = async (ctx: AccessContext, webId: string) => {
+  /** For a sign-in or a write: throws when the Pod is disabled, or when that is unknown. */
+  const requireEnabled = async (ctx: AccessContext, webId: string, fresh = true) => {
     let disabled: boolean;
     try {
-      disabled = await isDisabled(ctx, webId);
+      disabled = fresh ? (await load(ctx, true)).has(webId) : await isDisabled(ctx, webId);
     } catch {
-      throw new MoleculerError('Sign-in is unavailable right now; try again in a few minutes', 503,
+      throw new MoleculerError('This Pod is unavailable right now; try again in a few minutes', 503,
         'POD_STATUS_UNAVAILABLE', { retryable: true });
     }
     if (disabled) throw podDisabled();
@@ -100,18 +103,24 @@ export function PodAccessMiddleware({
 
   /** For a token or credential that answers with a value: `refused` when the Pod is disabled or that is unknown. */
   const guard = (next: ActionHandler, ownerOf: (result: unknown, ctx: AccessContext) => string | undefined, refused: unknown,
-    counts = true): ActionHandler => async ctx => {
+    { counts = true, fresh = false } = {}): ActionHandler => async ctx => {
     const result = await next(ctx);
     if (!result) return result;
     const webId = ownerOf(result, ctx);
     if (!webId) return result;
     try {
-      if (await isDisabled(ctx, webId)) return refused;
+      if (fresh ? (await load(ctx, true)).has(webId) : await isDisabled(ctx, webId)) return refused;
     } catch {
       return refused;
     }
     if (counts) recordActivity(webId);
     return result;
+  };
+
+  /** The Pod an LDP API request is about, as its owner's WebID. */
+  const podOf = (ctx: AccessContext, action: AccessAction): string | undefined => {
+    const username = ctx.params?.username;
+    return typeof username === 'string' ? action.service?.getUriFromSlugParts?.([], username) : undefined;
   };
 
   return {
@@ -141,7 +150,7 @@ export function PodAccessMiddleware({
           // Without the webid scope only sub names the owner.
           return guard(next, payload => webIdIn((payload as Payload).webid) ?? webIdIn((payload as Payload).sub), undefined);
         case 'app-passwords-api.matchForWebId':
-          return guard(next, (_match, ctx) => webIdIn(ctx.params?.webId), null);
+          return guard(next, (_match, ctx) => webIdIn(ctx.params?.webId), null, { fresh: true });
         case 'oauth-session-registry.verify':
           return guard(next, (_active, ctx) => webIdIn(ctx.params?.webId), false);
         case 'oauth-token.introspectAccessToken':
@@ -149,7 +158,7 @@ export function PodAccessMiddleware({
             ? webIdIn((answer as Payload).canonical_account_id) : undefined, { active: false });
         case 'app-registrations.isRegistered':
           // Not counted as use: it is also asked while other people's activities are delivered.
-          return guard(next, (_registered, ctx) => webIdIn(ctx.params?.podOwner), false, false);
+          return guard(next, (_registered, ctx) => webIdIn(ctx.params?.podOwner), false, { counts: false });
         case 'signing.signAtprotoCommit':
           // Every post, like or follow made from an ATProto app, whose session the Pod does not otherwise see.
           return async function signCommit(ctx) {
@@ -163,10 +172,28 @@ export function PodAccessMiddleware({
 
       if (LDP_WRITES.has(action.name)) {
         return async function writeResource(ctx) {
-          const username = ctx.params?.username;
-          if (ctx.meta?.webId !== 'system' && typeof username === 'string' && action.service?.getUriFromSlugParts) {
-            await requireEnabled(ctx, action.service.getUriFromSlugParts([], username));
+          const pod = podOf(ctx, action);
+          if (pod && ctx.meta?.webId !== 'system') await requireEnabled(ctx, pod, false);
+          return next(ctx);
+        };
+      }
+
+      if (LDP_READS.has(action.name)) {
+        return async function readResource(ctx) {
+          const reader = ctx.meta?.webId;
+          if (!ctx.meta || !reader || reader === 'anon' || reader === 'system') return next(ctx);
+          const pod = podOf(ctx, action);
+          if (!pod) return next(ctx);
+          let shutOut = true;
+          try {
+            // The registration itself, since isRegistered answers no for every app of a disabled Pod. People and
+            // other servers, which have none, read as before.
+            shutOut = await isDisabled(ctx, pod) && Boolean(await ctx.broker.call('app-registrations.getForApp',
+              { appUri: reader, podOwner: pod }, { meta: {}, timeout: 5000, retries: 0 }));
+          } catch {
+            // Unknown: only what is public is answered.
           }
+          if (shutOut) ctx.meta.webId = 'anon';
           return next(ctx);
         };
       }

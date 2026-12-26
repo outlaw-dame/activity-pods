@@ -1125,6 +1125,7 @@ export const UserSettingsApiService = {
     providerActorsRaw: process.env.PROVIDER_ACTORS || '',
     providerDataDir: process.env.PROVIDER_DATA_DIR || path.resolve('./data/provider'),
     auditLogMaxEntries: Number(process.env.AUDIT_LOG_MAX_ENTRIES) || 500,
+    podDisableSettleMs: 2000,
     atprotoAutoSyncSweepMinutes: Math.max(5, Number(process.env.ATPROTO_AUTO_SYNC_SWEEP_MINUTES) || 15),
     atprotoMirrorMinIntervalSeconds: Math.max(30, Number(process.env.ATPROTO_MIRROR_MIN_INTERVAL_SECONDS) || 300),
     blueskyDefaultLabelerDid: (process.env.BLUESKY_DEFAULT_LABELER_DID || 'did:plc:ar7c4by46qjdydhdevvrndac').trim(),
@@ -1670,7 +1671,9 @@ export const UserSettingsApiService = {
       // changes: a failure leaves the Pod as it was, and the provider can try again.
       await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
       await markPodDisabled((action, params) => ctx.call(action, params), target, webId, Date.now());
-      // Sign-ins worked until now, so end any that started meanwhile. The Pod is disabled: a failure is logged.
+      // Sign-ins worked until now, so end any that started meanwhile, after a moment for one just accepted to reach
+      // the sidecar. The Pod is disabled: a failure is logged.
+      await new Promise(resolve => setTimeout(resolve, this.settings.podDisableSettleMs));
       try {
         await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
       } catch (error) {

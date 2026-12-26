@@ -242,6 +242,29 @@ describe('user-settings hashtag follows', () => {
     });
   });
 
+  test('a list that cannot be read is never taken for an empty one', async () => {
+    const { service, ctx } = createServiceContext();
+    service.createSettingsResource = jest.fn();
+    service.listByContainer = async (
+      _ctx: unknown,
+      _webId: string,
+      _container: string,
+      options?: { unread?: { count: number } }
+    ) => {
+      if (options?.unread) options.unread.count += 1;
+      return [];
+    };
+
+    const refused = { code: 503, type: 'FOLLOWED_HASHTAGS_UNREADABLE' };
+    await expect(serviceDefinition.actions.listFollowedHashtags.call(service, ctx)).rejects.toMatchObject(refused);
+    ctx.params = { data: { tag: 'jazz' } };
+    await expect(serviceDefinition.actions.followHashtag.call(service, ctx)).rejects.toMatchObject(refused);
+    await expect(serviceDefinition.actions.unfollowHashtag.call(service, ctx)).rejects.toMatchObject(refused);
+    ctx.params = { data: { tags: ['jazz'] } };
+    await expect(serviceDefinition.actions.importFollowedHashtags.call(service, ctx)).rejects.toMatchObject(refused);
+    expect(service.createSettingsResource).not.toHaveBeenCalled();
+  });
+
   test('two changes made at once both count', async () => {
     const { service, ctx } = createServiceContext();
     const follow = (tag: string) =>

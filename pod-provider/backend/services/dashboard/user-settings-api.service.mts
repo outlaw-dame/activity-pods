@@ -8697,8 +8697,13 @@ export const UserSettingsApiService = {
     },
 
     async getFollowedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
-      const preferences = await this.listByContainer(ctx, webId, 'preferences');
+      const unread = { count: 0 };
+      const preferences = await this.listByContainer(ctx, webId, 'preferences', { unread });
       const { pref, resourceUri, duplicateUris } = pickPreference(preferences, HASHTAG_FOLLOWS_PREF_CATEGORY);
+      // The entry that couldn't be read may be the list: taken for an empty one, the next follow would replace it all.
+      if (!resourceUri && unread.count > 0) {
+        throw new MoleculerError('The followed hashtags could not be read', 503, 'FOLLOWED_HASHTAGS_UNREADABLE');
+      }
       const raw = decodePreferenceObject(pref?.value);
       const hashtags = Array.isArray(raw.hashtags) ? raw.hashtags : [];
 

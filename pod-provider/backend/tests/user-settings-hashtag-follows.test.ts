@@ -50,7 +50,7 @@ describe('user-settings hashtag follows', () => {
       return preferenceResource['@id'];
     };
 
-    const ctx = {
+    const ctx: { meta: Record<string, unknown>; params: object; call: jest.Mock } = {
       meta: {
         webId: 'http://localhost:3000/alice/profile/card#me'
       },
@@ -174,5 +174,80 @@ describe('user-settings hashtag follows', () => {
       code: 400,
       type: 'VALIDATION_ERROR'
     });
+  });
+
+  describe('an app acting for the owner', () => {
+    const ALICE = 'http://localhost:3000/alice/profile/card#me';
+    const APP = 'https://memory.example/app';
+
+    function createAppContext(scope: string) {
+      const { service, ctx } = createServiceContext();
+      const owners: string[] = [];
+      const list = service.listByContainer;
+      service.listByContainer = async (c: unknown, webId: string, container: string, options: unknown) => {
+        owners.push(webId);
+        return list(c, webId, container, options);
+      };
+      const create = service.createSettingsResource;
+      service.createSettingsResource = async (c: unknown, webId: string, container: string, data: unknown) => {
+        owners.push(webId);
+        return create(c, webId, container, data);
+      };
+      service.findAppConsentForClient = jest.fn(async () => null);
+      service.appSpecialRightPermissions = jest.fn(async () => []);
+      ctx.meta = { webId: APP, impersonatedUser: ALICE, tokenPayload: { scope } };
+      return { service, ctx, owners };
+    }
+
+    test("changes and reads the owner's followed hashtags, never its own", async () => {
+      const { service, ctx, owners } = createAppContext('openid webid write:moderation');
+
+      ctx.params = { data: { tags: ['jazz'], options: { notify: false } } };
+      await serviceDefinition.actions.importFollowedHashtags.call(service, ctx);
+      ctx.params = { data: { tag: 'Vinyl' } };
+      const followed = await serviceDefinition.actions.followHashtag.call(service, ctx);
+      expect(followed.data.canonicalAccountId).toBe(ALICE);
+      ctx.params = {};
+      const listed = await serviceDefinition.actions.listFollowedHashtags.call(service, ctx);
+      expect(listed.data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['jazz', 'vinyl']);
+      ctx.params = {};
+      ctx.meta.$query = { tag: 'jazz' };
+      const left = await serviceDefinition.actions.unfollowHashtag.call(service, ctx);
+      expect(left.data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['vinyl']);
+
+      expect(new Set(owners)).toEqual(new Set([ALICE]));
+      for (const [action, params] of ctx.call.mock.calls) {
+        if (action === 'ldp.resource.put') expect(params.webId).toBe(ALICE);
+      }
+    });
+
+    test('needs the scopes that open the preferences', async () => {
+      const reader = createAppContext('openid webid read:moderation');
+      await expect(
+        serviceDefinition.actions.listFollowedHashtags.call(reader.service, reader.ctx)
+      ).resolves.toBeTruthy();
+      reader.ctx.params = { data: { tag: 'jazz', tags: ['jazz'] } };
+      for (const action of ['followHashtag', 'unfollowHashtag', 'importFollowedHashtags']) {
+        await expect(serviceDefinition.actions[action].call(reader.service, reader.ctx)).rejects.toMatchObject({
+          code: 403,
+          type: 'APP_CONSENT_REQUIRED'
+        });
+      }
+
+      const none = createAppContext('openid webid');
+      await expect(serviceDefinition.actions.listFollowedHashtags.call(none.service, none.ctx)).rejects.toMatchObject({
+        code: 403
+      });
+      expect(none.owners).toEqual([]);
+    });
+  });
+
+  test('two changes made at once both count', async () => {
+    const { service, ctx } = createServiceContext();
+    const follow = (tag: string) =>
+      serviceDefinition.actions.followHashtag.call(service, { ...ctx, params: { data: { tag } } });
+    await Promise.all([follow('jazz'), follow('vinyl'), follow('blues')]);
+    const listed = await serviceDefinition.actions.listFollowedHashtags.call(service, { ...ctx, params: {} });
+    expect(listed.data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['blues', 'jazz', 'vinyl']);
   });
 });

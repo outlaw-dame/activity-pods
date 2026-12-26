@@ -43,6 +43,9 @@ import {
 } from '../../lib/moderation-lists.mts';
 import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
 import { sameIri } from '../../lib/actor-binding.mts';
+import { cannotDisable, countOpenIncidents } from '../../lib/provider-pods.mts';
+import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
+import { readLastActivity } from '../../utils/pod-activity.mts';
 import {
   ADULT_CONTENT_WEB_ONLY,
   DEFAULT_LABEL_SETTINGS,
@@ -637,6 +640,7 @@ interface PodAccount {
   tombstone?: boolean;
   suspended?: boolean;
   deactivated?: boolean;
+  group?: unknown;
 }
 
 /** Runs `task` after the tasks already waiting under `key`, whether those succeeded or not. */
@@ -1121,6 +1125,7 @@ export const UserSettingsApiService = {
     providerActorsRaw: process.env.PROVIDER_ACTORS || '',
     providerDataDir: process.env.PROVIDER_DATA_DIR || path.resolve('./data/provider'),
     auditLogMaxEntries: Number(process.env.AUDIT_LOG_MAX_ENTRIES) || 500,
+    podDisableSettleMs: 2000,
     atprotoAutoSyncSweepMinutes: Math.max(5, Number(process.env.ATPROTO_AUTO_SYNC_SWEEP_MINUTES) || 15),
     atprotoMirrorMinIntervalSeconds: Math.max(30, Number(process.env.ATPROTO_MIRROR_MIN_INTERVAL_SECONDS) || 300),
     blueskyDefaultLabelerDid: (process.env.BLUESKY_DEFAULT_LABELER_DID || 'did:plc:ar7c4by46qjdydhdevvrndac').trim(),
@@ -1225,6 +1230,8 @@ export const UserSettingsApiService = {
           // Provider-only platform management routes
           'GET /provider/stats': 'user-settings-api.providerStats',
           'GET /provider/pods': 'user-settings-api.providerListPods',
+          'POST /provider/pods/disable': 'user-settings-api.providerDisablePod',
+          'POST /provider/pods/enable': 'user-settings-api.providerEnablePod',
           'GET /provider/announcements': 'user-settings-api.listAnnouncements',
           'POST /provider/announcements': 'user-settings-api.createAnnouncement',
           'DELETE /provider/announcements/:id': 'user-settings-api.deleteAnnouncement',
@@ -1631,6 +1638,11 @@ export const UserSettingsApiService = {
         throw new MoleculerError(`Could not fetch pod list: ${(err as Error).message}`, 502, 'UPSTREAM_ERROR');
       }
 
+      const { disabled, incidents, lastActive } = await this.readPodDetails(
+        ctx,
+        accounts.map(a => a.webId || a['@id']).filter((id): id is string => Boolean(id))
+      );
+
       const pods = accounts
         .filter(a => !a.tombstone)
         .map(a => ({
@@ -1638,11 +1650,47 @@ export const UserSettingsApiService = {
           username: a.username || a.preferredUsername,
           email: a.email,
           createdAt: a.createdAt || a['dc:created'] || a.created_at,
-          suspended: a.suspended === true || a.deactivated === true
+          suspended: a.suspended === true || a.deactivated === true,
+          ...this.describePod(a, webId, { disabled, incidents, lastActive })
         }))
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 
       return { data: pods, total: pods.length };
+    },
+
+    /**
+     * Disables a Pod: its owner can't sign in, and apps on both networks stop acting for them, until it is enabled.
+     * Nothing is deleted, and its profile and posts stay up (utils/disabled-pods.mts, middlewares/pod-access.mts).
+     */
+    async providerDisablePod(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = this.requireWebId(ctx);
+      this.requireProvider(webId);
+      const target = await this.requirePodToChange(ctx, webId);
+
+      // ATProto apps are signed out in the sidecar, the likeliest step to fail, so that is tried before anything
+      // changes: a failure leaves the Pod as it was, and the provider can try again.
+      await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
+      await markPodDisabled((action, params) => ctx.call(action, params), target, webId, Date.now());
+      // Sign-ins worked until now, so end any that started meanwhile, after a moment for one just accepted to reach
+      // the sidecar. The Pod is disabled: a failure is logged.
+      await new Promise(resolve => setTimeout(resolve, this.settings.podDisableSettleMs));
+      try {
+        await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
+      } catch (error) {
+        this.logger.warn(`[Dashboard] A second ATProto sign-out of a disabled Pod failed: ${(error as Error)?.message}`);
+      }
+      this.recordAuditEvent(webId, 'disable_pod', { targetWebId: target });
+      return { webId: target, disabled: true };
+    },
+
+    async providerEnablePod(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = this.requireWebId(ctx);
+      this.requireProvider(webId);
+      const target = await this.requirePodToChange(ctx, webId, { enabling: true });
+
+      await clearPodDisabled((action, params) => ctx.call(action, params), target);
+      this.recordAuditEvent(webId, 'enable_pod', { targetWebId: target });
+      return { webId: target, disabled: false };
     },
 
     async listAnnouncements(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -9574,6 +9622,74 @@ export const UserSettingsApiService = {
           throw error;
         }
       }
+    },
+
+    /** The Pod a provider asked to disable or enable: an account here that may be changed. */
+    async requirePodToChange(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsContext,
+      self: string,
+      { enabling = false }: { enabling?: boolean } = {}
+    ): Promise<string> {
+      const input = ctx.params.data || ctx.params;
+      const target = typeof input.webId === 'string' ? input.webId.trim() : '';
+      if (!target || target.length > 2048) throw new MoleculerError('webId is required', 400, 'VALIDATION_ERROR');
+
+      const account = await ctx.call<(PodAccount & { deletedAt?: unknown }) | null>('auth.account.findByWebId', {
+        webId: target
+      });
+      if (!account || account.webId !== target || account.deletedAt || account.tombstone) {
+        throw new MoleculerError('Pod not found', 404, 'POD_NOT_FOUND');
+      }
+      // Enabling is always allowed, so a Pod disabled before it became a provider's can be brought back.
+      const reason = enabling ? null : cannotDisable(account, { self, isProvider: id => this.isProviderActor(id) });
+      if (reason === 'group') {
+        throw new MoleculerError("A group can't be disabled; disable its owner's Pod instead", 409, 'POD_IS_GROUP');
+      }
+      if (reason === 'provider') {
+        throw new MoleculerError("A provider's Pod can't be disabled", 409, 'POD_IS_PROVIDER');
+      }
+      return target;
+    },
+
+    /** What the Pods page shows besides the accounts. A part that can't be read is null, and the page says so. */
+    async readPodDetails(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, webIds: string[]) {
+      const orNull = <T,>(what: string, reading: Promise<T>): Promise<T | null> =>
+        reading.catch((error: unknown) => {
+          this.logger.warn(`[Dashboard] ${what} not read for the Pods page: ${(error as Error)?.message}`);
+          return null;
+        });
+      const [disabled, lastActive, incidents] = await Promise.all([
+        orNull('Disabled Pods', listDisabledPods((action, params) => ctx.call(action, params))),
+        orNull('Last activity', readLastActivity(webIds)),
+        countOpenIncidents(this._moderationCases, webIds, async did => {
+          const projection = await ctx.call<{ webId?: string } | null>('internal-identity-projection.getByDid', {
+            atprotoDid: did
+          });
+          return projection?.webId;
+        })
+      ]);
+      return { disabled: disabled && new Set(disabled.map(pod => pod.webId)), lastActive, incidents };
+    },
+
+    describePod(
+      this: UserSettingsApiServiceThis,
+      account: PodAccount,
+      self: string,
+      details: { disabled: Set<string> | null; lastActive: Map<string, string> | null; incidents: Map<string, number> }
+    ) {
+      const webId = account.webId || account['@id'] || '';
+      return {
+        // null when it couldn't be read, so the page offers neither Enable nor Disable on a guess.
+        disabled: details.disabled ? details.disabled.has(webId) : null,
+        canDisable: cannotDisable({ webId, group: account.group }, {
+          self,
+          isProvider: id => this.isProviderActor(id)
+        }) === null,
+        group: Boolean(account.group),
+        lastActiveAt: details.lastActive?.get(webId) ?? null,
+        openIncidents: details.incidents.get(webId) ?? 0
+      };
     },
 
     requireProvider(this: UserSettingsApiServiceThis, webId: string) {

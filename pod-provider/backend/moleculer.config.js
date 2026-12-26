@@ -6,6 +6,7 @@ const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
 const { AccountRouteGuardsMiddleware } = require('./middlewares/account-route-guards.mts');
 const { SessionLifetimeMiddleware } = require('./middlewares/session-lifetime.mts');
 const { OidcTokenFenceMiddleware } = require('./middlewares/oidc-token-fence.mts');
+const { PodAccessMiddleware } = require('./middlewares/pod-access.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
 const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
 const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
@@ -275,6 +276,8 @@ middlewares.push(AccountRouteGuardsMiddleware({ ownUrls: [CONFIG.FRONTEND_URL, C
 middlewares.push(SessionLifetimeMiddleware());
 middlewares.push(OidcTokenFenceMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
+// Outside the checks above, so it only sees sign-ins and tokens they accepted (middlewares/pod-access.mts).
+middlewares.push(PodAccessMiddleware());
 // Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
 // instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
 middlewares.push(PodContainerBootstrapMiddleware());

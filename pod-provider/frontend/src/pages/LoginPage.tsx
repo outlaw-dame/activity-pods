@@ -21,6 +21,7 @@ import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
 import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
 import { readPodSession } from '../utils/podSession';
+import { PodDisabledError, saysPodDisabled } from '../utils/podDisabled';
 
 // ─── Shared layout wrapper ────────────────────────────────────────────────────
 
@@ -587,6 +588,7 @@ interface LogInFormProps {
 }
 
 const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) => {
+  const translate = useTranslate();
   const login = useLogin();
   const notify = useNotify();
   const navigate = useNavigate();
@@ -661,7 +663,10 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
           body: JSON.stringify({ username: normalizedIdentifier, password }),
           signal: AbortSignal.timeout(10000)
         });
-        if (!response.ok) throw new Error('Provider login failed');
+        if (!response.ok) {
+          if (saysPodDisabled(await response.json().catch(() => null))) throw new PodDisabledError();
+          throw new Error('Provider login failed');
+        }
         const { token } = await response.json();
         if (typeof token !== 'string' || !token) throw new Error('Provider credential missing');
         window.location.assign(await finishInteraction(interactionId, token));
@@ -678,11 +683,13 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
       }
     } catch (err) {
       // fetch throws a TypeError when it gets no answer: then nothing is known about the password.
-      setPasswordError(
-        err instanceof TypeError
-          ? 'Unable to log in right now. Check your connection and try again.'
-          : 'Invalid username/email or password.'
-      );
+      if (saysPodDisabled(err)) setPasswordError(translate('app.notification.pod_disabled'));
+      else
+        setPasswordError(
+          err instanceof TypeError
+            ? 'Unable to log in right now. Check your connection and try again.'
+            : 'Invalid username/email or password.'
+        );
     } finally {
       setLoading(false);
     }

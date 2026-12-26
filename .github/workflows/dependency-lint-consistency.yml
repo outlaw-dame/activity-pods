@@ -81,6 +81,6 @@ jobs:
           pod-provider/backend/tests/delegated-solid-storage.test.ts
           pod-provider/backend/tests/activity-grant-utils.test.ts
           app-framework/app/tests/pod-container-actor-context.test.js
-          pod-provider/backend/tests/user-settings-delegated-moderation.test.js
+          pod-provider/backend/tests/user-settings-delegated-moderation.test.ts
           pod-provider/backend/tests/entryway-owner-session-api.test.ts
-          pod-provider/backend/tests/solid-dpop-verifier.test.js
+          pod-provider/backend/tests/solid-dpop-verifier.test.ts

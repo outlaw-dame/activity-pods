@@ -49,3 +49,35 @@ describe.each(['activitypub.outbox.post', 'signature.proxy.api_query'])('%s type
     expect(f.ctx.call.mock.calls.some(c => c[0] === 'shape-trees.getShapeUri')).toBe(false);
   });
 });
+// ActivityStreams lets a sender name an activity's object by its URI alone, and a Delete usually does.
+describe('an app posting about a stored resource to the outbox', () => {
+  const uri = owner + '/data/other';
+  test.each([
+    ['its URI', uri],
+    ['an object with an id', { id: uri }],
+    ['an object with an @id', { '@id': uri }]
+  ])('checks the type of the resource named by %s', async (_form, object) => {
+    const f = fixture('activitypub.outbox.post', legacy);
+    f.ctx.params = { collectionUri: owner + '/outbox', type: 'Delete', object };
+    await expect(f.run()).resolves.toEqual({ type });
+    expect(f.ctx.call).toHaveBeenCalledWith('ldp.resource.get', expect.objectContaining({ resourceUri: uri }));
+    expect(f.next).toHaveBeenCalledTimes(1);
+  });
+  test('refuses a type the app may not write, also when the object is a URI', async () => {
+    const f = fixture('activitypub.outbox.post', { ...legacy, 'interop:accessMode': ['acl:Read'] });
+    f.ctx.params = { collectionUri: owner + '/outbox', type: 'Delete', object: uri };
+    await expect(f.run()).rejects.toThrow();
+    expect(f.next).not.toHaveBeenCalled();
+  });
+  test.each([[undefined], [null], [[uri]], [{}], ['']])('refuses an object that names no single resource: %j', async object => {
+    const f = fixture('activitypub.outbox.post', legacy);
+    f.ctx.params = { collectionUri: owner + '/outbox', type: 'Delete', object };
+    const call = f.ctx.call.getMockImplementation();
+    f.ctx.call.mockImplementation(async (name, args) => {
+      if (name === 'ldp.resource.get' && !args.resourceUri) throw Error('Not found');
+      return call(name, args);
+    });
+    await expect(f.run()).rejects.toThrow();
+    expect(f.next).not.toHaveBeenCalled();
+  });
+});

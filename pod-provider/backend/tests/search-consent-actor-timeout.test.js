@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ServiceBroker } = require('moleculer');
-const { createPhase8Tier1Instrumentation } = require('../lib/apdm-phase8-tier1-instrumentation');
+const { createPhase8Tier1Instrumentation } = require('../lib/apdm-phase8-tier1-instrumentation.mts');
 const { OutboxEmitterService } = require('../services/outbox-emitter.service.mts');
 const { readSearchConsentActor } = require('../utils/search-consent-actor.mts');
 

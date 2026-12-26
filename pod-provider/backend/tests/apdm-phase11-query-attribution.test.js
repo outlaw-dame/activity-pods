@@ -13,7 +13,7 @@ const {
   normalizeQueryShape,
   queryFromContext,
   safeCallerName
-} = require('../lib/apdm-phase11-query-attribution');
+} = require('../lib/apdm-phase11-query-attribution.mts');
 
 describe('APDM Phase 11 query attribution', () => {
   test('normalizes values away while preserving structural distinctions', () => {

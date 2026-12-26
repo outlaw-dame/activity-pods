@@ -75,7 +75,7 @@
 const crypto = require('node:crypto');
 const { stagingKeyFingerprint, verifyHostedStagingAuthorization, verifyHostedStagingProviderAuthorization,
   verifyHostedHelperAuthorization, verifyHostedPeerAuthorization, verifyHostedArchiveAuthorization,
-  readOwnerOnlyFile, HOSTED_STAGING_PLC_DIRECTORY } = require('../utils/paper-release-mode');
+  readOwnerOnlyFile, HOSTED_STAGING_PLC_DIRECTORY } = require('../utils/paper-release-mode.mts');
 
 function fail(message) {
   process.stderr.write(message + '\n');

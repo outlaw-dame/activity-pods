@@ -1,5 +1,5 @@
-import releaseMode from '../../utils/paper-release-mode.js';
-import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+import releaseMode from '../../utils/paper-release-mode.mts';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.mts';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';

@@ -1,28 +1,87 @@
-'use strict';
+import fs from 'fs';
+import http from 'http';
+import https from 'https';
+import path from 'path';
+import { AsyncLocalStorage } from 'async_hooks';
+import { performance } from 'perf_hooks';
+import type { ClientRequest, IncomingMessage } from 'http';
 
-const fs = require('fs');
-const http = require('http');
-const https = require('https');
-const path = require('path');
-const { AsyncLocalStorage } = require('async_hooks');
-const { performance } = require('perf_hooks');
+type Counts = Record<string, number>;
+/** An error's details that are safe to record. */
+export interface ErrorMetadata {
+  source: string;
+  name?: string;
+  [key: string]: unknown;
+}
+/** One root action's measurement, while it runs. */
+export interface Phase8Trace {
+  version: number;
+  phase: string;
+  requestId: unknown;
+  caseLabel: unknown;
+  recipientCount: number | undefined;
+  startedAt: string;
+  startedPerfMs: number;
+  cpuStart: NodeJS.CpuUsage;
+  heapUsedStart: number;
+  heapTotalStart: number;
+  rssStart: number;
+  actionCount: number;
+  actionCounts: Counts;
+  categoryCounts: Counts;
+  actionDurationsMs: Counts;
+  pendingDetachedLocalDeliveries: number;
+  rootSettled: boolean;
+  rootError: unknown;
+  finalized: boolean;
+  fuseki: {
+    requestCount: number;
+    methodCounts: Counts;
+    statusCounts: Counts;
+    pathCounts: Counts;
+    requestKeyCounts: Counts;
+    totalDurationMs: number;
+  };
+  errors: ErrorMetadata[];
+}
+export interface Phase8Tier1Options {
+  enabled?: unknown;
+  rootAction?: string;
+  outputPath?: string;
+  recipientCount?: unknown;
+  caseLabel?: unknown;
+  onInstrumentationError?: unknown;
+  fusekiBase?: string;
+  sparqlEndpoint?: string;
+}
+/** The parts of a Moleculer Context the instrumentation reads. */
+interface InstrumentedContext {
+  id?: unknown;
+  requestID?: unknown;
+}
+type ActionHandler = (ctx: InstrumentedContext) => unknown;
+type RequestFunction = (...args: unknown[]) => ClientRequest;
+/** http or https, as the probe patches it. */
+type Transport = { request: RequestFunction } & Record<symbol, unknown>;
+/** Where the process-global local-delivery observers are kept. */
+const globals = globalThis as unknown as Record<symbol, unknown>;
 
-const DEFAULT_ROOT_ACTION = 'activitypub.outbox.post';
-const DEFAULT_OUTPUT = path.resolve(process.cwd(), 'apdm-phase8-tier1.jsonl');
+export const DEFAULT_ROOT_ACTION = 'activitypub.outbox.post';
+export const DEFAULT_OUTPUT = path.resolve(process.cwd(), 'apdm-phase8-tier1.jsonl');
 const PATCH_MARKER = Symbol.for('semapps-atproto.apdm-p8.http-probe');
-const LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY = 'semapps-atproto.apdm-p8.local-delivery-observer';
-const LOCAL_DELIVERY_RESULT_OBSERVER_SYMBOL_KEY = 'semapps-atproto.apdm-p8.local-delivery-result-observer';
+export const LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY = 'semapps-atproto.apdm-p8.local-delivery-observer';
+export const LOCAL_DELIVERY_RESULT_OBSERVER_SYMBOL_KEY = 'semapps-atproto.apdm-p8.local-delivery-result-observer';
 
-function normalizeUrl(value) {
+export function normalizeUrl(value: unknown): URL | undefined {
   if (!value) return undefined;
   try {
-    return new URL(value);
-  } catch (_error) {
+    return new URL(value as string);
+  } catch {
     return undefined;
   }
 }
 
-function classifyAction(name) {
+export function classifyAction(name: string | null | undefined): string {
   if (!name) return 'unknown';
   if (name.startsWith('webacl.')) return 'webacl';
   if (name.startsWith('ldp.')) return 'ldp';
@@ -32,29 +91,37 @@ function classifyAction(name) {
   return 'other';
 }
 
-function increment(map, key, amount = 1) {
+function increment(map: Counts, key: string, amount = 1) {
   map[key] = (map[key] || 0) + amount;
 }
 
-function safeErrorMetadata(source, error, extra = {}) {
+export function safeErrorMetadata(source: string, error: unknown, extra: Record<string, unknown> = {}): ErrorMetadata {
   return {
     source,
     ...extra,
     name:
-      error && typeof error.name === 'string' && /^[A-Za-z0-9_.-]{1,128}$/u.test(error.name)
-        ? error.name
+      error && typeof (error as Error).name === 'string' && /^[A-Za-z0-9_.-]{1,128}$/u.test((error as Error).name)
+        ? (error as Error).name
         : 'Error'
   };
 }
 
-function createTrace({ requestId, recipientCount, caseLabel }) {
+export function createTrace({
+  requestId,
+  recipientCount,
+  caseLabel
+}: {
+  requestId: unknown;
+  recipientCount?: unknown;
+  caseLabel?: unknown;
+}): Phase8Trace {
   const memory = process.memoryUsage();
   return {
     version: 1,
     phase: 'APDM-P8-A',
     requestId,
     caseLabel,
-    recipientCount: Number.isFinite(recipientCount) ? recipientCount : undefined,
+    recipientCount: Number.isFinite(recipientCount) ? (recipientCount as number) : undefined,
     startedAt: new Date().toISOString(),
     startedPerfMs: performance.now(),
     cpuStart: process.cpuUsage(),
@@ -81,7 +148,7 @@ function createTrace({ requestId, recipientCount, caseLabel }) {
   };
 }
 
-function finishTrace(trace, error) {
+export function finishTrace(trace: Phase8Trace, error: unknown) {
   const memory = process.memoryUsage();
   const cpu = process.cpuUsage(trace.cpuStart);
   const elapsedMs = performance.now() - trace.startedPerfMs;
@@ -114,53 +181,58 @@ function finishTrace(trace, error) {
   };
 }
 
-function writeJsonLine(outputPath, record) {
+export function writeJsonLine(outputPath: string, record: unknown): void {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.appendFileSync(outputPath, `${JSON.stringify(record)}\n`, 'utf8');
 }
 
-function tryWriteJsonLine(outputPath, record, onInstrumentationError = () => {}) {
+export function tryWriteJsonLine(
+  outputPath: string,
+  record: unknown,
+  onInstrumentationError: (error: unknown) => void = () => undefined
+): boolean {
   try {
     writeJsonLine(outputPath, record);
     return true;
   } catch (error) {
     try {
       onInstrumentationError(error);
-    } catch (_ignored) {
+    } catch {
       // Measurement reporting is not allowed to affect delivery semantics.
     }
     return false;
   }
 }
 
-function getRequestTarget(args, protocol) {
+function getRequestTarget(args: unknown[], protocol: string): URL | undefined {
   if (args.length === 0) return undefined;
-  const [first] = args;
+  const [firstArg] = args;
+  const first = firstArg as Record<string, unknown> | URL | string | null | undefined;
   if (first instanceof URL) return first;
   if (typeof first === 'string') return normalizeUrl(first);
   if (first && typeof first === 'object') {
     if (first.href) return normalizeUrl(first.href);
-    let hostname = first.hostname || first.host;
+    let hostname = (first.hostname || first.host) as string;
     if (!hostname) return undefined;
     hostname = String(hostname);
-    const portAlreadyIncluded = !first.hostname && first.port && hostname.endsWith(`:${first.port}`);
+    const portAlreadyIncluded = !first.hostname && first.port && hostname.endsWith(`:${first.port as string}`);
     if (hostname.includes(':') && !hostname.startsWith('[') && !portAlreadyIncluded) hostname = `[${hostname}]`;
-    const scheme = first.protocol || `${protocol}:`;
-    const port = first.port && !portAlreadyIncluded ? `:${first.port}` : '';
-    const requestPath = first.path || first.pathname || '/';
-    return normalizeUrl(`${scheme}//${hostname}${port}${requestPath}`);
+    const scheme = (first.protocol as string) || `${protocol}:`;
+    const port = first.port && !portAlreadyIncluded ? `:${first.port as string}` : '';
+    const requestPath = (first.path as string) || (first.pathname as string) || '/';
+    return normalizeUrl(`${scheme}//${hostname as string}${port}${requestPath}`);
   }
   return undefined;
 }
 
-function getRequestMethod(args) {
+export function getRequestMethod(args: unknown[]): string {
   const explicitMethodOptions = args.find(
-    value => value && typeof value === 'object' && !(value instanceof URL) && typeof value.method === 'string' && value.method.length > 0
-  );
+    value => value && typeof value === 'object' && !(value instanceof URL) && typeof (value as { method?: unknown }).method === 'string' && ((value as { method: string }).method).length > 0
+  ) as { method: string } | undefined;
   return String((explicitMethodOptions && explicitMethodOptions.method) || 'GET').toUpperCase();
 }
 
-function matchingFusekiTarget(target, fusekiTargets) {
+export function matchingFusekiTarget(target: URL | undefined, fusekiTargets: URL[]): URL | undefined {
   if (!target) return undefined;
   return fusekiTargets
     .filter(candidate => {
@@ -171,11 +243,11 @@ function matchingFusekiTarget(target, fusekiTargets) {
     .sort((left, right) => right.pathname.length - left.pathname.length)[0];
 }
 
-function targetMatchesFuseki(target, fusekiTargets) {
+export function targetMatchesFuseki(target: URL | undefined, fusekiTargets: URL[]): boolean {
   return matchingFusekiTarget(target, fusekiTargets) !== undefined;
 }
 
-function evidenceFusekiPath(target, fusekiTargets) {
+export function evidenceFusekiPath(target: URL | undefined, fusekiTargets: URL[]): string | undefined {
   if (!target) return undefined;
   if (/^\/\$\/datasets\/[^/]+\/?$/u.test(target.pathname)) return '/$/datasets/:dataset';
   const candidate = matchingFusekiTarget(target, fusekiTargets);
@@ -197,12 +269,18 @@ function evidenceFusekiPath(target, fusekiTargets) {
   return `/:dataset${segments.length > 1 ? `/${segments.slice(1).join('/')}` : ''}`;
 }
 
-function installFusekiHttpProbe({ storage, fusekiUrls = [] }) {
-  const targets = fusekiUrls.map(normalizeUrl).filter(Boolean);
-  if (targets.length === 0) return () => {};
+export function installFusekiHttpProbe({
+  storage,
+  fusekiUrls = []
+}: {
+  storage: AsyncLocalStorage<Phase8Trace>;
+  fusekiUrls?: unknown[];
+}): () => void {
+  const targets = fusekiUrls.map(normalizeUrl).filter(Boolean) as URL[];
+  if (targets.length === 0) return () => undefined;
 
-  const restorers = [];
-  for (const transport of [http, https]) {
+  const restorers: (() => void)[] = [];
+  for (const transport of [http, https] as unknown as Transport[]) {
     if (transport[PATCH_MARKER]) {
       for (const restore of restorers.reverse()) restore();
       throw new Error('[APDM-P8] Fuseki HTTP probe is already installed; refusing ambiguous measurement ownership');
@@ -210,7 +288,7 @@ function installFusekiHttpProbe({ storage, fusekiUrls = [] }) {
     const originalRequest = transport.request;
 
     // eslint-disable-next-line no-inner-declarations -- Block-scoped functions are supported by the required modern Node runtime.
-    function instrumentedRequest(...args) {
+    function instrumentedRequest(this: unknown, ...args: unknown[]) {
       const trace = storage.getStore();
       const target = getRequestTarget(args, transport === https ? 'https' : 'http');
       if (!trace || !targetMatchesFuseki(target, targets)) return originalRequest.apply(this, args);
@@ -221,10 +299,10 @@ function installFusekiHttpProbe({ storage, fusekiUrls = [] }) {
       let accounted = false;
       trace.fuseki.requestCount += 1;
       increment(trace.fuseki.methodCounts, method);
-      increment(trace.fuseki.pathCounts, evidencePath);
-      increment(trace.fuseki.requestKeyCounts, `${method} ${evidencePath}`);
+      increment(trace.fuseki.pathCounts, evidencePath as string);
+      increment(trace.fuseki.requestKeyCounts, `${method} ${evidencePath as string}`);
 
-      const accountCompletion = error => {
+      const accountCompletion = (error?: unknown) => {
         if (accounted) return;
         accounted = true;
         trace.fuseki.totalDurationMs += performance.now() - started;
@@ -232,20 +310,20 @@ function installFusekiHttpProbe({ storage, fusekiUrls = [] }) {
       };
 
       const request = originalRequest.apply(this, args);
-      request.once('response', response => {
+      request.once('response', (response: IncomingMessage) => {
         increment(trace.fuseki.statusCounts, String(response.statusCode || 'unknown'));
         response.once('end', () => accountCompletion());
         response.once('aborted', () => accountCompletion(new Error('response-aborted')));
-        response.once('error', error => accountCompletion(error));
+        response.once('error', (error: Error) => accountCompletion(error));
       });
-      request.once('error', error => accountCompletion(error));
+      request.once('error', (error: Error) => accountCompletion(error));
       return request;
     }
 
     transport.request = instrumentedRequest;
     transport[PATCH_MARKER] = { originalRequest };
     restorers.push(() => {
-      const state = transport[PATCH_MARKER];
+      const state = transport[PATCH_MARKER] as { originalRequest: RequestFunction } | undefined;
       if (state && transport.request === instrumentedRequest) transport.request = state.originalRequest;
       delete transport[PATCH_MARKER];
     });
@@ -256,25 +334,27 @@ function installFusekiHttpProbe({ storage, fusekiUrls = [] }) {
   };
 }
 
-function createPhase8Tier1Instrumentation(options = {}) {
-  if (options.enabled !== true) return { middleware: null, dispose() {} };
+export function createPhase8Tier1Instrumentation(options: Phase8Tier1Options = {}) {
+  if (options.enabled !== true) return { middleware: null, dispose() { /* nothing to undo */ } };
 
-  const storage = new AsyncLocalStorage();
+  const storage = new AsyncLocalStorage<Phase8Trace>();
   const rootAction = options.rootAction || DEFAULT_ROOT_ACTION;
   const outputPath = path.resolve(options.outputPath || DEFAULT_OUTPUT);
   const defaultRecipientCount = Number(options.recipientCount);
   const caseLabel = options.caseLabel || undefined;
-  const onInstrumentationError = typeof options.onInstrumentationError === 'function' ? options.onInstrumentationError : () => {};
+  const onInstrumentationError = (
+    typeof options.onInstrumentationError === 'function' ? options.onInstrumentationError : () => undefined
+  ) as (error: unknown) => void;
   const restoreHttp = installFusekiHttpProbe({
     storage,
     fusekiUrls: [options.fusekiBase, options.sparqlEndpoint].filter(Boolean)
   });
 
-  function reportInstrumentationError(error) {
-    try { onInstrumentationError(error); } catch (_ignored) { /* instrumentation errors never propagate */ }
+  function reportInstrumentationError(error: unknown) {
+    try { onInstrumentationError(error); } catch { /* instrumentation errors never propagate */ }
   }
 
-  function maybeFinalizeTrace(trace) {
+  function maybeFinalizeTrace(trace: Phase8Trace | undefined) {
     if (!trace || trace.finalized || !trace.rootSettled || trace.pendingDetachedLocalDeliveries > 0) return false;
     trace.finalized = true;
     try {
@@ -287,10 +367,10 @@ function createPhase8Tier1Instrumentation(options = {}) {
 
   const observerKey = Symbol.for(LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY);
   const resultObserverKey = Symbol.for(LOCAL_DELIVERY_RESULT_OBSERVER_SYMBOL_KEY);
-  const previousLocalDeliveryObserver = globalThis[observerKey];
-  const previousLocalDeliveryResultObserver = globalThis[resultObserverKey];
+  const previousLocalDeliveryObserver = globals[observerKey];
+  const previousLocalDeliveryResultObserver = globals[resultObserverKey];
 
-  const localDeliveryObserver = (phase, activity, error) => {
+  const localDeliveryObserver = (phase: unknown, activity: unknown, error?: unknown) => {
     if (typeof previousLocalDeliveryObserver === 'function') {
       try { previousLocalDeliveryObserver(phase, activity, error); } catch (observerError) { reportInstrumentationError(observerError); }
     }
@@ -314,7 +394,7 @@ function createPhase8Tier1Instrumentation(options = {}) {
     trace.errors.push({ source: 'detached-local-delivery-observer-unknown-phase' });
   };
 
-  const localDeliveryResultObserver = (activity, result) => {
+  const localDeliveryResultObserver = (activity: unknown, result: { success?: unknown; failures?: unknown } | null | undefined) => {
     if (typeof previousLocalDeliveryResultObserver === 'function') {
       try { previousLocalDeliveryResultObserver(activity, result); } catch (observerError) { reportInstrumentationError(observerError); }
     }
@@ -323,7 +403,7 @@ function createPhase8Tier1Instrumentation(options = {}) {
     const successes = Array.isArray(result.success) ? result.success : [];
     const failures = Array.isArray(result.failures) ? result.failures : [];
     if (failures.length > 0) trace.errors.push({ source: 'detached-local-delivery-partial', failureCount: failures.length });
-    if (Number.isInteger(trace.recipientCount) && trace.recipientCount > 0 && successes.length !== trace.recipientCount) {
+    if (Number.isInteger(trace.recipientCount) && (trace.recipientCount as number) > 0 && successes.length !== trace.recipientCount) {
       trace.errors.push({
         source: 'detached-local-delivery-count-mismatch',
         expectedRecipientCount: trace.recipientCount,
@@ -333,14 +413,14 @@ function createPhase8Tier1Instrumentation(options = {}) {
     }
   };
 
-  globalThis[observerKey] = localDeliveryObserver;
-  globalThis[resultObserverKey] = localDeliveryResultObserver;
+  globals[observerKey] = localDeliveryObserver;
+  globals[resultObserverKey] = localDeliveryResultObserver;
 
   const middleware = {
     name: 'APDMPhase8Tier1Instrumentation',
-    localAction(next, action) {
-      const actionName = action && action.name;
-      return async function apdmPhase8InstrumentedAction(ctx) {
+    localAction(next: ActionHandler, action: { name: string } | null | undefined) {
+      const actionName = (action && action.name) as string | undefined;
+      return async function apdmPhase8InstrumentedAction(ctx: InstrumentedContext) {
         const currentTrace = storage.getStore();
         const isRoot = actionName === rootAction && !currentTrace;
         let trace = currentTrace;
@@ -366,10 +446,10 @@ function createPhase8Tier1Instrumentation(options = {}) {
           try {
             return await next(ctx);
           } catch (error) {
-            trace.errors.push(safeErrorMetadata('moleculer-action', error, { action: actionName || 'unknown' }));
+            (trace as Phase8Trace).errors.push(safeErrorMetadata('moleculer-action', error, { action: actionName || 'unknown' }));
             throw error;
           } finally {
-            increment(trace.actionDurationsMs, actionName || 'unknown', performance.now() - started);
+            increment((trace as Phase8Trace).actionDurationsMs, actionName || 'unknown', performance.now() - started);
           }
         };
         if (!isRoot) return invoke();
@@ -391,35 +471,15 @@ function createPhase8Tier1Instrumentation(options = {}) {
     outputPath,
     dispose() {
       restoreHttp();
-      if (globalThis[observerKey] === localDeliveryObserver) {
-        if (previousLocalDeliveryObserver === undefined) delete globalThis[observerKey];
-        else globalThis[observerKey] = previousLocalDeliveryObserver;
+      if (globals[observerKey] === localDeliveryObserver) {
+        if (previousLocalDeliveryObserver === undefined) delete globals[observerKey];
+        else globals[observerKey] = previousLocalDeliveryObserver;
       }
-      if (globalThis[resultObserverKey] === localDeliveryResultObserver) {
-        if (previousLocalDeliveryResultObserver === undefined) delete globalThis[resultObserverKey];
-        else globalThis[resultObserverKey] = previousLocalDeliveryResultObserver;
+      if (globals[resultObserverKey] === localDeliveryResultObserver) {
+        if (previousLocalDeliveryResultObserver === undefined) delete globals[resultObserverKey];
+        else globals[resultObserverKey] = previousLocalDeliveryResultObserver;
       }
       storage.disable();
     }
   };
 }
-
-module.exports = {
-  DEFAULT_ROOT_ACTION,
-  DEFAULT_OUTPUT,
-  LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY,
-  LOCAL_DELIVERY_RESULT_OBSERVER_SYMBOL_KEY,
-  classifyAction,
-  createTrace,
-  evidenceFusekiPath,
-  finishTrace,
-  createPhase8Tier1Instrumentation,
-  getRequestMethod,
-  installFusekiHttpProbe,
-  matchingFusekiTarget,
-  normalizeUrl,
-  safeErrorMetadata,
-  targetMatchesFuseki,
-  tryWriteJsonLine,
-  writeJsonLine
-};

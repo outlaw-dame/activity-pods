@@ -1,29 +1,85 @@
-'use strict';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { AsyncLocalStorage } from 'async_hooks';
+import { performance } from 'perf_hooks';
 
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
-const { AsyncLocalStorage } = require('async_hooks');
-const { performance } = require('perf_hooks');
+type JsonRecord = Record<string, unknown>;
+/** The parts of a Moleculer Context the attribution reads. */
+export interface AttributionContext {
+  id?: unknown;
+  requestID?: unknown;
+  parentID?: unknown;
+  caller?: unknown;
+  params?: { query?: unknown; sparql?: unknown } | null;
+}
+type ActionHandler = (ctx: AttributionContext) => unknown;
+export interface ObjectShapeState {
+  termSlots: Map<string, string>;
+  nextByPrefix: Map<string, number>;
+}
+interface QueryAggregate {
+  caller: string;
+  operation: string;
+  shapeHash: string;
+  count: number;
+  errorCount: number;
+  totalDurationMs: number;
+  maxDurationMs: number;
+}
+interface Trace {
+  version: number;
+  phase: string;
+  requestId: unknown;
+  caseLabel: unknown;
+  recipientCount: number | undefined;
+  startedAt: string;
+  contextActions: Map<string, string>;
+  lineageOverflowed: boolean;
+  droppedLineageContexts: number;
+  aggregates: Map<string, QueryAggregate>;
+  totalQueryCalls: number;
+  attributedQueryCalls: number;
+  unattributedQueryCalls: number;
+  overflowed: boolean;
+  droppedCalls: number;
+  pendingDetachedLocalDeliveries: number;
+  rootSettled: boolean;
+  finalized: boolean;
+}
+export interface Phase11QueryAttributionOptions {
+  enabled?: unknown;
+  rootAction?: string;
+  queryAction?: string;
+  outputPath?: string;
+  maxKeys?: unknown;
+  maxContexts?: unknown;
+  recipientCount?: unknown;
+  caseLabel?: unknown;
+  onInstrumentationError?: unknown;
+}
+type LocalDeliveryObserver = (phase: unknown, activity: unknown, error?: unknown) => void;
+/** Where the process-global local-delivery observer is kept. */
+const globals = globalThis as unknown as Record<symbol, unknown>;
 
-const DEFAULT_ROOT_ACTION = 'activitypub.outbox.post';
-const DEFAULT_QUERY_ACTION = 'triplestore.query';
-const DEFAULT_OUTPUT = path.resolve(process.cwd(), 'apdm-phase11-query-attribution.jsonl');
-const DEFAULT_MAX_KEYS = 4096;
-const DEFAULT_MAX_CONTEXTS = 65536;
+export const DEFAULT_ROOT_ACTION = 'activitypub.outbox.post';
+export const DEFAULT_QUERY_ACTION = 'triplestore.query';
+export const DEFAULT_OUTPUT = path.resolve(process.cwd(), 'apdm-phase11-query-attribution.jsonl');
+export const DEFAULT_MAX_KEYS = 4096;
+export const DEFAULT_MAX_CONTEXTS = 65536;
 const LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY = 'semapps-atproto.apdm-p8.local-delivery-observer';
-const SAFE_QUERY_OPERATIONS = new Set(['select','ask','construct','describe','insert','delete','load','clear','create','drop','copy','move','add','with']);
-const SAFE_AST_TYPE_VALUES = new Set(['query','update','bgp','graph','group','filter','bind','service','optional','union','minus','values','path','operation','expression']);
-const SAFE_TERM_TYPES = new Set(['NamedNode','BlankNode','Literal','Variable','DefaultGraph','Quad']);
-const SAFE_AST_OPERATORS = new Set(['=','!=','<','>','<=','>=','+','-','*','/','&&','||','!','in','notin','exists','notexists','bound','regex','sameTerm','isIRI','isURI','isBlank','isLiteral','isNumeric','lang','datatype','str']);
-const SAFE_AST_KEYS = new Set(['type','queryType','where','patterns','triples','subject','predicate','object','name','termType','value','datatype','language','variables','template','expression','operator','args','values','group','having','order','limit','offset','distinct','reduced','silent','from','prefixes','updates','insert','delete','using','graph','source','destination']);
-const TERM_SLOT_PREFIX = Object.freeze({ NamedNode:'IRI', BlankNode:'BNODE', Literal:'LITERAL', Variable:'VAR', DefaultGraph:'DEFAULT_GRAPH', Quad:'QUAD' });
+const SAFE_QUERY_OPERATIONS = new Set<string>(['select','ask','construct','describe','insert','delete','load','clear','create','drop','copy','move','add','with']);
+const SAFE_AST_TYPE_VALUES = new Set<string>(['query','update','bgp','graph','group','filter','bind','service','optional','union','minus','values','path','operation','expression']);
+const SAFE_TERM_TYPES = new Set<unknown>(['NamedNode','BlankNode','Literal','Variable','DefaultGraph','Quad']);
+const SAFE_AST_OPERATORS = new Set<string>(['=','!=','<','>','<=','>=','+','-','*','/','&&','||','!','in','notin','exists','notexists','bound','regex','sameTerm','isIRI','isURI','isBlank','isLiteral','isNumeric','lang','datatype','str']);
+const SAFE_AST_KEYS = new Set<string>(['type','queryType','where','patterns','triples','subject','predicate','object','name','termType','value','datatype','language','variables','template','expression','operator','args','values','group','having','order','limit','offset','distinct','reduced','silent','from','prefixes','updates','insert','delete','using','graph','source','destination']);
+const TERM_SLOT_PREFIX: Readonly<Record<string, string>> = Object.freeze({ NamedNode:'IRI', BlankNode:'BNODE', Literal:'LITERAL', Variable:'VAR', DefaultGraph:'DEFAULT_GRAPH', Quad:'QUAD' });
 
-function normalizeWhitespace(value) { return value.replace(/\s+/gu, ' ').trim(); }
+function normalizeWhitespace(value: string) { return value.replace(/\s+/gu, ' ').trim(); }
 
-function iriRefEnd(query, startIndex) {
+export function iriRefEnd(query: string, startIndex: number): number | undefined {
   for (let index = startIndex + 1; index < query.length; index += 1) {
-    const char = query[index];
+    const char = query[index] as string;
     if (char === '>') return index + 1;
     if (/\s/u.test(char) || char === '<' || char === '"' || char === '{' || char === '}' || char === '|' || char === '^' || char === '`') return undefined;
     if (char === '\\') {
@@ -38,7 +94,7 @@ function iriRefEnd(query, startIndex) {
   return undefined;
 }
 
-function normalizeStringQueryShape(query) {
+function normalizeStringQueryShape(query: string) {
   let output = '';
   let index = 0;
   while (index < query.length) {
@@ -55,7 +111,7 @@ function normalizeStringQueryShape(query) {
       // redacted up to the next '>' or whitespace so no IRI text ever reaches a shape.
       if (/[A-Za-z0-9_:/.%-]/u.test(query[index + 1] || '')) {
         let stop = index + 1;
-        while (stop < query.length && query[stop] !== '>' && !/\s/u.test(query[stop])) stop += 1;
+        while (stop < query.length && query[stop] !== '>' && !/\s/u.test(query[stop] as string)) stop += 1;
         index = stop < query.length && query[stop] === '>' ? stop + 1 : stop;
         output += '<IRI?>';
         continue;
@@ -84,9 +140,9 @@ function normalizeStringQueryShape(query) {
     .replace(/\b(?:true|false)\b/giu, 'BOOLEAN');
 }
 
-function createObjectShapeState() { return { termSlots: new Map(), nextByPrefix: new Map() }; }
+export function createObjectShapeState(): ObjectShapeState { return { termSlots: new Map(), nextByPrefix: new Map() }; }
 
-function opaqueTermSlot(termType, rawValue, state) {
+export function opaqueTermSlot(termType: string, rawValue: unknown, state: ObjectShapeState): string {
   const prefix = TERM_SLOT_PREFIX[termType] || 'TERM';
   const key = `${termType}\u0000${typeof rawValue}\u0000${String(rawValue)}`;
   const existing = state.termSlots.get(key);
@@ -98,7 +154,7 @@ function opaqueTermSlot(termType, rawValue, state) {
   return token;
 }
 
-function normalizeQueryObjectShape(value, key = undefined, depth = 0, state = undefined) {
+export function normalizeQueryObjectShape(value: unknown, key: string | undefined = undefined, depth = 0, state: ObjectShapeState | undefined = undefined): string {
   const currentState = state || createObjectShapeState();
   if (depth > 32) return 'DEPTH_LIMIT';
   if (value === null) return 'NULL';
@@ -106,16 +162,17 @@ function normalizeQueryObjectShape(value, key = undefined, depth = 0, state = un
 
   const valueType = typeof value;
   if (valueType === 'string') {
+    const text = value as string;
     if (key === 'queryType') {
-      const operation = value.toLowerCase();
+      const operation = text.toLowerCase();
       return SAFE_QUERY_OPERATIONS.has(operation) ? operation.toUpperCase() : 'OPERATION';
     }
     if (key === 'type') {
-      const type = value.toLowerCase();
+      const type = text.toLowerCase();
       return SAFE_AST_TYPE_VALUES.has(type) ? type : 'TYPE';
     }
-    if (key === 'termType') return SAFE_TERM_TYPES.has(value) ? value : 'TERM';
-    if (key === 'operator') return SAFE_AST_OPERATORS.has(value) ? value : 'OPERATOR';
+    if (key === 'termType') return SAFE_TERM_TYPES.has(text) ? text : 'TERM';
+    if (key === 'operator') return SAFE_AST_OPERATORS.has(text) ? text : 'OPERATOR';
     return 'STRING';
   }
   if (valueType === 'number' || valueType === 'bigint') return 'NUMBER';
@@ -123,8 +180,9 @@ function normalizeQueryObjectShape(value, key = undefined, depth = 0, state = un
   if (valueType === 'undefined') return 'UNDEFINED';
   if (valueType !== 'object') return 'SCALAR';
 
-  const termType = typeof value.termType === 'string' && SAFE_TERM_TYPES.has(value.termType) ? value.termType : undefined;
-  const ordered = Object.entries(value)
+  const record = value as JsonRecord;
+  const termType = typeof record.termType === 'string' && SAFE_TERM_TYPES.has(record.termType) ? record.termType : undefined;
+  const ordered = Object.entries(record)
     .map(([rawKey, child], index) => ({ rawKey, child, safeKey: SAFE_AST_KEYS.has(rawKey) ? rawKey : 'FIELD', index }))
     .sort((a, b) => a.safeKey.localeCompare(b.safeKey) || (a.safeKey === 'FIELD' ? a.index - b.index : a.rawKey.localeCompare(b.rawKey)));
 
@@ -138,32 +196,32 @@ function normalizeQueryObjectShape(value, key = undefined, depth = 0, state = un
   return `{${entries.map(([entryKey, entryValue]) => `${entryKey}:${entryValue}`).join(',')}}`;
 }
 
-function normalizeQueryShape(query) {
+export function normalizeQueryShape(query: unknown): string {
   if (typeof query === 'string') return normalizeStringQueryShape(query);
   if (query && typeof query === 'object' && !Array.isArray(query)) return `OBJECT:${normalizeQueryObjectShape(query)}`;
   return `UNSUPPORTED:${query === null ? 'null' : typeof query}`;
 }
-function fingerprintQueryShape(query) { return crypto.createHash('sha256').update(normalizeQueryShape(query), 'utf8').digest('hex'); }
-function classifyQueryOperation(query) {
+export function fingerprintQueryShape(query: unknown): string { return crypto.createHash('sha256').update(normalizeQueryShape(query), 'utf8').digest('hex'); }
+export function classifyQueryOperation(query: unknown): string {
   if (query && typeof query === 'object' && !Array.isArray(query)) {
-    const queryType = typeof query.queryType === 'string' ? query.queryType.toLowerCase() : undefined;
+    const queryType = typeof (query as JsonRecord).queryType === 'string' ? ((query as JsonRecord).queryType as string).toLowerCase() : undefined;
     return queryType && SAFE_QUERY_OPERATIONS.has(queryType) ? queryType : 'unknown';
   }
   if (typeof query !== 'string') return 'unknown';
   const match = normalizeStringQueryShape(query).match(/\b(SELECT|ASK|CONSTRUCT|DESCRIBE|INSERT|DELETE|LOAD|CLEAR|CREATE|DROP|COPY|MOVE|ADD|WITH)\b/iu);
-  return match ? match[1].toLowerCase() : 'unknown';
+  return match ? (match[1] as string).toLowerCase() : 'unknown';
 }
-function queryFromContext(ctx) {
+export function queryFromContext(ctx: AttributionContext | null | undefined): unknown {
   if (!ctx || !ctx.params || typeof ctx.params !== 'object') return undefined;
   if (typeof ctx.params.query === 'string') return ctx.params.query;
   if (ctx.params.query && typeof ctx.params.query === 'object' && !Array.isArray(ctx.params.query)) return ctx.params.query;
   if (typeof ctx.params.sparql === 'string') return ctx.params.sparql;
   return undefined;
 }
-function safeActionName(value) {
+function safeActionName(value: unknown): string | undefined {
   return typeof value === 'string' && /^[A-Za-z0-9_.-]+$/u.test(value) ? value : undefined;
 }
-function safeCallerName(ctx, contextActions, inheritedActionName) {
+export function safeCallerName(ctx: AttributionContext | null | undefined, contextActions: Map<string, string>, inheritedActionName: unknown): string {
   if (ctx && ctx.parentID != null) {
     const parent = contextActions.get(String(ctx.parentID));
     if (parent) return parent;
@@ -174,39 +232,39 @@ function safeCallerName(ctx, contextActions, inheritedActionName) {
   if (inheritedCaller) return inheritedCaller;
   return 'unknown';
 }
-function writeJsonLine(outputPath, record) {
+function writeJsonLine(outputPath: string, record: unknown) {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.appendFileSync(outputPath, `${JSON.stringify(record)}\n`, 'utf8');
 }
 
-function createPhase11QueryAttribution(options = {}) {
-  if (options.enabled !== true) return { middleware: null, dispose() {} };
-  const storage = new AsyncLocalStorage();
+export function createPhase11QueryAttribution(options: Phase11QueryAttributionOptions = {}) {
+  if (options.enabled !== true) return { middleware: null, dispose() { /* nothing to undo */ } };
+  const storage = new AsyncLocalStorage<Trace>();
   // SemApps adapter-level broker.call() can omit Moleculer parent/caller metadata.
   // Track only the active action name so attribution can fall back without changing the Context or delivery path.
-  const actionStorage = new AsyncLocalStorage();
+  const actionStorage = new AsyncLocalStorage<string | undefined>();
   const rootAction = options.rootAction || DEFAULT_ROOT_ACTION;
   const queryAction = options.queryAction || DEFAULT_QUERY_ACTION;
   const outputPath = path.resolve(options.outputPath || DEFAULT_OUTPUT);
-  const maxKeys = Number.isInteger(options.maxKeys) && options.maxKeys > 0 ? options.maxKeys : DEFAULT_MAX_KEYS;
-  const maxContexts = Number.isInteger(options.maxContexts) && options.maxContexts > 0 ? options.maxContexts : DEFAULT_MAX_CONTEXTS;
+  const maxKeys = Number.isInteger(options.maxKeys) && (options.maxKeys as number) > 0 ? (options.maxKeys as number) : DEFAULT_MAX_KEYS;
+  const maxContexts = Number.isInteger(options.maxContexts) && (options.maxContexts as number) > 0 ? (options.maxContexts as number) : DEFAULT_MAX_CONTEXTS;
   const defaultRecipientCount = Number(options.recipientCount);
   const caseLabel = options.caseLabel || undefined;
-  const onInstrumentationError = typeof options.onInstrumentationError === 'function' ? options.onInstrumentationError : () => {};
-  function reportInstrumentationError(error) { try { onInstrumentationError(error); } catch (_ignored) { /* instrumentation errors never propagate */ } }
-  function newTrace(ctx) {
+  const onInstrumentationError = (typeof options.onInstrumentationError === 'function' ? options.onInstrumentationError : () => undefined) as (error: unknown) => void;
+  function reportInstrumentationError(error: unknown) { try { onInstrumentationError(error); } catch { /* instrumentation errors never propagate */ } }
+  function newTrace(ctx: AttributionContext | null | undefined): Trace {
     return { version:1, phase:'APDM-P11-A', requestId:(ctx && (ctx.requestID || ctx.id)) || `apdm-p11-${Date.now()}`, caseLabel,
       recipientCount:Number.isFinite(defaultRecipientCount) ? defaultRecipientCount : undefined, startedAt:new Date().toISOString(),
-      contextActions:new Map(), lineageOverflowed:false, droppedLineageContexts:0, aggregates:new Map(), totalQueryCalls:0,
+      contextActions:new Map<string, string>(), lineageOverflowed:false, droppedLineageContexts:0, aggregates:new Map<string, QueryAggregate>(), totalQueryCalls:0,
       attributedQueryCalls:0, unattributedQueryCalls:0, overflowed:false, droppedCalls:0, pendingDetachedLocalDeliveries:0,
       rootSettled:false, finalized:false };
   }
-  function rememberContext(trace, contextId, actionName) {
+  function rememberContext(trace: Trace, contextId: string | undefined, actionName: string | undefined) {
     if (!contextId || trace.contextActions.has(contextId)) return;
     if (trace.contextActions.size >= maxContexts) { trace.lineageOverflowed = true; trace.droppedLineageContexts += 1; return; }
     trace.contextActions.set(contextId, actionName || 'unknown');
   }
-  function recordQuery(trace, ctx, query, durationMs, failed, inheritedActionName) {
+  function recordQuery(trace: Trace, ctx: AttributionContext, query: unknown, durationMs: number, failed: boolean, inheritedActionName: string | undefined) {
     trace.totalQueryCalls += 1;
     const caller = safeCallerName(ctx, trace.contextActions, inheritedActionName);
     if (caller === 'unknown') trace.unattributedQueryCalls += 1; else trace.attributedQueryCalls += 1;
@@ -224,7 +282,7 @@ function createPhase11QueryAttribution(options = {}) {
     aggregate.totalDurationMs += durationMs;
     aggregate.maxDurationMs = Math.max(aggregate.maxDurationMs, durationMs);
   }
-  function finalize(trace) {
+  function finalize(trace: Trace | undefined) {
     if (!trace || trace.finalized || !trace.rootSettled || trace.pendingDetachedLocalDeliveries > 0) return false;
     trace.finalized = true;
     const queries = [...trace.aggregates.values()].sort((a,b) => b.count-a.count || b.totalDurationMs-a.totalDurationMs || `${a.caller}:${a.shapeHash}`.localeCompare(`${b.caller}:${b.shapeHash}`));
@@ -238,8 +296,8 @@ function createPhase11QueryAttribution(options = {}) {
   }
 
   const observerKey = Symbol.for(LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY);
-  const previousLocalDeliveryObserver = globalThis[observerKey];
-  const localDeliveryObserver = (phase, activity, error) => {
+  const previousLocalDeliveryObserver = globals[observerKey];
+  const localDeliveryObserver: LocalDeliveryObserver = (phase, activity, error) => {
     if (typeof previousLocalDeliveryObserver === 'function') {
       try { previousLocalDeliveryObserver(phase, activity, error); } catch (observerError) { reportInstrumentationError(observerError); }
     }
@@ -248,13 +306,13 @@ function createPhase11QueryAttribution(options = {}) {
     if (phase === 'start') { trace.pendingDetachedLocalDeliveries += 1; return; }
     if (phase === 'finish') { trace.pendingDetachedLocalDeliveries = Math.max(0, trace.pendingDetachedLocalDeliveries - 1); finalize(trace); }
   };
-  globalThis[observerKey] = localDeliveryObserver;
+  globals[observerKey] = localDeliveryObserver;
 
   const middleware = {
     name:'APDMPhase11QueryAttribution',
-    localAction(next, action) {
-      const actionName = action && action.name;
-      return async function apdmPhase11AttributedAction(ctx) {
+    localAction(next: ActionHandler, action: { name: string } | null | undefined) {
+      const actionName = (action && action.name) as string | undefined;
+      return async function apdmPhase11AttributedAction(ctx: AttributionContext) {
         const currentTrace = storage.getStore();
         const inheritedActionName = actionStorage.getStore();
         const isRoot = actionName === rootAction && !currentTrace;
@@ -278,14 +336,10 @@ function createPhase11QueryAttribution(options = {}) {
   };
 
   return { middleware, outputPath, dispose() {
-    if (globalThis[observerKey] === localDeliveryObserver) {
-      if (previousLocalDeliveryObserver === undefined) delete globalThis[observerKey]; else globalThis[observerKey] = previousLocalDeliveryObserver;
+    if (globals[observerKey] === localDeliveryObserver) {
+      if (previousLocalDeliveryObserver === undefined) delete globals[observerKey]; else globals[observerKey] = previousLocalDeliveryObserver;
     }
     actionStorage.disable();
     storage.disable();
   } };
 }
-
-module.exports = { DEFAULT_MAX_CONTEXTS, DEFAULT_MAX_KEYS, DEFAULT_OUTPUT, DEFAULT_QUERY_ACTION, DEFAULT_ROOT_ACTION,
-  classifyQueryOperation, createObjectShapeState, createPhase11QueryAttribution, fingerprintQueryShape, iriRefEnd,
-  normalizeQueryObjectShape, normalizeQueryShape, opaqueTermSlot, queryFromContext, safeCallerName };

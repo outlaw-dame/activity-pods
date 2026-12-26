@@ -8,7 +8,7 @@
 import crypto from 'node:crypto';
 import fetch from 'node-fetch';
 import { assertSafeTarget, guardedAgent, requestDeadline } from './oauth-http.mts';
-import { encryptPushPayload, fromB64url, MAX_PLAINTEXT, vapidAuthorization } from './web-push.mts';
+import { cachedVapidAuthorization, encryptPushPayload, fromB64url, MAX_PLAINTEXT } from './web-push.mts';
 import type { VapidKeys } from './web-push.mts';
 import type { CreatedNotification } from './notifications-store.mts';
 import type { NotificationKind } from './notifications-classifier.mts';
@@ -19,6 +19,14 @@ export const PUSH_TTL_SECONDS = 48 * 3600;
 export const MAX_ENDPOINT_LENGTH = 2048;
 
 export type PushOutcome = 'sent' | 'gone' | 'failed';
+/** Why a push wasn't sent, for the log: the push service's status and its reason, or the error before it. */
+export interface PushFailure {
+  outcome: Exclude<PushOutcome, 'sent'>;
+  host: string;
+  status?: number;
+  reason?: string;
+  error?: string;
+}
 
 /** Checks an endpoint an app gives: https, no credentials, a public host. Throws with a reason otherwise. */
 export async function assertPushEndpoint(endpoint: unknown): Promise<string> {
@@ -44,7 +52,8 @@ export async function sendPush(
   },
   keys: VapidKeys,
   subject: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  report?: (failure: PushFailure) => void
 ): Promise<PushOutcome> {
   const deadline = requestDeadline(PUSH_TIMEOUT_MS);
   let response: Awaited<ReturnType<typeof fetch>> | null = null;
@@ -52,7 +61,7 @@ export async function sendPush(
     await assertSafeTarget(message.endpoint, false);
     const body = encryptPushPayload(message.payload, fromB64url(message.p256dh), fromB64url(message.auth));
     const headers: Record<string, string> = {
-      Authorization: vapidAuthorization(message.endpoint, keys, subject),
+      Authorization: cachedVapidAuthorization(message.endpoint, keys, subject),
       'Content-Encoding': 'aes128gcm',
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(body.length),
@@ -69,13 +78,79 @@ export async function sendPush(
       signal: deadline.signal as never
     });
     if (response.status >= 200 && response.status < 300) return 'sent';
-    if (response.status === 404 || response.status === 410) return 'gone';
-    return 'failed';
-  } catch {
+    const outcome = response.status === 404 || response.status === 410 ? 'gone' : 'failed';
+    if (report)
+      report({ outcome, host: hostOf(message.endpoint), status: response.status, reason: await reasonOf(response) });
+    return outcome;
+  } catch (error) {
+    if (report)
+      report({
+        outcome: 'failed',
+        host: hostOf(message.endpoint),
+        error: errorOf(error)
+      });
     return 'failed';
   } finally {
     deadline.release(response as never);
   }
+}
+
+/** The push service's host only: the endpoint's path is the device's address and stays out of logs. */
+function hostOf(endpoint: string): string {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return 'invalid';
+  }
+}
+
+/** At most this much of a refused push's answer is read: enough for a JSON reason, never a large body. */
+const REASON_MAX_BYTES = 2048;
+
+/**
+ * The reason a push service gives (Apple and Mozilla answer JSON with `reason`), at most 120 characters. The
+ * body is read as a stream and dropped after REASON_MAX_BYTES, because the endpoint, and so its answer, comes
+ * from whoever subscribed.
+ */
+async function reasonOf(response: { body?: unknown }): Promise<string | undefined> {
+  const body = response.body as (AsyncIterable<Buffer | string> & { destroy?: () => void }) | null | undefined;
+  if (!body || typeof (body as AsyncIterable<unknown>)[Symbol.asyncIterator] !== 'function') return undefined;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      chunks.push(buf);
+      size += buf.length;
+      if (size >= REASON_MAX_BYTES) break;
+    }
+  } catch {
+    // a broken answer has no reason to read
+  } finally {
+    if (size >= REASON_MAX_BYTES && typeof body.destroy === 'function') body.destroy();
+  }
+  const text = Buffer.concat(chunks).subarray(0, REASON_MAX_BYTES).toString('utf8');
+  try {
+    const parsed = JSON.parse(text) as { reason?: unknown; error?: unknown; message?: unknown };
+    const value = parsed.reason ?? parsed.error ?? parsed.message;
+    if (typeof value === 'string') return value.slice(0, 120);
+  } catch {
+    // not JSON
+  }
+  return text.replace(/\s+/g, ' ').trim().slice(0, 120) || undefined;
+}
+
+/**
+ * What failed before an answer, without the message: node-fetch puts the request URL, and so the device's path,
+ * in its messages. Only the error's code and type (ECONNRESET, request-timeout, ...) or its class name are kept.
+ */
+function errorOf(error: unknown): string {
+  const e = (error ?? {}) as { code?: unknown; type?: unknown; name?: unknown };
+  const parts = [e.code, e.type].filter(
+    (part): part is string => typeof part === 'string' && /^[\w.-]{1,40}$/.test(part)
+  );
+  if (parts.length) return parts.join(' ');
+  return typeof e.name === 'string' && /^[\w.-]{1,40}$/.test(e.name) ? e.name : 'Error';
 }
 
 const ACTIONS: Record<NotificationKind, string> = {

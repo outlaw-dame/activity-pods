@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * RemoteMediaProxyMiddleware
  *
@@ -39,31 +37,59 @@
  * is passed through unchanged, as before this middleware existed.
  */
 
-const { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } = require('../utils/remote-media-links.mts');
+import { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } from '../utils/remote-media-links.mts';
+import type { RemoteMediaEntry, RemoteMediaSettings } from '../utils/remote-media-links.mts';
 
-const MEDIA_KEYS = new Set(['attachment', 'image', 'icon', 'preview']);
+type JsonRecord = Record<string, unknown>;
+/** Called for each media URL with the account that owns it; its return value replaces the URL (undefined drops it). */
+type VisitUrl = (url: string, owner: string | undefined) => unknown;
+interface LinksSource {
+  linksFor: (entries: Iterable<RemoteMediaEntry>) => Promise<Map<string, string>>;
+}
+interface Logger {
+  warn: (message: string) => void;
+}
+/** The parts of a Moleculer Context the middleware reads and writes. */
+interface ProxyContext {
+  meta?: { webId?: unknown; $responseHeaders?: Record<string, unknown> } | null;
+  service?: { logger?: Logger } | null;
+}
+type ActionHandler = (ctx: ProxyContext) => Promise<unknown>;
+export interface RemoteMediaProxyOptions {
+  baseUrl?: string;
+  settings?: RemoteMediaSettings;
+  links?: LinksSource | null;
+}
+
+const MEDIA_KEYS = new Set<string>(['attachment', 'image', 'icon', 'preview']);
 // Keys whose untyped values are images (ActivityStreams range: Image | Link).
-const IMAGE_KEYS = new Set(['image', 'icon', 'preview']);
+const IMAGE_KEYS = new Set<string>(['image', 'icon', 'preview']);
 // Types of objects that are media themselves when they are the post.
-const TOP_LEVEL_MEDIA_TYPES = new Set(['Video', 'Audio', 'Image']);
+const TOP_LEVEL_MEDIA_TYPES = new Set<string>(['Video', 'Audio', 'Image']);
 const STREAM_MANIFEST_MIME = /^application\/(x-mpegurl|vnd\.apple\.mpegurl|dash\+xml)$/i;
-const MEDIA_OBJECT_TYPES = new Set(['Image', 'Video', 'Audio', 'Document']);
+const MEDIA_OBJECT_TYPES = new Set<string>(['Image', 'Video', 'Audio', 'Document']);
 const MEDIA_MIME = /^(image|video|audio)\//i;
-const READ_ACTIONS = new Set(['ldp.api.get', 'signature.proxy.api_query']);
-const ACTOR_TYPES = new Set(['Person', 'Service', 'Application', 'Group', 'Organization']);
+const READ_ACTIONS = new Set<string>(['ldp.api.get', 'signature.proxy.api_query']);
+const ACTOR_TYPES = new Set<string>(['Person', 'Service', 'Application', 'Group', 'Organization']);
 const MAX_DEPTH = 32;
 // stripMedia runs past MAX_DEPTH; anything nested deeper than this is dropped.
 const MAX_STRIP_DEPTH = 256;
 const MAX_URLS = 500;
 
-const isHttpUrl = value => typeof value === 'string' && /^https?:\/\//i.test(value) && value.length <= 2048;
+const isHttpUrl = (value: unknown): value is string =>
+  typeof value === 'string' && /^https?:\/\//i.test(value) && value.length <= 2048;
 
-const idOf = value =>
-  typeof value === 'string' ? value : value && typeof value.id === 'string' ? value.id : undefined;
+const idOf = (value: unknown): string | undefined =>
+  typeof value === 'string'
+    ? value
+    : value && typeof (value as JsonRecord).id === 'string'
+      ? ((value as JsonRecord).id as string)
+      : undefined;
 
-const typesOf = value => {
+const typesOf = (input: unknown): string[] => {
+  const value = input as JsonRecord | null | undefined;
   const type = value && (value.type ?? value['@type']);
-  return (Array.isArray(type) ? type : [type]).filter(entry => typeof entry === 'string');
+  return (Array.isArray(type) ? type : [type]).filter((entry): entry is string => typeof entry === 'string');
 };
 
 /**
@@ -71,7 +97,7 @@ const typesOf = value => {
  * or `actor` for an activity), or the actor itself for an actor's avatar
  * and banner. Media links carry it so suspending the account stops them.
  */
-const ownerOf = (value, inherited) => {
+const ownerOf = (value: JsonRecord, inherited: string | undefined): string | undefined => {
   const author =
     idOf(Array.isArray(value.attributedTo) ? value.attributedTo[0] : value.attributedTo) ?? idOf(value.actor);
   if (author) return author;
@@ -84,10 +110,13 @@ const ownerOf = (value, inherited) => {
  * else (a typed Link to a page, a PropertyValue...), 'unknown' when it says
  * neither.
  */
-const isStreamManifest = value =>
-  Boolean(value) && typeof value === 'object' && typeof value.mediaType === 'string' && STREAM_MANIFEST_MIME.test(value.mediaType);
+const isStreamManifest = (value: unknown) =>
+  Boolean(value) &&
+  typeof value === 'object' &&
+  typeof (value as JsonRecord).mediaType === 'string' &&
+  STREAM_MANIFEST_MIME.test((value as JsonRecord).mediaType as string);
 
-const classify = value => {
+const classify = (value: JsonRecord): 'media' | 'other' | 'unknown' => {
   const types = typesOf(value);
   const mediaType = typeof value.mediaType === 'string' ? value.mediaType : '';
   if (types.some(type => MEDIA_OBJECT_TYPES.has(type)) || MEDIA_MIME.test(mediaType)) return 'media';
@@ -98,13 +127,13 @@ const classify = value => {
  * Removes every media key, at any depth (used past the depth limit: fail
  * closed). Bounded too: anything nested past MAX_STRIP_DEPTH is dropped.
  */
-const stripMedia = (value, depth = 0) => {
+const stripMedia = (value: unknown, depth = 0): unknown => {
   if (!value || typeof value !== 'object') return value;
   if (depth > MAX_STRIP_DEPTH) return undefined;
   if (Array.isArray(value)) {
     return value.map(entry => stripMedia(entry, depth + 1)).filter(entry => entry !== undefined);
   }
-  const next = {};
+  const next: JsonRecord = {};
   for (const [key, child] of Object.entries(value)) {
     if (MEDIA_KEYS.has(key)) continue;
     const stripped = stripMedia(child, depth + 1);
@@ -119,16 +148,21 @@ const stripMedia = (value, depth = 0) => {
  * manifest), so a caller knows the response changed even with nothing to ask
  * the pipeline about.
  */
-const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) => {
-  const tooDeep = depth => {
+export const walkMedia = (
+  root: unknown,
+  visit: VisitUrl,
+  onTruncated: () => void = () => undefined,
+  onRemoved: () => void = () => undefined
+): unknown => {
+  const tooDeep = (depth: number) => {
     if (depth <= MAX_DEPTH) return false;
     onTruncated();
     return true;
   };
 
   /** A media item: its url/href links, or its id when it has neither. Undefined drops it. */
-  const visitMediaObject = (value, depth, owner) => {
-    const next = { ...value };
+  const visitMediaObject = (value: JsonRecord, depth: number, owner: string | undefined): unknown => {
+    const next: JsonRecord = { ...value };
     let hadLink = false;
     for (const key of ['url', 'href']) {
       if (next[key] === undefined) continue;
@@ -151,7 +185,7 @@ const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) =>
   };
 
   /** The url/href value of a media item: strings and untyped or media links are media. */
-  const visitLinks = (value, depth, owner) => {
+  const visitLinks = (value: unknown, depth: number, owner: string | undefined): unknown => {
     if (tooDeep(depth)) return undefined;
     if (typeof value === 'string') return visit(value, owner);
     if (Array.isArray(value)) {
@@ -162,7 +196,9 @@ const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) =>
         onRemoved();
         return undefined;
       }
-      return classify(value) === 'other' ? walkObject(value, depth + 1, owner) : visitMediaObject(value, depth, owner);
+      return classify(value as JsonRecord) === 'other'
+        ? walkObject(value, depth + 1, owner)
+        : visitMediaObject(value as JsonRecord, depth, owner);
     }
     return value;
   };
@@ -172,7 +208,7 @@ const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) =>
    * proxied, page links walked as they are, manifests removed. A bare string
    * says nothing about what it is, so it is left alone.
    */
-  const visitTopLevelUrls = (value, depth, owner) => {
+  const visitTopLevelUrls = (value: unknown, depth: number, owner: string | undefined): unknown => {
     if (tooDeep(depth)) return undefined;
     if (typeof value === 'string') return value;
     if (Array.isArray(value)) {
@@ -183,13 +219,15 @@ const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) =>
         onRemoved();
         return undefined;
       }
-      return classify(value) === 'media' ? visitMediaObject(value, depth, owner) : walkObject(value, depth + 1, owner);
+      return classify(value as JsonRecord) === 'media'
+        ? visitMediaObject(value as JsonRecord, depth, owner)
+        : walkObject(value, depth + 1, owner);
     }
     return value;
   };
 
   /** A value under a media key. `implicitImage`: untyped values are images (icon, image). */
-  const visitMediaValue = (value, depth, owner, implicitImage) => {
+  const visitMediaValue = (value: unknown, depth: number, owner: string | undefined, implicitImage: boolean): unknown => {
     if (tooDeep(depth)) return undefined;
     if (typeof value === 'string') return implicitImage ? visit(value, owner) : value;
     if (Array.isArray(value)) {
@@ -198,21 +236,23 @@ const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) =>
         .filter(entry => entry !== undefined);
     }
     if (value && typeof value === 'object') {
-      const kind = classify(value);
-      if (kind === 'media' || (kind === 'unknown' && implicitImage)) return visitMediaObject(value, depth, owner);
+      const kind = classify(value as JsonRecord);
+      if (kind === 'media' || (kind === 'unknown' && implicitImage)) {
+        return visitMediaObject(value as JsonRecord, depth, owner);
+      }
       return walkObject(value, depth + 1, owner);
     }
     return value;
   };
-  const walkObject = (value, depth, inheritedOwner, linksDone = false) => {
+  const walkObject = (value: unknown, depth: number, inheritedOwner: string | undefined, linksDone = false): unknown => {
     if (!value || typeof value !== 'object') return value;
     if (depth > MAX_DEPTH) {
       onTruncated();
       return stripMedia(value);
     }
     if (Array.isArray(value)) return value.map(entry => walkObject(entry, depth + 1, inheritedOwner));
-    const owner = ownerOf(value, inheritedOwner);
-    const next = {};
+    const owner = ownerOf(value as JsonRecord, inheritedOwner);
+    const next: JsonRecord = {};
     const mediaPost = !linksDone && typesOf(value).some(type => TOP_LEVEL_MEDIA_TYPES.has(type));
     for (const [key, child] of Object.entries(value)) {
       if (mediaPost && key === 'url') {
@@ -237,11 +277,15 @@ const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) =>
   return walkObject(root, 0, undefined);
 };
 
-const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links: linksOverride } = {}) => {
+export const RemoteMediaProxyMiddleware = ({
+  baseUrl,
+  settings: settingsOverride,
+  links: linksOverride
+}: RemoteMediaProxyOptions = {}) => {
   const settings = settingsOverride || readRemoteMediaSettings();
   const baseOrigin = originOf(baseUrl || '');
   const localOrigins = new Set([baseOrigin, ...settings.localOrigins].filter(Boolean));
-  const links =
+  const links: LinksSource | null =
     linksOverride ||
     (settings.enabled
       ? new RemoteMediaLinks({
@@ -251,15 +295,15 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
         })
       : null);
 
-  const isOwnAccount = webId => typeof webId === 'string' && Boolean(baseOrigin) && webId.startsWith(`${baseOrigin}/`);
+  const isOwnAccount = (webId: unknown) => typeof webId === 'string' && Boolean(baseOrigin) && webId.startsWith(`${baseOrigin}/`);
 
-  const isRemote = url => {
+  const isRemote = (url: unknown) => {
     const origin = originOf(url);
     return Boolean(origin) && !localOrigins.has(origin);
   };
 
-  const rewrite = async (body, logger) => {
-    const remote = new Map();
+  const rewrite = async (body: unknown, logger: Logger): Promise<{ body: unknown; changed: boolean }> => {
+    const remote = new Map<string, RemoteMediaEntry>();
     let truncated = false;
     let removed = false;
     const scanned = walkMedia(
@@ -279,16 +323,17 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
     // Nothing remote to link: hand back the body as is, unless media past the
     // depth limit or a manifest had to be removed (never pass those through).
     if (remote.size === 0) return truncated || removed ? { body: scanned, changed: true } : { body, changed: false };
-    let map;
+    let map: Map<string, string>;
     // null: the pipeline answered for every URL. A Set: it could not answer
     // (down, or no links endpoint); URLs outside it pass through unchanged.
-    let answered = null;
+    let answered: Set<string> | null = null;
     try {
-      map = await links.linksFor([...remote.values()]);
-    } catch (error) {
-      logger.warn(`[RemoteMedia] ${error.message}`);
-      map = error?.links instanceof Map ? error.links : new Map();
-      answered = error?.answered instanceof Set ? error.answered : new Set();
+      map = await (links as LinksSource).linksFor([...remote.values()]);
+    } catch (caught) {
+      const error = caught as { message?: string; links?: unknown; answered?: unknown } | null;
+      logger.warn(`[RemoteMedia] ${(error as Error).message}`);
+      map = error?.links instanceof Map ? (error.links as Map<string, string>) : new Map<string, string>();
+      answered = error?.answered instanceof Set ? (error.answered as Set<string>) : new Set<string>();
       if (map.size === 0 && answered.size === 0)
         return truncated || removed ? { body: scanned, changed: true } : { body, changed: false };
     }
@@ -305,19 +350,19 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
 
   return {
     name: 'RemoteMediaProxyMiddleware',
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       if (!READ_ACTIONS.has(action.name) || !links) return next;
 
-      return async ctx => {
+      return async (ctx: ProxyContext) => {
         const result = await next(ctx);
         if (!isOwnAccount(ctx.meta?.webId) || result === null || result === undefined) return result;
         const logger = ctx.service?.logger || console;
 
         if (typeof result === 'string') {
-          const headers = ctx.meta.$responseHeaders || {};
+          const headers = (ctx.meta as NonNullable<ProxyContext['meta']>).$responseHeaders || {};
           const contentType = String(headers['content-type'] || headers['Content-Type'] || '');
           if (!/json/i.test(contentType)) return result;
-          let parsed;
+          let parsed: unknown;
           try {
             parsed = JSON.parse(result);
           } catch {
@@ -329,12 +374,11 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
           return JSON.stringify(body);
         }
 
-        if (typeof result !== 'object' || Buffer.isBuffer(result) || typeof result.pipe === 'function') return result;
+        if (typeof result !== 'object' || Buffer.isBuffer(result) || typeof (result as JsonRecord).pipe === 'function') {
+          return result;
+        }
         return (await rewrite(result, logger)).body;
       };
     }
   };
 };
-
-module.exports = RemoteMediaProxyMiddleware;
-module.exports.walkMedia = walkMedia;

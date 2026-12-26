@@ -1,10 +1,16 @@
-'use strict';
+import { hasActorType, normalizeActorAuthorAttributionForOutput } from '../utils/author-attribution.mts';
 
-const { hasActorType, normalizeActorAuthorAttributionForOutput } = require('../utils/author-attribution.mts');
+type JsonRecord = Record<string, unknown>;
 
-const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
+/** The parts of a Moleculer Context the middleware reads. */
+interface AuthorAttributionContext {
+  params: unknown;
+}
+type ActionHandler = (ctx: AuthorAttributionContext) => unknown;
 
-const normalizeActivityObject = activity => {
+const OBJECT_BEARING_TYPES = new Set<unknown>(['Create', 'Update']);
+
+const normalizeActivityObject = (activity: JsonRecord): JsonRecord => {
   if (!activity || typeof activity !== 'object') return activity;
 
   const type = activity.type || activity['@type'];
@@ -21,10 +27,10 @@ const normalizeActivityObject = activity => {
   return activity;
 };
 
-const AuthorAttributionMiddleware = () => ({
+export const AuthorAttributionMiddleware = () => ({
   name: 'AuthorAttributionMiddleware',
 
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     const shouldNormalizeParams = action.name === 'activitypub.outbox.post' || action.name === 'activitypub.inbox.post';
     const shouldNormalizeResult =
       action.name === 'activitypub.actor.get' || action.name === 'activitypub.actor.getProfile';
@@ -33,9 +39,9 @@ const AuthorAttributionMiddleware = () => ({
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: AuthorAttributionContext) => {
       if (shouldNormalizeParams && ctx.params && typeof ctx.params === 'object') {
-        const { collectionUri, ...activity } = ctx.params;
+        const { collectionUri, ...activity } = ctx.params as JsonRecord;
         const normalized = normalizeActivityObject(activity);
         if (normalized !== activity) {
           ctx.params = collectionUri ? { collectionUri, ...normalized } : normalized;
@@ -52,5 +58,3 @@ const AuthorAttributionMiddleware = () => ({
     };
   }
 });
-
-module.exports = AuthorAttributionMiddleware;

@@ -1,4 +1,48 @@
-const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch.mts');
+import { createRequire } from 'node:module';
+import { SidecarRemoteFetch, readRemoteFetchSettings } from '../utils/sidecar-remote-fetch.mts';
+import type { RemoteFetchSettings } from '../utils/sidecar-remote-fetch.mts';
+
+// moleculer is read only when a sidecar read fails, as before.
+const require = createRequire(import.meta.url);
+
+type JsonRecord = Record<string, unknown>;
+interface Logger {
+  warn: (message: string) => void;
+  error: (message: string) => void;
+}
+/** A remote read as the sidecar client takes it. */
+interface RouterFetchRequest {
+  url: unknown;
+  signAs: unknown;
+  accept?: unknown;
+  jsonLdContext?: unknown;
+}
+/** What the sidecar client answers, in the parts the middleware reads. */
+interface RouterFetchResult {
+  ok?: unknown;
+  status?: unknown;
+  statusText?: string;
+  unavailable?: unknown;
+  body?: unknown;
+  isText?: unknown;
+  [key: string]: unknown;
+}
+interface RouterClient {
+  fetch: (request: RouterFetchRequest) => Promise<RouterFetchResult>;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface RouterContext {
+  params?: JsonRecord | null;
+  meta?: { webId?: unknown } | null;
+  service?: { logger?: Logger } | null;
+}
+type ActionHandler = (ctx: RouterContext) => Promise<unknown>;
+export interface RemoteFetchRouterOptions {
+  baseUrl?: string;
+  settings?: RemoteFetchSettings;
+  client?: RouterClient;
+  logger?: Logger;
+}
 
 /**
  * Sends the pod's remote reads through the sidecar (Tier 2), per
@@ -23,29 +67,41 @@ const READ = 'GET';
 // SemApps' MIME_TYPES.JSON: getNetwork parses the answer only for this type.
 const JSON_LD = 'application/ld+json';
 
-const originOf = value => {
+const originOf = (value: unknown) => {
   try {
-    return new URL(value).origin;
+    return new URL(value as string).origin;
   } catch {
     return null;
   }
 };
 
-const headerOf = (headers, name) => {
+const headerOf = (headers: unknown, name: string): string | undefined => {
   if (!headers || typeof headers !== 'object') return undefined;
-  if (typeof headers.get === 'function') return headers.get(name) || undefined;
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    return (headers as { get: (key: string) => string | null }).get(name) || undefined;
+  }
   const key = Object.keys(headers).find(candidate => candidate.toLowerCase() === name);
-  const value = key === undefined ? undefined : headers[key];
+  const value = key === undefined ? undefined : (headers as JsonRecord)[key];
   return typeof value === 'string' && value ? value : undefined;
 };
 
 // A direct read that threw, in the shape the comparison uses.
-const failureOf = error => ({ ok: false, status: Number.isInteger(error?.code) ? error.code : 502 });
+const failureOf = (error: { code?: unknown } | null | undefined) => ({
+  ok: false,
+  status: Number.isInteger(error?.code) ? (error as { code: unknown }).code : 502
+});
 
-const summarize = result =>
-  result && typeof result === 'object' ? { ok: Boolean(result.ok), status: result.status } : { ok: false };
+const summarize = (result: unknown): { ok: boolean; status?: unknown } =>
+  result && typeof result === 'object'
+    ? { ok: Boolean((result as RouterFetchResult).ok), status: (result as RouterFetchResult).status }
+    : { ok: false };
 
-const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, client: clientOverride, logger } = {}) => {
+export const RemoteFetchRouterMiddleware = ({
+  baseUrl,
+  settings: settingsOverride,
+  client: clientOverride,
+  logger
+}: RemoteFetchRouterOptions = {}) => {
   const settings = settingsOverride || readRemoteFetchSettings();
   const baseOrigin = originOf(baseUrl || '');
   const configured = Boolean(clientOverride) || (Boolean(settings.endpoint) && Boolean(settings.token));
@@ -59,21 +115,25 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
     );
   }
   const enabled = settings.mode === 'sidecar' || (settings.mode === 'shadow' && configured);
-  const client =
+  const client: RouterClient =
     clientOverride ||
     (configured
-      ? new SidecarRemoteFetch({ endpoint: settings.endpoint, token: settings.token, timeoutMs: settings.timeoutMs })
+      ? (new SidecarRemoteFetch({
+          endpoint: settings.endpoint,
+          token: settings.token,
+          timeoutMs: settings.timeoutMs
+        }) as unknown as RouterClient)
       : {
           fetch: async () => ({ ok: false, status: 502, statusText: 'remote-fetch-misconfigured', unavailable: true })
         });
 
-  const isRemote = url => {
+  const isRemote = (url: unknown) => {
     const origin = originOf(url);
-    return Boolean(origin) && origin !== baseOrigin && /^https?:/.test(origin);
+    return Boolean(origin) && origin !== baseOrigin && /^https?:/.test(origin as string);
   };
-  const localSigner = actorUri => (actorUri && originOf(actorUri) === baseOrigin ? actorUri : null);
+  const localSigner = (actorUri: unknown) => (actorUri && originOf(actorUri) === baseOrigin ? actorUri : null);
 
-  const shadowCompare = (log, url, direct, viaSidecar) => {
+  const shadowCompare = (log: Logger, url: unknown, direct: unknown, viaSidecar: Promise<RouterFetchResult>) => {
     viaSidecar
       .then(sidecar => {
         const a = summarize(direct);
@@ -89,11 +149,11 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
 
   return {
     name: 'RemoteFetchRouterMiddleware',
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       if (!enabled) return next;
 
       if (action.name === 'signature.proxy.query') {
-        return async ctx => {
+        return async (ctx: RouterContext) => {
           const { url, method = READ, headers, actorUri } = ctx.params || {};
           if (String(method).toUpperCase() !== READ || !isRemote(url)) return next(ctx);
           const log = ctx.service?.logger || logger || console;
@@ -106,11 +166,11 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
           };
 
           if (settings.mode === 'shadow') {
-            let direct;
+            let direct: unknown;
             try {
               direct = await next(ctx);
             } catch (error) {
-              shadowCompare(log, url, failureOf(error), client.fetch(request));
+              shadowCompare(log, url, failureOf(error as { code?: unknown }), client.fetch(request));
               throw error;
             }
             shadowCompare(log, url, direct, client.fetch(request));
@@ -124,7 +184,7 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
       }
 
       if (action.name === 'ldp.remote.getNetwork') {
-        return async ctx => {
+        return async (ctx: RouterContext) => {
           const { resourceUri, accept, jsonContext } = ctx.params || {};
           const webId = ctx.params?.webId || ctx.meta?.webId || 'anon';
           // Reads made as a pod user go through signature.proxy.query (above).
@@ -141,7 +201,7 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
             const direct = next(ctx);
             direct.then(
               body => shadowCompare(log, resourceUri, { ok: true, status: 200, body }, client.fetch(request)),
-              error => shadowCompare(log, resourceUri, failureOf(error), client.fetch(request))
+              error => shadowCompare(log, resourceUri, failureOf(error as { code?: unknown }), client.fetch(request))
             );
             return direct;
           }
@@ -149,8 +209,8 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
           const result = await client.fetch(request);
           if (!result.ok) {
             if (result.unavailable) log.error(`[RemoteFetch] sidecar unreachable; read of ${resourceUri} refused`);
-            const { MoleculerError } = require('moleculer').Errors;
-            throw new MoleculerError(result.statusText || 'Remote fetch failed', result.status);
+            const { MoleculerError } = (require('moleculer') as typeof import('moleculer')).Errors;
+            throw new MoleculerError(result.statusText || 'Remote fetch failed', result.status as number);
           }
           // Like SemApps: parsed JSON for its JSON-LD type, the document's text otherwise.
           if (result.isText) return result.body;
@@ -162,5 +222,3 @@ const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, clie
     }
   };
 };
-
-module.exports = RemoteFetchRouterMiddleware;

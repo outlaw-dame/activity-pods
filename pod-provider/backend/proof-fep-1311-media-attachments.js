@@ -15,7 +15,7 @@ const {
   normalizeMediaAttachment,
   normalizeObjectMediaAttachments
 } = require('./utils/media-attachments.mts');
-const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
+const MediaAttachmentsMiddleware = require('./middlewares/media-attachments.mts');
 
 let passed = 0;
 let failed = 0;

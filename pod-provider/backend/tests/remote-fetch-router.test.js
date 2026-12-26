@@ -4,7 +4,7 @@
  * sidecar (sidecar only, fail closed).
  */
 
-const RemoteFetchRouterMiddleware = require('../middlewares/remote-fetch-router');
+const { RemoteFetchRouterMiddleware } = require('../middlewares/remote-fetch-router.mts');
 const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch.mts');
 
 const BASE = 'https://pod.example/';

@@ -3,11 +3,14 @@ jest.mock('@semapps/ldp', () => ({
   getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
 }));
 
-const TrustEvaluatorMiddleware = require('../middlewares/trust-evaluator');
+const {
+  TrustEvaluatorMiddleware,
+  evaluateActivity,
+  findActorDomainBlock,
+  loadEnabledTrustSources,
+  resolveTrustEvalMode
+} = require('../middlewares/trust-evaluator.mts');
 const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks.mts');
-
-const { evaluateActivity, findActorDomainBlock, loadEnabledTrustSources, resolveTrustEvalMode } =
-  TrustEvaluatorMiddleware;
 
 const ALICE = 'https://pod.example/alice';
 

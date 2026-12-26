@@ -1,33 +1,57 @@
-'use strict';
+import crypto from 'node:crypto';
+import tls from 'node:tls';
+import { readOwnerOnlyFile } from './paper-release-mode.mts';
+import { pinnedPostgresTls } from './paper-postgres-tls.mts';
 
-const crypto = require('node:crypto');
-const tls = require('node:tls');
-const { readOwnerOnlyFile } = require('./paper-release-mode');
-const { pinnedPostgresTls } = require('./paper-postgres-tls');
+/** A role's admitted configuration (utils/paper-hosted-helper-config.mts), in the parts read here. */
+export interface AdmittedHelperConfig {
+  assertCurrent: () => unknown;
+  authorization: {
+    role: string;
+    fuseki?: string;
+    transport?: Readonly<Record<string, string>>;
+    fusekiTls?: Readonly<Record<string, string>>;
+  };
+}
+/** Certificate, key and CA PEMs of one private mTLS link. */
+export interface MutualTlsFiles {
+  caPem?: unknown;
+  certPem?: unknown;
+  keyPem?: unknown;
+}
+export interface MutualTlsPins {
+  caPin: unknown;
+  domain: string;
+  localPin: unknown;
+  peerDomain: string;
+  peerPin: unknown;
+}
+/** A TLS peer certificate as Node hands it to checkServerIdentity. */
+type PeerCertificate = { raw?: Buffer } | null | undefined;
 
-function refuse() {
-  const e = new Error('Hosted helper transport configuration refused');
+function refuse(): never {
+  const e = new Error('Hosted helper transport configuration refused') as Error & { code?: string };
   e.code = 'HOSTED_HELPER_TRANSPORT_REFUSED';
   throw e;
 }
-const hash = value => crypto.createHash('sha256').update(value).digest('hex');
-function exactCertificate(pem) {
+const hash = (value: crypto.BinaryLike) => crypto.createHash('sha256').update(value).digest('hex');
+function exactCertificate(pem: unknown): crypto.X509Certificate {
   if (typeof pem !== 'string' || Buffer.byteLength(pem) > 4096) refuse();
   const cert = new crypto.X509Certificate(pem);
   if (pem.trim() !== cert.toString().trim()) refuse();
   return cert;
 }
-function currentCertificate(cert) {
+function currentCertificate(cert: crypto.X509Certificate): boolean {
   const now = Date.now();
   return now >= Date.parse(cert.validFrom) && now < Date.parse(cert.validTo);
 }
-function matchIdentity(cert, domain, pin) {
+function matchIdentity(cert: crypto.X509Certificate, domain: string, pin: unknown): boolean {
   return currentCertificate(cert) && !cert.ca && hash(cert.raw) === pin &&
     cert.checkHost(domain, { subject: 'never', wildcards: false }) === domain;
 }
 
 // One certificate/key validation implementation for all private mTLS links.
-function validateMutualTls(value,{caPin,domain,localPin,peerDomain,peerPin}){
+export function validateMutualTls(value: MutualTlsFiles,{caPin,domain,localPin,peerDomain,peerPin}: MutualTlsPins){
     const ca = pinnedPostgresTls(value.caPem, caPin).ca;
     const cert = exactCertificate(value.certPem);
     if (typeof value.keyPem !== 'string' || Buffer.byteLength(value.keyPem) > 2048 ||
@@ -42,7 +66,7 @@ function validateMutualTls(value,{caPin,domain,localPin,peerDomain,peerPin}){
   const assertCertificatesCurrent=()=>{
     if(!currentCertificate(cert)||!currentCertificate(caCert))refuse();
   };
-  const assertPeer=peer=>{
+  const assertPeer=(peer: PeerCertificate)=>{
     try{
       if(!peer?.raw)refuse();
       const leaf=new crypto.X509Certificate(peer.raw);
@@ -56,7 +80,7 @@ function validateMutualTls(value,{caPin,domain,localPin,peerDomain,peerPin}){
 
 // This consumes the very same role admission snapshot as the SQL authority.
 // The separately mounted transport file must contain no other service key.
-function loadHostedHelperTransport(config, env = process.env) {
+export function loadHostedHelperTransport(config: AdmittedHelperConfig, env: NodeJS.ProcessEnv = process.env) {
   try {
     config.assertCurrent();
     const { role, transport } = config.authorization;
@@ -70,8 +94,8 @@ function loadHostedHelperTransport(config, env = process.env) {
         Object.keys(value).length !== fields.length ||
         !fields.every(k => Object.hasOwn(value, k))) refuse();
     const mutual=validateMutualTls(value,{caPin:transport.caSha256,
-      domain:transport[role+'Domain'],localPin:transport[role+'CertSha256'],
-      peerDomain:transport[peerRole+'Domain'],peerPin:transport[peerRole+'CertSha256']});
+      domain:transport[role+'Domain'] as string,localPin:transport[role+'CertSha256'],
+      peerDomain:transport[peerRole+'Domain'] as string,peerPin:transport[peerRole+'CertSha256']});
     const snapshot = hash(raw);
     const assertCurrent = () => {
       try {
@@ -91,12 +115,12 @@ function loadHostedHelperTransport(config, env = process.env) {
 // The signed V3 storage origin and trust anchor are separate from the
 // coordinator/issuer peer credentials. No HTTP fallback, ambient trust,
 // alternate CA bundle or caller-supplied origin is admitted here.
-function loadPinnedPrivateStorageTransport(config, env, filenameKey) {
+function loadPinnedPrivateStorageTransport(config: AdmittedHelperConfig, env: NodeJS.ProcessEnv, filenameKey: string) {
   try {
     config.assertCurrent();
     const { role, fuseki, fusekiTls } = config.authorization;
     if (!['dataset-admin','projector','attestor','native-pod-data','native-sai-reader'].includes(role) || !fusekiTls) refuse();
-    const url = new URL(fuseki);
+    const url = new URL(fuseki as string);
     if (url.protocol !== 'https:' || url.origin !== fuseki || !url.port ||
         !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname)) refuse();
     const filename = env[filenameKey];
@@ -111,7 +135,7 @@ function loadPinnedPrivateStorageTransport(config, env, filenameKey) {
             hash(readOwnerOnlyFile(filename)) !== snapshot || !currentCertificate(caCert)) refuse();
       } catch { refuse(); }
     };
-    const assertPeer = peer => {
+    const assertPeer = (peer: PeerCertificate) => {
       try {
         if (!peer?.raw) refuse();
         const cert = new crypto.X509Certificate(peer.raw);
@@ -119,7 +143,7 @@ function loadPinnedPrivateStorageTransport(config, env, filenameKey) {
             !cert.verify(caCert.publicKey)) refuse();
       } catch { refuse(); }
     };
-    const checkServerIdentity = (hostname, peer) => {
+    const checkServerIdentity = (hostname: string, peer: tls.PeerCertificate) => {
       try {
         assertCurrent();
         if (hostname !== url.hostname) refuse();
@@ -139,23 +163,24 @@ function loadPinnedPrivateStorageTransport(config, env, filenameKey) {
   } catch { refuse(); }
 }
 
-function loadHostedFusekiTransport(config, env = process.env) {
+export function loadHostedFusekiTransport(config: AdmittedHelperConfig | null | undefined, env: NodeJS.ProcessEnv = process.env) {
   if(config?.authorization?.role!=='dataset-admin')refuse();
-  return loadPinnedPrivateStorageTransport(config,env,'PAPER_HELPER_TRANSPORT_FILE');
+  return loadPinnedPrivateStorageTransport(config as AdmittedHelperConfig,env,'PAPER_HELPER_TRANSPORT_FILE');
 }
-function loadHostedProtectedRdfTransport(config, env = process.env) {
-  if(!['projector','attestor'].includes(config?.authorization?.role))refuse();
-  return loadPinnedPrivateStorageTransport(config,env,'PAPER_PROTECTED_RDF_CA_FILE');
+export function loadHostedProtectedRdfTransport(config: AdmittedHelperConfig | null | undefined, env: NodeJS.ProcessEnv = process.env) {
+  if(!['projector','attestor'].includes(config?.authorization?.role as string))refuse();
+  return loadPinnedPrivateStorageTransport(config as AdmittedHelperConfig,env,'PAPER_PROTECTED_RDF_CA_FILE');
 }
 
-function loadHostedNativePodTransport(config, env = process.env) {
+export function loadHostedNativePodTransport(config: AdmittedHelperConfig | null | undefined, env: NodeJS.ProcessEnv = process.env) {
   if(config?.authorization?.role!=='native-pod-data')refuse();
-  return loadPinnedPrivateStorageTransport(config,env,'PAPER_NATIVE_POD_CA_FILE');
+  return loadPinnedPrivateStorageTransport(config as AdmittedHelperConfig,env,'PAPER_NATIVE_POD_CA_FILE');
 }
 
-function loadHostedNativeSaiReaderTransport(config, env = process.env) {
+export function loadHostedNativeSaiReaderTransport(config: AdmittedHelperConfig | null | undefined, env: NodeJS.ProcessEnv = process.env) {
   if(config?.authorization?.role!=='native-sai-reader')refuse();
-  return loadPinnedPrivateStorageTransport(config,env,'PAPER_NATIVE_SAI_READER_CA_FILE');
+  return loadPinnedPrivateStorageTransport(config as AdmittedHelperConfig,env,'PAPER_NATIVE_SAI_READER_CA_FILE');
 }
 
-module.exports = { loadHostedNativeSaiReaderTransport, loadHostedNativePodTransport, loadHostedHelperTransport, loadHostedFusekiTransport, loadHostedProtectedRdfTransport, validateMutualTls };
+// The candidate proofs import this module whole (import transportLoader from ...), as they did the CommonJS module.
+export default { loadHostedNativeSaiReaderTransport, loadHostedNativePodTransport, loadHostedHelperTransport, loadHostedFusekiTransport, loadHostedProtectedRdfTransport, validateMutualTls };

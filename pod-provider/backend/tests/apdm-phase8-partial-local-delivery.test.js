@@ -7,7 +7,7 @@ const {
   LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY,
   LOCAL_DELIVERY_RESULT_OBSERVER_SYMBOL_KEY,
   createPhase8Tier1Instrumentation
-} = require('../lib/apdm-phase8-tier1-instrumentation');
+} = require('../lib/apdm-phase8-tier1-instrumentation.mts');
 const {
   PHASE8_RESULT_MARKER,
   PHASE8_RECIPIENT_MARKER,

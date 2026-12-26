@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Where the disposable signup path's dependencies live.
  *
@@ -18,10 +16,20 @@
  * Production without a verified authorization has no scope at all.
  */
 
-const { hostedStagingAuthorization, readOwnerOnlyFile } = require('./paper-release-mode');
-const { pinnedPostgresTls } = require('./paper-postgres-tls');
+import { hostedStagingAuthorization, readOwnerOnlyFile } from './paper-release-mode.mts';
+import { pinnedPostgresTls } from './paper-postgres-tls.mts';
+import type { PinnedPostgresTls } from './paper-postgres-tls.mts';
 
-const FIXTURE_SCOPE = Object.freeze({
+/** Where the disposable signup path's dependencies live. */
+export interface DeploymentScope {
+  readonly mode: 'test-disposable' | 'hosted-staging';
+  readonly providerOrigin: string;
+  readonly fusekiOrigin: string;
+  readonly plcOrigin: string;
+  readonly postgres: Readonly<{ host: string; port: string; database: string; tls: boolean }>;
+}
+
+export const FIXTURE_SCOPE: DeploymentScope = Object.freeze({
   mode: 'test-disposable',
   providerOrigin: 'https://paper.example.org',
   fusekiOrigin: 'http://127.0.0.1:3041',
@@ -29,14 +37,14 @@ const FIXTURE_SCOPE = Object.freeze({
   postgres: Object.freeze({ host: '127.0.0.1', port: '5548', database: 'atproto_signed_repo_proof_test', tls: false })
 });
 
-function refuse() {
-  const error = new Error('Disposable deployment scope unavailable');
+function refuse(): never {
+  const error = new Error('Disposable deployment scope unavailable') as Error & { code?: string };
   error.code = 'DEPLOYMENT_SCOPE_UNAVAILABLE';
   throw error;
 }
 
-function deploymentScope(env = process.env) {
-  let authorization;
+export function deploymentScope(env: NodeJS.ProcessEnv = process.env): DeploymentScope {
+  let authorization: ReturnType<typeof hostedStagingAuthorization>;
   try { authorization = hostedStagingAuthorization({ env }); } catch { refuse(); }
   if (authorization) {
     return Object.freeze({
@@ -57,10 +65,10 @@ function deploymentScope(env = process.env) {
 }
 
 /** True when `value` is a PostgreSQL URL for `login` inside the current scope. */
-function isScopedPostgresUrl(value, login, env = process.env) {
+export function isScopedPostgresUrl(value: unknown, login: unknown, env: NodeJS.ProcessEnv = process.env): boolean {
   const { postgres } = deploymentScope(env);
-  let url;
-  try { url = new URL(value); } catch { return false; }
+  let url: URL;
+  try { url = new URL(value as string); } catch { return false; }
   return ['postgres:', 'postgresql:'].includes(url.protocol) &&
     url.hostname === postgres.host && url.port === postgres.port &&
     url.pathname === '/' + postgres.database && url.username === login &&
@@ -68,7 +76,7 @@ function isScopedPostgresUrl(value, login, env = process.env) {
 }
 
 /** node-postgres `ssl` option for the current scope. */
-function postgresTls(env = process.env) {
+export function postgresTls(env: NodeJS.ProcessEnv = process.env): PinnedPostgresTls | false {
   try {
     const authorization = hostedStagingAuthorization({ env });
     if (!authorization) {
@@ -82,4 +90,5 @@ function postgresTls(env = process.env) {
   } catch { return refuse(); }
 }
 
-module.exports = { FIXTURE_SCOPE, deploymentScope, isScopedPostgresUrl, postgresTls };
+// The candidate proofs import this module whole (import scope from ...), as they did the CommonJS module.
+export default { FIXTURE_SCOPE, deploymentScope, isScopedPostgresUrl, postgresTls };

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * MediaAttachmentsMiddleware
  *
@@ -24,14 +22,22 @@
  * both outgoing and incoming objects are normalised consistently.
  */
 
-const { hasType } = require('@semapps/ldp');
-const { normalizeObjectMediaAttachments } = require('../utils/media-attachments.mts');
+import { hasType } from '@semapps/ldp';
+import { normalizeObjectMediaAttachments } from '../utils/media-attachments.mts';
+
+type JsonRecord = Record<string, unknown>;
+
+/** The parts of a Moleculer Context the middleware reads. */
+interface MediaAttachmentsContext {
+  params: unknown;
+}
+type ActionHandler = (ctx: MediaAttachmentsContext) => unknown;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
+const OBJECT_BEARING_TYPES = new Set<unknown>(['Create', 'Update']);
 
 /**
  * Return true when the activity carries a Note or Article object whose
@@ -40,7 +46,7 @@ const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
  * @param {object} activity
  * @returns {boolean}
  */
-const shouldNormalize = activity => {
+const shouldNormalize = (activity: JsonRecord): boolean => {
   if (!activity || typeof activity !== 'object') return false;
 
   if (OBJECT_BEARING_TYPES.has(activity.type) || OBJECT_BEARING_TYPES.has(activity['@type'])) {
@@ -57,7 +63,7 @@ const shouldNormalize = activity => {
  * @param {object} activity
  * @returns {object}
  */
-const normalizeActivityAttachments = activity => {
+const normalizeActivityAttachments = (activity: JsonRecord) => {
   if (!shouldNormalize(activity)) return activity;
 
   const isWrapped = OBJECT_BEARING_TYPES.has(activity.type) || OBJECT_BEARING_TYPES.has(activity['@type']);
@@ -75,19 +81,19 @@ const normalizeActivityAttachments = activity => {
 // Moleculer middleware
 // ---------------------------------------------------------------------------
 
-const MediaAttachmentsMiddleware = () => ({
+export const MediaAttachmentsMiddleware = () => ({
   name: 'MediaAttachmentsMiddleware',
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     if (action.name !== 'activitypub.outbox.post' && action.name !== 'activitypub.inbox.post') {
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: MediaAttachmentsContext) => {
       if (!ctx.params || typeof ctx.params !== 'object') {
         return next(ctx);
       }
 
-      const { collectionUri, ...activity } = ctx.params;
+      const { collectionUri, ...activity } = ctx.params as JsonRecord;
       const normalized = normalizeActivityAttachments(activity);
 
       if (normalized !== activity) {
@@ -98,5 +104,3 @@ const MediaAttachmentsMiddleware = () => ({
     };
   }
 });
-
-module.exports = MediaAttachmentsMiddleware;

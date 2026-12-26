@@ -2,10 +2,10 @@ name: Paper hosted staging release mode
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/utils/paper-release-mode.js'
-      - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
-      - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
-      - 'pod-provider/backend/utils/paper-hosted-peer-channel.js'
+      - 'pod-provider/backend/utils/paper-release-mode.mts'
+      - 'pod-provider/backend/utils/paper-hosted-helper-config.mts'
+      - 'pod-provider/backend/utils/paper-hosted-helper-transport.mts'
+      - 'pod-provider/backend/utils/paper-hosted-peer-channel.mts'
       - 'pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
@@ -23,7 +23,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning*.mjs'
-      - 'pod-provider/backend/utils/paper-postgres-tls.js'
+      - 'pod-provider/backend/utils/paper-postgres-tls.mts'
       - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
       - 'pod-provider/backend/scripts/paper-hosted-railway-launch*.py'
       - 'pod-provider/backend/tests/paper-release-mode-node.test.cjs'
@@ -46,7 +46,7 @@ on:
       - 'pod-provider/backend/candidates/provider-browser-enrollment.js'
       - 'pod-provider/backend/candidates/provider-enrollment-handoff.js'
       - 'pod-provider/backend/services/unified-account-api.service.mts'
-      - 'pod-provider/backend/utils/paper-deployment-scope.js'
+      - 'pod-provider/backend/utils/paper-deployment-scope.mts'
       - 'pod-provider/backend/services/utils/disposable-provider-identity.mts'
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.mts'
       - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.mts'

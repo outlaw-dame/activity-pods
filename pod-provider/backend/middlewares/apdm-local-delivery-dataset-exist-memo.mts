@@ -1,26 +1,38 @@
-'use strict';
+import { AsyncLocalStorage } from 'async_hooks';
 
-const { AsyncLocalStorage } = require('async_hooks');
+/** What the memo knows inside one local delivery. */
+export interface MemoState {
+  verifiedDatasets: Set<string>;
+  mutationEpoch: number;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface MemoContext {
+  params?: { dataset?: unknown } | null;
+}
+type ActionHandler = (ctx: MemoContext) => unknown;
+type ScopeRunner = <T>(callback: () => T) => T;
+/** Where the process-global scope runner is kept. */
+const globals = globalThis as unknown as Record<symbol, unknown>;
 
-const DATASET_EXIST_ACTION = 'triplestore.dataset.exist';
+export const DATASET_EXIST_ACTION = 'triplestore.dataset.exist';
 const DATASET_ACTION_PREFIX = 'triplestore.dataset.';
-const LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY = 'semapps-atproto.apdm-p10.local-delivery-scope-runner';
+export const LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY = 'semapps-atproto.apdm-p10.local-delivery-scope-runner';
 
-function getDataset(ctx) {
+export function getDataset(ctx: MemoContext | null | undefined): string | undefined {
   const dataset = ctx && ctx.params && ctx.params.dataset;
   return typeof dataset === 'string' && dataset.length > 0 && dataset !== '*' ? dataset : undefined;
 }
 
-function isDatasetMutation(actionName) {
+export function isDatasetMutation(actionName: unknown): boolean {
   return Boolean(
     actionName &&
-      actionName.startsWith(DATASET_ACTION_PREFIX) &&
+      (actionName as string).startsWith(DATASET_ACTION_PREFIX) &&
       actionName !== DATASET_EXIST_ACTION &&
       actionName !== 'triplestore.dataset.list'
   );
 }
 
-function invalidate(state, dataset) {
+export function invalidate(state: MemoState, dataset: string | undefined): void {
   // Advancing the epoch prevents an existence request that began before this
   // mutation from repopulating the memo after the mutation has invalidated it.
   // A single delivery-scoped epoch is intentionally conservative: a mutation
@@ -44,10 +56,10 @@ function invalidate(state, dataset) {
  * Rollout is fail-closed. Callers must pass { enabled: true }; omission keeps
  * both the middleware actions and the global scope seam behaviorally inert.
  */
-module.exports = ({ enabled = false } = {}) => {
-  const storage = new AsyncLocalStorage();
+export const ApdmLocalDeliveryDatasetExistMemoMiddleware = ({ enabled = false }: { enabled?: boolean } = {}) => {
+  const storage = new AsyncLocalStorage<MemoState>();
   const runnerKey = Symbol.for(LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY);
-  const previousRunner = globalThis[runnerKey];
+  const previousRunner = globals[runnerKey];
 
   // The runner is process-global only because the pinned SemApps localPost seam
   // needs a dependency-free handoff into this middleware. Two owners would make
@@ -59,23 +71,23 @@ module.exports = ({ enabled = false } = {}) => {
     throw new Error('[APDM-P10] Local-delivery scope runner is already installed; refusing ambiguous ownership');
   }
 
-  const scopeRunner = callback => {
+  const scopeRunner: ScopeRunner = callback => {
     if (typeof callback !== 'function') {
       throw new TypeError('[APDM-P10] Local-delivery scope runner requires a callback');
     }
-    return storage.run({ verifiedDatasets: new Set(), mutationEpoch: 0 }, callback);
+    return storage.run({ verifiedDatasets: new Set<string>(), mutationEpoch: 0 }, callback);
   };
 
-  if (enabled) globalThis[runnerKey] = scopeRunner;
+  if (enabled) globals[runnerKey] = scopeRunner;
 
   return {
     name: 'ApdmLocalDeliveryDatasetExistMemoMiddleware',
 
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       if (!enabled) return next;
 
       if (action.name === DATASET_EXIST_ACTION) {
-        return async ctx => {
+        return async (ctx: MemoContext) => {
           const state = storage.getStore();
           const dataset = getDataset(ctx);
           if (!state || !dataset) return next(ctx);
@@ -90,7 +102,7 @@ module.exports = ({ enabled = false } = {}) => {
       }
 
       if (isDatasetMutation(action.name)) {
-        return async ctx => {
+        return async (ctx: MemoContext) => {
           const state = storage.getStore();
           if (!state) return next(ctx);
 
@@ -112,15 +124,9 @@ module.exports = ({ enabled = false } = {}) => {
     // middleware instance for the process lifetime, so normal operation never
     // needs to call this explicitly.
     dispose() {
-      if (!enabled || globalThis[runnerKey] !== scopeRunner) return;
-      delete globalThis[runnerKey];
+      if (!enabled || globals[runnerKey] !== scopeRunner) return;
+      delete globals[runnerKey];
       storage.disable();
     }
   };
 };
-
-module.exports.DATASET_EXIST_ACTION = DATASET_EXIST_ACTION;
-module.exports.LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY = LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY;
-module.exports.getDataset = getDataset;
-module.exports.invalidate = invalidate;
-module.exports.isDatasetMutation = isDatasetMutation;

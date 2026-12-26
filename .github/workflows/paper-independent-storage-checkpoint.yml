@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-signed-persistence-proof.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-session.mjs'
-      - 'pod-provider/backend/utils/paper-postgres-tls.js'
+      - 'pod-provider/backend/utils/paper-postgres-tls.mts'
       - 'pod-provider/independent-authority/storage-transition-checkpoint-provisioning.mjs'
       - 'pod-provider/independent-authority/storage-checkpoint-commitment-publication.mjs'
       - 'pod-provider/independent-authority/storage-transition-current-authority.mjs'

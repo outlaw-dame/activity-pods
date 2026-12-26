@@ -3,7 +3,7 @@
 const {
   fingerprintQueryShape,
   normalizeQueryObjectShape
-} = require('../lib/apdm-phase11-query-attribution');
+} = require('../lib/apdm-phase11-query-attribution.mts');
 
 describe('APDM Phase 11 object-query structural fingerprints', () => {
   const named = value => ({ termType: 'NamedNode', value });

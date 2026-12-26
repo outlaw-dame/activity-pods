@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * MediaAudienceMiddleware
  *
@@ -52,23 +50,70 @@
  * Failures to grant are logged and never fail the post.
  */
 
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { isProcessedPublicUrl, readerDeliveryUrl } = require('./media-file-access');
-const { originOf, readBindingSecret, readMediaOrigins } = require('../utils/media-delivery-binding.mts');
-const {
+import { readMediaPrivacySettings } from '../utils/media-privacy-settings.mts';
+import type { MediaPrivacySettings } from '../utils/media-privacy-settings.mts';
+import { isProcessedPublicUrl, readerDeliveryUrl } from './media-file-access.mts';
+import type { ReaderDeliveryOptions } from './media-file-access.mts';
+import { originOf, readBindingSecret, readMediaOrigins } from '../utils/media-delivery-binding.mts';
+import type { MediaOrigins } from '../utils/media-delivery-binding.mts';
+import {
   alignedExpiry,
   hasUsableSecret,
   isPrivateMediaUrl,
   signFileCapability,
   splitCapability,
   withCapability
-} = require('../utils/media-signing.mts');
+} from '../utils/media-signing.mts';
 
-const PUBLIC_AUDIENCE = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
-const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
+type JsonRecord = Record<string, unknown>;
+/** A JSON-LD value read here: an object's fields are read only after checking what they are. */
+type Loose = JsonRecord | null | undefined;
+interface Logger {
+  warn: (message: string) => void;
+  error: (message: string) => void;
+}
+/** The parts of a Moleculer Context the middleware reads and writes. */
+interface AudienceContext {
+  params: JsonRecord;
+  meta?: { webId?: unknown } | null;
+  service?: { logger?: Logger } | null;
+  call: (action: string, params?: JsonRecord, options?: JsonRecord) => Promise<unknown>;
+}
+type ActionHandler = (ctx: AudienceContext) => Promise<unknown>;
+interface Hold {
+  resourceUri: string;
+  granted: boolean;
+}
+interface HoldEntry {
+  holders: number;
+  revocable: boolean;
+  succeeded: boolean;
+}
+/** What the pipeline recorded about a file, for its attachments. */
+interface MediaFacts {
+  width?: number;
+  height?: number;
+  duration?: string;
+  blurhash?: string;
+  mediaType?: string;
+  digestMultibase?: string;
+  type?: string;
+  presentation?: string;
+  icon?: { type: string; url: string; mediaType?: string };
+}
+type Delivery = Omit<ReaderDeliveryOptions, 'isPublic'>;
+export interface MediaAudienceOptions {
+  baseUrl?: string;
+  settings?: MediaPrivacySettings;
+  origins?: MediaOrigins;
+  bindingSecret?: string;
+}
+
+const PUBLIC_AUDIENCE = new Set<unknown>(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
+const OBJECT_BEARING_TYPES = new Set<unknown>(['Create', 'Update']);
 // Object types SemApps' activitypub.object.wrap puts in a Create when they are
 // posted to the outbox on their own (OBJECT_TYPES in @semapps/activitypub).
-const WRAPPED_OBJECT_TYPES = new Set([
+const WRAPPED_OBJECT_TYPES = new Set<unknown>([
   'Article',
   'Audio',
   'Document',
@@ -84,40 +129,43 @@ const WRAPPED_OBJECT_TYPES = new Set([
 ]);
 const MEDIA_FIELDS = ['attachment', 'image', 'icon'];
 const PROFILE_FIELDS = ['icon', 'image', 'as:icon', 'as:image'];
-const LDP_WRITE_ACTIONS = new Set(['ldp.resource.put', 'ldp.resource.patch']);
+const LDP_WRITE_ACTIONS = new Set<unknown>(['ldp.resource.put', 'ldp.resource.patch']);
 const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
 
-const toArray = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
+const toArray = (value: unknown): unknown[] =>
+  value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
 
-const typesOf = value => toArray(value?.type ?? value?.['@type']).filter(type => typeof type === 'string');
+const typesOf = (value: Loose) =>
+  toArray(value?.type ?? value?.['@type']).filter((type): type is string => typeof type === 'string');
 
-const isObjectBearing = activity => typesOf(activity).some(type => OBJECT_BEARING_TYPES.has(type));
+const isObjectBearing = (activity: Loose) => typesOf(activity).some(type => OBJECT_BEARING_TYPES.has(type));
 
 /** A bare object posted to the outbox, which SemApps wraps in a Create (same type test as object.wrap). */
-const isBareObject = activity => {
+const isBareObject = (activity: Loose) => {
   const type = activity?.type ?? activity?.['@type'];
   return typeof type === 'string' && WRAPPED_OBJECT_TYPES.has(type);
 };
 
 /** The Create SemApps makes of a bare object: to and cc move to the activity, attributedTo is the actor. */
-const wrapBareObject = bare => {
+const wrapBareObject = (bare: JsonRecord): JsonRecord => {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the Create's object has no @id of its own
   const { to, cc, '@id': _id, ...object } = bare;
   return { type: 'Create', to, cc, actor: bare.attributedTo, object };
 };
 
-const audienceOf = activity =>
+const audienceOf = (activity: Loose) =>
   ['to', 'cc', 'bto', 'bcc', 'audience'].flatMap(field => [
     ...toArray(activity?.[field]),
-    ...toArray(activity?.object?.[field])
+    ...toArray((activity?.object as Loose)?.[field])
   ]);
 
-const isPublicActivity = activity =>
+export const isPublicActivity = (activity: Loose) =>
   audienceOf(activity).some(value => typeof value === 'string' && PUBLIC_AUDIENCE.has(value));
 
 /** Every URL string referenced from attachment/image/icon fields, wherever it sits. */
-const collectMediaUrls = (object, fields = MEDIA_FIELDS) => {
-  const urls = [];
-  const visit = value => {
+export const collectMediaUrls = (object: Loose, fields = MEDIA_FIELDS): string[] => {
+  const urls: string[] = [];
+  const visit = (value: unknown): void => {
     if (typeof value === 'string') {
       urls.push(value);
       return;
@@ -127,9 +175,10 @@ const collectMediaUrls = (object, fields = MEDIA_FIELDS) => {
       return;
     }
     if (value && typeof value === 'object') {
-      visit(value.url);
-      visit(value.href);
-      if (typeof value.id === 'string' && value.url === undefined && value.href === undefined) visit(value.id);
+      const media = value as JsonRecord;
+      visit(media.url);
+      visit(media.href);
+      if (typeof media.id === 'string' && media.url === undefined && media.href === undefined) visit(media.id);
     }
   };
   for (const field of fields) visit(object?.[field]);
@@ -144,11 +193,12 @@ const collectMediaUrls = (object, fields = MEDIA_FIELDS) => {
  * its `url`, where receiving servers look for the bytes to fetch. Rewriting
  * the id would give the attachment a different, expiring identity per post.
  */
-const rewriteMediaUrls = (object, replace) => {
-  const rewrite = value => {
-    if (typeof value === 'string') return replace(value);
-    if (Array.isArray(value)) return value.map(rewrite);
-    if (value && typeof value === 'object') {
+const rewriteMediaUrls = (object: JsonRecord, replace: (url: string) => string): JsonRecord => {
+  const rewrite = (input: unknown): unknown => {
+    if (typeof input === 'string') return replace(input);
+    if (Array.isArray(input)) return input.map(rewrite);
+    if (input && typeof input === 'object') {
+      const value = input as JsonRecord;
       const next = { ...value };
       if (value.url !== undefined) next.url = rewrite(value.url);
       if (value.href !== undefined) next.href = rewrite(value.href);
@@ -158,7 +208,7 @@ const rewriteMediaUrls = (object, replace) => {
       }
       return next;
     }
-    return value;
+    return input;
   };
   const next = { ...object };
   for (const field of MEDIA_FIELDS) {
@@ -167,31 +217,39 @@ const rewriteMediaUrls = (object, replace) => {
   return next;
 };
 
-const idOf = value => (typeof value === 'string' ? value : typeof value?.id === 'string' ? value.id : value?.['@id']);
+const idOf = (input: unknown): unknown => {
+  const value = input as Loose;
+  return typeof input === 'string' ? input : typeof value?.id === 'string' ? value.id : value?.['@id'];
+};
 
-const actorOf = (activity, collectionUri) => {
+const actorOf = (activity: Loose, collectionUri: unknown): string | null => {
   if (typeof activity?.actor === 'string') return activity.actor;
-  if (typeof activity?.actor?.id === 'string') return activity.actor.id;
+  const actor = activity?.actor as Loose;
+  if (typeof actor?.id === 'string') return actor.id;
   if (typeof collectionUri === 'string' && collectionUri.endsWith('/outbox')) return collectionUri.slice(0, -7);
   return null;
 };
 
-const baseMimeType = value => (typeof value === 'string' ? value.split(';')[0].trim().toLowerCase() : '');
+const baseMimeType = (value: unknown) =>
+  typeof value === 'string' ? (value.split(';')[0] as string).trim().toLowerCase() : '';
 
 /**
  * A file the media pipeline turned from an animated GIF into a short silent
  * MP4, to be shown like a GIF (services/internal-media-pipeline-api.service.mts).
  */
-const isGifVideoFile = file =>
+const isGifVideoFile = (file: Loose) =>
   ['presentation', 'apods:presentation'].some(key => toArray(file?.[key]).includes('gif')) &&
   baseMimeType(file?.mediaType) === 'video/mp4';
 
 /** The poster frame the pipeline put on the file, when it is on a public media origin. */
-const posterOf = (file, publicOrigins) => {
-  const icon = toArray(file?.icon)[0];
-  const url = typeof icon === 'string' ? icon : typeof icon?.url === 'string' ? icon.url : null;
-  if (!url || !url.startsWith('https://') || isPrivateMediaUrl(url) || !publicOrigins.has(originOf(url))) return null;
-  const poster = { type: 'Image', url };
+const posterOf = (file: Loose, publicOrigins: Set<string>) => {
+  const iconValue = toArray(file?.icon)[0];
+  const icon = iconValue as Loose;
+  const url = typeof iconValue === 'string' ? iconValue : typeof icon?.url === 'string' ? icon.url : null;
+  if (!url || !url.startsWith('https://') || isPrivateMediaUrl(url) || !publicOrigins.has(originOf(url) as string)) {
+    return null;
+  }
+  const poster: { type: string; url: string; mediaType?: string } = { type: 'Image', url };
   if (typeof icon?.mediaType === 'string' && icon.mediaType.startsWith('image/')) poster.mediaType = icon.mediaType;
   return poster;
 };
@@ -214,13 +272,21 @@ const posterOf = (file, publicOrigins) => {
  *    the pod still serves the GIF itself (not processed yet, or no copy it
  *    can send readers to), the attachment stays as written.
  */
-const describeProcessedFiles = async (ctx, files, { includeDigest, delivery }) => {
-  const described = new Map();
+const describeProcessedFiles = async (
+  ctx: AudienceContext,
+  files: Set<string>,
+  { includeDigest, delivery }: { includeDigest: boolean; delivery: Delivery }
+) => {
+  const described = new Map<string, MediaFacts>();
   for (const resourceUri of files) {
     try {
-      const file = await ctx.call('ldp.resource.get', { resourceUri, accept: 'application/ld+json', webId: 'system' });
-      const info = {};
-      for (const key of ['width', 'height']) {
+      const file = (await ctx.call('ldp.resource.get', {
+        resourceUri,
+        accept: 'application/ld+json',
+        webId: 'system'
+      })) as Loose;
+      const info: MediaFacts = {};
+      for (const key of ['width', 'height'] as const) {
         const value = Number(file?.[key]);
         if (Number.isInteger(value) && value > 0) info[key] = value;
       }
@@ -235,7 +301,8 @@ const describeProcessedFiles = async (ctx, files, { includeDigest, delivery }) =
           // Readers get the processed copy: its type always, its digest when
           // the pipeline recorded one for exactly those bytes (not for a
           // video's playback rendition).
-          if (typeof file.mediaType === 'string') info.mediaType = file.mediaType;
+          if (typeof (file as JsonRecord).mediaType === 'string')
+            info.mediaType = (file as JsonRecord).mediaType as string;
           const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
           if (digest) info.digestMultibase = digest;
         }
@@ -252,7 +319,7 @@ const describeProcessedFiles = async (ctx, files, { includeDigest, delivery }) =
         }
         if (readerDeliveryUrl(file, resourceUri, { isPublic: fileIsPublic, ...delivery })) {
           info.type = 'Video';
-          info.mediaType = file.mediaType;
+          info.mediaType = (file as JsonRecord).mediaType as string;
           info.presentation = 'gif';
           const poster = posterOf(file, delivery.origins.publicOrigins);
           if (poster) info.icon = poster;
@@ -267,15 +334,16 @@ const describeProcessedFiles = async (ctx, files, { includeDigest, delivery }) =
 };
 
 /** Adds what is known about each file to the attachment/image objects that point at it; the poster's own values win. */
-const addMediaDescriptions = (object, described) => {
-  const describe = value => {
-    if (Array.isArray(value)) return value.map(describe);
-    if (!value || typeof value !== 'object') return value;
+const addMediaDescriptions = (object: JsonRecord, described: Map<string, MediaFacts>): JsonRecord => {
+  const describe = (input: unknown): unknown => {
+    if (Array.isArray(input)) return input.map(describe);
+    if (!input || typeof input !== 'object') return input;
+    const value = input as JsonRecord;
     const url = typeof value.url === 'string' ? value.url : typeof value.href === 'string' ? value.href : null;
     const info = url ? described.get(splitCapability(url).uri) : null;
     if (!info) return value;
     const { digestMultibase, mediaType, type, presentation, icon, ...facts } = info;
-    const next = { ...value };
+    const next: JsonRecord = { ...value };
     for (const [key, fieldValue] of Object.entries(facts)) {
       if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = fieldValue;
     }
@@ -300,12 +368,12 @@ const addMediaDescriptions = (object, described) => {
   return next;
 };
 
-const MediaAudienceMiddleware = ({
+export const MediaAudienceMiddleware = ({
   baseUrl,
   settings: settingsOverride,
   origins: originsOverride,
   bindingSecret: bindingSecretOverride
-} = {}) => {
+}: MediaAudienceOptions = {}) => {
   // The same origins and binding key MediaFileAccessMiddleware redirects with.
   const origins = originsOverride || readMediaOrigins();
   const bindingSecret = bindingSecretOverride ?? readBindingSecret();
@@ -327,11 +395,11 @@ const MediaAudienceMiddleware = ({
    * public read is never taken back.
    * In-process: posts handled by another node don't see these holds.
    */
-  const publicHolds = new Map();
+  const publicHolds = new Map<string, HoldEntry>();
 
   /** Makes files public before delivery; returns the holds to release. */
-  const holdPublic = async (ctx, files, logger) => {
-    const held = [];
+  const holdPublic = async (ctx: AudienceContext, files: Iterable<string>, logger: Logger) => {
+    const held: Hold[] = [];
     for (const resourceUri of files) {
       const entry = publicHolds.get(resourceUri) || { holders: 0, revocable: false, succeeded: false };
       entry.holders += 1;
@@ -349,14 +417,14 @@ const MediaAudienceMiddleware = ({
         entry.revocable = true;
         hold.granted = true;
       } catch (error) {
-        logger.error(`[MediaAudience] Could not make ${resourceUri} public: ${error.message}`);
+        logger.error(`[MediaAudience] Could not make ${resourceUri} public: ${(error as Error).message}`);
       }
     }
     return held;
   };
 
   /** Releases holds; on failure, takes back grants no other post still relies on. */
-  const releasePublic = async (ctx, held, succeeded, logger) => {
+  const releasePublic = async (ctx: AudienceContext, held: Hold[], succeeded: boolean, logger: Logger) => {
     for (const { resourceUri } of held) {
       const entry = publicHolds.get(resourceUri);
       if (!entry) continue;
@@ -372,7 +440,9 @@ const MediaAudienceMiddleware = ({
           webId: 'system'
         });
       } catch (revokeError) {
-        logger.error(`[MediaAudience] Could not take back public read on ${resourceUri}: ${revokeError.message}`);
+        logger.error(
+          `[MediaAudience] Could not take back public read on ${resourceUri}: ${(revokeError as Error).message}`
+        );
       }
     }
   };
@@ -383,20 +453,30 @@ const MediaAudienceMiddleware = ({
    * for a public post (asked for here, before delivery). Returns the files
    * promoted here, so they are not promoted a second time after delivery.
    */
-  const holdForGifResults = async (ctx, files, { isPublic, settings, logger }) => {
-    const promoted = new Set();
+  const holdForGifResults = async (
+    ctx: AudienceContext,
+    files: Set<string>,
+    { isPublic, settings, logger }: { isPublic: boolean; settings: MediaPrivacySettings; logger: Logger }
+  ) => {
+    const promoted = new Set<string>();
     if (!(settings.gifHoldMs > 0)) return promoted;
-    const readFile = async resourceUri => {
+    const readFile = async (resourceUri: string) => {
       try {
-        return await ctx.call('ldp.resource.get', { resourceUri, accept: 'application/ld+json', webId: 'system' });
+        return (await ctx.call('ldp.resource.get', {
+          resourceUri,
+          accept: 'application/ld+json',
+          webId: 'system'
+        })) as Loose;
       } catch {
         return null;
       }
     };
-    const pipelineVisibility = file => file?.['apods:mediaPipelineVisibility'] ?? file?.mediaPipelineVisibility;
-    const isReady = file => (isPublic ? pipelineVisibility(file) === 'public' : Boolean(pipelineVisibility(file)));
+    const pipelineVisibility = (file: Loose) =>
+      file?.['apods:mediaPipelineVisibility'] ?? file?.mediaPipelineVisibility;
+    const isReady = (file: Loose) =>
+      isPublic ? pipelineVisibility(file) === 'public' : Boolean(pipelineVisibility(file));
 
-    const waiting = new Set();
+    const waiting = new Set<string>();
     for (const resourceUri of files) {
       const file = await readFile(resourceUri);
       if (!file || baseMimeType(file['semapps:mimeType'] ?? file.mimeType) !== 'image/gif' || isReady(file)) continue;
@@ -415,12 +495,16 @@ const MediaAudienceMiddleware = ({
     if (isPublic) {
       for (const resourceUri of [...waiting]) {
         try {
-          const { queued } = (await ctx.call('media-pipeline-emitter.promote', { resourceUri })) || {};
+          const { queued } = ((await ctx.call('media-pipeline-emitter.promote', { resourceUri })) || {}) as {
+            queued?: unknown;
+          };
           if (queued) promoted.add(resourceUri);
           else waiting.delete(resourceUri);
         } catch (error) {
           waiting.delete(resourceUri);
-          logger.warn(`[MediaAudience] Could not promote ${resourceUri} to the public tier: ${error.message}`);
+          logger.warn(
+            `[MediaAudience] Could not promote ${resourceUri} to the public tier: ${(error as Error).message}`
+          );
         }
       }
     }
@@ -441,18 +525,18 @@ const MediaAudienceMiddleware = ({
   };
 
   /** Asks the pipeline to promote files, all at once; waits at most promoteWaitMs. */
-  const promoteAll = async (ctx, files, settings, logger) => {
+  const promoteAll = async (ctx: AudienceContext, files: string[], settings: MediaPrivacySettings, logger: Logger) => {
     if (files.length === 0) return;
     const promotions = Promise.all(
       files.map(resourceUri =>
         Promise.resolve()
           .then(() => ctx.call('media-pipeline-emitter.promote', { resourceUri }))
-          .catch(error =>
+          .catch((error: Error) =>
             logger.warn(`[MediaAudience] Could not promote ${resourceUri} to the public tier: ${error.message}`)
           )
       )
     );
-    let timer;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const waited = new Promise(resolve => {
       timer = setTimeout(resolve, Math.max(0, settings.promoteWaitMs ?? 3000));
       if (typeof timer.unref === 'function') timer.unref();
@@ -462,11 +546,11 @@ const MediaAudienceMiddleware = ({
   };
 
   /** Local semapps:File resources in the actor's own pod, keyed by bare URI. */
-  const resolveOwnFiles = async (ctx, actorUri, urls) => {
-    const files = new Set();
+  const resolveOwnFiles = async (ctx: AudienceContext, actorUri: string, urls: string[]) => {
+    const files = new Set<string>();
     for (const url of urls) {
       const { uri } = splitCapability(url);
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(uri);
       } catch {
@@ -484,7 +568,7 @@ const MediaAudienceMiddleware = ({
     return files;
   };
 
-  const isLocalUri = uri => {
+  const isLocalUri = (uri: unknown) => {
     if (typeof uri !== 'string') return false;
     try {
       return !baseOrigin || new URL(uri).origin === baseOrigin;
@@ -494,9 +578,9 @@ const MediaAudienceMiddleware = ({
   };
 
   /** Profile files (icon, image) of an actor object that are files in the actor's own pod. */
-  const profileFiles = async (ctx, actorUri, actor) => {
-    const urls = collectMediaUrls(actor, PROFILE_FIELDS);
-    return urls.length === 0 ? new Set() : resolveOwnFiles(ctx, actorUri, urls);
+  const profileFiles = async (ctx: AudienceContext, actorUri: string, actor: unknown) => {
+    const urls = collectMediaUrls(actor as Loose, PROFILE_FIELDS);
+    return urls.length === 0 ? new Set<string>() : resolveOwnFiles(ctx, actorUri, urls);
   };
 
   /**
@@ -506,24 +590,25 @@ const MediaAudienceMiddleware = ({
    * back if the write fails); a PATCH, or a PUT with a non-JSON body, is read
    * back after the write.
    */
-  const profileWriteHandler = (next, action) => async ctx => {
+  const profileWriteHandler = (next: ActionHandler, action: { name: string }) => async (ctx: AudienceContext) => {
     const isPut = action.name === 'ldp.resource.put';
     const writer = ctx.params?.webId || ctx.meta?.webId;
     const resourceUri = isPut ? idOf(ctx.params?.resource) : ctx.params?.resourceUri;
     if (typeof writer !== 'string' || writer !== resourceUri || !isLocalUri(resourceUri)) return next(ctx);
+    const actorUri = resourceUri as string;
 
     const logger = ctx.service?.logger || console;
     const settings = settingsOverride || readMediaPrivacySettings();
-    let held = [];
+    let held: Hold[] = [];
     try {
       if (isPut && !ctx.params.body) {
-        held = await holdPublic(ctx, await profileFiles(ctx, resourceUri, ctx.params.resource), logger);
+        held = await holdPublic(ctx, await profileFiles(ctx, actorUri, ctx.params.resource), logger);
       }
     } catch (error) {
-      logger.warn(`[MediaAudience] Could not resolve profile media: ${error.message}`);
+      logger.warn(`[MediaAudience] Could not resolve profile media: ${(error as Error).message}`);
     }
 
-    let result;
+    let result: unknown;
     try {
       result = await next(ctx);
     } catch (error) {
@@ -539,7 +624,7 @@ const MediaAudienceMiddleware = ({
           accept: 'application/ld+json',
           webId: 'system'
         });
-        const after = await holdPublic(ctx, await profileFiles(ctx, resourceUri, actor), logger);
+        const after = await holdPublic(ctx, await profileFiles(ctx, actorUri, actor), logger);
         await releasePublic(ctx, after, true, logger);
         held = held.concat(after);
       }
@@ -550,18 +635,18 @@ const MediaAudienceMiddleware = ({
         logger
       );
     } catch (error) {
-      logger.error(`[MediaAudience] Could not make profile media public: ${error.message}`);
+      logger.error(`[MediaAudience] Could not make profile media public: ${(error as Error).message}`);
     }
     return result;
   };
 
   return {
     name: 'MediaAudienceMiddleware',
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       if (LDP_WRITE_ACTIONS.has(action.name)) return profileWriteHandler(next, action);
       if (action.name !== 'activitypub.outbox.post') return next;
 
-      return async ctx => {
+      return async (ctx: AudienceContext) => {
         if (!ctx.params || typeof ctx.params !== 'object') return next(ctx);
         const { collectionUri, ...posted } = ctx.params;
         // A bare object (a Note, an Article...) is wrapped in a Create by the
@@ -580,16 +665,17 @@ const MediaAudienceMiddleware = ({
         // onto the Create by object.wrap, so nobody receives the post that way.
         const blindRecipients = bare ? [] : [...toArray(posted.bto), ...toArray(posted.bcc)];
         /** The object carrying the media, as it currently stands in ctx.params. */
-        const postedObject = () => {
-          if (!bare) return ctx.params.object;
+        const postedObject = (): JsonRecord => {
+          if (!bare) return ctx.params.object as JsonRecord;
+          // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the outbox address is not part of the object
           const { collectionUri: _collectionUri, ...object } = ctx.params;
           return object;
         };
-        const setPostedObject = object => {
+        const setPostedObject = (object: JsonRecord) => {
           ctx.params = bare ? { ...(collectionUri ? { collectionUri } : {}), ...object } : { ...ctx.params, object };
         };
 
-        const urls = collectMediaUrls(activity.object);
+        const urls = collectMediaUrls(activity.object as Loose);
         if (urls.length === 0) return next(ctx);
 
         const actorUri = actorOf(activity, collectionUri);
@@ -602,11 +688,11 @@ const MediaAudienceMiddleware = ({
         const isProfileUpdate = typesOf(activity).includes('Update') && idOf(activity.object) === actorUri;
         const isPublic = isProfileUpdate || isPublicActivity(activity);
 
-        let files;
+        let files: Set<string>;
         try {
           files = await resolveOwnFiles(ctx, actorUri, urls);
         } catch (error) {
-          logger.warn(`[MediaAudience] Could not resolve attached files: ${error.message}`);
+          logger.warn(`[MediaAudience] Could not resolve attached files: ${(error as Error).message}`);
           return next(ctx);
         }
         if (files.size === 0) return next(ctx);
@@ -631,11 +717,11 @@ const MediaAudienceMiddleware = ({
 
         // An uploaded GIF may become a video: wait for the pipeline's result so
         // the post goes out describing what its readers will get.
-        let promotedEarly = new Set();
+        let promotedEarly = new Set<string>();
         try {
           promotedEarly = await holdForGifResults(ctx, files, { isPublic, settings, logger });
         } catch (error) {
-          logger.warn(`[MediaAudience] Could not wait for the media pipeline: ${error.message}`);
+          logger.warn(`[MediaAudience] Could not wait for the media pipeline: ${(error as Error).message}`);
         }
 
         // Size, duration and placeholder for every post; for a public post,
@@ -648,7 +734,7 @@ const MediaAudienceMiddleware = ({
         });
         if (described.size > 0) setPostedObject(addMediaDescriptions(postedObject(), described));
 
-        let result;
+        let result: unknown;
         try {
           result = await next(ctx);
         } catch (error) {
@@ -689,7 +775,9 @@ const MediaAudienceMiddleware = ({
             }
           }
         } catch (error) {
-          logger.error(`[MediaAudience] Could not share attached files with the post's audience: ${error.message}`);
+          logger.error(
+            `[MediaAudience] Could not share attached files with the post's audience: ${(error as Error).message}`
+          );
         }
 
         return result;
@@ -697,7 +785,3 @@ const MediaAudienceMiddleware = ({
     }
   };
 };
-
-module.exports = MediaAudienceMiddleware;
-module.exports.collectMediaUrls = collectMediaUrls;
-module.exports.isPublicActivity = isPublicActivity;

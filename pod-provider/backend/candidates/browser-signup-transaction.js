@@ -1,5 +1,5 @@
 'use strict';
-const { isHostedStaging } = require('../utils/paper-release-mode');
+const { isHostedStaging } = require('../utils/paper-release-mode.mts');
 
 const crypto = require('node:crypto');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;

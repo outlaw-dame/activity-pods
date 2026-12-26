@@ -9,7 +9,7 @@ on:
     paths:
       - '.github/workflows/apdm-phase11-query-attribution.yml'
       - '.github/workflows/apdm-phase11-run-locator.yml'
-      - 'pod-provider/backend/lib/apdm-phase11-query-attribution.js'
+      - 'pod-provider/backend/lib/apdm-phase11-query-attribution.mts'
       - 'pod-provider/backend/scripts/apdm-phase11-*.js'
       - 'pod-provider/backend/tests/apdm-phase11-*.test.js'
       - 'pod-provider/backend/docs/apdm-phase11-query-attribution.md'

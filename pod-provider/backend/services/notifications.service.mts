@@ -1087,6 +1087,10 @@ const NotificationsService = {
                 // An app's device gets pushes only while the app may still read the account's notifications.
                 const allowed = await this.appMayRead(sub.client, account);
                 if (allowed === false) {
+                  this.logger.warn('[notifications] Device dropped: its app may no longer read notifications', {
+                    account,
+                    client: sub.client
+                  });
                   await pushStore.failed(sub.id, true);
                   continue;
                 }
@@ -1116,7 +1120,18 @@ const NotificationsService = {
                     topic: topicOf(row)
                   },
                   keys,
-                  this.settings.vapidSubject
+                  this.settings.vapidSubject,
+                  undefined,
+                  failure =>
+                    this.logger.warn('[notifications] Push refused', {
+                      account,
+                      kind: row.kind,
+                      host: failure.host,
+                      status: failure.status,
+                      reason: failure.reason,
+                      error: failure.error,
+                      dropped: failure.outcome === 'gone'
+                    })
                 );
                 if (outcome === 'sent') await pushStore.delivered(sub.id);
                 else await pushStore.failed(sub.id, outcome === 'gone');

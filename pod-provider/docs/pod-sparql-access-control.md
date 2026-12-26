@@ -76,7 +76,7 @@ Settings (all optional; an invalid value fails at the first query):
 
 Cost: each application query copies the readable data first, so its cost grows with the size of the application's grants, not with the query. That is the price of guaranteeing the result. A per-application cache of the copied data, invalidated on writes to the granted containers, is the natural next step if this endpoint becomes hot.
 
-Tests: `tests/app-sparql-access.test.js` covers access decisions, scope, result shapes, refused query forms, limits and the timeout. Its fixture is a real Oxigraph store answering the sandbox's real queries. The sandbox was also run against Fuseki 3.17.0 with a plain TDB2 dataset, including one resource per copy chunk to check blank-node scoping.
+Tests: `tests/app-sparql-access.test.ts` covers access decisions, scope, result shapes, refused query forms, limits and the timeout. Its fixture is a real Oxigraph store answering the sandbox's real queries. The sandbox was also run against Fuseki 3.17.0 with a plain TDB2 dataset, including one resource per copy chunk to check blank-node scoping.
 
 ## Jena text search
 

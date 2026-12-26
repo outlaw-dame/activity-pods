@@ -31,8 +31,8 @@ on:
       - 'pod-provider/backend/services/activitypub-blocked-collection.service.mts'
       - 'pod-provider/backend/services/activitypub-muted-collection.service.mts'
       - 'pod-provider/backend/services/mail-notifications.mts'
-      - 'pod-provider/backend/tests/activitypub-collection-dataset-context.test.js'
-      - 'pod-provider/backend/tests/apdm-phase8-*.test.js'
+      - 'pod-provider/backend/tests/activitypub-collection-dataset-context.test.ts'
+      - 'pod-provider/backend/tests/apdm-phase8-*.test.[jt]s'
       - 'pod-provider/backend/tests/mail-notifications-actor-uri.test.js'
       - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/docker-compose-phase8.yml'
@@ -69,7 +69,7 @@ jobs:
       # guards that fix has actually landed on this measurement branch.
       - name: Require ActivityPub collection-context regression
         run: |
-          test -f backend/tests/activitypub-collection-dataset-context.test.js || {
+          test -f backend/tests/activitypub-collection-dataset-context.test.ts || {
             echo 'Phase 8 blocked: merge the production collection-context fix/regression before measuring.' >&2
             exit 1
           }

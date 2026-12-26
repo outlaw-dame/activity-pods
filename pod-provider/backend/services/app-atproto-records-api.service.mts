@@ -1,12 +1,12 @@
 /**
- * ATProto record writes for the signed-in account's own apps: POST /api/atproto/records (create) and
- * POST /api/atproto/records/delete.
+ * ATProto record writes for the signed-in account's own apps: POST /api/atproto/records (create),
+ * POST /api/atproto/records/update (posts only) and POST /api/atproto/records/delete.
  *
  * An app signs in to the Pod with Solid-OIDC and holds no ATProto credential, yet a reply, like or repost of a
  * Bluesky post has to be written to the account's ATProto repo. This route lets it do that without ever calling
  * the sidecar's internal routes itself: the Pod checks who is asking, then mints a short-lived session for the
  * account from the sidecar (the same trusted mint the dashboard uses) and writes through the sidecar's own XRPC
- * createRecord / deleteRecord, so the sidecar's write policy, canonical intents and projections all apply.
+ * createRecord / putRecord / deleteRecord, so the sidecar's write policy, canonical intents and projections all apply.
  *
  * Who may write:
  *  - the account itself (its own Pod session), or
@@ -17,6 +17,8 @@
  * is the same right as an ActivityPub Follow through /api/followable (the same acting-account check): it is how an
  * app follows an account that has only a Bluesky identity. The sidecar turns it into one canonical follow, so an
  * account on both networks is followed once, not twice. A follow's subject must be a DID, never the account's own.
+ * Only a post can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
+ * fediverse version with it, and refuses the edit where AT_POST_EDITING=false.
  *
  * Off switch: APP_ATPROTO_RECORDS=false.
  */
@@ -25,7 +27,13 @@ import { resolveActingAccount, type ActingAccountContext } from '../utils/app-ac
 
 const { MoleculerError } = moleculer.Errors;
 
-export const WRITABLE_COLLECTIONS = new Set(['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost', 'app.bsky.graph.follow']);
+export const WRITABLE_COLLECTIONS = new Set([
+  'app.bsky.feed.post',
+  'app.bsky.feed.like',
+  'app.bsky.feed.repost',
+  'app.bsky.graph.follow'
+]);
+const EDITABLE_COLLECTION = 'app.bsky.feed.post';
 const FOLLOW_SUBJECT = /^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253}(%3A[0-9]{1,5})?)$/u;
 const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
 const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
@@ -48,12 +56,14 @@ interface ServiceThis {
   logger: { warn: (...args: unknown[]) => void };
   resolveWriter: (ctx: ApiContext) => Promise<string>;
   mintSession: (canonicalAccountId: string) => Promise<{ accessJwt: string; did: string }>;
+  recordExists: (repo: string, collection: string, rkey: string) => Promise<boolean>;
   xrpc: (nsid: string, accessJwt: string, body: object) => Promise<{ status: number; body: Record<string, unknown> }>;
 }
 
 export function upstreamFromEnv(env: NodeJS.ProcessEnv = process.env): string {
   const upstream = new URL(env.ATPROTO_XRPC_UPSTREAM_URL || DEFAULT_UPSTREAM);
-  if (upstream.protocol !== 'http:' && upstream.protocol !== 'https:') throw new Error('ATPROTO_XRPC_UPSTREAM_URL must be http(s)');
+  if (upstream.protocol !== 'http:' && upstream.protocol !== 'https:')
+    throw new Error('ATPROTO_XRPC_UPSTREAM_URL must be http(s)');
   return upstream.origin;
 }
 
@@ -123,7 +133,8 @@ const AppAtprotoRecordsApiService = {
   },
   async started(this: ServiceThis) {
     if (!this.settings.enabled) return;
-    if (!this.settings.token) this.logger.warn('[app-atproto-records-api] No ACTIVITYPODS_TOKEN: app ATProto writes are refused');
+    if (!this.settings.token)
+      this.logger.warn('[app-atproto-records-api] No ACTIVITYPODS_TOKEN: app ATProto writes are refused');
     await this.broker.call('api.addRoute', {
       route: {
         name: 'app-atproto-records',
@@ -134,6 +145,7 @@ const AppAtprotoRecordsApiService = {
         onBeforeCall: (ctx: ApiContext) => noStore(ctx),
         aliases: {
           'POST /': 'app-atproto-records-api.create',
+          'POST /update': 'app-atproto-records-api.update',
           'POST /delete': 'app-atproto-records-api.remove'
         }
       },
@@ -152,7 +164,36 @@ const AppAtprotoRecordsApiService = {
         }
         return relay(
           ctx,
-          await this.xrpc('com.atproto.repo.createRecord', session.accessJwt, { repo: session.did, collection, rkey, record })
+          await this.xrpc('com.atproto.repo.createRecord', session.accessJwt, {
+            repo: session.did,
+            collection,
+            rkey,
+            record
+          })
+        );
+      }
+    },
+    update: {
+      async handler(this: ServiceThis, ctx: ApiContext) {
+        const { collection, rkey } = validateTarget(ctx.params);
+        if (collection !== EDITABLE_COLLECTION) {
+          throw new MoleculerError('Only posts can be updated', 400, 'InvalidRequest');
+        }
+        const record = validateRecord(collection, ctx.params.record);
+        const account = await this.resolveWriter(ctx);
+        const session = await this.mintSession(account);
+        // putRecord makes a record that isn't there: an edit must not bring a deleted post back.
+        if (!(await this.recordExists(session.did, collection, rkey))) {
+          throw new MoleculerError('There is no such post', 404, 'RecordNotFound');
+        }
+        return relay(
+          ctx,
+          await this.xrpc('com.atproto.repo.putRecord', session.accessJwt, {
+            repo: session.did,
+            collection,
+            rkey,
+            record
+          })
         );
       }
     },
@@ -161,7 +202,10 @@ const AppAtprotoRecordsApiService = {
         const { collection, rkey } = validateTarget(ctx.params);
         const account = await this.resolveWriter(ctx);
         const session = await this.mintSession(account);
-        return relay(ctx, await this.xrpc('com.atproto.repo.deleteRecord', session.accessJwt, { repo: session.did, collection, rkey }));
+        return relay(
+          ctx,
+          await this.xrpc('com.atproto.repo.deleteRecord', session.accessJwt, { repo: session.did, collection, rkey })
+        );
       }
     }
   },
@@ -174,23 +218,45 @@ const AppAtprotoRecordsApiService = {
       if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');
       const response = await fetch(new URL('/api/internal/atproto/session', this.settings.upstream), {
         method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${this.settings.token}` },
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          authorization: `Bearer ${this.settings.token}`
+        },
         body: JSON.stringify({ canonicalAccountId }),
         redirect: 'error',
         signal: AbortSignal.timeout(TIMEOUT_MS)
       });
       const payload = (await response.json().catch(() => ({}))) as { accessJwt?: unknown; did?: unknown };
       if (response.status === 404) throw new MoleculerError('This account has no ATProto identity', 404, 'NotFound');
-      if (response.status === 403) throw new MoleculerError('This account cannot write ATProto records here', 403, 'Forbidden');
+      if (response.status === 403)
+        throw new MoleculerError('This account cannot write ATProto records here', 403, 'Forbidden');
       if (!response.ok || typeof payload.accessJwt !== 'string' || typeof payload.did !== 'string') {
         throw new MoleculerError('ATProto writes are unavailable', 502, 'UpstreamFailure');
       }
       return { accessJwt: payload.accessJwt, did: payload.did };
     },
+    async recordExists(this: ServiceThis, repo: string, collection: string, rkey: string) {
+      const url = new URL('/xrpc/com.atproto.repo.getRecord', this.settings.upstream);
+      url.search = new URLSearchParams({ repo, collection, rkey }).toString();
+      const response = await fetch(url, {
+        headers: { accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(TIMEOUT_MS)
+      });
+      if (response.ok) return true;
+      const { error } = (await response.json().catch(() => ({}))) as { error?: unknown };
+      if (error === 'RecordNotFound') return false;
+      throw new MoleculerError('ATProto writes are unavailable', 502, 'UpstreamFailure');
+    },
     async xrpc(this: ServiceThis, nsid: string, accessJwt: string, body: object) {
       const response = await fetch(new URL(`/xrpc/${nsid}`, this.settings.upstream), {
         method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${accessJwt}` },
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          authorization: `Bearer ${accessJwt}`
+        },
         body: JSON.stringify(body),
         redirect: 'error',
         signal: AbortSignal.timeout(TIMEOUT_MS)

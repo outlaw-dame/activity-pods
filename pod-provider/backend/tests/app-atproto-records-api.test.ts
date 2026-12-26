@@ -230,3 +230,62 @@ describe('create', () => {
     });
   });
 });
+
+describe('update', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  const post = { $type: 'app.bsky.feed.post', text: 'Edited', createdAt: '2026-12-26T05:00:00.000Z' };
+  const update = (params: Record<string, unknown>, held: Response) => {
+    const calls: string[] = [];
+    const bodies: unknown[] = [];
+    global.fetch = jest.fn(async (url, init) => {
+      calls.push(String(url));
+      if (init?.body) bodies.push(JSON.parse(init.body as string));
+      if (String(url).endsWith('/session'))
+        return new Response(JSON.stringify({ accessJwt: 'jwt', did: 'did:plc:alice' }), { status: 200 });
+      if (String(url).includes('getRecord')) return held;
+      return new Response(JSON.stringify({ uri: 'at://did:plc:alice/app.bsky.feed.post/p1', cid: 'new' }), {
+        status: 200
+      });
+    });
+    const ctx = ctxFor({ webId: APP, impersonatedUser: ALICE, params });
+    return { calls, bodies, answer: service.actions.update.handler.call(instance(), ctx) };
+  };
+
+  test('puts the new text in place of the post in the account’s own repo', async () => {
+    const { calls, bodies, answer } = update(
+      { collection: 'app.bsky.feed.post', rkey: 'p1', record: post, repo: 'did:plc:someone-else' },
+      new Response('{}', { status: 200 })
+    );
+    await expect(answer).resolves.toEqual({ uri: 'at://did:plc:alice/app.bsky.feed.post/p1', cid: 'new' });
+    expect(calls[1]).toContain('getRecord?repo=did%3Aplc%3Aalice&collection=app.bsky.feed.post&rkey=p1');
+    expect(calls[2]).toBe('http://sidecar.internal:8080/xrpc/com.atproto.repo.putRecord');
+    expect(bodies[1]).toEqual({
+      repo: 'did:plc:alice',
+      collection: 'app.bsky.feed.post',
+      rkey: 'p1',
+      record: post
+    });
+  });
+
+  test('never brings back a post that is gone, nor writes when the repo can’t be read', async () => {
+    const params = { collection: 'app.bsky.feed.post', rkey: 'p1', record: post };
+    const gone = update(params, new Response(JSON.stringify({ error: 'RecordNotFound' }), { status: 404 }));
+    await expect(gone.answer).rejects.toMatchObject({ code: 404, type: 'RecordNotFound' });
+    const down = update(params, new Response('', { status: 503 }));
+    await expect(down.answer).rejects.toMatchObject({ code: 502 });
+    expect([...gone.calls, ...down.calls].some(url => url.includes('putRecord'))).toBe(false);
+  });
+
+  test('changes posts only', async () => {
+    const { calls, answer } = update(
+      { collection: 'app.bsky.feed.like', rkey: 'l1', record: { $type: 'app.bsky.feed.like' } },
+      new Response('{}')
+    );
+    await expect(answer).rejects.toThrow('Only posts');
+    expect(calls).toEqual([]);
+  });
+});

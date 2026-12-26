@@ -1,24 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useMemo } from 'react';
 import { useGetList } from 'react-admin';
-import type { RaRecord, UseGetListHookValue } from 'react-admin';
+import type { RaRecord } from 'react-admin';
 
-const useTrustedApps = () => {
-  const [trustedApps, setTrustedApps] = useState<string[]>([]);
-
-  // react-admin 4's useGetList returns no isLoaded (a react-admin 3 name), so it is read here as an optional value.
-  const { data, isLoaded } = useGetList('TrustedApp', {
+/** The ids of the apps in the trusted-app directory: each one is the app's description URI, its client_id. */
+const useTrustedApps = (): string[] => {
+  const { data } = useGetList<RaRecord>('TrustedApp', {
     pagination: { page: 1, perPage: 1000 }
-  }) as UseGetListHookValue<RaRecord> & {
-    isLoaded?: boolean;
-  };
-
-  useEffect(() => {
-    if (isLoaded) {
-      setTrustedApps(Object.values(data!).map(app => app['apods:baseUrl']));
-    }
-  }, [isLoaded, data, setTrustedApps]);
-
-  return trustedApps;
+  });
+  return useMemo(() => (data ?? []).map(app => String(app.id)), [data]);
 };
 
 export default useTrustedApps;

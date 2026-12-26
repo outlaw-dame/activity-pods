@@ -167,8 +167,8 @@ const ApplicationCard = ({ app, isTrustedApp, isRegistered }: ApplicationCardPro
       )}
       {openSettings && (
         <AppSettingsDialog
-          // remoteApp is unset until the app's description has loaded; the dialog reads application.id straight away.
-          application={isOffline ? app : remoteApp!} // If the app is offline, show permissions from the locally-stored app
+          // Offline, or until the app's own description has loaded and matches, show the locally-stored app.
+          application={isOffline ? app : shownApp}
           open={openSettings}
           onClose={() => setOpenSettings(false)}
         />

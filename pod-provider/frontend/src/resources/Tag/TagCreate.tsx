@@ -8,7 +8,8 @@ export const TagCreate = (props: CreateProps) => {
   const { identity } = useCheckAuthenticated(undefined);
   if (!identity) return null;
   return (
-    <Create {...props}>
+    // After creating a group, go back to the list of groups.
+    <Create redirect="list" {...props}>
       <TagForm />
     </Create>
   );

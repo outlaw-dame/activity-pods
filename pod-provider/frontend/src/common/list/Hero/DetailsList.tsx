@@ -33,9 +33,8 @@ const DetailsList = ({ children }: { children?: ListedFields }) => {
   return (
     <Box>
       {React.Children.map(children, (field, i) =>
-        field &&
-        (field.props.source ? record[field.props.source] : field.props.value) &&
-        React.isValidElement(field) ? (
+        React.isValidElement<ListedField['props']>(field) &&
+        (field.props.source ? record[field.props.source] : field.props.value) ? (
           <div key={i} className={classes.line}>
             {field.props.label !== false ? (
               <Grid container spacing={3} className={classes.container}>

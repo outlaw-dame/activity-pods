@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { useTranslate, Button, useNotify, useRefresh } from 'react-admin';
-import { Dialog, DialogTitle, DialogActions, DialogContent, IconButton, Alert } from '@mui/material';
+import { Dialog, DialogTitle, DialogActions, DialogContent, IconButton, Alert, LinearProgress } from '@mui/material';
 import useAccessNeeds from '../../hooks/useAccessNeeds';
 import type { AccessNeed, JsonLdDocument } from '../../hooks/useAccessNeeds';
 import AccessNeedsList from '../../common/list/AccessNeedsList';
@@ -122,21 +122,24 @@ const AppSettingsDialog = ({ application, open, onClose }: AppSettingsDialogProp
       <DialogContent sx={{ pb: 0 }}>
         {accessNeedsError ? (
           <Alert severity="warning">{translate('app.helper.cannot_show_permissions_of_offline_app')}</Alert>
-        ) : (
-          // Until grants load, the selection is unset; AccessNeedsList reads it through arrayOf.
+        ) : newAccessNeedsUris ? (
           <>
             <AccessNeedsList
               required
               accessNeeds={requiredAccessNeeds}
-              allowedAccessNeeds={newAccessNeedsUris as string[]}
+              allowedAccessNeeds={newAccessNeedsUris}
               setAllowedAccessNeeds={setNewAccessNeedsUris as Dispatch<SetStateAction<string[]>>}
             />
             <AccessNeedsList
               accessNeeds={optionalAccessNeeds}
-              allowedAccessNeeds={newAccessNeedsUris as string[]}
+              allowedAccessNeeds={newAccessNeedsUris}
               setAllowedAccessNeeds={setNewAccessNeedsUris as Dispatch<SetStateAction<string[]>>}
             />
           </>
+        ) : (
+          // The switches wait for the app's grants and access needs, so a toggle can't act on a selection that isn't
+          // there yet.
+          <LinearProgress />
         )}
       </DialogContent>
       <DialogActions sx={{ px: 3, py: 2 }}>

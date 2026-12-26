@@ -28,7 +28,7 @@ const IgnoreContactRequestButton = ({ activity, refetch, children, ...rest }: Co
   if (!activity) return null;
 
   return (
-    <Button onClick={ignore} {...(rest as ButtonProps)}>
+    <Button onClick={ignore} {...rest}>
       {children || translate('app.action.ignore_contact_request')}
     </Button>
   );

@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import type { ComponentProps } from 'react';
 import {
   DateField,
   useTranslate,
@@ -11,7 +10,7 @@ import {
   useRecordContext
 } from 'react-admin';
 import type { ButtonProps } from 'react-admin';
-import type { SxProps, Theme } from '@mui/material/styles';
+import type { Theme } from '@mui/material/styles';
 import { useParams, useSearchParams, useLocation, Link } from 'react-router-dom';
 import { useWebfinger } from '@semapps/activitypub-components';
 import { MapField } from '@semapps/geo-components';
@@ -30,11 +29,6 @@ import ShowView from '../../layout/ShowView';
 import ValueField from '../../common/fields/ValueField';
 import useActor from '../../hooks/useActor';
 import type { ProfileField } from '../../profileMetadata';
-
-// ValueField hands every other prop to its <span>, sx included (where MUI doesn't read it); its type omits sx.
-const ValueFieldWithSx = ValueField as (
-  props: ComponentProps<typeof ValueField> & { sx?: SxProps<Theme> }
-) => ReturnType<typeof ValueField>;
 
 const EditPrivateProfileButton = (props: ButtonProps) => {
   const record = useRecordContext();
@@ -108,7 +102,7 @@ const NetworkActorPage = () => {
             <Hero image={actor.image}>
               <ValueField value={actor.name} label={translate('resources.Profile.fields.vcard:given-name')} />
               <ValueField value={actor.webfinger} label={translate('resources.Actor.fields.preferredUsername')} />
-              <ValueFieldWithSx
+              <ValueField
                 value={actor.summary}
                 label={translate('resources.Profile.fields.vcard:note')}
                 sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', mr: 4 }}

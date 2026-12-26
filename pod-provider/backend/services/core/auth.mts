@@ -228,6 +228,8 @@ async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: Signup
     email,
     password,
     ...this.pickAccountData(rest),
+    // After the picked data: the provider sets this date, never the person signing up.
+    createdAt: new Date().toISOString(),
     // Persist the fence with the password, before a WebID or any external
     // identity effect exists. A failed signup must not become login-ready.
     ...(delegatedDatasetProof

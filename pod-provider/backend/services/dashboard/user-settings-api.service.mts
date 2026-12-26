@@ -639,6 +639,21 @@ interface PodAccount {
   deactivated?: boolean;
 }
 
+/** Runs `task` after the tasks already waiting under `key`, whether those succeeded or not. */
+function runInChain<T>(chains: Map<string, Promise<unknown>>, key: string, task: () => Promise<T>): Promise<T> {
+  const previous = chains.get(key) || Promise.resolve();
+  const run = previous.then(task, task);
+  const settled = run.then(
+    () => undefined,
+    () => undefined
+  );
+  chains.set(key, settled);
+  void settled.then(() => {
+    if (chains.get(key) === settled) chains.delete(key);
+  });
+  return run;
+}
+
 /** What the owner holds of requireDelegatedModerationAccess's answer. */
 interface DelegatedAccess {
   ownerWebId: string;
@@ -775,6 +790,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
+  _followedHashtagsChains?: Map<string, Promise<unknown>>;
   _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
@@ -4008,8 +4024,13 @@ export const UserSettingsApiService = {
       };
     },
 
+    /**
+     * Followed hashtags are one entry of the owner's preferences, so an app reaches them with the scopes that open the
+     * preferences (/apps/moderation/preferences): read:moderation to read, write:moderation to change. They are always
+     * the owner's: a request made with an app's token carries the app in meta.webId, never the person.
+     */
     async listFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const hashtags = await this.getFollowedHashtags(ctx, webId);
 
@@ -4023,13 +4044,15 @@ export const UserSettingsApiService = {
     },
 
     async followHashtag(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const normalizedTag = this.normalizeFollowedHashtagInput(input.tag || input.hashtag);
       const options = this.normalizeHashtagFollowOptions(input.options || input);
 
-      const hashtags = await this.upsertFollowedHashtag(ctx, webId, normalizedTag, options);
+      const hashtags = await this.withFollowedHashtagsLock(webId, () =>
+        this.upsertFollowedHashtag(ctx, webId, normalizedTag, options)
+      );
 
       return {
         data: {
@@ -4041,13 +4064,15 @@ export const UserSettingsApiService = {
     },
 
     async unfollowHashtag(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const fromData = this.requirePlainObject(ctx.params?.data || {}, 'data');
       const rawTag = fromData.tag || fromData.hashtag || ctx.meta?.$query?.tag || ctx.meta?.$query?.hashtag;
       const normalizedTag = this.normalizeFollowedHashtagInput(rawTag);
 
-      const hashtags = await this.removeFollowedHashtag(ctx, webId, normalizedTag);
+      const hashtags = await this.withFollowedHashtagsLock(webId, () =>
+        this.removeFollowedHashtag(ctx, webId, normalizedTag)
+      );
 
       return {
         data: {
@@ -4059,7 +4084,7 @@ export const UserSettingsApiService = {
     },
 
     async importFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const parsed = this.parseHashtagFollowImportInput(input.tags);
@@ -4070,28 +4095,29 @@ export const UserSettingsApiService = {
         input.options && typeof input.options === 'object' ? (input.options as Record<string, unknown>) : {}
       );
 
-      let hashtags = replace ? [] : await this.getFollowedHashtags(ctx, webId);
-      const existingByTag = new Map(hashtags.map(item => [String(item.tag || '').toLowerCase(), item]));
-      let added = 0;
+      const { added, hashtags } = await this.withFollowedHashtagsLock(webId, async () => {
+        const current = replace ? [] : await this.getFollowedHashtags(ctx, webId);
+        const existingByTag = new Map(current.map(item => [String(item.tag || '').toLowerCase(), item]));
+        let newTags = 0;
 
-      for (const rawTag of parsed) {
-        const normalizedTag = this.normalizeFollowedHashtagInput(rawTag);
-        const key = normalizedTag.toLowerCase();
-        if (existingByTag.has(key)) continue;
+        for (const rawTag of parsed) {
+          const normalizedTag = this.normalizeFollowedHashtagInput(rawTag);
+          const key = normalizedTag.toLowerCase();
+          if (existingByTag.has(key)) continue;
 
-        const next = {
-          tag: normalizedTag,
-          displayTag: `#${normalizedTag}`,
-          ...options,
-          createdAt: new Date().toISOString()
-        };
+          existingByTag.set(key, {
+            tag: normalizedTag,
+            displayTag: `#${normalizedTag}`,
+            ...options,
+            createdAt: new Date().toISOString()
+          });
+          newTags += 1;
+        }
 
-        existingByTag.set(key, next);
-        added += 1;
-      }
-
-      hashtags = this.enforceFollowedHashtagLimit([...existingByTag.values()]);
-      await this.setFollowedHashtags(ctx, webId, hashtags);
+        const next = this.enforceFollowedHashtagLimit([...existingByTag.values()]);
+        await this.setFollowedHashtags(ctx, webId, next);
+        return { added: newTags, hashtags: next };
+      });
 
       return {
         data: {
@@ -5230,18 +5256,13 @@ export const UserSettingsApiService = {
     /** Changes to one owner's label preferences run one at a time (each reads, changes and writes one entry). */
     withLabelPreferenceLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
       if (!this._labelPreferenceChains) this._labelPreferenceChains = new Map();
-      const chains = this._labelPreferenceChains;
-      const previous = chains.get(webId) || Promise.resolve();
-      const run = previous.then(task, task);
-      const settled = run.then(
-        () => undefined,
-        () => undefined
-      );
-      chains.set(webId, settled);
-      void settled.then(() => {
-        if (chains.get(webId) === settled) chains.delete(webId);
-      });
-      return run;
+      return runInChain(this._labelPreferenceChains, webId, task);
+    },
+
+    /** The same for one owner's followed hashtags: two quick follows would otherwise each write a list without the other. */
+    withFollowedHashtagsLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
+      if (!this._followedHashtagsChains) this._followedHashtagsChains = new Map();
+      return runInChain(this._followedHashtagsChains, webId, task);
     },
 
     /** The stored label preferences and the Mastodon-style sensitive-media settings, with their entries. */
@@ -8676,8 +8697,13 @@ export const UserSettingsApiService = {
     },
 
     async getFollowedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
-      const preferences = await this.listByContainer(ctx, webId, 'preferences');
+      const unread = { count: 0 };
+      const preferences = await this.listByContainer(ctx, webId, 'preferences', { unread });
       const { pref, resourceUri, duplicateUris } = pickPreference(preferences, HASHTAG_FOLLOWS_PREF_CATEGORY);
+      // The entry that couldn't be read may be the list: taken for an empty one, the next follow would replace it all.
+      if (!resourceUri && unread.count > 0) {
+        throw new MoleculerError('The followed hashtags could not be read', 503, 'FOLLOWED_HASHTAGS_UNREADABLE');
+      }
       const raw = decodePreferenceObject(pref?.value);
       const hashtags = Array.isArray(raw.hashtags) ? raw.hashtags : [];
 

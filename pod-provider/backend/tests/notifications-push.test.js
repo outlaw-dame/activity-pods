@@ -249,25 +249,53 @@ describe('sending to a push service', () => {
 
   test("a refused push is reported with the push service's status and reason, without the device's path", async () => {
     const reports = [];
-    const apple = jest.fn(async () => ({ status: 403, text: async () => JSON.stringify({ reason: 'BadJwtToken' }) }));
+    const { Readable } = require('node:stream');
+    const apple = jest.fn(async () => ({
+      status: 403,
+      body: Readable.from([JSON.stringify({ reason: 'BadJwtToken' })])
+    }));
     expect(
       await sendPush(message('https://93.184.216.34/QGz/secret-device'), keys, 'https://pod.example', apple, r =>
         reports.push(r)
       )
     ).toBe('failed');
     expect(reports).toEqual([{ outcome: 'failed', host: '93.184.216.34', status: 403, reason: 'BadJwtToken' }]);
-    const gone = jest.fn(async () => ({ status: 410, text: async () => '' }));
+    const gone = jest.fn(async () => ({ status: 410, body: Readable.from([]) }));
     await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', gone, r => reports.push(r));
     expect(reports[1]).toMatchObject({ outcome: 'gone', status: 410 });
     const throws = jest.fn(async () => {
-      throw new Error('reset');
+      throw Object.assign(new Error('request to https://93.184.216.34/QGz/secret-device failed, reason: reset'), {
+        code: 'ECONNRESET',
+        type: 'system'
+      });
     });
-    await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', throws, r => reports.push(r));
-    expect(reports[2]).toMatchObject({ outcome: 'failed', error: 'reset' });
+    await sendPush(message('https://93.184.216.34/QGz/secret-device'), keys, 'https://pod.example', throws, r =>
+      reports.push(r)
+    );
+    expect(reports[2]).toEqual({ outcome: 'failed', host: '93.184.216.34', error: 'ECONNRESET system' });
     expect(JSON.stringify(reports)).not.toContain('secret-device');
     const ok = jest.fn(async () => ({ status: 201 }));
     await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', ok, r => reports.push(r));
     expect(reports).toHaveLength(3);
+  });
+
+  test("a refused push's answer is read no further than 2 KB", async () => {
+    const { Readable } = require('node:stream');
+    let pulled = 0;
+    const endless = new Readable({
+      read() {
+        pulled += 1;
+        this.push(Buffer.alloc(1024, 'x'));
+      }
+    });
+    const reports = [];
+    const huge = jest.fn(async () => ({ status: 500, body: endless }));
+    expect(
+      await sendPush(message('https://93.184.216.34/p'), keys, 'https://pod.example', huge, r => reports.push(r))
+    ).toBe('failed');
+    expect(pulled).toBeLessThan(10);
+    expect(endless.destroyed).toBe(true);
+    expect(reports[0].reason).toHaveLength(120);
   });
 
   test('one VAPID header is reused for a push service for under an hour, as Apple asks', () => {

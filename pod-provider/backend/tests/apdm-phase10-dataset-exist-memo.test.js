@@ -1,12 +1,14 @@
 'use strict';
 
-const createMiddleware = require('../middlewares/apdm-local-delivery-dataset-exist-memo');
+const {
+  ApdmLocalDeliveryDatasetExistMemoMiddleware: createMiddleware
+} = require('../middlewares/apdm-local-delivery-dataset-exist-memo.mts');
 const {
   DATASET_EXIST_ACTION,
   LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY,
   getDataset,
   isDatasetMutation
-} = require('../middlewares/apdm-local-delivery-dataset-exist-memo');
+} = require('../middlewares/apdm-local-delivery-dataset-exist-memo.mts');
 
 function action(name) {
   return { name };

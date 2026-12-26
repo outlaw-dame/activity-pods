@@ -1,16 +1,29 @@
-'use strict';
 // A channel file is owner-only, distinct from the existing role configuration.
 // No helper SQL or storage credential enters the provider's channel object.
-const crypto=require('node:crypto');
-const {hostedPeerAuthorization,peerChannelFile,readOwnerOnlyFile}=require('./paper-release-mode');
-const {validateMutualTls}=require('./paper-hosted-helper-transport');
-function refuse(){throw Object.assign(Error('Hosted peer channel refused'),{code:'HOSTED_PEER_CHANNEL_REFUSED'});}
-const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
-function exact(value,fields){
-  return value&&Object.getPrototypeOf(value)===Object.prototype&&
-    Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k));
+import crypto from 'node:crypto';
+import {hostedPeerAuthorization,peerChannelFile,readOwnerOnlyFile} from './paper-release-mode.mts';
+import {validateMutualTls} from './paper-hosted-helper-transport.mts';
+
+/** A helper role's admitted configuration (utils/paper-hosted-helper-config.mts), in the parts read here. */
+interface PeerHelperConfig {
+  authorization: { role: string };
+  assertCurrent: () => unknown;
+  credentials: { providerMacKey?: unknown; issuerMacKey?: unknown; fusekiAdminPassword?: unknown; podDataPassword?: unknown };
+  postgres: { password?: unknown };
 }
-function loadHostedPeerChannel(channel,role,{config,env=process.env,now=()=>Date.now()}={}){
+export interface PeerChannelOptions {
+  config?: PeerHelperConfig;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}
+
+function refuse(): never{throw Object.assign(Error('Hosted peer channel refused'),{code:'HOSTED_PEER_CHANNEL_REFUSED'});}
+const hash=(value: crypto.BinaryLike)=>crypto.createHash('sha256').update(value).digest('hex');
+function exact(value: unknown,fields: readonly string[]): boolean{
+  return (value&&Object.getPrototypeOf(value)===Object.prototype&&
+    Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))) as boolean;
+}
+export function loadHostedPeerChannel(channel: string,role: string,{config,env=process.env,now=()=>Date.now()}: PeerChannelOptions={}){
   try{
     if(role!=='provider'){
       if(!config||config.authorization.role!==role)refuse();
@@ -25,8 +38,8 @@ function loadHostedPeerChannel(channel,role,{config,env=process.env,now=()=>Date
     if(typeof value.macKey!=='string'||! /^[A-Za-z0-9_-]{43}$/u.test(value.macKey))refuse();
     const mac=Buffer.from(value.macKey,'base64url');
     if(mac.length!==32||mac.toString('base64url')!==value.macKey||hash(mac)!==link.macSha256)refuse();
-    if(role==='coordinator'&&(value.macKey!==config.credentials.providerMacKey||
-       value.macKey===config.credentials.issuerMacKey))refuse();
+    if(role==='coordinator'&&(value.macKey!==(config as PeerHelperConfig).credentials.providerMacKey||
+       value.macKey===(config as PeerHelperConfig).credentials.issuerMacKey))refuse();
     if(config&&(value.macKey===config.postgres.password||value.macKey===config.credentials.fusekiAdminPassword||
        value.macKey===config.credentials.podDataPassword))refuse();
     if(typeof value.claimIssuerPublicKeyPem!=='string'||value.claimIssuerPublicKeyPem.length>2048||
@@ -52,4 +65,5 @@ function loadHostedPeerChannel(channel,role,{config,env=process.env,now=()=>Date
     return Object.freeze({transport,macKey:value.macKey,publicKey,providerOrigin:link.providerOrigin,authorization:link,assertCurrent});
   }catch{refuse();}
 }
-module.exports={loadHostedPeerChannel};
+// The candidate proofs import this module whole (import peerChannel from ...), as they did the CommonJS module.
+export default {loadHostedPeerChannel};

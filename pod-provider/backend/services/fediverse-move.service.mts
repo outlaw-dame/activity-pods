@@ -249,9 +249,9 @@ interface FediverseMoveServiceThis {
   assertFetchable(url: string): Promise<void>;
 }
 
-// middlewares/trust-evaluator.js is still CommonJS.
+// middlewares/trust-evaluator.mts is read with require(), as before.
 const require = createRequire(import.meta.url);
-const { findActorDomainBlock } = require('../middlewares/trust-evaluator.js') as {
+const { findActorDomainBlock } = require('../middlewares/trust-evaluator.mts') as {
   findActorDomainBlock: (
     ctx: FediverseMoveCaller,
     webId: string,

@@ -7,7 +7,7 @@ const path = require('path');
 const {
   createPhase11QueryAttribution,
   safeCallerName
-} = require('../lib/apdm-phase11-query-attribution');
+} = require('../lib/apdm-phase11-query-attribution.mts');
 
 describe('APDM Phase 11 broker.call attribution fallback', () => {
   test('uses async call-site lineage only when Moleculer parent and caller metadata are absent', () => {

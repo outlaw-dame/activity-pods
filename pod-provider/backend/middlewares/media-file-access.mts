@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * MediaFileAccessMiddleware
  *
@@ -30,35 +28,72 @@
  * (401/403/404) stay as they were.
  */
 
-const urlJoin = require('url-join');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { readRemoteMediaSettings } = require('../utils/remote-media-links.mts');
-const { MediaTakedownStatus } = require('../utils/media-takedown-status.mts');
-const {
+import urlJoin from 'url-join';
+import { readMediaPrivacySettings } from '../utils/media-privacy-settings.mts';
+import type { MediaPrivacySettings } from '../utils/media-privacy-settings.mts';
+import { readRemoteMediaSettings } from '../utils/remote-media-links.mts';
+import { MediaTakedownStatus } from '../utils/media-takedown-status.mts';
+import {
   bindingOf,
   originOf,
   readBindingSecret,
   readMediaOrigins,
   verifyDeliveryBinding
-} = require('../utils/media-delivery-binding.mts');
-const {
+} from '../utils/media-delivery-binding.mts';
+import type { MediaOrigins } from '../utils/media-delivery-binding.mts';
+import {
   alignedExpiry,
   hasUsableSecret,
   isPrivateMediaUrl,
   signPrivateMediaUrl,
   verifyFileCapability
-} = require('../utils/media-signing.mts');
+} from '../utils/media-signing.mts';
+
+type JsonRecord = Record<string, unknown>;
+/** A pod file as ldp.resource.get returns it, in the parts read here. */
+type MediaFile = JsonRecord | null | undefined;
+interface TakedownCheck {
+  isTakenDown: (urls: { sourceUrl?: string | null; deliveryUrl?: string | null }) => Promise<boolean>;
+}
+/** The parts of a Moleculer Context the middleware reads and writes. */
+interface FileAccessContext {
+  params: JsonRecord;
+  meta: {
+    webId?: string;
+    originalHeaders?: { accept?: string };
+    $responseHeaders?: Record<string, unknown>;
+    $statusCode?: number;
+    $location?: string;
+    [key: string]: unknown;
+  };
+  call: (action: string, params: JsonRecord) => Promise<unknown>;
+}
+type ActionHandler = (ctx: FileAccessContext) => Promise<unknown>;
+export interface ReaderDeliveryOptions {
+  isPublic: boolean;
+  origins: MediaOrigins;
+  bindingSecret: unknown;
+  mediaUrlSigningSecret: unknown;
+}
+export interface MediaFileAccessOptions {
+  baseUrl?: string;
+  settings?: MediaPrivacySettings;
+  takedowns?: TakedownCheck | null;
+  origins?: MediaOrigins;
+  bindingSecret?: string;
+}
 
 const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
-const FILE_TYPE_NAMES = new Set(['semapps:File', SEMAPPS_FILE_TYPE]);
-const RDF_ACCEPTS = new Set(['application/ld+json', 'text/turtle']);
+const FILE_TYPE_NAMES = new Set<unknown>(['semapps:File', SEMAPPS_FILE_TYPE]);
+const RDF_ACCEPTS = new Set<unknown>(['application/ld+json', 'text/turtle']);
 
-const toArray = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
+const toArray = (value: unknown): unknown[] =>
+  value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
 
-const firstString = value => toArray(value).find(item => typeof item === 'string');
+const firstString = (value: unknown) => toArray(value).find((item): item is string => typeof item === 'string');
 
 /** True when the file resource points at the pipeline's public processed copy. */
-const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
+export const isProcessedPublicUrl = (file: MediaFile, deliveryUrl: string | null | undefined, resourceUri: string) => {
   if (!deliveryUrl || deliveryUrl === resourceUri || isPrivateMediaUrl(deliveryUrl)) return false;
   const visibility = file?.['apods:mediaPipelineVisibility'] ?? file?.mediaPipelineVisibility;
   if (visibility !== 'public') return false;
@@ -70,9 +105,9 @@ const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
 };
 
 /** The file's delivery URL, if the pipeline reported it for this file (pod-signed binding) and it is on `allowed` origins. */
-const verifiedDeliveryUrl = (file, resourceUri, allowed, bindingSecret) => {
+const verifiedDeliveryUrl = (file: MediaFile, resourceUri: string, allowed: Set<string>, bindingSecret: unknown) => {
   const deliveryUrl = firstString(file?.url);
-  if (!deliveryUrl || !allowed.has(originOf(deliveryUrl))) return null;
+  if (!deliveryUrl || !allowed.has(originOf(deliveryUrl) as string)) return null;
   return verifyDeliveryBinding(resourceUri, deliveryUrl, bindingOf(file), bindingSecret) ? deliveryUrl : null;
 };
 
@@ -81,9 +116,13 @@ const verifiedDeliveryUrl = (file, resourceUri, allowed, bindingSecret) => {
  * middleware below decides it: the private tier through a signed link, or,
  * for a publicly readable file, the processed public copy. null when the pod
  * serves the uploaded bytes itself. Used to describe a post's attachments by
- * the bytes their readers will get (middlewares/media-audience.js).
+ * the bytes their readers will get (middlewares/media-audience.mts).
  */
-const readerDeliveryUrl = (file, resourceUri, { isPublic, origins, bindingSecret, mediaUrlSigningSecret }) => {
+export const readerDeliveryUrl = (
+  file: MediaFile,
+  resourceUri: string,
+  { isPublic, origins, bindingSecret, mediaUrlSigningSecret }: ReaderDeliveryOptions
+) => {
   const privateUrl = verifiedDeliveryUrl(file, resourceUri, origins.privateOrigins, bindingSecret);
   if (privateUrl && isPrivateMediaUrl(privateUrl) && hasUsableSecret(mediaUrlSigningSecret)) return privateUrl;
   const publicUrl = isPublic ? verifiedDeliveryUrl(file, resourceUri, origins.publicOrigins, bindingSecret) : null;
@@ -93,18 +132,18 @@ const readerDeliveryUrl = (file, resourceUri, { isPublic, origins, bindingSecret
 // Every way a caller can identify itself to the pod.
 const CALLER_VARY = 'Accept, Authorization, Signature, Cookie';
 
-const MediaFileAccessMiddleware = ({
+export const MediaFileAccessMiddleware = ({
   baseUrl,
   settings: settingsOverride,
   takedowns: takedownsOverride,
   origins: originsOverride,
   bindingSecret: bindingSecretOverride
-} = {}) => {
+}: MediaFileAccessOptions = {}) => {
   const pipeline = readRemoteMediaSettings();
   const { publicOrigins, privateOrigins } = originsOverride || readMediaOrigins();
   const bindingSecret = bindingSecretOverride ?? readBindingSecret();
 
-  const takedowns =
+  const takedowns: TakedownCheck | null =
     takedownsOverride === undefined
       ? pipeline.pipelineOrigin && pipeline.token
         ? new MediaTakedownStatus({
@@ -116,29 +155,29 @@ const MediaFileAccessMiddleware = ({
       : takedownsOverride;
   return {
     name: 'MediaFileAccessMiddleware',
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       if (action.name !== 'ldp.api.get') return next;
 
-      return async ctx => {
+      return async (ctx: FileAccessContext) => {
         const { username, slugParts } = ctx.params || {};
         if (!username || !slugParts) return next(ctx);
         if (RDF_ACCEPTS.has(ctx.meta?.originalHeaders?.accept)) return next(ctx);
 
-        const resourceUri = urlJoin(baseUrl, username, ...toArray(slugParts));
+        const resourceUri = urlJoin(baseUrl as string, username as string, ...(toArray(slugParts) as string[]));
 
         // Cheap gate first: only resources whose parent container is registered
         // for semapps:File get the extra checks below. The registry lookup by
         // container URI is in memory; every other LDP GET pays nothing.
         const containerUri = resourceUri.replace(/\/[^/]+\/?$/, '');
         try {
-          const registration = await ctx.call('ldp.registry.getByUri', { containerUri });
+          const registration = (await ctx.call('ldp.registry.getByUri', { containerUri })) as JsonRecord | null;
           const accepted = toArray(registration?.acceptedTypes);
           if (!accepted.some(type => FILE_TYPE_NAMES.has(type))) return next(ctx);
         } catch {
           return next(ctx);
         }
 
-        let types;
+        let types: unknown[];
         try {
           types = toArray(await ctx.call('ldp.resource.getTypes', { resourceUri }));
         } catch {
@@ -150,7 +189,7 @@ const MediaFileAccessMiddleware = ({
         const nowSeconds = Math.floor(Date.now() / 1000);
         const callerWebId = ctx.meta.webId || 'anon';
 
-        let capability = null;
+        let capability: { ok: true; exp: number } | null = null;
         if (typeof ctx.params.cap === 'string') {
           const verdict = verifyFileCapability(resourceUri, ctx.params.cap, {
             secret: settings.capabilitySecret,
@@ -160,13 +199,13 @@ const MediaFileAccessMiddleware = ({
           if (verdict.ok) capability = verdict;
         }
 
-        let file;
+        let file: MediaFile;
         try {
-          file = await ctx.call('ldp.resource.get', {
+          file = (await ctx.call('ldp.resource.get', {
             resourceUri,
             accept: 'application/ld+json',
             webId: capability ? 'system' : callerWebId
-          });
+          })) as MediaFile;
         } catch {
           // Not readable by this caller (or gone): let SemApps answer as before.
           return next(ctx);
@@ -215,12 +254,12 @@ const MediaFileAccessMiddleware = ({
         // original upload from the pod.
         // That makes the answer depend on who asks, so both answers vary on the
         // credentials and the owner's is never stored by a shared cache.
-        const ownerWebId = urlJoin(baseUrl, username);
+        const ownerWebId = urlJoin(baseUrl as string, username as string);
         const publicUrl = isPublic ? verifiedDeliveryUrl(file, resourceUri, publicOrigins, bindingSecret) : null;
         const answerDependsOnCaller = Boolean(publicUrl) && isProcessedPublicUrl(file, publicUrl, resourceUri);
         if (answerDependsOnCaller && callerWebId !== ownerWebId) {
           ctx.meta.$statusCode = 302;
-          ctx.meta.$location = publicUrl;
+          ctx.meta.$location = publicUrl as string;
           Object.assign(headers, {
             'Cache-Control': 'public, max-age=3600',
             Vary: CALLER_VARY,
@@ -229,7 +268,7 @@ const MediaFileAccessMiddleware = ({
           return undefined;
         }
 
-        let result;
+        let result: unknown;
         if (capability) {
           const previous = ctx.meta.webId;
           ctx.meta.webId = 'system';
@@ -274,7 +313,3 @@ const MediaFileAccessMiddleware = ({
     }
   };
 };
-
-module.exports = MediaFileAccessMiddleware;
-module.exports.isProcessedPublicUrl = isProcessedPublicUrl;
-module.exports.readerDeliveryUrl = readerDeliveryUrl;

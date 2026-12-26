@@ -1,4 +1,4 @@
-'use strict';
+import { createRequire } from 'node:module';
 
 // Node's fetch sends "User-Agent: node" and node-fetch, which SemApps uses for its fetches of actors, keys
 // and deliveries, sends "node-fetch/1.0" unless told otherwise; neither names the Pod provider. Some servers' front doors refuse that outright: flipboard.social
@@ -8,13 +8,20 @@
 // any other value replaces the default. scripts/patch-node-fetch-user-agent.js has node-fetch read the
 // value published here under VALUE_KEY.
 
-const MARKER = Symbol.for('activitypods.outboundUserAgent');
-const VALUE_KEY = Symbol.for('activitypods.outboundUserAgent.value');
+// package.json is read with require(), as before.
+const require = createRequire(import.meta.url);
 
-function defaultUserAgent(env = process.env) {
+type FetchFunction = (input: unknown, init?: { headers?: unknown; [key: string]: unknown }) => unknown;
+/** Where installOutboundUserAgent publishes the value and replaces fetch (globalThis by default). */
+type UserAgentTarget = { fetch?: unknown } & Record<symbol, unknown>;
+
+const MARKER = Symbol.for('activitypods.outboundUserAgent');
+export const VALUE_KEY = Symbol.for('activitypods.outboundUserAgent.value');
+
+export function defaultUserAgent(env: NodeJS.ProcessEnv = process.env): string {
   let version = '1.0';
   try {
-    version = require('../package.json').version || version;
+    version = (require('../package.json') as { version?: string }).version || version;
   } catch {
     // keep the placeholder
   }
@@ -27,7 +34,7 @@ function defaultUserAgent(env = process.env) {
   return `ActivityPods/${version}${home}`;
 }
 
-function resolveUserAgent(env = process.env) {
+export function resolveUserAgent(env: NodeJS.ProcessEnv = process.env): string | null {
   const configured = typeof env.ACTIVITYPODS_OUTBOUND_USER_AGENT === 'string' ? env.ACTIVITYPODS_OUTBOUND_USER_AGENT.trim() : '';
   if (configured.toLowerCase() === 'off') return null;
   // A header value with a line break or control character could split the request.
@@ -35,27 +42,28 @@ function resolveUserAgent(env = process.env) {
   return defaultUserAgent(env);
 }
 
-function withUserAgent(fetchImpl, userAgent) {
-  const wrapped = function fetchWithUserAgent(input, init) {
+export function withUserAgent(fetchImpl: FetchFunction, userAgent: string) {
+  const wrapped = function fetchWithUserAgent(input: unknown, init?: { headers?: unknown; [key: string]: unknown }) {
     const RequestCtor = globalThis.Request;
     const fromRequest = RequestCtor && input instanceof RequestCtor ? input.headers : undefined;
-    const headers = new Headers(init && init.headers !== undefined ? init.headers : fromRequest);
+    const headers = new Headers((init && init.headers !== undefined ? init.headers : fromRequest) as ConstructorParameters<typeof Headers>[0]);
     if (headers.has('user-agent')) return fetchImpl(input, init);
     headers.set('user-agent', userAgent);
     return fetchImpl(input, { ...(init || {}), headers });
   };
-  wrapped[MARKER] = true;
+  (wrapped as unknown as Record<symbol, unknown>)[MARKER] = true;
   return wrapped;
 }
 
-function installOutboundUserAgent(env = process.env, target = globalThis) {
+export function installOutboundUserAgent(
+  env: NodeJS.ProcessEnv = process.env,
+  target: UserAgentTarget = globalThis as unknown as UserAgentTarget
+): boolean {
   const userAgent = resolveUserAgent(env);
   if (!userAgent) return false;
   // Read by the patched node-fetch on each request that sets no User-Agent of its own.
   target[VALUE_KEY] = userAgent;
-  if (typeof target.fetch !== 'function' || target.fetch[MARKER]) return false;
-  target.fetch = withUserAgent(target.fetch.bind(target), userAgent);
+  if (typeof target.fetch !== 'function' || (target.fetch as unknown as Record<symbol, unknown>)[MARKER]) return false;
+  target.fetch = withUserAgent((target.fetch as FetchFunction).bind(target), userAgent);
   return true;
 }
-
-module.exports = { installOutboundUserAgent, resolveUserAgent, withUserAgent, defaultUserAgent, VALUE_KEY };

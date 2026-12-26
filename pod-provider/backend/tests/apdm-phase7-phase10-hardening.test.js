@@ -9,7 +9,9 @@ const {
   PHASE10_JOB_DISPATCH,
   patchOutboxSource
 } = require('../scripts/patch-semapps-activitypub-local-delivery');
-const createPhase10Middleware = require('../middlewares/apdm-local-delivery-dataset-exist-memo');
+const {
+  ApdmLocalDeliveryDatasetExistMemoMiddleware: createPhase10Middleware
+} = require('../middlewares/apdm-local-delivery-dataset-exist-memo.mts');
 const {
   ALICE,
   ACTIVITY_ID,

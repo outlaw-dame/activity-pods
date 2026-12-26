@@ -27,7 +27,7 @@ on:
       - 'pod-provider/backend/scripts/apdm-phase9-compare.js'
       - 'pod-provider/backend/tests/apdm-phase9-compare.test.js'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js'
-      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.js'
+      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'

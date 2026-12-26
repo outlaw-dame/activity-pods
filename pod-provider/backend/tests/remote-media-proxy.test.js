@@ -4,7 +4,7 @@
  * unchanged. Links carry the posting account, so suspending it stops them.
  */
 
-const RemoteMediaProxyMiddleware = require('../middlewares/remote-media-proxy');
+const { RemoteMediaProxyMiddleware } = require('../middlewares/remote-media-proxy.mts');
 const {
   RemoteMediaLinks,
   LinksUnavailableError,

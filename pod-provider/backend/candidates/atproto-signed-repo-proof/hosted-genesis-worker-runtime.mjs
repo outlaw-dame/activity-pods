@@ -9,7 +9,7 @@ import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {openHostedProtectedRdf} from './hosted-protected-rdf-runtime.mjs';
 import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
 import crypto from 'node:crypto';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,DID=/^did:plc:[a-z2-7]{24}$/u;
 const READ='SELECT * FROM paper_account_reservation_proof.hosted_read_provider_genesis($1,$2,$3,$4,$5,$6)';
 const CLAIM='SELECT * FROM paper_account_reservation_proof.hosted_claim_provider_genesis($1,$2,$3,$4,$5,$6,$7)';

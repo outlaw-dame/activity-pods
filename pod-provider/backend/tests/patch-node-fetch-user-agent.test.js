@@ -10,14 +10,14 @@ const {
   patchSource,
   locateCopies
 } = require('../scripts/patch-node-fetch-user-agent');
-const { installOutboundUserAgent, VALUE_KEY } = require('../utils/outbound-user-agent');
+const { installOutboundUserAgent, VALUE_KEY } = require('../utils/outbound-user-agent.mts');
 
 // Fetches the URL with node-fetch imported the way SemApps 1.3.6 imports it (an ES module beside
 // @semapps/crypto), in a fresh process, after the Pod provider's startup has run with the given env.
 function fetchLikeSemapps(url, env) {
   const cryptoDir = path.dirname(require.resolve('@semapps/crypto/package.json'));
   const fetchUrl = require('url').pathToFileURL(require.resolve('node-fetch', { paths: [cryptoDir] })).href;
-  const helper = require.resolve('../utils/outbound-user-agent');
+  const helper = require.resolve('../utils/outbound-user-agent.mts');
   const script = `
     require(${JSON.stringify(helper)}).installOutboundUserAgent();
     import(${JSON.stringify(fetchUrl)}).then(async ({ default: fetch }) => {

@@ -141,7 +141,8 @@ describe.each([
             expect(params.webId).toBe(ALICE);
             if (params.resourceUri !== collectionUri) return undefined;
             for (const t of (params.triplesToRemove || []) as StoredTriple[]) state.triples.delete(t.predicate.value);
-            for (const t of (params.triplesToAdd || []) as StoredTriple[]) state.triples.set(t.predicate.value, t.object.value);
+            for (const t of (params.triplesToAdd || []) as StoredTriple[])
+              state.triples.set(t.predicate.value, t.object.value);
             return undefined;
           case 'webacl.resource.addRights':
           case 'webacl.resource.removeRights':
@@ -256,18 +257,19 @@ describe.each([
     expect(state.anonRead).toBe(false);
   });
 
-  test.each([`http://localhost:3000/bob/${list}`, `https://remote.example/users/bob/${list}`, `${ALICE}/../bob/${list}`])(
-    "a profile link to someone else's list (%s) is not followed",
-    async link => {
-      const { request, state } = setup({ link });
-      expect((await request('getVisibility')).collectionUri).toBe(collectionUri);
-      expect((await request('setVisibility', { public: true })).collectionUri).toBe(collectionUri);
-      expect(JSON.stringify(state.calls.map(c => c.params))).not.toContain('bob');
+  test.each([
+    `http://localhost:3000/bob/${list}`,
+    `https://remote.example/users/bob/${list}`,
+    `${ALICE}/../bob/${list}`
+  ])("a profile link to someone else's list (%s) is not followed", async link => {
+    const { request, state } = setup({ link });
+    expect((await request('getVisibility')).collectionUri).toBe(collectionUri);
+    expect((await request('setVisibility', { public: true })).collectionUri).toBe(collectionUri);
+    expect(JSON.stringify(state.calls.map(c => c.params))).not.toContain('bob');
 
-      const actor = { id: ALICE, [list]: link };
-      expect(InternalFollowersSyncApiService.methods[`resolve${Name}CollectionUriFromActor`](actor)).toBeNull();
-    }
-  );
+    const actor = { id: ALICE, [list]: link };
+    expect(InternalFollowersSyncApiService.methods[`resolve${Name}CollectionUriFromActor`](actor)).toBeNull();
+  });
 
   test("a list address with no account behind it, or someone else's, is refused", async () => {
     const { service, ctx } = setup();

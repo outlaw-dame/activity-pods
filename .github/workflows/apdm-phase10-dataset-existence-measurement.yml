@@ -27,8 +27,8 @@ on:
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery.js'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js'
-      - 'pod-provider/backend/tests/apdm-phase7-phase10-hardening.test.js'
-      - 'pod-provider/backend/tests/apdm-phase10-environment-provenance.test.js'
+      - 'pod-provider/backend/tests/apdm-phase7-phase10-hardening.test.ts'
+      - 'pod-provider/backend/tests/apdm-phase10-environment-provenance.test.ts'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker/backend.dockerfile'
 

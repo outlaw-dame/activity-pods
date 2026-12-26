@@ -128,6 +128,25 @@ describe('signing.signAtprotoServiceAuth', () => {
     expect(keyReads).toEqual([]);
   });
 
+  test('signs app.bsky.feed.getFeedSkeleton for any feed server, and nothing else for it', async () => {
+    const lxm = 'app.bsky.feed.getFeedSkeleton';
+    for (const aud of ['did:web:feeds.example.com', 'did:plc:zyxwvutsrqponmlkjihgfedc']) {
+      const { token } = await sign({ aud, lxm });
+      expect(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())).toMatchObject({ iss: DID, aud, lxm });
+    }
+    const keyReads = [];
+    for (const params of [
+      { aud: 'did:web:feeds.example.com', lxm: 'app.bsky.feed.getTimeline' },
+      { aud: 'did:web:feeds.example.com', lxm: 'app.bsky.feed.sendInteractions' },
+      { aud: 'did:web:api.bsky.chat', lxm },
+      { aud: 'did:web:feeds.example.com#bsky_fg', lxm },
+      { aud: 'https://feeds.example.com', lxm }
+    ]) {
+      await expect(sign(params, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+    }
+    expect(keyReads).toEqual([]);
+  });
+
   test('signs com.atproto.space.notifyRepoUpdate for a space host, and nothing else for it', async () => {
     const aud = 'did:plc:zyxwvutsrqponmlkjihgfedc#atproto_pds';
     const { token } = await sign({ aud, lxm: 'com.atproto.space.notifyRepoUpdate' });

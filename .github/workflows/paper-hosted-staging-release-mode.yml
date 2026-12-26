@@ -35,7 +35,7 @@ on:
       - 'pod-provider/backend/services/core/auth.mts'
       - 'pod-provider/backend/services/nodeinfo.mts'
       - 'pod-provider/backend/services/utils/signup-identity-provisioning.mts'
-      - 'pod-provider/backend/tests/auth-production-pds-release-fuse.test.js'
+      - 'pod-provider/backend/tests/auth-production-pds-release-fuse.test.ts'
       - 'scripts/deploy/smoke-pod-provider*.mjs'
       - '.github/workflows/pod-provider-deploy.yml'
       - '.github/workflows/pod-provider-delivery.yml'

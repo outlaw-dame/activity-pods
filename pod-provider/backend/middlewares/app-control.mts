@@ -58,6 +58,17 @@ const DEFAULT_ALLOWED_TYPES: unknown[] = [
   'notify:WebhookChannel2023'
 ];
 
+/**
+ * The URI of an activity's object, which ActivityStreams lets a sender write as the bare URI or as an object
+ * with an id. A Delete usually carries the bare URI.
+ */
+const getObjectUri = (object: unknown): string | undefined => {
+  if (typeof object === 'string') return object;
+  if (!object || typeof object !== 'object' || Array.isArray(object)) return undefined;
+  const { id, '@id': jsonLdId } = object as JsonRecord;
+  return [id, jsonLdId].find((uri): uri is string => typeof uri === 'string' && uri.length > 0);
+};
+
 // TODO use cache to improve performances
 const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner: unknown, accessMode: string) => {
   const dataAuthorizations = (await ctx.call('data-authorizations.getForApp', { appUri, podOwner })) as JsonRecord[];
@@ -223,9 +234,10 @@ export const AppControlMiddleware = ({ baseUrl }: { baseUrl: string }) => ({
               context: activity['@context']
             })) as string[];
           } else {
+            const resourceUri = getObjectUri(activity.object);
             try {
               const resource = (await ctx.call('ldp.resource.get', {
-                resourceUri: activity.object!.id || activity.object!['@id'],
+                resourceUri,
                 accept: MIME_TYPES.JSON,
                 webId: 'system'
               })) as JsonRecord;
@@ -235,9 +247,7 @@ export const AppControlMiddleware = ({ baseUrl }: { baseUrl: string }) => ({
                 context: activity['@context']
               })) as string[];
             } catch (e) {
-              throw new E.ForbiddenError(
-                `The resource ${activity.object!.id || activity.object!['@id']} doesn't exist`
-              );
+              throw new E.ForbiddenError(`The resource ${resourceUri} doesn't exist`);
             }
           }
 

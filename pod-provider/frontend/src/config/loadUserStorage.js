@@ -1,6 +1,7 @@
 import urlJoin from 'url-join';
 import jsonld from 'jsonld';
 import { fetchUtils } from 'react-admin';
+import { getLocalContext } from './localContexts';
 
 /*
  * One data provider plugin that does the work of SemApps' configureUserStorage,
@@ -179,6 +180,8 @@ const loadTypeRegistrations = async (user, httpClient) => {
   return { public: publicRegistrations, private: privateRegistrations };
 };
 
+const loadContext = async contextUrl => getLocalContext(contextUrl) || fetchPublicJson(contextUrl);
+
 const ontologiesFromContextJson = contextJson => {
   const ontologies = {};
   for (const [key, value] of Object.entries(contextJson || {})) {
@@ -191,12 +194,11 @@ const ontologiesFromContextJson = contextJson => {
 export const loadOntologies = async jsonContext => {
   if (Array.isArray(jsonContext)) {
     const parts = await Promise.all(
-      jsonContext.map(async contextUrl => ontologiesFromContextJson((await fetchPublicJson(contextUrl))['@context']))
+      jsonContext.map(async contextUrl => ontologiesFromContextJson((await loadContext(contextUrl))['@context']))
     );
     return Object.assign({}, ...parts);
   }
-  if (typeof jsonContext === 'string')
-    return ontologiesFromContextJson((await fetchPublicJson(jsonContext))['@context']);
+  if (typeof jsonContext === 'string') return ontologiesFromContextJson((await loadContext(jsonContext))['@context']);
   return ontologiesFromContextJson(jsonContext);
 };
 

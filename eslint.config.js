@@ -160,7 +160,7 @@ module.exports = tsEslint.config(
     // Backend tests in TypeScript are CommonJS: they require() the code under test after jest.mock(), so the
     // mocks are in place first. Fakes often have empty methods on purpose, and fixtures for free-form JSON-LD
     // documents and Moleculer call params use `any`; the compiler still checks everything else.
-    files: ['pod-provider/backend/tests/**/*.{ts,mts,cts}'],
+    files: ['pod-provider/backend/tests/**/*.ts'],
     rules: {
       '@typescript-eslint/no-var-requires': 'off',
       '@typescript-eslint/no-require-imports': 'off',

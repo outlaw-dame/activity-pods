@@ -49,6 +49,8 @@ jobs:
         run: |
           npm exec --yes \
             --package=jest@29.7.0 \
+            --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 \
             -- \
             jest --testEnvironment=node \
               pod-provider/backend/tests/apdm-pre-createjob-benchmark.test.ts \

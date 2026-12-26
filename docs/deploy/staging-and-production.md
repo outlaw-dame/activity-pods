@@ -212,6 +212,11 @@ Fuseki was removed on Dec 17. The mirror also runs the other way, Oxigraph to Fu
 - 2% of reads run on both stores off the request path; a different answer is logged as a
   `triplestore mirror difference` line, with the query's hash, never its text;
 - a Pod whose mirrored write fails, or whose copy differs, is copied again within a minute, then with back-off;
+- a Pod whose copies the second store fails three times with a 500 (a restart while it was creating the dataset can
+  leave it unusable) has its dataset deleted and made again there, logged as a `triplestore mirror dataset recreated`
+  line. First a temporary `mirror-probe-...` dataset there has to take the Pod's data and give it back: if it does
+  not (a full disk, data the store cannot load), nothing is deleted, a `triplestore mirror dataset kept` line gives
+  the reason, and the copies go on with back-off. Only the second store is ever deleted from;
 - a `triplestore mirror summary` line every 5 minutes gives the counts since the backend started.
 
 To turn it on:

@@ -5,7 +5,7 @@ jest.mock('@semapps/activitypub', () => ({
   ActivitiesHandlerMixin: {},
   ACTIVITY_TYPES: { BLOCK: 'Block', UNDO: 'Undo', FOLLOW: 'Follow', ACCEPT: 'Accept' },
   ACTOR_TYPES: { PERSON: 'Person' },
-  matchActivity: async (pattern, activity) => ({
+  matchActivity: async (pattern: { type: string }, activity: { type: string }) => ({
     match: pattern.type === activity.type,
     dereferencedActivity: activity
   })
@@ -22,6 +22,30 @@ const BASE = 'http://localhost:3000/';
 const ALICE = 'http://localhost:3000/alice';
 const BOB = 'https://remote.example/users/bob';
 const FOLLOWERS = 'https://www.w3.org/ns/activitystreams#followers';
+
+// Moleculer params, options and service methods are free-form in these stubs.
+interface RecordedCall {
+  action: string;
+  params: any;
+  options: any;
+}
+
+interface StoreState {
+  triples: Map<string, string>;
+  anonRead: boolean;
+  calls: RecordedCall[];
+}
+
+interface StoredTriple {
+  predicate: { value: string };
+  object: { value: string };
+}
+
+interface SetupOptions {
+  isPublic?: boolean;
+  link?: string;
+  failOn?: string | null;
+}
 
 describe.each(['muted', 'blocked'])('actorListCollectionOwner for %s', list => {
   test.each([
@@ -75,8 +99,8 @@ describe.each([
   const flagPredicate = `http://activitypods.org/ns/core#public${Name}Collection`;
 
   /** The service over a small store: the list's triples and its anonymous read right. */
-  function setup({ isPublic = false, link = collectionUri, failOn = null } = {}) {
-    const state = { triples: new Map(), anonRead: false, calls: [] };
+  function setup({ isPublic = false, link = collectionUri, failOn = null }: SetupOptions = {}) {
+    const state: StoreState = { triples: new Map(), anonRead: false, calls: [] };
     if (isPublic) {
       state.triples.set(flagPredicate, 'true');
       state.triples.set(FOLLOWERS, `${collectionUri}/followers`);
@@ -85,9 +109,9 @@ describe.each([
     const processors = ['follow', 'undoFollow'].map(key => ({
       actionName: 'activitypub.follow.processActivity',
       key,
-      matcher: jest.fn(async activity => ({ match: true, dereferencedActivity: activity }))
+      matcher: jest.fn(async (activity: unknown) => ({ match: true, dereferencedActivity: activity }))
     }));
-    const service = {
+    const service: Record<string, any> = {
       settings: { ...definition.settings, baseUrl: BASE },
       logger: { info: jest.fn(), warn: jest.fn() },
       broker: { getLocalService: () => ({ processors }) },
@@ -96,7 +120,7 @@ describe.each([
     const ctx = {
       params: {},
       meta: { webId: ALICE },
-      async call(action, params, options) {
+      async call(action: string, params: any, options: any): Promise<unknown> {
         state.calls.push({ action, params, options });
         if (failOn === action) throw new Error('store unavailable');
         switch (action) {
@@ -106,7 +130,7 @@ describe.each([
             return { id: ALICE, outbox: `${ALICE}/outbox`, [list]: link };
           case 'triplestore.query': {
             expect(params.dataset).toBe('alice');
-            const row = {};
+            const row: Record<string, { value?: string }> = {};
             if (state.triples.has(flagPredicate)) row.public = { value: state.triples.get(flagPredicate) };
             if (state.triples.has(FOLLOWERS)) row.followersCollectionUri = { value: state.triples.get(FOLLOWERS) };
             return [row];
@@ -116,8 +140,8 @@ describe.each([
             expect(options.meta.dataset).toBe('alice');
             expect(params.webId).toBe(ALICE);
             if (params.resourceUri !== collectionUri) return undefined;
-            for (const t of params.triplesToRemove || []) state.triples.delete(t.predicate.value);
-            for (const t of params.triplesToAdd || []) state.triples.set(t.predicate.value, t.object.value);
+            for (const t of (params.triplesToRemove || []) as StoredTriple[]) state.triples.delete(t.predicate.value);
+            for (const t of (params.triplesToAdd || []) as StoredTriple[]) state.triples.set(t.predicate.value, t.object.value);
             return undefined;
           case 'webacl.resource.addRights':
           case 'webacl.resource.removeRights':
@@ -133,13 +157,13 @@ describe.each([
         }
       }
     };
-    const request = (action, params) =>
+    const request = (action: string, params?: { public: boolean }) =>
       apiDefinition.actions[action].handler.call({ ...apiDefinition.methods }, Object.assign(ctx, { params }));
     return { service, ctx, state, processors, request };
   }
 
-  const follow = object => ({ id: 'https://remote.example/follows/1', type: 'Follow', actor: BOB, object });
-  const receive = (key, { service, ctx }, activity) =>
+  const follow = (object: string) => ({ id: 'https://remote.example/follows/1', type: 'Follow', actor: BOB, object });
+  const receive = (key: string, { service, ctx }: ReturnType<typeof setup>, activity: unknown) =>
     definition.activities[key].onReceive.call(service, ctx, activity, ALICE);
 
   test('GET visibility answers private by default, and reading grants nothing', async () => {
@@ -214,9 +238,10 @@ describe.each([
   test('ordinary follow handling skips the list, but not accounts, here or elsewhere', async () => {
     const { service, processors } = setup();
     service.patchDefaultFollowProcessors();
-    const matches = async object => [
-      (await processors[0].matcher(follow(object))).match,
-      (await processors[1].matcher({ type: 'Undo', actor: BOB, object: follow(object) })).match
+    const [followProcessor, undoProcessor] = processors;
+    const matches = async (object: string) => [
+      (await followProcessor!.matcher(follow(object))).match,
+      (await undoProcessor!.matcher({ type: 'Undo', actor: BOB, object: follow(object) })).match
     ];
     expect(await matches(collectionUri)).toEqual([false, false]);
     expect(await matches(ALICE)).toEqual([true, true]);
@@ -246,7 +271,7 @@ describe.each([
 
   test("a list address with no account behind it, or someone else's, is refused", async () => {
     const { service, ctx } = setup();
-    const read = uri => service[`get${Name}CollectionSharingStateByCollectionUri`](ctx, uri);
+    const read = (uri: string) => service[`get${Name}CollectionSharingStateByCollectionUri`](ctx, uri);
     await expect(read(`http://localhost:3000/nobody/${list}`)).rejects.toThrow('Unable to resolve dataset');
     await expect(read(`https://remote.example/alice/${list}`)).rejects.toThrow('Unable to resolve dataset owner');
     await expect(read(`${ALICE}/data/${list}`)).rejects.toThrow('Unable to resolve dataset owner');
@@ -265,14 +290,14 @@ describe('links from an actor profile', () => {
   });
 
   test("blocks are never recorded in another Pod's collections, and a missing link is not confused", async () => {
-    const service = {
+    const service: Record<string, any> = {
       ...ActivityPubBlockedCollectionService.methods,
       settings: { ...ActivityPubBlockedCollectionService.settings, baseUrl: BASE },
       ensureCollectionMetadata: jest.fn(),
       getBlockedCollectionSharingStateByCollectionUri: jest.fn(async () => ({ public: false }))
     };
     const ctx = {
-      call: jest.fn(async action => {
+      call: jest.fn(async (action: string, _params?: any) => {
         if (action === 'auth.account.findByWebId') return { username: 'alice' };
         if (action === 'activitypub.actor.get') {
           return { id: ALICE, blocked: 'http://localhost:3000/bob/blocked', blocks: `${ALICE}/blocks` };
@@ -285,7 +310,7 @@ describe('links from an actor profile', () => {
     expect(adds.map(([, params]) => params.collectionUri)).toEqual([`${ALICE}/blocks`]);
 
     await service.ensureCollectionsForActor(ctx, ALICE);
-    expect(service.ensureCollectionMetadata.mock.calls.map(args => args[1])).toEqual([
+    expect(service.ensureCollectionMetadata.mock.calls.map((args: unknown[]) => args[1])).toEqual([
       `${ALICE}/blocked`,
       `${ALICE}/blocks`
     ]);

@@ -4,7 +4,7 @@
  */
 import https from 'node:https';
 import {loadHostedStorageRoleConfig} from './hosted-storage-role-config.mjs';
-import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import transportLoader from '../../utils/paper-hosted-helper-transport.mts';
 import {makePrivateResolver} from './hosted-private-resolver.mjs';
 import {buildFencedRepoProjectionSparql} from './fuseki-fence.mjs';
 import {buildProtectedBindingReadQuery,verifyProtectedBindingTerms} from './protected-rdf-attestor.mjs';

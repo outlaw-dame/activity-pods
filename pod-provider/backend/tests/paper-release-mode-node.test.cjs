@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const mode = require('../utils/paper-release-mode');
+const mode = require('../utils/paper-release-mode.mts').default;
 
 const PROJECT = '93161ec9-89dc-49a2-82a4-45220f357245';
 const ENVIRONMENT = 'ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df';
@@ -80,8 +80,8 @@ test('provider CA authorization is versioned, signed and strictly typed', () => 
 });
 
 test('provider PostgreSQL TLS refuses policy-only, mismatched, missing and exposed CA files', () => {
-  const scope = require('../utils/paper-deployment-scope');
-  const { pinnedPostgresTls } = require('../utils/paper-postgres-tls');
+  const scope = require('../utils/paper-deployment-scope.mts').default;
+  const { pinnedPostgresTls } = require('../utils/paper-postgres-tls.mts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-provider-ca-'));
   const caFile = path.join(dir, 'ca.pem');
   const authFile = path.join(dir, 'authorization.json');
@@ -753,7 +753,7 @@ test('offline signer can issue a role-specific authorization without accepting i
 });
 
 test('isolated helper config pins database TLS and claim keys, rejects scope drift and secret mixing', () => {
-  const { loadHostedHelperConfig } = require('../utils/paper-hosted-helper-config');
+  const { loadHostedHelperConfig } = require('../utils/paper-hosted-helper-config.mts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-helper-config-'));
   const authPath = path.join(dir, 'auth.json');
   const configPath = path.join(dir, 'config.json');
@@ -906,7 +906,7 @@ test('offline signer emits only a valid role-specific Fuseki HTTPS authorization
 test('Fuseki transport enforces real TLS hostname and leaf pin, refuses stale CA admission', async () => {
   const tls = require('node:tls');
   const { once } = require('node:events');
-  const { loadHostedFusekiTransport } = require('../utils/paper-hosted-helper-transport');
+  const { loadHostedFusekiTransport } = require('../utils/paper-hosted-helper-transport.mts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-fuseki-tls-'));
   const file = name => path.join(dir, name);
   const domain = 'fuseki.railway.internal';

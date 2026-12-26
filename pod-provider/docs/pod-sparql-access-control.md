@@ -76,7 +76,7 @@ Settings (all optional; an invalid value fails at the first query):
 
 Cost: each application query copies the readable data first, so its cost grows with the size of the application's grants, not with the query. That is the price of guaranteeing the result. A per-application cache of the copied data, invalidated on writes to the granted containers, is the natural next step if this endpoint becomes hot.
 
-Tests: `tests/app-sparql-access.test.js` covers access decisions, scope, result shapes, refused query forms, limits and the timeout. Its fixture is a real Oxigraph store answering the sandbox's real queries. The sandbox was also run against Fuseki 3.17.0 with a plain TDB2 dataset, including one resource per copy chunk to check blank-node scoping.
+Tests: `tests/app-sparql-access.test.ts` covers access decisions, scope, result shapes, refused query forms, limits and the timeout. Its fixture is a real Oxigraph store answering the sandbox's real queries. The sandbox was also run against Fuseki 3.17.0 with a plain TDB2 dataset, including one resource per copy chunk to check blank-node scoping.
 
 ## Collections
 
@@ -94,7 +94,7 @@ Tests: `tests/collection-read-access.test.js`.
 
 ## Jena text search
 
-No Pod or Fuseki configuration in this repository enables jena-text. `tests/jena-text-guard.test.js` fails if one is added. Lucene hits are not filtered by WebACL in either dataset type, so full-text search must go through the sandbox or an external index that filters by grants.
+No Pod or Fuseki configuration in this repository enables jena-text. `tests/jena-text-guard.test.ts` fails if one is added. Lucene hits are not filtered by WebACL in either dataset type, so full-text search must go through the sandbox or an external index that filters by grants.
 
 ## Fuseki network exposure
 
@@ -114,7 +114,7 @@ Changed here:
    - It removes the password from the environment before handing over, so the image's `sed` rewrite never runs.
    - Checked on the real image: start with no, weak and comma passwords; a fresh volume; and an existing volume created by the stock entrypoint (data kept, old password and anonymous status both refused afterwards); plus `docker compose up` with the health check reporting healthy.
 2. **Loopback only**: every port in `docker-compose-test.yml` and `docker-compose-adsp-p2-horizontal.yml` now binds to `127.0.0.1`. CI and local tools reach them through localhost as before.
-3. **`tests/fuseki-exposure-guard.test.js`** fails if any compose file publishes a port on a public interface (other than Traefik's 80/443). It also fails if production Fuseki loses the hardened entrypoint or the required password, and it runs the entrypoint against a stub to check every refusal and the generated `shiro.ini`.
+3. **`tests/fuseki-exposure-guard.test.ts`** fails if any compose file publishes a port on a public interface (other than Traefik's 80/443). It also fails if production Fuseki loses the hardened entrypoint or the required password, and it runs the entrypoint against a stub to check every refusal and the generated `shiro.ini`.
 
 Deploy-time changes:
 

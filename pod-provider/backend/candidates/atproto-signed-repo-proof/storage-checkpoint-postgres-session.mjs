@@ -4,7 +4,7 @@
  */
 import dns from 'node:dns/promises';
 import pg from 'pg';
-import tls from '../../utils/paper-postgres-tls.js';
+import tls from '../../utils/paper-postgres-tls.mts';
 import {createDisposablePostgresCheckpointStore} from '../../../independent-authority/storage-checkpoint-postgres-store.mjs';
 const HOST='checkpoint.railway.internal',DB='paper_independent_checkpoint_test';
 const fail=()=>{throw Object.assign(Error('Checkpoint TLS session refused'),{code:'STORAGE_CHECKPOINT_SESSION_REFUSED'});};

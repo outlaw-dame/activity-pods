@@ -66,6 +66,7 @@ import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
+import { isActorOwnCollection } from '../utils/actor-list-collection-uri.mts';
 
 /**
  * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
@@ -144,6 +145,16 @@ const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed
 const BLOCKED_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocked';
 const BLOCKS_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocks';
 const MUTED_PREDICATE = 'http://activitypods.org/ns/core#muted';
+
+/** The first of these collection links that is the actor's own: reads here run as the system, on any Pod's data. */
+function ownCollectionOf(actor: ApObject, links: unknown): string | null {
+  const actorUri = actor.id || actor['@id'];
+  for (const link of Array.isArray(links) ? links : [links]) {
+    const uri = link && typeof link === 'object' ? (link as ApObject).id || (link as ApObject)['@id'] : link;
+    if (isActorOwnCollection(uri, actorUri)) return uri;
+  }
+  return null;
+}
 const MUTE_RESOURCE_CLASS_URI = 'https://activitypods.org/ns/core#Mute';
 const APODS_SUBJECT_CANONICAL_ID = 'https://activitypods.org/ns/core#subjectCanonicalId';
 const APODS_SUBJECT_PROTOCOL = 'https://activitypods.org/ns/core#subjectProtocol';
@@ -763,17 +774,17 @@ export const InternalFollowersSyncApiService = {
 
     resolveBlockedCollectionUriFromActor(actor: ApObject | null | undefined) {
       if (!actor || typeof actor !== 'object') return null;
-      return (actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE] || null) as string | null;
+      return ownCollectionOf(actor, actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE]);
     },
 
     resolveBlocksCollectionUriFromActor(actor: ApObject | null | undefined) {
       if (!actor || typeof actor !== 'object') return null;
-      return (actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE] || null) as string | null;
+      return ownCollectionOf(actor, actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE]);
     },
 
     resolveMutedCollectionUriFromActor(actor: ApObject | null | undefined) {
       if (!actor || typeof actor !== 'object') return null;
-      return (actor.muted || actor['apods:muted'] || actor[MUTED_PREDICATE] || null) as string | null;
+      return ownCollectionOf(actor, actor.muted || actor['apods:muted'] || actor[MUTED_PREDICATE]);
     },
 
     async getCollectionByUri(ctx: InternalFollowersSyncApiContext, resourceUri: string) {

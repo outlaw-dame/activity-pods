@@ -188,7 +188,7 @@ those reads same-origin, the backend can serve the app itself: set `SEMAPPS_APP_
 internal URL (on Railway `http://pod-frontend.railway.internal:5001`) and `SEMAPPS_FRONTEND_URL` to the backend's own
 address (the same value as `SEMAPPS_HOME_URL`). The backend then forwards the root, the build files (`/static`,
 `/fonts`, the manifest and logos) and, for a browser navigating there, the app's pages (`/network`, `/settings`, and the
-rest of `frontend/src/App.js`) to the frontend; those page names are reserved usernames. The app opened at its old
+rest of `frontend/src/App.tsx`) to the frontend; those page names are reserved usernames. The app opened at its old
 address moves to the new one by itself (`CONFIG.APP_URL`), keeping the page. Passkeys are tied to the address they
 were made on, so a passkey made on the old address has to be added again on the new one.
 

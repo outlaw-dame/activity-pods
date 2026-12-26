@@ -615,7 +615,7 @@ describe('consent wording', () => {
   const frontend = path.join(__dirname, '../../frontend/src');
   // The message files are ES modules: read the keys from their source.
   function authorizationKeys(locale) {
-    const source = fs.readFileSync(path.join(frontend, `config/messages/${locale}.js`), 'utf8');
+    const source = fs.readFileSync(path.join(frontend, `config/messages/${locale}.ts`), 'utf8');
     const block = /authorization: \{([\s\S]*?)\n {4}\}/u.exec(source)[1];
     // A long value is on the line after its key (prettier).
     const pairs = [...block.matchAll(/^ +(\w+):\s+(['"])(.+)\2,?$/gmu)];
@@ -631,7 +631,7 @@ describe('consent wording', () => {
   });
 
   test('the authorisation screen and the App permissions page show both', () => {
-    const accessNeeds = fs.readFileSync(path.join(frontend, 'common/list/AccessNeedsList.js'), 'utf8');
+    const accessNeeds = fs.readFileSync(path.join(frontend, 'common/list/AccessNeedsList.tsx'), 'utf8');
     expect(accessNeeds).toContain("'apods:WriteBlocks'");
     expect(accessNeeds).toContain("'apods:WriteMutes'");
     expect(accessNeeds).toContain('app.authorization.write_blocks');

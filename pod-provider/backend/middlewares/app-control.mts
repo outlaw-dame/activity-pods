@@ -200,6 +200,17 @@ const ACTOR_TYPES = new Set<unknown>(Object.values(FULL_ACTOR_TYPES));
 const includesActivityOrActor = (types: unknown[]) => types.some(t => ACTIVITY_AND_ACTOR_TYPES.has(t));
 const includesActor = (types: unknown[]) => types.some(t => ACTOR_TYPES.has(t));
 
+/**
+ * LDP container types. A PATCH may change a container's membership (ldp:contains), which the app framework's
+ * pod-containers attach and detach do on remote containers; the remote server's own rules decide if the owner may.
+ */
+const LDP_CONTAINER_TYPES = [
+  'http://www.w3.org/ns/ldp#Container',
+  'http://www.w3.org/ns/ldp#BasicContainer',
+  'ldp:Container',
+  'ldp:BasicContainer'
+];
+
 /** The HTTP methods the proxy sends. node-fetch upper-cases a method itself, so the checks compare upper case. */
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const normalizeProxyMethod = (method: unknown): string => {
@@ -327,7 +338,10 @@ export const AppControlMiddleware = ({
             throw new E.ForbiddenError(`No ${method} call is allowed on the URL ${target.href}`);
           }
 
-          const allowedTypes = await getWritableTypes(ctx, appUri, podOwner);
+          const allowedTypes = [
+            ...(await getWritableTypes(ctx, appUri, podOwner)),
+            ...(method === 'PATCH' ? LDP_CONTAINER_TYPES : [])
+          ];
 
           if (includesActivityOrActor(resourceTypes) || !resourceTypes.some(t => allowedTypes.includes(t))) {
             throw new E.ForbiddenError(

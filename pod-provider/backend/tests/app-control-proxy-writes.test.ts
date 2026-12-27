@@ -61,7 +61,11 @@ describe('writes through the proxy', () => {
     'https://remote.example/users/bob': { type: AS + 'Person' },
     'https://remote.example/acl/notes': { '@graph': [{ '@type': 'acl:Authorization' }] },
     'https://remote.example/activities/1': { type: AS + 'Follow' },
-    'https://remote.example/untyped': {}
+    'https://remote.example/untyped': {},
+    'https://remote.example/container/': {
+      type: ['http://www.w3.org/ns/ldp#Container', 'http://www.w3.org/ns/ldp#BasicContainer']
+    },
+    'https://remote.example/outbox-container/': { type: ['http://www.w3.org/ns/ldp#Container', AS + 'Person'] }
   };
   const proxy = (params: Record<string, unknown>) => {
     const next = jest.fn(async () => ({ ok: true }));
@@ -126,6 +130,25 @@ describe('writes through the proxy', () => {
   test('still PATCHes a remote ACL document, whose types are in @graph', async () => {
     const f = proxy({ id: 'https://remote.example/acl/notes', method: 'PATCH', body: '{}' });
     await expect(f.promise).resolves.toEqual({ ok: true });
+  });
+
+  test("still PATCHes a remote container's membership (pod-containers attach and detach)", async () => {
+    const f = proxy({
+      id: 'https://remote.example/container/',
+      method: 'PATCH',
+      body: 'INSERT DATA { <https://remote.example/container/> <http://www.w3.org/ns/ldp#contains> <x> }'
+    });
+    await expect(f.promise).resolves.toEqual({ ok: true });
+  });
+
+  test.each(['PUT', 'DELETE'])('does not widen %s to plain containers', async method => {
+    const f = proxy({ id: 'https://remote.example/container/', method, body: body({ type: NOTE }) });
+    await expect(f.promise).rejects.toMatchObject(FORBIDDEN);
+  });
+
+  test('still refuses to PATCH a container that is also an actor', async () => {
+    const f = proxy({ id: 'https://remote.example/outbox-container/', method: 'PATCH', body: '{}' });
+    await expect(f.promise).rejects.toMatchObject(FORBIDDEN);
   });
 
   test('refuses a POST whose body is not JSON-LD', async () => {

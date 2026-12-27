@@ -669,6 +669,11 @@ interface DelegatedAccess {
   permissions?: string[];
 }
 
+/** A hashtag shown on a profile: `tag` is how it is matched, `name` how the owner spelled it. */
+interface FeaturedHashtag {
+  tag: string;
+  name: string;
+}
 interface FollowedHashtag {
   tag?: string;
   displayTag?: string;
@@ -805,6 +810,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
   _followedHashtagsChains?: Map<string, Promise<unknown>>;
+  _featuredHashtagsChains?: Map<string, Promise<unknown>>;
   _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
@@ -1093,6 +1099,10 @@ const HASHTAG_FOLLOWS_MAX = 500;
 const HASHTAG_FOLLOWS_IMPORT_MAX_CHARS = 16000;
 const HASHTAG_FOLLOWS_IMPORT_MAX_ITEMS = 2000;
 const HASHTAG_INPUT_MAX_CHARS = 256;
+const FEATURED_HASHTAGS_PREF_CATEGORY = 'featured-hashtags-v1';
+const FEATURED_HASHTAGS_VERSION = 'v1';
+// As many as Mastodon lets a profile feature.
+const FEATURED_HASHTAGS_MAX = 10;
 const DEFAULT_SYNC_INTERVAL_HOURS = 6;
 const MIN_SYNC_INTERVAL_HOURS = 1;
 const MAX_SYNC_INTERVAL_HOURS = 24;
@@ -1300,6 +1310,8 @@ export const UserSettingsApiService = {
           'POST /hashtags/follows': 'user-settings-api.followHashtag',
           'DELETE /hashtags/follows': 'user-settings-api.unfollowHashtag',
           'POST /hashtags/follows/import': 'user-settings-api.importFollowedHashtags',
+          'GET /hashtags/featured': 'user-settings-api.listFeaturedHashtags',
+          'PUT /hashtags/featured': 'user-settings-api.updateFeaturedHashtags',
           'GET /feeds/saved': 'user-settings-api.listSavedFeeds',
           'POST /feeds/saved': 'user-settings-api.updateSavedFeed',
           'GET /app-consents': 'user-settings-api.listAppConsents',
@@ -4193,6 +4205,47 @@ export const UserSettingsApiService = {
           hashtags
         }
       };
+    },
+
+    /** The hashtags the owner shows on their profile, in the owner's order. Scopes as for followed hashtags. */
+    async listFeaturedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
+      const { hashtags } = await this.getFeaturedHashtagsPreference(ctx, webId);
+      return { data: { canonicalAccountId, version: FEATURED_HASHTAGS_VERSION, max: FEATURED_HASHTAGS_MAX, hashtags } };
+    },
+
+    /** Replaces that list (`hashtags`: the names in order, at most 10) and tells the followers' servers. */
+    async updateFeaturedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
+      const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+      const hashtags = this.normalizeFeaturedHashtags(input.hashtags);
+
+      const changed = await this.withFeaturedHashtagsLock(webId, () => this.setFeaturedHashtags(ctx, webId, hashtags));
+      // Saved again as it was, it is announced only if that failed before.
+      if (changed || hashtags.length > 0) {
+        try {
+          await ctx.call('activitypub-featured-tags.publish', { webId, unchanged: !changed });
+        } catch (error) {
+          // The list is saved and readable; saving it again puts it on the profile.
+          this.logger.warn(
+            '[UserSettings] Could not announce the featured hashtags: %s',
+            String((error as ErrorFields | null)?.message || error).slice(0, 200)
+          );
+        }
+      }
+      return { data: { canonicalAccountId, version: FEATURED_HASHTAGS_VERSION, max: FEATURED_HASHTAGS_MAX, hashtags } };
+    },
+
+    /** The same list for the public collection (activitypub-featured-tags); no route leads here. */
+    readFeaturedHashtags: {
+      visibility: 'public',
+      params: { webId: 'string' },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+        const { hashtags } = await this.getFeaturedHashtagsPreference(ctx, String(ctx.params.webId));
+        return hashtags;
+      }
     }
   },
 
@@ -5329,6 +5382,12 @@ export const UserSettingsApiService = {
     withFollowedHashtagsLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
       if (!this._followedHashtagsChains) this._followedHashtagsChains = new Map();
       return runInChain(this._followedHashtagsChains, webId, task);
+    },
+
+    /** The same for one owner's featured hashtags. */
+    withFeaturedHashtagsLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
+      if (!this._featuredHashtagsChains) this._featuredHashtagsChains = new Map();
+      return runInChain(this._featuredHashtagsChains, webId, task);
     },
 
     /** The stored label preferences and the Mastodon-style sensitive-media settings, with their entries. */
@@ -8849,6 +8908,81 @@ export const UserSettingsApiService = {
       });
       this.syncFollowedTagsToSidecar(webId, nextHashtags);
       return nextHashtags;
+    },
+
+    /** The names in the given order, each once, spelled as given (#StreetPhoto stays so); throws on a bad one. */
+    normalizeFeaturedHashtags(this: UserSettingsApiServiceThis, input: unknown): FeaturedHashtag[] {
+      if (!Array.isArray(input)) throw new MoleculerError('hashtags must be a list', 400, 'VALIDATION_ERROR');
+      if (input.length > FEATURED_HASHTAGS_MAX) {
+        throw new MoleculerError(
+          `Too many featured hashtags (max ${FEATURED_HASHTAGS_MAX})`,
+          400,
+          'FEATURED_HASHTAGS_LIMIT'
+        );
+      }
+      const byTag = new Map<string, FeaturedHashtag>();
+      for (const value of input) {
+        const tag = this.normalizeFollowedHashtagInput(value);
+        const spelled = String(value).trim().normalize('NFKC').replace(/^#/, '');
+        if (!byTag.has(tag)) byTag.set(tag, { tag, name: spelled.toLowerCase() === tag ? spelled : tag });
+      }
+      return [...byTag.values()];
+    },
+
+    async getFeaturedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const unread = { count: 0 };
+      const preferences = await this.listByContainer(ctx, webId, 'preferences', { skipAtprotoMirror: true, unread });
+      const { pref, resourceUri, duplicateUris } = pickPreference(preferences, FEATURED_HASHTAGS_PREF_CATEGORY);
+      // The entry that couldn't be read may be this list, so it is not taken for an empty one.
+      if (!resourceUri && unread.count > 0) {
+        throw new MoleculerError('The featured hashtags could not be read', 503, 'FEATURED_HASHTAGS_UNREADABLE');
+      }
+      const stored = decodePreferenceObject(pref?.value).hashtags;
+      const hashtags: FeaturedHashtag[] = [];
+      for (const item of Array.isArray(stored) ? stored.slice(0, FEATURED_HASHTAGS_MAX) : []) {
+        try {
+          hashtags.push(...this.normalizeFeaturedHashtags([(item as FeaturedHashtag | null)?.name]));
+        } catch {
+          // An unusable stored name is left out.
+        }
+      }
+      return { resourceUri, duplicateUris, hashtags };
+    },
+
+    /** Saves the list; false when it already was this one. */
+    async setFeaturedHashtags(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      hashtags: FeaturedHashtag[]
+    ): Promise<boolean> {
+      const existing = await this.getFeaturedHashtagsPreference(ctx, webId);
+      if (JSON.stringify(existing.hashtags) === JSON.stringify(hashtags)) return false;
+      const updatedAt = new Date().toISOString();
+      const entry = {
+        category: FEATURED_HASHTAGS_PREF_CATEGORY,
+        value: encodePreferenceObject({ version: FEATURED_HASHTAGS_VERSION, hashtags, updatedAt })
+      };
+
+      if (!existing.resourceUri) {
+        await this.createSettingsResource(ctx, webId, 'preferences', entry);
+        return true;
+      }
+      await ctx.call('ldp.resource.put', {
+        resourceUri: existing.resourceUri,
+        resource: {
+          '@context': CONTEXT,
+          id: existing.resourceUri,
+          type: this.resourceTypeForContainer('preferences'),
+          ...entry,
+          updatedAt,
+          createdAt: updatedAt
+        },
+        contentType: JSON_LD,
+        webId
+      });
+      await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
+      return true;
     },
 
     /**

@@ -197,6 +197,42 @@ stored HTML, SVG or XML file is answered with `Content-Security-Policy: sandbox`
 `/oauth` pages and any response with its own policy excepted), so a file someone uploads to a Pod can neither run
 script nor read the app's sign-in.
 
+### Translation
+
+People's apps can have posts translated at `/api/translation`. The backend sends the texts to one service, which you
+choose, and keeps its key. It is off until `TRANSLATION_SERVICE` is set:
+
+| `TRANSLATION_SERVICE` | Also set | Where the texts go |
+| --- | --- | --- |
+| `libretranslate` | `LIBRETRANSLATE_URL`, and `LIBRETRANSLATE_API_KEY` if that server asks for one | Your own server, if you run it (AGPL-3.0; the `translation` profile in `docker-compose.yml`) |
+| `deepl` | `DEEPL_API_KEY`, from a paid plan | DeepL. It [must be named](https://www.deepl.com/en/pro-license) where a translation is shown |
+| `proton` | `PROTON_TRANSLATE_API_KEY`, a [Lumo API key](https://developer.proton.me/translate-api/guides/get-started) | Proton, which says it keeps [no logs and no data](https://developer.proton.me/translate-api) |
+
+DeepL's free API is refused unless `DEEPL_ALLOW_FREE_API=true`: its terms forbid personal data, which posts are, and let
+DeepL store texts for good. DeepL's terms for paid keys also have clauses on offering translation to others (8.1.1 and
+8.3), so read them before opening it to the public.
+
+`TRANSLATION_DAILY_CHARACTERS` (default 1,000,000) and `TRANSLATION_DAILY_CHARACTERS_PER_ACCOUNT` (default 50,000) bound
+what is sent in a day (UTC), and so the bill; `0` is no limit. The counts are in Redis, and without Redis nothing is
+translated. A translation is kept in the backend's memory for a day and does not count again; it is never stored, and
+texts are never logged. After a change of these settings, restart the backend. The log says `[Translation] On, with …`, or
+why it is off.
+
+An app asks `GET /api/translation` whether translation is on and which service does it, `GET /api/translation/languages`
+for the languages, and sends:
+
+```
+POST /api/translation
+{ "texts": ["<p>Bonjour</p>"], "target": "en", "source": "fr", "format": "html" }
+
+{ "service": { "id": "deepl", "name": "DeepL", "url": "https://www.deepl.com" }, "target": "en-US",
+  "translations": [{ "text": "<p>Hello</p>", "source": "fr" }] }
+```
+
+`source` may be left out (the service detects it) and `format` is `text` unless it says `html`. A request takes up to 50
+texts and 20,000 characters. The app shows the service's name beside the translation, and cleans translated HTML as it
+cleans the original.
+
 ## Moving Pods between stores: the mirror
 
 Oxigraph is the default store. A provider still on Fuseki moves its Pods with the backend's triplestore mirror

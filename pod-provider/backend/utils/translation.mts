@@ -1,0 +1,437 @@
+/**
+ * Machine translation through one service that whoever runs this provider chooses (services/translation-api.service.mts):
+ *
+ *  - libretranslate: a LibreTranslate server, usually the provider's own (free software, AGPL-3.0)
+ *  - deepl:          the DeepL API
+ *  - proton:         the Proton Translate API (paid from a Lumo API balance)
+ *
+ * This module holds the settings, what is sent to and read from each service, and the matching of language tags.
+ * Texts are never logged: people translate posts that may not be public.
+ */
+import moleculer from 'moleculer';
+import { retryWithBackoff } from './backoff.mts';
+import { decodeHtmlEntities } from './text-sanitize.mts';
+
+const { MoleculerError } = moleculer.Errors;
+
+export type TranslationServiceId = 'libretranslate' | 'deepl' | 'proton';
+export type TranslationFormat = 'text' | 'html';
+
+export interface TranslationSettings {
+  service: TranslationServiceId;
+  /** Where the service answers, without a trailing slash. */
+  baseUrl: string;
+  /** Null only for a LibreTranslate server that asks for none. */
+  apiKey: string | null;
+  timeoutMs: number;
+  /** Characters sent to the service in a day (UTC), for the whole provider and for one account; 0 is no limit. */
+  dailyCharacters: number;
+  dailyCharactersPerAccount: number;
+}
+/** The settings, or why translation is off: `problem` is null when nobody asked for it. */
+export type TranslationSettingsResult =
+  | { settings: TranslationSettings; problem: null }
+  | { settings: null; problem: string | null };
+
+export interface TranslatedText {
+  text: string;
+  /** The language the text was in (BCP 47), null when the service did not say. */
+  source: string | null;
+}
+export interface ServiceLanguage {
+  /** The code the service itself uses. */
+  code: string;
+  name: string;
+  source: boolean;
+  target: boolean;
+  /** The targets this source can be translated to, when the service does not translate every pair. */
+  targets?: string[];
+}
+export interface TranslationRequest {
+  texts: string[];
+  /** Service codes, as matchLanguage answers them; a null source is detected by the service. */
+  source: string | null;
+  target: string;
+  format: TranslationFormat;
+}
+export interface TranslationClient {
+  languages(): Promise<ServiceLanguage[]>;
+  translate(request: TranslationRequest): Promise<TranslatedText[]>;
+}
+export type TranslationFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+/** What an app shows beside a translation. DeepL's terms ask that its name or logo is shown. */
+export const TRANSLATION_SERVICES: Record<TranslationServiceId, { name: string; url: string }> = {
+  libretranslate: { name: 'LibreTranslate', url: 'https://libretranslate.com' },
+  deepl: { name: 'DeepL', url: 'https://www.deepl.com' },
+  proton: { name: 'Proton Translate', url: 'https://translate.proton.me' }
+};
+
+const DEEPL_URL = 'https://api.deepl.com';
+const DEEPL_FREE_URL = 'https://api-free.deepl.com';
+const PROTON_URL = 'https://translate-api.proton.me';
+
+/** DeepL takes 50 texts a request and the others at least as many; all three take these characters in one body. */
+export const MAX_TEXTS = 50;
+export const MAX_CHARACTERS = 20_000;
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_DAILY_CHARACTERS = 1_000_000;
+const DEFAULT_DAILY_CHARACTERS_PER_ACCOUNT = 50_000;
+
+const value = (raw: string | undefined): string => (raw ?? '').trim();
+
+/** A whole number of 0 or more, or null when it is set to something else. */
+function wholeNumber(raw: string | undefined, fallback: number): number | null {
+  if (!value(raw)) return fallback;
+  const parsed = Number(value(raw));
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+const off = (problem: string | null): TranslationSettingsResult => ({ settings: null, problem });
+
+/** Reads TRANSLATION_* and the chosen service's own settings. A wrong value turns translation off and says why. */
+export function readTranslationSettings(env: NodeJS.ProcessEnv = process.env): TranslationSettingsResult {
+  const service = value(env.TRANSLATION_SERVICE).toLowerCase();
+  if (!service) return off(null);
+  if (!Object.hasOwn(TRANSLATION_SERVICES, service)) {
+    return off('TRANSLATION_SERVICE must be libretranslate, deepl or proton');
+  }
+
+  // A mistyped limit must not become no limit on a paid service.
+  const dailyCharacters = wholeNumber(env.TRANSLATION_DAILY_CHARACTERS, DEFAULT_DAILY_CHARACTERS);
+  const dailyCharactersPerAccount = wholeNumber(
+    env.TRANSLATION_DAILY_CHARACTERS_PER_ACCOUNT,
+    DEFAULT_DAILY_CHARACTERS_PER_ACCOUNT
+  );
+  const timeoutMs = wholeNumber(env.TRANSLATION_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  if (dailyCharacters === null) return off('TRANSLATION_DAILY_CHARACTERS must be a whole number (0 for no limit)');
+  if (dailyCharactersPerAccount === null) {
+    return off('TRANSLATION_DAILY_CHARACTERS_PER_ACCOUNT must be a whole number (0 for no limit)');
+  }
+  if (!timeoutMs || timeoutMs > 300_000) return off('TRANSLATION_TIMEOUT_MS must be between 1 and 300000');
+  const limits = { timeoutMs, dailyCharacters, dailyCharactersPerAccount };
+
+  if (service === 'libretranslate') {
+    let url: URL;
+    try {
+      url = new URL(value(env.LIBRETRANSLATE_URL));
+    } catch {
+      return off('LIBRETRANSLATE_URL must be the address of a LibreTranslate server');
+    }
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
+      return off('LIBRETRANSLATE_URL must be an http(s) address without a user name or password');
+    }
+    return {
+      settings: {
+        service,
+        baseUrl: `${url.origin}${url.pathname}`.replace(/\/+$/u, ''),
+        apiKey: value(env.LIBRETRANSLATE_API_KEY) || null,
+        ...limits
+      },
+      problem: null
+    };
+  }
+
+  if (service === 'deepl') {
+    const apiKey = value(env.DEEPL_API_KEY);
+    if (!apiKey) return off('DEEPL_API_KEY is not set');
+    // DeepL's keys for the free API end in ":fx", and work only on its own address.
+    const free = apiKey.endsWith(':fx');
+    if (free && value(env.DEEPL_ALLOW_FREE_API).toLowerCase() !== 'true') {
+      return off(
+        "DEEPL_API_KEY is for DeepL's free API, whose terms forbid personal data and let DeepL keep texts for good. " +
+          'Use a paid key, or set DEEPL_ALLOW_FREE_API=true (e.g. to try it with test accounts)'
+      );
+    }
+    return { settings: { service, baseUrl: free ? DEEPL_FREE_URL : DEEPL_URL, apiKey, ...limits }, problem: null };
+  }
+
+  const apiKey = value(env.PROTON_TRANSLATE_API_KEY);
+  if (!apiKey) return off('PROTON_TRANSLATE_API_KEY is not set');
+  return { settings: { service: 'proton', baseUrl: PROTON_URL, apiKey, ...limits }, problem: null };
+}
+
+// ─── Language tags ───────────────────────────────────────────────────────────
+
+/** Other spellings services and apps use for one language, tried when the tag itself is not offered. */
+const SAME_LANGUAGE: Record<string, string[]> = {
+  no: ['nb'],
+  nb: ['no'],
+  tl: ['fil'],
+  fil: ['tl'],
+  // LibreTranslate's older codes for simplified and traditional Chinese are zh and zt.
+  'zh-hans': ['zh'],
+  'zh-hant': ['zt'],
+  zh: ['zh-hans'],
+  // Where only variants are offered.
+  en: ['en-us', 'en-gb'],
+  pt: ['pt-pt', 'pt-br']
+};
+
+/** A tag in the form of BCP 47 ("PT-br" is "pt-BR"), or null when it is not one. */
+export function canonicalTag(tag: unknown): string | null {
+  if (typeof tag !== 'string' || !tag || tag.length > 35) return null;
+  if (tag.toLowerCase() === 'zt') return 'zh-Hant';
+  try {
+    return Intl.getCanonicalLocales(tag.replaceAll('_', '-'))[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The tag itself, then ever wider ones: zh-TW is written in traditional characters, en-AU is English. */
+function candidates(tag: string): string[] {
+  const locale = new Intl.Locale(tag);
+  const found = [tag.toLowerCase()];
+  const add = (candidate: string) => {
+    for (const each of [candidate, ...(SAME_LANGUAGE[candidate] ?? [])]) if (!found.includes(each)) found.push(each);
+  };
+  add(tag.toLowerCase());
+  if (locale.language === 'zh') {
+    // Never the other script: "zh" alone is simplified on every service.
+    add(`zh-${(locale.script ?? locale.maximize().script ?? 'Hans').toLowerCase()}`);
+    return found;
+  }
+  add(locale.language);
+  return found;
+}
+
+/** The offered code for a tag, or null when the service has nothing for it. */
+export function matchLanguage(tag: unknown, codes: string[]): string | null {
+  const canonical = canonicalTag(tag);
+  if (!canonical) return null;
+  const offered = new Map(codes.map(code => [code.toLowerCase(), code]));
+  for (const candidate of candidates(canonical)) {
+    const code = offered.get(candidate);
+    if (code) return code;
+  }
+  return null;
+}
+
+// ─── The services ────────────────────────────────────────────────────────────
+
+/** A refusal by the service, kept apart from the answer an app gets. */
+class ServiceError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`The translation service answered ${status}`);
+    this.name = 'ServiceError';
+    this.status = status;
+  }
+}
+
+/**
+ * The error an app gets. The service's own message stays out: it can repeat the text or the key.
+ * `billed` is true when the service may have done (and charged for) the work.
+ */
+export function translationError(error: unknown): InstanceType<typeof MoleculerError> & { data: { billed: boolean } } {
+  const make = (message: string, code: number, type: string, billed = false) =>
+    new MoleculerError(message, code, type, { billed }) as InstanceType<typeof MoleculerError> & {
+      data: { billed: boolean };
+    };
+  if (!(error instanceof ServiceError)) {
+    const timedOut = (error as Error | null)?.name === 'TimeoutError';
+    return timedOut
+      ? make('The translation took too long', 504, 'TRANSLATION_TIMEOUT', true)
+      : make('The translation service could not be reached', 502, 'TRANSLATION_UNREACHABLE', true);
+  }
+  const { status } = error;
+  if (status === 401 || status === 403) {
+    return make('The translation service refused this provider', 503, 'TRANSLATION_REFUSED');
+  }
+  if (status === 402 || status === 456) {
+    return make("The provider's translation credit is used up", 503, 'TRANSLATION_CREDIT_USED_UP');
+  }
+  if (status === 413) return make('The text is too long to translate', 413, 'TRANSLATION_TOO_LONG');
+  if (status === 429 || status === 503 || status === 529) {
+    return make('The translation service is busy, please try again later', 503, 'TRANSLATION_BUSY');
+  }
+  // 200 with a body that is not a translation: the service did the work.
+  return make('The translation failed', 502, 'TRANSLATION_FAILED', status < 400);
+}
+
+/** Statuses all three services ask to retry with backoff; none of them charges for a refused request. */
+const RETRIED = new Set([429, 500, 503, 529]);
+
+/** /detect requests to LibreTranslate at the same time. */
+const DETECTED_AT_ONCE = 8;
+
+type Json = Record<string, unknown>;
+const isObject = (candidate: unknown): candidate is Json => typeof candidate === 'object' && candidate !== null;
+const badAnswer = () => new ServiceError(200);
+
+function translationsFrom(items: unknown, count: number, sourceKey: string): TranslatedText[] {
+  if (!Array.isArray(items) || items.length !== count) throw badAnswer();
+  return items.map(item => {
+    if (!isObject(item) || typeof item.text !== 'string') throw badAnswer();
+    return { text: item.text, source: canonicalTag(item[sourceKey]) };
+  });
+}
+
+/** The words of a text, to tell its language by: no markup, links, mentions or hashtags. */
+export function wordsOf(text: string, format: TranslationFormat): string {
+  const plain =
+    format === 'html'
+      ? decodeHtmlEntities(text.replace(/<(?:\/p|br|\/li|\/h[1-6]|\/blockquote)\b[^<>]*>/giu, ' ').replace(/<[^<>]*>/gu, ''))
+      : text;
+  return plain
+    .split(/\s+/u)
+    .filter(word => /\p{L}/u.test(word) && !/^\W*(?:https?:\/\/|www\.|[@#])/iu.test(word))
+    .join(' ');
+}
+
+export function createTranslationClient(
+  settings: TranslationSettings,
+  { fetchImpl = (url, init) => fetch(url, init), retryDelayMs = 300 }: { fetchImpl?: TranslationFetch; retryDelayMs?: number } = {}
+): TranslationClient {
+  const { service, baseUrl, apiKey, timeoutMs } = settings;
+  const authorization: Record<string, string> =
+    service === 'deepl'
+      ? { authorization: `DeepL-Auth-Key ${apiKey}` }
+      : service === 'proton'
+        ? { authorization: `Bearer ${apiKey}` }
+        : {};
+
+  /** One deadline covers every attempt. A request that got no answer is not sent again: it may already be charged. */
+  const request = async (path: string, body?: Json, signal = AbortSignal.timeout(timeoutMs)): Promise<unknown> => {
+    return retryWithBackoff(
+      async () => {
+        const response = await fetchImpl(`${baseUrl}${path}`, {
+          method: body ? 'POST' : 'GET',
+          headers: {
+            accept: 'application/json',
+            ...(body ? { 'content-type': 'application/json' } : {}),
+            ...authorization
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+          // The key and the texts go to the configured address and nowhere else.
+          redirect: 'error',
+          signal
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new ServiceError(response.status);
+        }
+        try {
+          return (await response.json()) as unknown;
+        } catch (error) {
+          throw (error as Error).name === 'TimeoutError' ? error : badAnswer();
+        }
+      },
+      {
+        maxRetries: 2,
+        baseDelayMs: retryDelayMs,
+        maxDelayMs: retryDelayMs * 8,
+        retryIf: error => !signal.aborted && error instanceof ServiceError && RETRIED.has(error.status)
+      }
+    );
+  };
+
+  if (service === 'libretranslate') {
+    const key = apiKey ? { api_key: apiKey } : {};
+    return {
+      async languages() {
+        const answer = await request('/languages');
+        if (!Array.isArray(answer)) throw badAnswer();
+        const listed = answer.filter(isObject).filter(item => typeof item.code === 'string');
+        const reachable = new Set(listed.flatMap(item => (Array.isArray(item.targets) ? item.targets : [item.code])));
+        return listed.map(item => ({
+          code: item.code as string,
+          name: String(item.name ?? item.code),
+          source: true,
+          target: reachable.has(item.code),
+          ...(Array.isArray(item.targets) ? { targets: item.targets.map(String) } : {})
+        }));
+      },
+      async translate({ texts, source, target, format }) {
+        const signal = AbortSignal.timeout(timeoutMs);
+        // LibreTranslate tells one language for a whole request, and reads a post's markup and links as words. So each
+        // text's language is asked for on its own, by its words, and the texts of one language are sent together.
+        const detect = async (text: string): Promise<string | null> => {
+          const words = wordsOf(text, format);
+          if (!words) return null;
+          const answer = await request('/detect', { q: words, ...key }, signal);
+          const best: unknown = Array.isArray(answer) ? answer[0] : null;
+          if (!isObject(best) || typeof best.language !== 'string') throw badAnswer();
+          // It answers English with a confidence of 0 when it can't tell.
+          return Number(best.confidence) > 0 ? best.language : null;
+        };
+        const sources: (string | null)[] = [];
+        for (let start = 0; start < texts.length; start += DETECTED_AT_ONCE) {
+          const some = texts.slice(start, start + DETECTED_AT_ONCE);
+          sources.push(...(await Promise.all(some.map(text => source ?? detect(text)))));
+        }
+
+        // A text in no language it can tell, or in the asked one already, stays as it is.
+        const results = texts.map((text, index) => ({ text, source: canonicalTag(sources[index]) }));
+        for (const from of new Set(sources)) {
+          if (from === null || from === target) continue;
+          const group = texts.flatMap((_text, index) => (sources[index] === from ? [index] : []));
+          const answer = await request(
+            '/translate',
+            { q: group.map(index => texts[index]), source: from, target, format, ...key },
+            signal
+          );
+          const translated = isObject(answer) ? answer.translatedText : null;
+          if (!Array.isArray(translated) || translated.length !== group.length) throw badAnswer();
+          group.forEach((index, position) => {
+            const text: unknown = translated[position];
+            if (typeof text !== 'string') throw badAnswer();
+            results[index] = { text, source: canonicalTag(from) };
+          });
+        }
+        return results;
+      }
+    };
+  }
+
+  if (service === 'deepl') {
+    return {
+      async languages() {
+        const answer = await request('/v3/languages?resource=translate_text');
+        if (!Array.isArray(answer)) throw badAnswer();
+        return answer
+          .filter(isObject)
+          .filter(item => typeof item.lang === 'string')
+          .map(item => ({
+            code: item.lang as string,
+            name: String(item.name ?? item.lang),
+            source: item.usable_as_source === true,
+            target: item.usable_as_target === true
+          }));
+      },
+      async translate({ texts, source, target, format }) {
+        const answer = await request('/v2/translate', {
+          text: texts,
+          target_lang: target.toUpperCase(),
+          ...(source ? { source_lang: source.toUpperCase() } : {}),
+          ...(format === 'html' ? { tag_handling: 'html' } : {})
+        });
+        return translationsFrom(isObject(answer) ? answer.translations : null, texts.length, 'detected_source_language');
+      }
+    };
+  }
+
+  return {
+    async languages() {
+      const answer = await request('/v1/languages');
+      if (!isObject(answer) || !Array.isArray(answer.languages)) throw badAnswer();
+      return answer.languages
+        .filter(isObject)
+        .filter(item => typeof item.code === 'string')
+        .map(item => ({ code: item.code as string, name: String(item.name ?? item.code), source: true, target: true }));
+    },
+    async translate({ texts, source, target, format }) {
+      const answer = await request('/v1/translate', {
+        texts,
+        target,
+        ...(source ? { source } : {}),
+        format,
+        // Each text on its own: a kept translation must not depend on what else one person sent with it.
+        related: false
+      });
+      return translationsFrom(isObject(answer) ? answer.translations : null, texts.length, 'source');
+    }
+  };
+}

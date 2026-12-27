@@ -561,6 +561,32 @@ describe('drainer and lifecycle', () => {
     ctx.close();
   });
 
+  test('a custom feed an account publishes reaches relays like any other record', async () => {
+    const ctx = await setup();
+    const did = plcDid('feedmaker');
+    const collection = 'app.bsky.feed.generator';
+    const feed = {
+      $type: collection,
+      did: 'did:web:feeds.example.org',
+      displayName: 'Porch birds',
+      description: 'Seen this week',
+      acceptsInteractions: true,
+      createdAt: '2026-12-27T21:00:00.000Z'
+    };
+    await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'maker.example.org' });
+    const { results } = await ctx.writer.applyWrites({
+      did,
+      writes: [{ action: 'create', collection, rkey: 'porch-birds', value: feed }]
+    });
+    await settle(ctx);
+    const frame = allFrames(ctx.seq).at(-1)!;
+    expectLexiconFrame(frame);
+    expect(frame.body.ops).toMatchObject([{ action: 'create', path: `${collection}/porch-birds` }]);
+    await verifyCommitFrame(frame.body, ctx.didKey);
+    const { blocks } = await readCarWithRoot(frame.body.blocks);
+    expect(decode(blocks.get(parseCid(results[0]!.cid!))!)).toEqual(feed);
+  });
+
   test('a crash between the sequencer and the outbox deletion, and duplicate drains, give one seq per event', async () => {
     let failAfterAppend = 0;
     const ctx = await setup({

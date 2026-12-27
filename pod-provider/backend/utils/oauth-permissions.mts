@@ -39,6 +39,7 @@ const RECORD_NAMES: Readonly<Record<string, string>> = {
   'app.bsky.feed.post': 'posts',
   'app.bsky.feed.like': 'likes',
   'app.bsky.feed.repost': 'reposts',
+  'app.bsky.feed.generator': 'feeds',
   'app.bsky.graph.follow': 'follows',
   'app.bsky.graph.block': 'blocks'
 };
@@ -52,11 +53,13 @@ const RECORD_DOINGS: Readonly<Record<string, string>> = {
   'app.bsky.feed.post': 'Post, reply and delete posts as me',
   'app.bsky.feed.like': 'Like and unlike posts for me',
   'app.bsky.feed.repost': 'Boost and unboost posts for me',
+  'app.bsky.feed.generator': 'Publish and delete feeds as me',
   'app.bsky.graph.follow': 'Follow and unfollow people for me',
   'app.bsky.graph.block': 'Block and unblock accounts for me'
 };
 const RECORD_UPDATES: Readonly<Record<string, string>> = {
-  'app.bsky.feed.post': 'Post, reply, edit and delete posts as me'
+  'app.bsky.feed.post': 'Post, reply, edit and delete posts as me',
+  'app.bsky.feed.generator': 'Publish, edit and delete feeds as me'
 };
 const MEDIA_NAMES: Readonly<Record<string, string>> = {
   '*/*': 'files of any type',

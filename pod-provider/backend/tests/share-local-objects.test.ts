@@ -1,4 +1,4 @@
-import { ShareLocalObjectsMiddleware, isLocalShareTarget } from '../middlewares/share-local-objects.mts';
+const { ShareLocalObjectsMiddleware, isLocalShareTarget } = require('../middlewares/share-local-objects.mts');
 
 const BASE = 'https://pod.example/';
 

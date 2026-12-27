@@ -277,6 +277,13 @@ describe('space takedowns', () => {
     expect(t.notices.at(-1)).toMatchObject({ principal: ALICE, kind: 'moderation.space.hidden' });
     const again = await takedowns.setSpaceTakedown(t.svc, t.ctx({ space: SPACE, hidden: true }));
     expect(again.strike.id).toBe(hidden.strike.id);
+    // Posts taken down later don't push the space out of the list it is shown again from.
+    await takedowns.takeDownPost(t.svc, t.ctx({ target: { apObjectId: LOCAL_POST } }));
+    const listed = await takedowns.listStrikes(t.svc, {
+      ...t.ctx({}),
+      meta: { webId: MOD, $query: { status: 'active', kind: 'space', limit: '1' } }
+    });
+    expect(listed.strikes.map((s: Strike) => s.id)).toEqual([hidden.strike.id]);
     const shown = await takedowns.setSpaceTakedown(t.svc, t.ctx({ space: SPACE, hidden: false }));
     expect(shown.strike).toMatchObject({ id: hidden.strike.id, status: 'lifted' });
     expect(t.notices.at(-1)).toMatchObject({ kind: 'moderation.space.shown' });

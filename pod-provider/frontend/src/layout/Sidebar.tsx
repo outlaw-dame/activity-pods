@@ -11,6 +11,7 @@ import InsightsIcon from '@mui/icons-material/Insights';
 import DnsIcon from '@mui/icons-material/Dns';
 import HubIcon from '@mui/icons-material/Hub';
 import ReportProblemIcon from '@mui/icons-material/ReportProblem';
+import GavelIcon from '@mui/icons-material/Gavel';
 import FactCheckIcon from '@mui/icons-material/FactCheck';
 import LogoutIcon from '@mui/icons-material/Logout';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
@@ -32,6 +33,7 @@ const PROVIDER_ITEMS = [
   { label: 'app.dashboard.pods', to: '/settings/provider/pods', icon: DnsIcon },
   { label: 'app.dashboard.federation_control', to: '/settings/mrf', icon: HubIcon },
   { label: 'app.dashboard.global_incidents', to: '/settings/provider/moderation', icon: ReportProblemIcon },
+  { label: 'app.dashboard.takedowns', to: '/settings/provider/takedowns', icon: GavelIcon },
   { label: 'app.dashboard.audit', to: '/settings/provider/audit-log', icon: FactCheckIcon }
 ];
 

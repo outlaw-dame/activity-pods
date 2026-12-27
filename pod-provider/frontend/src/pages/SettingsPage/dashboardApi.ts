@@ -1,4 +1,5 @@
 import urlJoin from 'url-join';
+import type { PostTarget } from '../../utils/moderationStrikes';
 
 declare const CONFIG: { BACKEND_URL: string };
 
@@ -308,6 +309,29 @@ export const dashboardApi = {
     req('provider/moderation/decisions', {
       method: 'POST',
       body: JSON.stringify({ data })
+    }),
+
+  takeDownPost: (data: { target: PostTarget; sourceCaseId?: string; reasonType?: string; reason?: string }) =>
+    req('provider/moderation/post-takedowns', { method: 'POST', body: JSON.stringify({ data }) }),
+
+  setSpaceTakedown: (data: { space: string; hidden: boolean; reasonType?: string; reason?: string }) =>
+    req('provider/moderation/space-takedowns', { method: 'POST', body: JSON.stringify({ data }) }),
+
+  listModerationStrikes: (query: Record<string, string>) =>
+    req(`provider/moderation/strikes?${new URLSearchParams(query).toString()}`),
+
+  decideModerationAppeal: (id: string, data: { uphold: boolean; note?: string }) =>
+    req(`provider/moderation/strikes/${encodeURIComponent(id)}/appeal-decision`, {
+      method: 'POST',
+      body: JSON.stringify({ data })
+    }),
+
+  listMyModerationStrikes: () => req('moderation/strikes'),
+
+  appealModerationStrike: (id: string, text: string) =>
+    req(`moderation/strikes/${encodeURIComponent(id)}/appeal`, {
+      method: 'POST',
+      body: JSON.stringify({ data: { text } })
     }),
 
   listModerationDecisions: (query?: Record<string, string | number | boolean>) => {

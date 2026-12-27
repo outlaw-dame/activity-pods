@@ -75,6 +75,7 @@ export default {
       federation_control: 'Contrôle de la fédération',
       global_incidents: 'Incidents globaux',
       audit: 'Audit et conformité',
+      takedowns: 'Retraits et recours',
       system_configuration: 'Configuration du système',
       total_pods: 'Total des Pods',
       new_this_week: 'Nouveaux cette semaine',
@@ -137,6 +138,89 @@ export default {
       page_profile: 'Profil',
       new_request: 'Nouvelle demande',
       send_message: 'Envoyer un message'
+    },
+    takedown: {
+      tab_appeals: 'Recours à traiter',
+      tab_hidden: 'Espaces masqués',
+      tab_all: 'Tous les retraits',
+      none_appealed: "Aucun recours n'attend de réponse.",
+      none_hidden: "Aucun espace n'est masqué.",
+      none_all: "Rien n'a encore été retiré.",
+      reason_type: 'Règle enfreinte',
+      reason: 'Explication (facultatif)',
+      reason_help: "L'auteur la verra.",
+      incomplete:
+        "La publication a disparu de tous les Pods d'ici, mais le serveur de fédération n'a pas suivi. Retirez-la à nouveau pour qu'elle ne puisse pas revenir.",
+      post: {
+        action: 'Retirer une publication',
+        title: 'Retirer cette publication ?',
+        help: "La publication est supprimée pour tout le monde sur ce serveur, et une publication d'ici est aussi supprimée sur les autres serveurs. C'est irréversible. Un auteur de ce serveur est prévenu et peut faire un recours sous 20 jours.",
+        address: 'Adresse de la publication',
+        address_help:
+          "Une adresse at://, un lien bsky.app ou l'identifiant ActivityPub d'une publication. Pour une publication d'un autre serveur, il est plus sûr de partir de son signalement.",
+        confirm: 'Retirer',
+        done: 'La publication a été retirée.',
+        invalid: "Ce n'est pas l'adresse d'une publication.",
+        web_page:
+          "C'est l'adresse d'une page web, pas de la publication elle-même. Partez de son signalement, ou collez son identifiant ActivityPub."
+      },
+      space: {
+        action: 'Masquer un espace',
+        title: 'Masquer cet espace ?',
+        help: "Ses membres ne peuvent plus le lire tant que vous ne l'affichez pas à nouveau. Son propriétaire est prévenu et peut faire un recours sous 20 jours.",
+        address: "Adresse de l'espace",
+        address_help: 'Elle commence par at:space/',
+        confirm: 'Masquer',
+        done: "L'espace est masqué.",
+        invalid: "Ce n'est pas l'adresse d'un espace.",
+        show: "Afficher à nouveau l'espace",
+        shown: "L'espace est à nouveau visible."
+      },
+      uphold: 'Accepter le recours',
+      reject: 'Rejeter le recours',
+      uphold_title: 'Accepter ce recours ?',
+      reject_title: 'Rejeter ce recours ?',
+      uphold_post_help:
+        "La sanction est levée et l'auteur est prévenu. La publication ne peut pas être rétablie. Cette réponse est définitive.",
+      uphold_space_help:
+        "La sanction est levée, l'espace est à nouveau visible et son propriétaire est prévenu. Cette réponse est définitive.",
+      reject_help: "Le retrait est maintenu et l'auteur est prévenu. Cette réponse est définitive.",
+      note: "Message à l'auteur (facultatif)",
+      appeal_upheld: 'Le recours a été accepté.',
+      appeal_rejected: 'Le recours a été rejeté.'
+    },
+    strike: {
+      title: 'Publications retirées et recours',
+      description: 'Ce que les modérateurs de ce serveur ont retiré, et vos recours',
+      help: 'Vos publications retirées par les modérateurs de ce serveur, et vos espaces masqués. Vous pouvez faire un seul recours pour chacun, sous 20 jours.',
+      none: "Rien de ce que vous avez publié n'a été retiré.",
+      elsewhere: "Un compte d'un autre serveur",
+      kind: { post: 'Publication retirée', space: 'Espace masqué' },
+      state: { active: 'En vigueur', appealed: 'Recours en attente', kept: 'Recours rejeté', lifted: 'Levée' },
+      author: { post: 'Auteur', space: 'Propriétaire' },
+      said: 'Ce qui était écrit',
+      address: 'Adresse',
+      why: 'Motif',
+      reason: {
+        spam: 'Spam',
+        harassment: 'Harcèlement',
+        abuse: 'Abus',
+        impersonation: "Usurpation d'identité",
+        copyright: "Droit d'auteur",
+        illegal: 'Contenu illégal',
+        safety: 'Sécurité',
+        other: 'Autre'
+      },
+      appeal: 'Recours',
+      appeal_action: 'Faire un recours',
+      appeal_until: "Jusqu'au %{date}",
+      appeal_help:
+        'Expliquez aux modérateurs pourquoi revoir cette décision. Un seul recours est possible. Une publication retirée ne peut pas être rétablie, mais la sanction peut être levée.',
+      appeal_text: 'Votre recours',
+      appeal_send: 'Envoyer le recours',
+      appeal_sent: 'Votre recours a été envoyé.',
+      decision: 'Réponse',
+      decided: { upheld: 'Accepté', rejected: 'Rejeté' }
     },
     page: {
       contacts: 'Mon réseau',

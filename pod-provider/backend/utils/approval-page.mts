@@ -5,7 +5,9 @@
  * the sign-in and the decision are posted to that address only (services/oauth/oauth-api.service.mts
  * requireBrowserPostOrigin), which is what keeps another site from approving for the owner.
  *
- * Every value from the request or the app is escaped here. The app's logo is shown only from an https address.
+ * Every value from the request or the app is escaped here. The app's logo is shown only from an https address, and
+ * without a referrer. The page itself sets no referrer policy: a no-referrer page makes browsers send `Origin: null`
+ * on its form posts, which the Pod refuses.
  */
 
 /** What the page shows. Plain strings, escaped by the renderer. */
@@ -167,7 +169,6 @@ export function renderApprovalPage(input: ApprovalPageInput): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="referrer" content="no-referrer" />
   <title>${escapeHtml(W.title)}</title>
   <style>${STYLE(input.primaryColor)}</style>
 </head>

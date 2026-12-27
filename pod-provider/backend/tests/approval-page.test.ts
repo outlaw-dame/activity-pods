@@ -1,5 +1,6 @@
 // The ATProto OAuth approval page is drawn and worded like the Pod's approval screen for Solid-OIDC apps, so every
 // app asks the same way (utils/approval-page.mts).
+jest.mock('../config/config', () => ({ BASE_URL: 'https://pods.example' }));
 const { APPROVAL_WORDS, FRONTEND_WORD_KEYS, renderApprovalPage, safeLogo } = require('../utils/approval-page.mts');
 const frontendEnglish = require('../../frontend/src/config/messages/en.ts').default;
 
@@ -41,6 +42,9 @@ test('the app and what it may do, with the technical scope only under the detail
 
 test('signed in: Accept is the main button and Reject the outlined one, both posted to this address', () => {
   const html = renderApprovalPage(base);
+  // A no-referrer page makes browsers send Origin: null on these posts, which requireBrowserPostOrigin refuses.
+  expect(html).not.toMatch(/<meta[^>]+name="referrer"/);
+  expect(html).toContain('referrerpolicy="no-referrer"');
   expect(html).toContain('<form method="post" action="/oauth/authorize">');
   expect(html).toMatch(/<button class="primary" type="submit" name="decision" value="approve">Accept<\/button>/);
   expect(html).toMatch(/<button class="outlined" type="submit" name="decision" value="deny">Reject<\/button>/);

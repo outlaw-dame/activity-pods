@@ -99,7 +99,7 @@ export function appSignInFenceKey(podOwner: string, appUri: string): string {
   return 'app-signin-fence:' + createHash('sha256').update(podOwner).update('\0').update(appUri).digest('hex');
 }
 
-/** How long a renewal token lasts (ttl.RefreshToken in config/oidc.js); each renewal replaces it with a new one. */
+/** How long a renewal token lasts (ttl.RefreshToken in config/oidc.js); a renewal after a tenth of it replaces it. */
 export const REFRESH_TOKEN_SECONDS = 14 * 86400;
 
 /**
@@ -110,7 +110,7 @@ export const REFRESH_TOKEN_SECONDS = 14 * 86400;
 export const APP_SIGNIN_FENCE_SECONDS = 31536000 + REFRESH_TOKEN_SECONDS;
 
 /**
- * A sign-in check that couldn't be made, such as the app registry or the removal times being unreachable. The token
+ * A renewal check that couldn't be made, such as the app registry or the removal times being unreachable. The token
  * endpoint answers 503 temporarily_unavailable rather than invalid_grant: apps take invalid_grant as final and drop
  * their renewal token, while this only has to be retried. Shaped as oidc-provider's own errors (status, expose).
  */
@@ -152,8 +152,9 @@ export function predatesRemoval(issuedAt: unknown, removedAt: number | undefined
 /**
  * Whether the token endpoint refuses this request. A renewal needs the app still approved; a renewal or a code
  * exchange of a sign-in made before the app was last removed is refused, so a code or a refresh token from then
- * works no more once the app is registered again. Throws SignInCheckUnavailable when that can't be checked, which
- * refuses the request too, but as one to retry.
+ * works no more once the app is registered again. When that can't be checked, a renewal throws
+ * SignInCheckUnavailable, which refuses it as one to retry. A code exchange is refused outright: oidc-provider has
+ * already used the code up, so a retry could not succeed.
  */
 export async function refreshNeedsApproval(
   ctx: TokenContext,
@@ -175,7 +176,8 @@ export async function refreshNeedsApproval(
     // person's first sign-in, long before the removal.
     return predatesRemoval(ctx.oidc?.entities?.Grant?.iat, await fencedAt(sub, clientId));
   } catch {
-    throw new SignInCheckUnavailable();
+    if (renewal) throw new SignInCheckUnavailable();
+    return true;
   }
 }
 

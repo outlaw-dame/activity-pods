@@ -51,10 +51,13 @@ test('only approved apps sign in silently; any other app needs the person to con
     consentNoDpopRefreshToken: false,
     consent: { prompted: true, refreshToken: true },
     offlineGrantSeconds: 31536000,
-    // Two weeks, and replaced with a fresh two weeks on every renewal. Before: a day, replaced only after 70% of it.
+    // Two weeks, replaced with a fresh two weeks once a tenth has passed. Before: a day, replaced only after 70% of it,
+    // so a token renewed early expired unreplaced.
     refreshTokenSeconds: 1209600,
     renewed: 200,
-    renewedReplaces: true,
+    renewedKeepsFreshToken: true,
+    retriedRenewal: 200,
+    renewedLaterReplaces: true,
     renewedTokenSeconds: 1209600,
     renewedAgain: 200,
     renewedWithoutKey: 'invalid_grant',
@@ -152,6 +155,16 @@ describe('refreshNeedsApproval', () => {
     await expect(refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, down)).rejects.toThrow(
       SignInCheckUnavailable
     );
+  });
+
+  test('a code exchange during an outage is refused outright: the code is already used up', async () => {
+    const codeCtx = {
+      oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP }, entities: { Grant: { iat: 1 } } }
+    };
+    const down = async () => {
+      throw new Error('down');
+    };
+    expect(await refreshNeedsApproval(codeCtx, WEBID, { clientId: APP }, async () => true, down)).toBe(true);
   });
 
   test('a renewal needs the app still approved; an unreadable registry refuses it as one to retry', async () => {

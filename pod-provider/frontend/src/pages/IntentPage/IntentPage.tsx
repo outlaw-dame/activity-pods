@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { useNotify } from 'react-admin';
+import { useNotify, useTranslate } from 'react-admin';
 import { useOutbox } from '@semapps/activitypub-components';
 import { Alert, Box, Button, Card, CardActions, CardContent, Divider, Stack, Typography } from '@mui/material';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -21,20 +21,12 @@ const DISPLAY_KEYS = [
   'describes'
 ];
 
-function titleFor(type: string) {
-  switch (type) {
-    case 'Follow':
-      return 'Follow this actor or resource?';
-    case 'Announce':
-      return 'Share this object?';
-    case 'Create':
-      return 'Create this object?';
-    case 'Object':
-      return 'Open this object?';
-    default:
-      return 'Activity request';
-  }
-}
+const TITLES: Record<string, string> = {
+  Follow: 'app.intent.follow_title',
+  Announce: 'app.intent.announce_title',
+  Create: 'app.intent.create_title',
+  Object: 'app.intent.object_title'
+};
 
 interface IntentSummaryProps {
   type: string;
@@ -42,12 +34,11 @@ interface IntentSummaryProps {
 }
 
 function IntentSummary({ type, params }: IntentSummaryProps) {
+  const translate = useTranslate();
   return (
     <Stack spacing={1.25}>
-      <Typography variant="h5">{titleFor(type)}</Typography>
-      <Typography color="text.secondary">
-        This request came from another application or website. Nothing will be sent until you confirm.
-      </Typography>
+      <Typography variant="h5">{translate(TITLES[type] || 'app.intent.default_title')}</Typography>
+      <Typography color="text.secondary">{translate('app.intent.explanation')}</Typography>
       <Divider />
       {DISPLAY_KEYS.filter(key => params[key] !== undefined).map(key => (
         <Box key={key}>
@@ -69,6 +60,7 @@ const IntentPage = () => {
   const [searchParams] = useSearchParams();
   const parsed = useMemo(() => parseIntentSearch(type, searchParams), [type, searchParams]);
   const outbox = useOutbox();
+  const translate = useTranslate();
   const notify = useNotify();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
@@ -108,7 +100,7 @@ const IntentPage = () => {
       // buildIntentActivity only gives null for an Object intent, which returned above.
       await outbox.post(activity!);
       setCompleted(true);
-      notify(`${type} activity sent`, { type: 'success' });
+      notify(translate('app.intent.sent', { type }), { type: 'success' });
       applyWorkflow('success');
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), { type: 'error' });
@@ -123,7 +115,7 @@ const IntentPage = () => {
         <Box sx={{ maxWidth: 720, mx: 'auto', mt: 6, px: 2 }}>
           <Alert severity="error">{parsed.error}</Alert>
           <Button sx={{ mt: 2 }} onClick={() => navigate('/network', { replace: true })}>
-            Return to network
+            {translate('app.intent.return_to_network')}
           </Button>
         </Box>
       </BlockAnonymous>
@@ -138,14 +130,12 @@ const IntentPage = () => {
             <IntentSummary type={type} params={parsed.params} />
             {completed && type !== 'Object' && (
               <Alert severity="success" sx={{ mt: 2 }}>
-                The Activity was submitted to your outbox.
+                {translate('app.intent.submitted')}
               </Alert>
             )}
             {workflow?.kind === 'confirm-navigation' && (
               <Alert severity="warning" sx={{ mt: 2 }}>
-                <Typography sx={{ mb: 1 }}>
-                  The requesting site wants to send you to the address below. Verify it before continuing.
-                </Typography>
+                <Typography sx={{ mb: 1 }}>{translate('app.intent.verify_address')}</Typography>
                 <Typography sx={{ overflowWrap: 'anywhere', fontFamily: 'monospace', fontSize: '0.875rem' }}>
                   {workflow.target}
                 </Typography>
@@ -155,18 +145,22 @@ const IntentPage = () => {
           <CardActions sx={{ justifyContent: 'flex-end', px: 2, pb: 2 }}>
             {workflow?.kind === 'confirm-navigation' ? (
               <>
-                <Button onClick={() => navigate('/network', { replace: true })}>Stay here</Button>
+                <Button onClick={() => navigate('/network', { replace: true })}>{translate('app.intent.stay')}</Button>
                 <Button variant="contained" onClick={() => window.location.assign(workflow.target)}>
-                  Continue to site
+                  {translate('app.intent.continue_to_site')}
                 </Button>
               </>
             ) : (
               <>
                 <Button disabled={busy} onClick={() => applyWorkflow('cancel')}>
-                  Cancel
+                  {translate('app.intent.cancel')}
                 </Button>
                 <Button disabled={busy || completed} variant="contained" onClick={confirm}>
-                  {type === 'Object' ? 'Continue' : busy ? 'Sending…' : 'Confirm'}
+                  {type === 'Object'
+                    ? translate('app.intent.continue')
+                    : busy
+                      ? translate('app.intent.sending')
+                      : translate('app.intent.confirm')}
                 </Button>
               </>
             )}

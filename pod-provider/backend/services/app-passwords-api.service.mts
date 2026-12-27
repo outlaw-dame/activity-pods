@@ -33,6 +33,7 @@ import {
   toAppPasswordRecord
 } from '../utils/app-passwords.mts';
 import { credentialFenceAt, credentialsResetError, predatesFence } from '../utils/credential-fence.mts';
+import { appPasswordMail } from '../utils/mail-texts.mts';
 import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
@@ -366,15 +367,10 @@ export const AppPasswordsApiService = {
     },
 
     notifyOwner(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, change: 'added' | 'removed', name: string) {
-      const when = new Date(this.currentTime()).toUTCString();
       const label = name.replace(/[\r\n]+/g, ' ').slice(0, 64);
-      const title = change === 'added' ? 'An app password was added to your account' : 'An app password was removed';
-      const content = change === 'added'
-        ? `An app password named "${label}" was added to your account on ${when}. If you did not add it, reset ` +
-          'your password from the sign-in page: a reset signs out every session and removes every app password.'
-        : `The app password named "${label}" was removed on ${when}, and apps using it were signed out.`;
       ctx.call('mail-notifications.notify', {
-        template: { title, content },
+        template: appPasswordMail(change, this.currentTime()),
+        name: label,
         recipientUri: webId,
         activity: { actor: webId, type: 'apods:AppPasswordChange', id: `urn:activitypods:app-password-change:${crypto.randomUUID()}` }
       }).catch((error: unknown) => {

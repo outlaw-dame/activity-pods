@@ -68,6 +68,9 @@ import { callRepo, hasRepoService } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 import { plcSubmissionEnabled, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
+import { mailLanguage, pickTranslation } from '../utils/mail-language.mts';
+import { identityChangeTexts, identityCodeMail } from '../utils/mail-texts.mts';
+import type { MailTexts } from '../utils/mail-texts.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 const { MoleculerError } = moleculer.Errors;
@@ -214,79 +217,44 @@ function plain(value: unknown): string {
   return String(value ?? '').replace(/[{}<>]/g, '');
 }
 
-/** The user-facing summary of an operation. */
-export function describePlcOperation(event: PlcOperationEvent, status: NoticeStatus): PlcNotice {
-  const did = plain(event.did);
+const operationTime = (event: PlcOperationEvent): string =>
+  event.confirmedAt || event.failedAt || new Date().toISOString();
+
+/**
+ * Until when an operation signed with the provider's key can be undone (72 h) by a key that ranks above it. Not the
+ * genesis, nor the one that puts the user's key above ours: no key outranks the added one, so only its holder can
+ * undo it.
+ */
+function undoDeadline(event: PlcOperationEvent, status: NoticeStatus): string | null {
+  const signedBy = event.transition?.signedBy;
+  const providerSigned = signedBy === undefined || signedBy === 'provider';
+  return status === 'confirmed' && providerSigned && event.kind !== 'genesis' && event.kind !== 'add-recovery-key'
+    ? new Date(Date.parse(operationTime(event)) + RECOVERY_WINDOW_MS).toISOString()
+    : null;
+}
+
+/** The user-facing summary of an operation, in every language, for its mail. */
+export function plcNoticeMail(event: PlcOperationEvent, status: NoticeStatus): MailTexts {
   const transition = event.transition || {};
-  const at = event.confirmedAt || event.failedAt || new Date().toISOString();
-  let title: string;
-  let message: string;
-  if (status === 'signed') {
-    title = 'This host signed a change to your identity';
-    message =
-      `At your request (with the code mailed to you), this host signed a change to ${did} (${plain(event.kind)}). ` +
-      'It takes effect once it is submitted to the PLC directory. If you did not ask for this, change your password now.';
-  } else if (status === 'failed') {
-    title = 'A change to your identity was not applied';
-    message =
-      event.reason === 'PLC_UPDATE_NULLIFIED'
-        ? `A change to ${did} (${plain(event.kind)}) was overridden by a higher-authority key.`
-        : `A change to ${did} (${plain(event.kind)}) was not accepted by the PLC directory. Nothing changed.`;
-  } else {
-    switch (event.kind) {
-      case 'genesis':
-        title = 'Your ATProto identity was created';
-        message = `Your identity ${did} was registered in the PLC directory.`;
-        break;
-      case 'add-recovery-key':
-        title = 'A key of yours was added to your identity';
-        message = `A rotation key of yours now ranks above this host's key on ${did}.`;
-        break;
-      case 'append-user-key':
-        title = 'A key of yours was added to your identity';
-        message = `A rotation key of yours was added to ${did}, ranked after this host's key.`;
-        break;
-      case 'replace-recovery-key':
-        title = 'A key of yours was replaced';
-        message = `${did} has a new rotation key in place of one of yours. The replaced key no longer has any authority over it.`;
-        break;
-      case 'rotate-provider-key':
-        title = 'This provider rotated one of its keys';
-        message = `This provider replaced its own ${plain(transition.purpose)} key for ${did}.`;
-        break;
-      case 'move-pds':
-        title = 'Your identity points to a new host';
-        message = `${did} now points to the PDS at ${plain(transition.endpoint)}.`;
-        break;
-      case 'update-handle':
-        title = 'Your handle changed';
-        message = `The handle of ${did} is now ${plain(transition.handle)}.`;
-        break;
-      case 'publish-kem-key':
-        title = 'Your identity has a key for private spaces';
-        message = `This host added its encryption key for private spaces (atproto_kem) to ${did}. It signs nothing and changes nothing else.`;
-        break;
-      case 'tombstone':
-        title = 'Your staging identity was retired';
-        message = `This staging provider retired ${did} in the PLC directory before its data was wiped. The DID no longer resolves.`;
-        break;
-      default:
-        title = 'Your identity changed';
-        message = `An operation was applied to ${did}.`;
-    }
-  }
-  // An operation signed with the provider's key can be undone for 72 h by a key that ranks above it. Not the genesis,
-  // nor the one that puts the user's key above ours: no key outranks the added one, so only its holder can undo it.
-  const providerSigned = transition.signedBy === undefined || transition.signedBy === 'provider';
-  const undoUntil =
-    status === 'confirmed' && providerSigned && event.kind !== 'genesis' && event.kind !== 'add-recovery-key'
-      ? new Date(Date.parse(at) + RECOVERY_WINDOW_MS).toISOString()
-      : null;
-  if (undoUntil) {
-    message += ` If you did not ask for this, a rotation key of yours that ranks above this host's can undo it until ${undoUntil}.`;
-  } else if (status === 'confirmed' && event.kind === 'add-recovery-key') {
-    message += ' If you did not add this key, change your password now: only the holder of this key can remove it.';
-  }
+  return identityChangeTexts({
+    did: plain(event.did),
+    kind: plain(event.kind),
+    status,
+    nullified: event.reason === 'PLC_UPDATE_NULLIFIED',
+    purpose: plain(transition.purpose),
+    endpoint: plain(transition.endpoint),
+    handle: plain(transition.handle),
+    undoUntil: undoDeadline(event, status)
+  });
+}
+
+/** The user-facing summary of an operation, as Settings lists it (in English). */
+export function describePlcOperation(event: PlcOperationEvent, status: NoticeStatus): PlcNotice {
+  const at = operationTime(event);
+  const undoUntil = undoDeadline(event, status);
+  const texts = plcNoticeMail(event, status);
+  const title = texts.title.en!;
+  const message = texts.content.en!;
   return {
     id: ulid(),
     at,
@@ -491,10 +459,9 @@ export const AtprotoPlcIdentityService = {
           PLC_OPERATION_TOKEN_TTL_MS * 4
         );
         const minutes = Math.round(PLC_OPERATION_TOKEN_TTL_MS / 60_000);
-        const content =
-          `Someone signed in to your account with your password asked this host to sign a change to your ATProto ` +
-          `identity ${plain(did)}. To go on, use this code within ${minutes} minutes: ${token}\n\n` +
-          'If this was not you, do not share the code, and change your password now.';
+        const language = await mailLanguage(ctx, canonicalAccountId);
+        const mail = identityCodeMail(plain(did), token, minutes);
+        const content = pickTranslation(mail.content, language)!;
         try {
           // Sent directly, not through the mail queue, so the code is not kept in the queue's store.
           await ctx.call('mail-notifications.send', {
@@ -502,7 +469,7 @@ export const AtprotoPlcIdentityService = {
             template: 'single-mail',
             data: {
               // The title is also the subject, which the mailer logs: never the code.
-              title: 'Your code to change your ATProto identity',
+              title: pickTranslation(mail.title, language),
               content,
               contentWithBr: content.replace(/\n/g, '<br />'),
               actions: []
@@ -1030,7 +997,7 @@ export const AtprotoPlcIdentityService = {
       if (event.kind === 'publish-kem-key') return notice;
       try {
         await this.broker.call('mail-notifications.notify', {
-          template: { title: notice.title, content: notice.message },
+          template: plcNoticeMail(event, status),
           recipientUri: event.canonicalAccountId,
           activity: {
             actor: event.canonicalAccountId,

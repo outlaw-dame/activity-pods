@@ -48,15 +48,15 @@ const SettingsOwnerDashboardPage = () => {
     <>
       <Header title="app.titles.settings" />
       <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
-        Pod owner dashboard
+        {translate('app.owner_dashboard.title')}
       </Typography>
       <Typography variant="body2" sx={{ mt: 1, mb: 2 }}>
-        Manage your account, profile, and app access.
+        {translate('app.owner_dashboard.description')}
       </Typography>
       <Box>
         <List>
           <Typography variant="overline" color="text.secondary" sx={{ pl: 2, pt: 1 }}>
-            Account
+            {translate('app.owner_dashboard.account')}
           </Typography>
           <SettingsItem
             onClick={() => navigate('/settings/profiles')}
@@ -142,20 +142,20 @@ const SettingsOwnerDashboardPage = () => {
           )}
 
           <Typography variant="overline" color="text.secondary" sx={{ pl: 2, pt: 1 }}>
-            Moderation
+            {translate('app.owner_dashboard.moderation')}
           </Typography>
           <SettingsItem
             onClick={() => navigate('/settings/moderation')}
             icon={<ViewListIcon />}
-            label="Moderation lists"
-            value="Muted accounts, blocked accounts, public sharing"
+            label="app.owner_dashboard.lists"
+            value={translate('app.owner_dashboard.lists_help')}
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem
             onClick={() => navigate('/settings/moderation/reports')}
             icon={<GavelIcon />}
-            label="Reports & actions"
-            value="Reports you filed, cross-protocol delivery, actions affecting you"
+            label="app.owner_dashboard.reports"
+            value={translate('app.owner_dashboard.reports_help')}
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem
@@ -168,8 +168,8 @@ const SettingsOwnerDashboardPage = () => {
           <SettingsItem
             onClick={() => navigate('/settings/moderation/rules')}
             icon={<GavelIcon />}
-            label="Moderation rules"
-            value="Keyword filters, sensitive media, ATProto sync, monthly summary"
+            label="app.owner_dashboard.rules"
+            value={translate('app.owner_dashboard.rules_help')}
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem

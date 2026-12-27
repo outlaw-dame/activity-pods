@@ -39,12 +39,14 @@ module.exports = {
               return [key, compiledValue(params)];
             } else if (isObject(value)) {
               // If we have an object with locales mapping, look for the right locale
-              if (value[locale]) {
-                const compiledValue = Handlebars.compile(value[locale]);
-                return [key, compiledValue(params)];
-              } else {
-                throw new Error(`No ${locale} locale found for key ${key}`);
-              }
+              // The person's language may have no text here: another one is used then, not an error
+              const text =
+                value[locale] ||
+                value[String(locale).toLowerCase().split(/[-_]/)[0]] ||
+                value.en ||
+                Object.values(value).find(Boolean);
+              if (!text) throw new Error(`No text found for key ${key}`);
+              return [key, Handlebars.compile(text)(params)];
             } else if (Array.isArray(value)) {
               return [key, value.map(v => this.parseTemplate(v, params, locale))];
             }

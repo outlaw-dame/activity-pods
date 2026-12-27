@@ -7,6 +7,7 @@ import MailService from 'moleculer-mail';
 import QueueService from 'moleculer-bull';
 import { ActivitiesHandlerMixin } from '@semapps/activitypub';
 import { arrayOf, isObject } from '@semapps/ldp';
+import { pickTranslation } from '../utils/mail-language.mts';
 import { isUndeliverableEmail } from '../utils/mail-recipient.mts';
 
 // config/config.js and config/transport.js are still CommonJS.
@@ -76,7 +77,7 @@ interface MailNotificationsServiceThis {
   createJob?: (queue: string, name: unknown, payload: MailPayload, opts: Record<string, unknown>) => Promise<unknown>;
   resolveActorUri: (actor: unknown) => string;
   queueMail: (ctx: MailNotificationsContext, title: unknown, payload: MailPayload) => Promise<unknown>;
-  parseTemplate: (template: unknown, params: Record<string, unknown>, locale: string) => Record<string, unknown>;
+  parseTemplate: (template: unknown, params: Record<string, unknown>, locale: unknown) => Record<string, unknown>;
 }
 
 export const MailNotificationsService = {
@@ -113,7 +114,7 @@ export const MailNotificationsService = {
 
       const account = (await ctx.call('auth.account.findByWebId', { webId: recipientUri })) as { email: string };
       const recipient = (await ctx.call('activitypub.actor.get', { actorUri: recipientUri })) as ActorDocument;
-      const locale = (recipient['schema:knowsLanguage'] || 'en') as string;
+      const locale = recipient['schema:knowsLanguage'] || 'en';
 
       // ActivitiesHandlerMixin may pass a dereferenced actor object to an
       // onReceive handler. SemApps activitypub.actor.get/getProfile require an
@@ -216,7 +217,7 @@ export const MailNotificationsService = {
       this: MailNotificationsServiceThis,
       template: MailTemplate | undefined,
       params: Record<string, unknown>,
-      locale: string
+      locale: unknown
     ) {
       return (
         template &&
@@ -226,13 +227,10 @@ export const MailNotificationsService = {
               const compiledValue = Handlebars.compile(value);
               return [key, compiledValue(params)];
             } else if (isObject(value)) {
-              // If we have an object with locales mapping, look for the right locale
-              if ((value as Record<string, string>)[locale]) {
-                const compiledValue = Handlebars.compile((value as Record<string, string>)[locale]);
-                return [key, compiledValue(params)];
-              } else {
-                throw new Error(`No ${locale} locale found for key ${key}`);
-              }
+              // A map by locale. The person's language may have no text here: another one is sent then, not an error.
+              const text = pickTranslation(value as Record<string, string>, locale);
+              if (!text) throw new Error(`No text found for key ${key}`);
+              return [key, Handlebars.compile(text)(params)];
             } else if (Array.isArray(value)) {
               return [key, value.map(v => this.parseTemplate(v, params, locale))];
             }

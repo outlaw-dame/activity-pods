@@ -47,60 +47,56 @@ type AppConsent = LdpResource & {
 
 type ScopeColor = 'default' | 'primary' | 'warning';
 
-// label and description are message keys when `translated` is set (the wording the authorisation screen uses).
-const SCOPE_META: Record<string, { label: string; description: string; color: ScopeColor; translated?: boolean }> = {
+// label and description are message keys. Blocks and mutes share the wording of the authorisation screen.
+const SCOPE_META: Record<string, { label: string; description: string; color: ScopeColor }> = {
   'read:moderation': {
-    label: 'Read moderation',
-    description: 'Can read your filters, mutes, and blocks',
+    label: 'app.app_permission.read_moderation',
+    description: 'app.app_permission.read_moderation_help',
     color: 'default'
   },
   'write:moderation': {
-    label: 'Write moderation',
-    description:
-      'Can manage your filters and add mutes and blocks. Blocks it adds stay in your Settings and are not sent to other networks',
+    label: 'app.app_permission.write_moderation',
+    description: 'app.app_permission.write_moderation_help',
     color: 'warning'
   },
   'write:blocks': {
     label: 'app.authorization.write_blocks',
     description: 'app.authorization.write_blocks_help',
-    color: 'warning',
-    translated: true
+    color: 'warning'
   },
   'write:mutes': {
     label: 'app.authorization.write_mutes',
     description: 'app.authorization.write_mutes_help',
-    color: 'warning',
-    translated: true
+    color: 'warning'
   },
   'app:overrides': {
-    label: 'App-local overrides',
-    description: 'Can store per-app settings that do not affect shared pod policy',
+    label: 'app.app_permission.app_overrides',
+    description: 'app.app_permission.app_overrides_help',
     color: 'primary'
   },
   'read:trust': {
-    label: 'Read trust sources',
-    description: 'Can read your trusted moderation packs and external lists',
+    label: 'app.app_permission.read_trust',
+    description: 'app.app_permission.read_trust_help',
     color: 'default'
   },
   'read:feeds': {
-    label: 'Read pinned feeds',
-    description: 'Can see the feeds you saved and pinned',
+    label: 'app.app_permission.read_feeds',
+    description: 'app.app_permission.read_feeds_help',
     color: 'default'
   },
   'write:feeds': {
-    label: 'Pin feeds',
-    description: 'Can save, pin, unpin and remove feeds for you. Bluesky apps on your account show the same pins',
+    label: 'app.app_permission.write_feeds',
+    description: 'app.app_permission.write_feeds_help',
     color: 'primary'
   },
   'read:chat': {
-    label: 'Read encrypted chats',
-    description:
-      'Can fetch your encrypted chats and their history to decrypt on your device. Your Pod holds only locked copies, so it sees who wrote to whom and when, never what was said',
+    label: 'app.app_permission.read_chat',
+    description: 'app.app_permission.read_chat_help',
     color: 'default'
   },
   'write:chat': {
-    label: 'Chat for you',
-    description: 'Can send encrypted chats for you, set up your devices for them, and save your locked chat history',
+    label: 'app.app_permission.write_chat',
+    description: 'app.app_permission.write_chat_help',
     color: 'warning'
   }
 };
@@ -140,7 +136,7 @@ const AppPermissionsPage = () => {
   const scopeText = (scope: ConsentScope, field: 'label' | 'description') => {
     const meta = SCOPE_META[scope];
     if (!meta) return scope;
-    return meta.translated ? translate(meta[field]) : meta[field];
+    return translate(meta[field]);
   };
   const [consents, setConsents] = useState<AppConsent[]>([]);
   const [loading, setLoading] = useState(true);
@@ -156,11 +152,11 @@ const AppPermissionsPage = () => {
       const res = await dashboardApi.listAppConsents();
       setConsents(res.data || []);
     } catch (e: any) {
-      setError(e.message || 'Failed to load consents');
+      setError(e.message || translate('app.app_permission.load_failed'));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [translate]);
 
   useEffect(() => {
     loadConsents();
@@ -196,7 +192,7 @@ const AppPermissionsPage = () => {
       setSelectedScopes(new Set());
       await loadConsents();
     } catch (e: any) {
-      setError(e.message || 'Failed to grant access');
+      setError(e.message || translate('app.app_permission.grant_failed'));
     } finally {
       setSaving(false);
     }
@@ -207,17 +203,17 @@ const AppPermissionsPage = () => {
       await dashboardApi.remove(uri);
       await loadConsents();
     } catch (e: any) {
-      setError(e.message || 'Failed to revoke');
+      setError(e.message || translate('app.app_permission.revoke_failed'));
     }
   };
 
   return (
     <Box p={3}>
       <Typography variant="h5" gutterBottom>
-        App Permissions
+        {translate('app.app_permission.title')}
       </Typography>
       <Typography variant="body2" color="text.secondary" mb={2}>
-        Apps you have granted access to your Pod. Each scope is explicit — revoking removes the consent record entirely.
+        {translate('app.app_permission.description')}
       </Typography>
 
       {error && (
@@ -230,7 +226,7 @@ const AppPermissionsPage = () => {
 
       {loading === false && consents.length === 0 && (
         <Typography variant="body2" color="text.secondary" mb={2}>
-          No app permissions granted yet.
+          {translate('app.app_permission.none')}
         </Typography>
       )}
 
@@ -266,20 +262,20 @@ const AppPermissionsPage = () => {
                       })
                     ) : (
                       <Typography variant="caption" color="text.secondary">
-                        No specific scopes recorded
+                        {translate('app.app_permission.no_scopes')}
                       </Typography>
                     )}
                   </Stack>
                 }
               />
               <ListItemSecondaryAction>
-                <Tooltip title="Revoke access">
+                <Tooltip title={translate('app.app_permission.revoke')}>
                   <IconButton
                     edge="end"
                     size="small"
                     sx={{ color: 'error.main' }}
                     onClick={() => handleRevoke(uri)}
-                    aria-label="revoke access"
+                    aria-label={translate('app.app_permission.revoke')}
                   >
                     <DeleteIcon fontSize="small" />
                   </IconButton>
@@ -294,19 +290,19 @@ const AppPermissionsPage = () => {
 
       <Box>
         <Typography variant="subtitle1" fontWeight={500} gutterBottom>
-          Grant access to an app
+          {translate('app.app_permission.grant_title')}
         </Typography>
         <Stack spacing={2}>
           <TextField
             size="small"
-            label="App / client ID"
+            label={translate('app.app_permission.client_id')}
             value={clientId}
             onChange={e => setClientId(e.target.value)}
             fullWidth
           />
           <Box>
             <Typography variant="body2" color="text.secondary" mb={1}>
-              Scopes to grant
+              {translate('app.app_permission.scopes')}
             </Typography>
             <FormGroup>
               {KNOWN_SCOPES.map(scope => {
@@ -335,7 +331,7 @@ const AppPermissionsPage = () => {
             onClick={handleGrant}
             sx={{ alignSelf: 'flex-start' }}
           >
-            Grant access
+            {translate('app.app_permission.grant')}
           </Button>
         </Stack>
       </Box>

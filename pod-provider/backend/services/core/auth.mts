@@ -20,6 +20,8 @@ import {
   signupKeptAccount
 } from '../../utils/provider-invitations.mts';
 import type { InvitationLookup, InvitationRedis, InvitationReservation } from '../../utils/provider-invitations.mts';
+import { mailLanguage, pickTranslation } from '../../utils/mail-language.mts';
+import { passwordResetMail } from '../../utils/mail-texts.mts';
 import { requestPasswordReset, completePasswordReset } from '../../utils/password-reset.mts';
 import type { ResetAccount, ResetRedis } from '../../utils/password-reset.mts';
 
@@ -281,7 +283,17 @@ export const AuthService = {
         redis: this.passwordResetRedis || providerInvitationRedis,
         findAccount: email => ctx.call('auth.account.findByEmail', { email }) as Promise<ResetAccount | null | undefined>,
         issueToken: webId => ctx.call('auth.account.generateResetPasswordToken', { webId }),
-        sendEmail: (account, token) => ctx.call('auth.mail.sendResetPasswordEmail', { account, token }),
+        // SemApps' own mail comes in English and French only, and always in the provider's language.
+        sendEmail: async (account, token) => {
+          const language = await mailLanguage(ctx, String(account.webId), CONFIG.DEFAULT_LOCALE);
+          const resetUrl = `${urlJoin(CONFIG.FRONTEND_URL!, 'login')}?new_password=true&token=${token}`;
+          const { title, content } = passwordResetMail(String(account.username), resetUrl);
+          return ctx.call('auth.mail.send', {
+            to: account.email,
+            subject: pickTranslation(title, language),
+            text: pickTranslation(content, language)
+          });
+        },
         logger: this.logger
       });
       return { ok: true };

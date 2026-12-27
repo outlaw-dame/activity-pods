@@ -11,6 +11,7 @@ import {
 } from '../utils/passkey-challenges.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import { credentialFenceAt, credentialsResetError, predatesFence } from '../utils/credential-fence.mts';
+import { passkeyMail } from '../utils/mail-texts.mts';
 import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
@@ -666,15 +667,8 @@ export const PasskeysApiService = {
 
     /** Mails the owner that a passkey was added or removed. A mail that fails is logged; the change stands. */
     notifyOwner(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, webId: string, change: 'added' | 'removed') {
-      const when = new Date(this.currentTime()).toUTCString();
-      const title = change === 'added' ? 'A passkey was added to your account' : 'A passkey was removed from your account';
-      const content = change === 'added'
-        ? `A new passkey was added to your account on ${when}. If you did not add it, reset your password from ` +
-          'the sign-in page: a reset signs out every session and removes every passkey.'
-        : `A passkey was removed from your account on ${when}. Sessions started with it have been signed out. ` +
-          'If you did not remove it, reset your password from the sign-in page.';
       ctx.call('mail-notifications.notify', {
-        template: { title, content },
+        template: passkeyMail(change, this.currentTime()),
         recipientUri: webId,
         activity: { actor: webId, type: 'apods:PasskeyChange', id: `urn:activitypods:passkey-change:${crypto.randomUUID()}` }
       }).catch((error: unknown) => {

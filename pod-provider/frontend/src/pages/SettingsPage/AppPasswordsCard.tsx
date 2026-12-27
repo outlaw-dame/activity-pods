@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { useNotify } from 'react-admin';
+import { useLocaleState, useNotify, useTranslate } from 'react-admin';
 import {
   Alert,
   Box,
@@ -26,6 +26,8 @@ interface AppPasswordsCardProps {
 }
 
 const AppPasswordsCard = ({ onReauthRequired }: AppPasswordsCardProps) => {
+  const translate = useTranslate();
+  const [locale] = useLocaleState();
   const notify = useNotify();
   const [items, setItems] = useState<AppPasswordSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -83,7 +85,7 @@ const AppPasswordsCard = ({ onReauthRequired }: AppPasswordsCardProps) => {
     try {
       await deleteAppPassword(token, id);
       if (created?.id === id) setCreated(null);
-      notify('App password removed. Apps using it were signed out.', { type: 'success' });
+      notify(translate('app.app_password.removed'), { type: 'success' });
       await load();
     } catch (error) {
       notify((error as Error).message, { type: 'error' });
@@ -94,23 +96,21 @@ const AppPasswordsCard = ({ onReauthRequired }: AppPasswordsCardProps) => {
 
   const formatDate = (value: string) => {
     const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? '' : parsed.toLocaleString();
+    return Number.isNaN(parsed.getTime()) ? '' : parsed.toLocaleString(locale);
   };
 
   return (
     <Card sx={{ p: 3 }}>
       <Typography variant="h6" sx={{ mb: 1 }}>
-        App passwords
+        {translate('app.app_password.title')}
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Some Bluesky and ATProto apps ask for a password instead of offering to sign in through this site. Give each
-        such app its own app password, never your real one. An app signed in with an app password cannot change your
-        account or read your direct messages, and removing the app password signs the app out.
+        {translate('app.app_password.description')}
       </Typography>
       {created && (
         <Alert severity="success" sx={{ mb: 2 }} onClose={() => setCreated(null)}>
           <Typography variant="body2">
-            App password for “{created.name}”. Copy it into the app now: it will not be shown again.
+            {translate('app.app_password.created_notice', { name: created.name })}
           </Typography>
           <Typography variant="h6" component="p" sx={{ fontFamily: 'monospace', mt: 1, userSelect: 'all' }}>
             {created.password}
@@ -124,25 +124,25 @@ const AppPasswordsCard = ({ onReauthRequired }: AppPasswordsCardProps) => {
       >
         <TextField
           size="small"
-          label="App name"
+          label={translate('app.app_password.app_name')}
           value={name}
           onChange={event => setName(event.target.value)}
           inputProps={{ maxLength: 64 }}
           disabled={busy}
         />
         <Button type="submit" variant="contained" disabled={busy || !name.trim()}>
-          Add app password
+          {translate('app.app_password.add')}
         </Button>
       </Box>
       <Divider sx={{ my: 3 }} />
       {loading ? (
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
           <CircularProgress size={18} />
-          <Typography variant="body2">Loading app passwords…</Typography>
+          <Typography variant="body2">{translate('app.app_password.loading')}</Typography>
         </Box>
       ) : items.length === 0 ? (
         <Typography variant="body2" color="text.secondary">
-          No app passwords yet.
+          {translate('app.app_password.none')}
         </Typography>
       ) : (
         <List disablePadding>
@@ -153,11 +153,14 @@ const AppPasswordsCard = ({ onReauthRequired }: AppPasswordsCardProps) => {
               sx={{ px: 0 }}
               secondaryAction={
                 <Button color="error" onClick={() => handleDelete(item.id)} disabled={busy}>
-                  Remove
+                  {translate('app.app_password.remove')}
                 </Button>
               }
             >
-              <ListItemText primary={item.name} secondary={`Created ${formatDate(item.createdAt)}`} />
+              <ListItemText
+                primary={item.name}
+                secondary={translate('app.app_password.created', { date: formatDate(item.createdAt) })}
+              />
             </ListItem>
           ))}
         </List>

@@ -23,6 +23,8 @@ import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { ulid } from 'ulid';
 import { defaultState, removeByModerator } from '../middlewares/shared-remote-store.mts';
+import { strikeMail, strikeTexts } from '../utils/mail-texts.mts';
+import type { StrikeText } from '../utils/mail-texts.mts';
 import { isKeyPackage, isMlsMessage } from './mls-activitypub.mts';
 
 const { MoleculerError } = moleculer.Errors;
@@ -379,19 +381,21 @@ export function ownerView(strike: Strike, now = Date.now()) {
   };
 }
 
-async function notifyOwner(svc: TakedownService, ctx: Ctx, strike: Strike, kind: string, title: string, body: string) {
+async function notifyOwner(svc: TakedownService, ctx: Ctx, strike: Strike, text: StrikeText) {
   if (!strike.authorWebId) return;
+  const { title, content } = strikeTexts(text);
   await svc.emitPrivateModerationNotification(ctx, strike.authorWebId, {
-    kind,
-    title,
-    body,
+    kind: text === 'moderation.appeal.upheld.space' ? 'moderation.appeal.upheld' : text,
+    title: title.en!,
+    body: content.en!,
     strikeId: strike.id,
     link: '/settings/moderation/strikes',
     ...(strike.reason ? { reason: strike.reason } : {})
   });
   try {
     await ctx.call('mail-notifications.notify', {
-      template: { title, content: `${body}${strike.reason ? `\n\nReason: ${strike.reason}` : ''}` },
+      template: strikeMail(text),
+      ...(strike.reason ? { strikeReason: strike.reason } : {}),
       recipientUri: strike.authorWebId,
       activity: {
         actor: strike.authorWebId,
@@ -481,14 +485,7 @@ export async function takeDownPost(svc: TakedownService, ctx: Ctx) {
   };
   await saveStrikes(svc, [...(await strikes(svc)), strike]);
   await resolveCase(svc, caseId, moderator.webId, now);
-  await notifyOwner(
-    svc,
-    ctx,
-    strike,
-    'moderation.post.removed',
-    'A post of yours was removed',
-    "This server's moderators removed one of your posts. You can appeal within 20 days, but a removed post can't be restored."
-  );
+  await notifyOwner(svc, ctx, strike, 'moderation.post.removed');
   svc.recordAuditEvent(moderator.webId, 'moderation_post_takedown', {
     strikeId: id,
     target: target as unknown as Json,
@@ -542,14 +539,7 @@ export async function setSpaceTakedown(svc: TakedownService, ctx: Ctx) {
     };
     await saveStrikes(svc, [...(await strikes(svc)), strike]);
     await resolveCase(svc, caseId, moderator.webId, now);
-    await notifyOwner(
-      svc,
-      ctx,
-      strike,
-      'moderation.space.hidden',
-      'A space of yours was hidden',
-      "This server's moderators hid a space you run. Its members can't read it until it is shown again. You can appeal within 20 days."
-    );
+    await notifyOwner(svc, ctx, strike, 'moderation.space.hidden');
     svc.recordAuditEvent(moderator.webId, 'moderation_space_hide', {
       strikeId: strike.id,
       space,
@@ -565,14 +555,7 @@ export async function setSpaceTakedown(svc: TakedownService, ctx: Ctx) {
     if (next) lifted.push(next);
   }
   if (lifted[0]) {
-    await notifyOwner(
-      svc,
-      ctx,
-      lifted[0],
-      'moderation.space.shown',
-      'A space of yours is visible again',
-      "This server's moderators showed your space again."
-    );
+    await notifyOwner(svc, ctx, lifted[0], 'moderation.space.shown');
   }
   svc.recordAuditEvent(moderator.webId, 'moderation_space_show', { space, clientId: moderator.clientId });
   return { strike: lifted[0] ?? null, changed: upstream.changed === true };
@@ -633,13 +616,11 @@ export async function decideAppeal(svc: TakedownService, ctx: Ctx) {
     svc,
     ctx,
     decided,
-    input.uphold ? 'moderation.appeal.upheld' : 'moderation.appeal.rejected',
-    input.uphold ? 'Your appeal was upheld' : 'Your appeal was rejected',
-    input.uphold
-      ? decided.kind === 'space'
-        ? 'The moderators lifted the strike, and your space is visible again.'
-        : "The moderators lifted the strike. A removed post can't be restored, but it no longer counts against you."
-      : 'The moderators kept their decision.'
+    !input.uphold
+      ? 'moderation.appeal.rejected'
+      : decided.kind === 'space'
+        ? 'moderation.appeal.upheld.space'
+        : 'moderation.appeal.upheld'
   );
   svc.recordAuditEvent(moderator.webId, 'moderation_appeal_decided', {
     strikeId: id,

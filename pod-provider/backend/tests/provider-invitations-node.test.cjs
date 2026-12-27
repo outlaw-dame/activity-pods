@@ -46,6 +46,8 @@ const { AuthService: authService } = requireWithStubs(path.join(__dirname, '../s
   '../utils/fast-container-wait.mts': require('../services/utils/fast-container-wait.mts'),
   '../../utils/paper-release-mode.mts': mode,
   '../../utils/provider-invitations.mts': invitations,
+  '../../utils/mail-language.mts': require('../utils/mail-language.mts'),
+  '../../utils/mail-texts.mts': require('../utils/mail-texts.mts'),
   '../../utils/password-reset.mts': require('../utils/password-reset.mts'),
   '../../config/config.js': require('../config/config.js'),
   '../../config/transport.js': require('../config/transport.js')

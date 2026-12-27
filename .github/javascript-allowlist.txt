@@ -40,3 +40,6 @@ pod-provider/backend/p1-fixtures/**
 # Docker test (tests/docker-postinstall-patchers.test.ts) run only .js patch scripts, and it shares their CommonJS
 # helper (scripts/lib/semapps-dist-patch.js).
 pod-provider/backend/scripts/patch-oidc-provider-rotate-order.js
+
+# A postinstall patch of @semapps/activitypub, in the same chain and for the same reasons.
+pod-provider/backend/scripts/patch-semapps-activitypub-keep-object-audience.js

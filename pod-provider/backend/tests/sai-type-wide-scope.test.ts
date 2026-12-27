@@ -15,7 +15,8 @@ const legacy = {
   'interop:accessMode': ['acl:Read', 'acl:Write'],
   'interop:registeredShapeTree': 'https://shapes.example/articles'
 };
-const middleware = AppControlMiddleware({ baseUrl });
+// The remote host here is a fixture, so the public-address check (it resolves DNS) is stubbed.
+const middleware = AppControlMiddleware({ baseUrl, assertSafeTarget: async () => [] });
 /** The calls the middleware makes (Moleculer params), answered by the fixture. */
 type ServiceCall = [name: string, args: any];
 interface FixtureCtx {

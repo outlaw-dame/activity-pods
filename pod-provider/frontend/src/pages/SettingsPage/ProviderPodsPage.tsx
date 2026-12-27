@@ -213,7 +213,10 @@ export const ProviderPodsPage: React.FC = () => {
                         {nameOf(pod)}
                       </Typography>
                     </TableCell>
-                    <TableCell>{pod.email ?? '—'}</TableCell>
+                    {/* Shortened, so a long address doesn't push Incidents and Actions out of view. */}
+                    <TableCell title={pod.email} sx={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {pod.email ?? '—'}
+                    </TableCell>
                     <TableCell>{pod.createdAt ? new Date(pod.createdAt).toLocaleDateString(locale) : '—'}</TableCell>
                     <TableCell>
                       <Box

@@ -103,7 +103,10 @@ export const ApiService = {
       process.env.PROVIDER_TRAFFIC_USAGE === 'false' ? null : createTrafficMeter({ baseUrl: CONFIG.BASE_URL });
   },
   async stopped(this: ApiServiceThis) {
-    await this.trafficMeter?.flush();
+    // Limited in time: the broker's own last steps wait until every service has stopped.
+    if ((await this.trafficMeter?.stop()) === false) {
+      this.logger?.warn('[Traffic] Redis did not answer in time, so the last counts were not saved');
+    }
   },
   actions: {
     favicon(ctx: ApiContext) {

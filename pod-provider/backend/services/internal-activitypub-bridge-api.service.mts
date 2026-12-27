@@ -45,6 +45,7 @@ const ATTACHMENT_ACCEPT_HEADER = [
   'image/gif',
   'video/*;q=0.9',
   'image/*;q=0.8',
+  'text/vtt;q=0.7',
   '*/*;q=0.1'
 ].join(', ');
 
@@ -65,7 +66,9 @@ const ALLOWED_ATTACHMENT_MIME_TYPES = new Set([
   'image/webp',
   'video/mp4',
   'video/webm',
-  'video/quicktime'
+  'video/quicktime',
+  // A video's captions.
+  'text/vtt'
 ]);
 
 const ALLOWED_PROFILE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
@@ -111,6 +114,8 @@ function chooseAttachmentMimeType(headerMime: string | null, sniffedMime: string
   }
   const candidate = sniffedMime || headerMime;
   if (!candidate || !ALLOWED_ATTACHMENT_MIME_TYPES.has(candidate)) return null;
+  // Text has no signature that a server's header alone could stand in for.
+  if (candidate === 'text/vtt' && sniffedMime !== candidate) return null;
   return candidate;
 }
 
@@ -124,6 +129,7 @@ function chooseProfileMimeType(headerMime: string | null, sniffedMime: string | 
 /** Magic-byte MIME sniffing for images and common video containers. */
 function sniffMediaMimeType(buf: Buffer) {
   const b = buf;
+  if (/^(?:\ufeff)?WEBVTT(?:[ \t\r\n]|$)/.test(b.subarray(0, 16).toString('utf8'))) return 'text/vtt';
   // JPEG
   if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
   // PNG

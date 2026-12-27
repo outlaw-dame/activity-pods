@@ -1,6 +1,8 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
+// Sets the colors before the app itself has loaded, so a dark page doesn't start with a white flash.
+import './config/colorMode';
 
 import canonicalAddress from './canonicalAddress';
 

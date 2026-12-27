@@ -179,6 +179,8 @@ export const collectMediaUrls = (object: Loose, fields = MEDIA_FIELDS): string[]
       const media = value as JsonRecord;
       visit(media.url);
       visit(media.href);
+      // A video's captions are files of their own, shared with the same readers.
+      visit(media.subtitleLanguage);
       if (typeof media.id === 'string' && media.url === undefined && media.href === undefined) visit(media.id);
     }
   };
@@ -203,6 +205,7 @@ const rewriteMediaUrls = (object: JsonRecord, replace: (url: string) => string):
       const next = { ...value };
       if (value.url !== undefined) next.url = rewrite(value.url);
       if (value.href !== undefined) next.href = rewrite(value.href);
+      if (value.subtitleLanguage !== undefined) next.subtitleLanguage = rewrite(value.subtitleLanguage);
       if (typeof value.id === 'string' && value.url === undefined && value.href === undefined) {
         const replaced = replace(value.id);
         if (replaced !== value.id) next.url = replaced;

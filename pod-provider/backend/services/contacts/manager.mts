@@ -140,8 +140,14 @@ export const ContactsManagerService = {
     deleteActor: {
       async match(activity: ContactActivity, fetcher: (value: unknown) => Promise<{ type?: unknown }>) {
         if (activity.type === ACTIVITY_TYPES.DELETE) {
-          const dereferencedObject = await fetcher(activity.object);
-          if (Object.values(ACTOR_TYPES).some(t => arrayOf(dereferencedObject.type).includes(t))) {
+          // Friendica and others send the deleted post as an embedded Tombstone; only an id is read.
+          const object = activity.object;
+          const dereferencedObject =
+            object && typeof object === 'object' ? object : typeof object === 'string' ? await fetcher(object) : null;
+          if (
+            dereferencedObject &&
+            Object.values(ACTOR_TYPES).some(t => arrayOf(dereferencedObject.type).includes(t))
+          ) {
             return { match: true, dereferencedActivity: { ...activity, object: dereferencedObject } };
           }
         }

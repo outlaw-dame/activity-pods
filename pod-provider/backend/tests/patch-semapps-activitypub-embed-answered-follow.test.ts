@@ -207,6 +207,135 @@ describe('embed the undone activity in a delivered Undo', () => {
   });
 });
 
+describe('embed the public quoting post in a delivered QuoteRequest', () => {
+  const MASTODON = 'https://mastodon.example/users/bob';
+  const QUOTED = 'https://mastodon.example/users/bob/statuses/1';
+  const POST_ID = `${ALICE}/data/notes/quote-1`;
+  const POST = {
+    '@context': 'https://www.w3.org/ns/activitystreams',
+    id: POST_ID,
+    type: 'Note',
+    attributedTo: ALICE,
+    content: '<p>Look at this</p>',
+    published: '2026-12-27T18:00:00Z',
+    to: ['as:Public'],
+    cc: [`${ALICE}/followers`],
+    quote: QUOTED,
+    'apods:privateNote': 'not copied'
+  };
+  let outbox: OutboxModule;
+  beforeAll(() => {
+    outbox = loadPatchedModule('outbox', patchedChain().outbox);
+  });
+  afterEach(() => {
+    delete process.env[embed.QUOTE_ENV];
+  });
+
+  test('the patched outbox verifies on a second run and refuses an older patch', () => {
+    const chained = patchedChain({ until: 'remoteFederation:keys' }).outbox;
+    const result = embed.patchOutbox(chained);
+    expect(embed.patchOutbox(result.source).changed).toBe(false);
+    expect(() => embed.patchOutbox(result.source.replace(embed.QUOTE_MARKER, 'APDM_OTHER'))).toThrow(/drifted/u);
+  });
+
+  // `stored` is what the Pod returns for the quoting post.
+  const request = async ({
+    stored = POST as unknown,
+    instrument = POST_ID,
+    object = QUOTED,
+    type = 'QuoteRequest'
+  }: { stored?: unknown; instrument?: string; object?: string; type?: string } = {}) => {
+    const reads: { resourceUri: string; webId: string }[] = [];
+    const { service, jobs, ctx } = createOutboxHarness(outbox, {
+      recipients: [MASTODON],
+      respond: {
+        'activitypub.activity.get': () => ({
+          '@context': ['https://www.w3.org/ns/activitystreams', { QuoteRequest: 'https://w3id.org/fep/044f#QuoteRequest' }],
+          id: ACTIVITY_ID,
+          type,
+          actor: ALICE,
+          object,
+          instrument,
+          to: MASTODON
+        }),
+        'ldp.resource.get': (params: { resourceUri: string; webId: string }) => {
+          reads.push(params);
+          if (stored instanceof Error) throw stored;
+          return stored;
+        }
+      }
+    });
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await outbox.actions.post.handler.call(
+        service,
+        ctx({ collectionUri: `${ALICE}/outbox`, '@context': 'c', type, actor: ALICE, object, instrument, to: MASTODON })
+      );
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
+    const remote = jobs.filter((job: QueuedJob) => job.queue === 'remotePost');
+    expect(remote).toHaveLength(1);
+    return { activity: remote[0].data.activity, reads };
+  };
+
+  test('a QuoteRequest for a public post is delivered with that post, its quote link and terms that define it', async () => {
+    const { activity, reads } = await request();
+    expect(activity.instrument).toEqual({
+      id: POST_ID,
+      type: 'Note',
+      attributedTo: ALICE,
+      content: '<p>Look at this</p>',
+      published: '2026-12-27T18:00:00Z',
+      to: ['as:Public'],
+      cc: [`${ALICE}/followers`],
+      quote: QUOTED,
+      quoteUri: QUOTED,
+      _misskey_quote: QUOTED
+    });
+    expect(activity['@context'][0]).toBe('https://www.w3.org/ns/activitystreams');
+    expect(activity['@context']).toContainEqual(
+      expect.objectContaining({ quote: { '@id': 'https://w3id.org/fep/044f#quote', '@type': '@id' } })
+    );
+    expect(reads).toEqual([expect.objectContaining({ resourceUri: POST_ID, webId: 'system' })]);
+  });
+
+  test('the public address given in full or as an object, and a prefixed quote link, count too', async () => {
+    const full = { ...POST, to: [{ id: 'https://www.w3.org/ns/activitystreams#Public' }] };
+    expect((await request({ stored: full })).activity.instrument).toMatchObject({ id: POST_ID, quote: QUOTED });
+    const { quote, ...unquoted } = POST;
+    const prefixed = { ...unquoted, 'fedibird:quoteUri': quote };
+    expect((await request({ stored: prefixed })).activity.instrument).toMatchObject({ id: POST_ID, quote: QUOTED });
+  });
+
+  test('a followers-only or direct post, someone else’s post, another quote or a failed read keep the id', async () => {
+    const followersOnly = { ...POST, to: [`${ALICE}/followers`], cc: [] };
+    const direct = { ...POST, to: [MASTODON], cc: [] };
+    for (const stored of [
+      followersOnly,
+      direct,
+      { ...POST, attributedTo: MASTODON },
+      { ...POST, quote: 'https://mastodon.example/users/bob/statuses/2' },
+      { ...POST, id: `${ALICE}/data/notes/other` },
+      new Error('not found')
+    ]) {
+      expect((await request({ stored })).activity.instrument).toBe(POST_ID);
+    }
+  });
+
+  test('a remote instrument, another activity and the kill switch are not read', async () => {
+    const remote = await request({ instrument: 'https://mastodon.example/users/bob/statuses/9' });
+    expect(remote.activity.instrument).toBe('https://mastodon.example/users/bob/statuses/9');
+    expect(remote.reads).toEqual([]);
+    expect((await request({ type: 'Announce' })).reads).toEqual([]);
+    process.env[embed.QUOTE_ENV] = 'false';
+    const off = await request();
+    expect(off.activity.instrument).toBe(POST_ID);
+    expect(off.reads).toEqual([]);
+  });
+});
+
 describe('collection pages skip unreadable items on other servers', () => {
   test('patches the pristine collection get into a valid module, verifies on a second run and refuses drift', () => {
     const result = unreadable.patchGet(pristine('collectionGet'));

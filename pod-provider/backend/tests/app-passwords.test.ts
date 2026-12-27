@@ -118,7 +118,7 @@ function setup({
   const dataset = fakeSettingsDataset();
   const signed = new Map();
   const revocations: { url: string; auth: string; body: unknown }[] = [];
-  const mails: { template: { title: string } }[] = [];
+  const mails: { template: { title: { en: string } } }[] = [];
   const svc: ServiceInstance = {
     settings: { ...AppPasswordsApiService.settings, token: 'internal-token', sidecarBaseUrl: 'http://sidecar:8080' },
     logger: { info() {}, warn() {} },
@@ -209,7 +209,7 @@ test('creating one shows it once, keeps only its digest and mails the owner', as
   await expect(s.action('list')(s.ctx({}, s.signIn()))).resolves.toEqual([
     { id: created.id, name: 'Graysky', createdAt: created.createdAt }
   ]);
-  expect(s.mails[0]!.template.title).toBe('An app password was added to your account');
+  expect(s.mails[0]!.template.title.en).toBe('An app password was added to your account');
 });
 
 test('an unsigned token is refused, and an old session must sign in again to create one', async () => {

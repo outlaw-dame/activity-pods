@@ -52,6 +52,7 @@ import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils
 import { readLastActivity } from '../../utils/pod-activity.mts';
 import { describeUsage } from '../../lib/provider-usage.mts';
 import { readTraffic } from '../../utils/pod-traffic.mts';
+import { moderationSummaryMail } from '../../utils/mail-texts.mts';
 import { podNameOf, readStorage } from '../../utils/pod-storage.mts';
 import {
   ADULT_CONTENT_WEB_ONLY,
@@ -9632,24 +9633,10 @@ export const UserSettingsApiService = {
 
       const summary = await this.buildMonthlyModerationSummary(ctx, webId);
 
-      const title = 'Your monthly moderation summary';
-      const contentLines = [
-        `Period start: ${summary.period.start}`,
-        `Period end: ${summary.period.end}`,
-        '',
-        `Keyword filters: ${summary.filters.active} active (${summary.filters.total} total)`,
-        `Filter actions: hide=${summary.filters.actions.hide}, warn=${summary.filters.actions.warn}, filter=${summary.filters.actions.filter}`,
-        `Muted accounts: ${summary.mutes.total}`,
-        `Blocked accounts: ${summary.blocks.total}`,
-        `Sensitive media mode: ${summary.sensitiveContent.mediaDisplayMode}`
-      ];
-
       try {
         await ctx.call('mail-notifications.notify', {
-          template: {
-            title,
-            content: contentLines.join('\n')
-          },
+          template: moderationSummaryMail(summary),
+          mediaMode: summary.sensitiveContent.mediaDisplayMode,
           recipientUri: webId,
           activity: {
             actor: webId,

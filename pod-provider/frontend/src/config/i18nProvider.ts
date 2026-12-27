@@ -6,6 +6,9 @@ import raFrenchMessages from 'ra-language-french';
 import { frenchMessages as authFrenchMessages, englishMessages as authEnglishMessages } from '@semapps/auth-provider';
 import frAppMessages from './messages/fr';
 import enAppMessages from './messages/en';
+import esAppMessages from './messages/es';
+import esAuthMessages from './messages/es.auth';
+import esRaMessages from './messages/es.react-admin';
 import * as resources from '../resources';
 
 const messages: Record<string, TranslationMessages> = {
@@ -18,12 +21,18 @@ const messages: Record<string, TranslationMessages> = {
     ...raEnglishMessages,
     ...authEnglishMessages,
     ...enAppMessages
+  },
+  es: {
+    ...esRaMessages,
+    ...esAuthMessages,
+    ...esAppMessages
   }
 };
 
 export const locales = [
   { locale: 'en', name: 'English' },
-  { locale: 'fr', name: 'Français' }
+  { locale: 'fr', name: 'Français' },
+  { locale: 'es', name: 'Español' }
 ];
 
 // Filter locales based on the Pod provider settings

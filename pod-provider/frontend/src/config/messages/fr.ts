@@ -3,6 +3,7 @@
 export default {
   app: {
     action: {
+      open: 'Ouvrir',
       adjust_profile_picture: 'Ajuster votre photo de profil',
       fit_whole_photo: 'Afficher toute la photo',
       use_photo_as_is: 'Garder la photo telle quelle',
@@ -489,6 +490,7 @@ export default {
       cannot_display_resource: 'Pour des raisons de sécurité, cette ressource ne peut être affichée ici'
     },
     notification: {
+      export_failed: "L'export a échoué : %{error}",
       profile_picture_crop_failed: "Cette photo n'a pas pu être recadrée. Réessayez, ou gardez la photo telle quelle.",
       contact_request_accepted: 'Demande de contact acceptée',
       contact_request_ignored: 'Demande de contact ignorée',
@@ -661,7 +663,215 @@ export default {
       4: {
         title: 'Je choisis avec qui je partage mes données',
         text: 'A tout moment, je sais qui voit mes données. Je peux révoquer les droits.'
+      },
+      5: {
+        title: 'En savoir plus sur ce fournisseur de Pods',
+        text: "Pour obtenir de l'aide, contactez @damon.outlaw sur Discord !"
       }
+    },
+    landing: {
+      title: "Fournisseur de Pods pour\nl'application Memory",
+      description:
+        'Vos données vous appartiennent. Memory vous donne un Pod personnel : un espace privé et portable où vous décidez quoi garder, avec qui le partager et à quelles applications faire confiance. Simple, sûr et entièrement à vous.'
+    },
+    login: {
+      welcome: 'bienvenue.',
+      username_too_short: "L'identifiant doit comporter au moins 3 caractères",
+      username_too_long: "L'identifiant doit comporter au plus 30 caractères",
+      username_characters:
+        "L'identifiant ne peut contenir que des lettres, des chiffres, des points, des tirets bas et des tirets",
+      username_edge_punctuation: "L'identifiant ne doit ni commencer ni finir par un signe de ponctuation",
+      username_double_punctuation: "L'identifiant ne doit pas contenir deux signes de ponctuation à la suite",
+      username_only_numbers: "L'identifiant ne doit pas être composé uniquement de chiffres",
+      username_taken: 'Cet identifiant est déjà pris',
+      username_taken_choose_another: 'Cet identifiant est déjà pris. Choisissez-en un autre.',
+      username_unavailable: "Cet identifiant n'est pas disponible",
+      password_too_short: 'Le mot de passe doit comporter au moins %{count} caractères',
+      passwords_differ: 'Les mots de passe ne correspondent pas',
+      invitation_required: "Un code d'invitation est nécessaire pour s'inscrire ici",
+      invitation_is_id: "C'est l'identifiant de l'invitation, pas son code. Collez plutôt le code, qui est plus long.",
+      invitation_invalid: "Ce code d'invitation n'est pas valide, a déjà été utilisé ou a expiré.",
+      invitation_verification_failed:
+        "La vérification de l'inscription a échoué. Vérifiez votre invitation ou demandez-en une nouvelle.",
+      signup_failed: "L'inscription a échoué. Veuillez réessayer.",
+      signup: "S'inscrire",
+      signup_subtitle: 'Créez votre espace personnel.',
+      username: 'Identifiant',
+      username_placeholder: 'identifiant',
+      username_help: "Indiquez seulement l'identifiant local (sans @), par ex. monnom",
+      username_suggestions: "Essayez l'un de ceux-ci :",
+      email: 'E-mail',
+      email_placeholder: 'adresse@example.org',
+      password: 'Mot de passe',
+      confirm_password: 'Confirmer le mot de passe',
+      hide_characters: 'Masquer les caractères',
+      show_characters: 'Afficher les caractères',
+      invitation_code: "Code d'invitation",
+      invitation_code_help:
+        "Ce fournisseur n'accepte que les personnes invitées. Collez le code que son opérateur vous a donné.",
+      local_invitation: "Invitation d'inscription locale",
+      local_invitation_help:
+        "Entrez l'invitation de votre fournisseur local, ou laissez vide si elle est déjà vérifiée.",
+      have_account: 'Vous avez déjà un compte ?',
+      login: 'Se connecter',
+      login_subtitle: 'Reprenez là où vous en étiez.',
+      fill_all_fields: 'Veuillez remplir tous les champs',
+      login_unreachable: 'Connexion impossible pour le moment. Vérifiez votre connexion internet et réessayez.',
+      login_invalid: 'Identifiant, e-mail ou mot de passe incorrect.',
+      enter_password_to_continue: 'Entrez votre mot de passe pour continuer.',
+      continue_as: 'Continuer en tant que %{username}',
+      or_other_account: 'ou utilisez un autre compte',
+      identifier: 'Identifiant ou adresse e-mail',
+      identifier_short: 'Identifiant ou e-mail',
+      identifier_placeholder: 'identifiant ou e-mail',
+      forgot_password: 'Mot de passe oublié ?',
+      new_here: 'Première visite ?',
+      email_missing: "Entrez l'adresse e-mail de votre compte.",
+      reset_send_failed: "Nous n'avons pas pu envoyer le lien. Réessayez dans quelques minutes.",
+      server_unreachable: "Nous n'avons pas pu joindre le serveur. Vérifiez votre connexion et réessayez.",
+      reset_password: 'Réinitialiser le mot de passe',
+      reset_sent:
+        'Si un compte utilise cette adresse, nous lui avons envoyé un lien pour définir un nouveau mot de passe. Le lien fonctionne une seule fois, pendant une heure.',
+      reset_subtitle: 'Nous vous enverrons un lien pour définir un nouveau mot de passe.',
+      email_address: 'Adresse e-mail',
+      email_example: 'vous@example.org',
+      send_link: 'Envoyez-moi un lien',
+      back_to_login: 'Retour à la connexion',
+      new_password_too_short: 'Le mot de passe doit comporter au moins %{count} caractères.',
+      new_passwords_differ: 'Les deux mots de passe ne sont pas identiques.',
+      new_password_set: 'Votre mot de passe est défini. Vous pouvez vous connecter.',
+      reset_link_invalid:
+        "Ce lien n'est pas valide ou a expiré, ou l'adresse e-mail n'est pas celle à laquelle il a été envoyé.",
+      new_password_failed: "Nous n'avons pas pu définir le mot de passe. Réessayez dans quelques minutes.",
+      set_new_password: 'Définir un nouveau mot de passe',
+      set_new_password_subtitle: "Utilisez l'adresse e-mail à laquelle le lien a été envoyé.",
+      new_password: 'Nouveau mot de passe',
+      repeat_new_password: 'Répétez le nouveau mot de passe',
+      set_password: 'Définir le mot de passe',
+      send_new_link: 'Envoyer un nouveau lien'
+    },
+    passkey: {
+      use: "Utiliser une clé d'accès",
+      waiting: "En attente de la clé d'accès…",
+      no_token: "La connexion par clé d'accès n'a pas renvoyé de jeton de compte.",
+      sign_in_failed: "La connexion par clé d'accès a échoué.",
+      load_failed: "Impossible de charger les clés d'accès.",
+      sign_in_before_adding: "Vous devez vous reconnecter avant d'ajouter une clé d'accès.",
+      sign_in_before_removing: "Vous devez vous reconnecter avant de supprimer une clé d'accès.",
+      saved: "Clé d'accès enregistrée dans votre compte.",
+      add_failed: "L'ajout de la clé d'accès a échoué.",
+      removed: "Clé d'accès supprimée.",
+      remove_failed: "Impossible de supprimer la clé d'accès.",
+      title: "Clés d'accès",
+      description:
+        "Ajoutez une clé d'accès pour vous connecter sans saisir votre mot de passe sur cet appareil ou un autre appareil synchronisé.",
+      add: "Ajouter une clé d'accès",
+      loading: "Chargement des clés d'accès…",
+      none: "Ce compte n'a pas encore de clé d'accès.",
+      remove: 'Supprimer',
+      synced: "Clé d'accès synchronisée",
+      device_bound: "Clé d'accès liée à un appareil",
+      backed_up: 'Sauvegardée',
+      not_backed_up: 'Non sauvegardée',
+      last_used: 'Dernière utilisation : %{date}',
+      never_used: 'Pas encore utilisée',
+      created: 'Créée : %{date}',
+      created_unknown: 'Date de création inconnue'
+    },
+    app_password: {
+      removed: "Mot de passe d'application supprimé. Les applications qui l'utilisaient ont été déconnectées.",
+      title: "Mots de passe d'application",
+      description:
+        "Certaines applications Bluesky et ATProto demandent un mot de passe au lieu de proposer de se connecter par ce site. Donnez à chacune son propre mot de passe d'application, jamais votre vrai mot de passe. Une application connectée ainsi ne peut ni modifier votre compte ni lire vos messages privés, et supprimer son mot de passe d'application la déconnecte.",
+      created_notice:
+        "Mot de passe d'application pour « %{name} ». Copiez-le maintenant dans l'application : il ne sera plus affiché.",
+      app_name: "Nom de l'application",
+      add: "Ajouter un mot de passe d'application",
+      loading: "Chargement des mots de passe d'application…",
+      none: "Aucun mot de passe d'application pour l'instant.",
+      remove: 'Supprimer',
+      created: 'Créé : %{date}'
+    },
+    app_permission: {
+      read_moderation: 'Lire la modération',
+      read_moderation_help: 'Peut lire vos filtres, vos comptes masqués et vos comptes bloqués',
+      write_moderation: 'Modifier la modération',
+      write_moderation_help:
+        "Peut gérer vos filtres, et masquer ou bloquer des comptes. Les blocages qu'elle ajoute restent dans vos paramètres et ne sont pas envoyés aux autres réseaux",
+      app_overrides: "Réglages propres à l'application",
+      app_overrides_help:
+        'Peut enregistrer des réglages propres à une application, sans effet sur les règles communes de votre Pod',
+      read_trust: 'Lire les sources de confiance',
+      read_trust_help: 'Peut lire vos listes de modération de confiance et vos listes externes',
+      read_feeds: 'Lire les fils épinglés',
+      read_feeds_help: 'Peut voir les fils que vous avez enregistrés et épinglés',
+      write_feeds: 'Épingler des fils',
+      write_feeds_help:
+        'Peut enregistrer, épingler, désépingler et supprimer des fils pour vous. Les applications Bluesky de votre compte affichent les mêmes fils épinglés',
+      read_chat: 'Lire les discussions chiffrées',
+      read_chat_help:
+        'Peut récupérer vos discussions chiffrées et leur historique pour les déchiffrer sur votre appareil. Votre Pod ne garde que des copies verrouillées : il voit qui a écrit à qui et quand, jamais ce qui a été dit',
+      write_chat: 'Discuter pour vous',
+      write_chat_help:
+        'Peut envoyer des messages chiffrés pour vous, préparer vos appareils pour les recevoir et enregistrer votre historique verrouillé',
+      load_failed: 'Impossible de charger les autorisations',
+      grant_failed: "Impossible d'accorder l'accès",
+      revoke_failed: "Impossible de révoquer l'accès",
+      title: 'Autorisations des applications',
+      description:
+        "Les applications auxquelles vous avez donné accès à votre Pod. Chaque autorisation est explicite, et la révoquer l'efface entièrement.",
+      none: "Aucune autorisation accordée pour l'instant.",
+      no_scopes: 'Aucune autorisation précise enregistrée',
+      revoke: "Révoquer l'accès",
+      grant_title: 'Donner accès à une application',
+      client_id: 'Application / identifiant client',
+      scopes: 'Autorisations à accorder',
+      grant: "Donner l'accès"
+    },
+    intent: {
+      follow_title: 'Suivre ce compte ou cette ressource ?',
+      announce_title: 'Partager cet objet ?',
+      create_title: 'Créer cet objet ?',
+      object_title: 'Ouvrir cet objet ?',
+      default_title: "Demande d'activité",
+      explanation:
+        "Cette demande vient d'une autre application ou d'un autre site. Rien ne sera envoyé avant votre confirmation.",
+      sent: 'Activité %{type} envoyée',
+      return_to_network: 'Retour au réseau',
+      submitted: "L'activité a été déposée dans votre boîte d'envoi.",
+      verify_address:
+        "Le site à l'origine de la demande veut vous envoyer à l'adresse ci-dessous. Vérifiez-la avant de continuer.",
+      stay: 'Rester ici',
+      continue_to_site: 'Continuer vers le site',
+      cancel: 'Annuler',
+      continue: 'Continuer',
+      sending: 'Envoi…',
+      confirm: 'Confirmer'
+    },
+    signup_consent: {
+      loading: "Chargement des autorisations de l'application…",
+      denied: "Vous avez refusé l'accès.",
+      consent_recorded: 'Votre accord a été enregistré. La création du compte est en cours.',
+      consent_claimed: 'Le fournisseur vérifie votre accord. Rechargez la page pour voir où il en est.',
+      unavailable: "Le fournisseur n'a pas pu confirmer votre inscription. Rechargez la page pour voir où elle en est.",
+      ready: 'Votre compte est prêt.',
+      continue_to_sign_in: 'Continuer vers la connexion',
+      title: "Vérifiez l'accès de l'application",
+      required: 'Obligatoire : %{permission}',
+      allow: "Autoriser l'accès",
+      decline: 'Refuser'
+    },
+    owner_dashboard: {
+      title: 'Tableau de bord de votre Pod',
+      description: 'Gérez votre compte, votre profil et les accès des applications.',
+      account: 'Compte',
+      moderation: 'Modération',
+      lists: 'Listes de modération',
+      lists_help: 'Comptes masqués, comptes bloqués, partage public',
+      reports: 'Signalements et décisions',
+      reports_help: 'Vos signalements, leur envoi aux autres réseaux, les décisions qui vous concernent',
+      rules: 'Règles de modération',
+      rules_help: 'Filtres par mots-clés, médias sensibles, synchronisation ATProto, résumé mensuel'
     },
     titles: {
       home: 'Bienvenue - %{appName}',

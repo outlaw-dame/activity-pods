@@ -41,7 +41,7 @@ interface Account {
 }
 interface Mail {
   recipientUri: string;
-  template: { title: string };
+  template: { title: { en: string } };
 }
 /**
  * The service's methods bound onto a bare object with its settings. The tests put doubles in place of its store
@@ -246,7 +246,7 @@ describe('the signed-in passkey routes', () => {
     expect(s.mails).toHaveLength(1);
     expect(s.mails[0]).toMatchObject({
       recipientUri: ALICE,
-      template: { title: 'A passkey was added to your account' }
+      template: { title: { en: 'A passkey was added to your account' } }
     });
   });
 
@@ -404,7 +404,7 @@ describe('removing passkeys', () => {
     const { cid } = s.signed.get(result.token);
     await s.action('deleteCredential')(s.ctx({ credentialId: authenticator.id }, s.signIn(ALICE)));
     await expect(s.action('isCredentialActive')(s.ctx({ webId: ALICE, cid }))).resolves.toBe(false);
-    expect(s.mails.map(m => m.template.title)).toContain('A passkey was removed from your account');
+    expect(s.mails.map(m => m.template.title.en)).toContain('A passkey was removed from your account');
   });
 
   test("one account can't remove another's passkey", async () => {

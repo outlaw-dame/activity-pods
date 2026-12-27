@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useCheckAuthenticated, PasswordStrengthIndicator, validatePasswordStrength } from '@semapps/auth-provider';
-import { required, useAuthProvider, useLogout, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
+import {
+  required,
+  useAuthProvider,
+  useLocaleState,
+  useLogout,
+  useNotify,
+  useTranslate,
+  SimpleForm,
+  TextInput
+} from 'react-admin';
 import type { Validator } from 'react-admin';
 import type { FieldValues } from 'react-hook-form';
 import {
@@ -43,6 +52,7 @@ const validateConfirmNewPassword: Validator[] = [
 
 const SettingsPasswordPage = () => {
   const translate = useTranslate();
+  const [locale] = useLocaleState();
   const notify = useNotify();
   const { identity } = useCheckAuthenticated(undefined);
   const authProvider = useAuthProvider();
@@ -57,7 +67,7 @@ const SettingsPasswordPage = () => {
     if (!value) return null;
     const parsed = new Date(value);
     if (Number.isNaN(parsed.getTime())) return null;
-    return parsed.toLocaleString();
+    return parsed.toLocaleString(locale);
   };
 
   const loadPasskeys = useCallback(async () => {
@@ -73,11 +83,11 @@ const SettingsPasswordPage = () => {
       const data = await listPasskeys(token);
       setPasskeys(Array.isArray(data) ? data : []);
     } catch (error) {
-      notify((error as Error).message || 'Unable to load passkeys.', { type: 'error' });
+      notify((error as Error).message || translate('app.passkey.load_failed'), { type: 'error' });
     } finally {
       setPasskeysLoading(false);
     }
-  }, [notify]);
+  }, [notify, translate]);
 
   useEffect(() => {
     loadPasskeys();
@@ -119,21 +129,21 @@ const SettingsPasswordPage = () => {
   const handleRegisterPasskey = async () => {
     const token = localStorage.getItem('token');
     if (!token) {
-      notify('You need to sign in again before registering a passkey.', { type: 'error' });
+      notify(translate('app.passkey.sign_in_before_adding'), { type: 'error' });
       return;
     }
 
     setPasskeyBusy(true);
     try {
       await registerPasskey(token);
-      notify('Passkey saved to your account.', { type: 'success' });
+      notify(translate('app.passkey.saved'), { type: 'success' });
       await loadPasskeys();
     } catch (error) {
       if ((error as PasskeyError).code === 'PASSKEY_REAUTH_REQUIRED') {
         await signInAgainForPasskeys();
         return;
       }
-      notify((error as Error).message || 'Passkey registration failed.', { type: 'error' });
+      notify((error as Error).message || translate('app.passkey.add_failed'), { type: 'error' });
     } finally {
       setPasskeyBusy(false);
     }
@@ -142,21 +152,21 @@ const SettingsPasswordPage = () => {
   const handleDeletePasskey = async (credentialId: string) => {
     const token = localStorage.getItem('token');
     if (!token) {
-      notify('You need to sign in again before removing a passkey.', { type: 'error' });
+      notify(translate('app.passkey.sign_in_before_removing'), { type: 'error' });
       return;
     }
 
     setPasskeyBusy(true);
     try {
       await deletePasskey(token, credentialId);
-      notify('Passkey removed.', { type: 'success' });
+      notify(translate('app.passkey.removed'), { type: 'success' });
       await loadPasskeys();
     } catch (error) {
       if ((error as PasskeyError).code === 'PASSKEY_REAUTH_REQUIRED') {
         await signInAgainForPasskeys();
         return;
       }
-      notify((error as Error).message || 'Unable to remove the passkey.', { type: 'error' });
+      notify((error as Error).message || translate('app.passkey.remove_failed'), { type: 'error' });
     } finally {
       setPasskeyBusy(false);
     }
@@ -207,23 +217,23 @@ const SettingsPasswordPage = () => {
       <Box mt={2}>
         <Card sx={{ p: 3 }}>
           <Typography variant="h6" sx={{ mb: 1 }}>
-            Passkeys
+            {translate('app.passkey.title')}
           </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Add a passkey so you can sign in without entering your password on this device or another synced device.
+            {translate('app.passkey.description')}
           </Typography>
           <Button variant="contained" onClick={handleRegisterPasskey} disabled={passkeyBusy}>
-            {passkeyBusy ? 'Waiting for passkey…' : 'Add passkey'}
+            {passkeyBusy ? translate('app.passkey.waiting') : translate('app.passkey.add')}
           </Button>
           <Divider sx={{ my: 3 }} />
           {passkeysLoading ? (
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
               <CircularProgress size={18} />
-              <Typography variant="body2">Loading registered passkeys…</Typography>
+              <Typography variant="body2">{translate('app.passkey.loading')}</Typography>
             </Box>
           ) : passkeys.length === 0 ? (
             <Typography variant="body2" color="text.secondary">
-              No passkeys are registered for this account yet.
+              {translate('app.passkey.none')}
             </Typography>
           ) : (
             <List disablePadding>
@@ -237,30 +247,41 @@ const SettingsPasswordPage = () => {
                       onClick={() => handleDeletePasskey(passkey.credentialId)}
                       disabled={passkeyBusy}
                     >
-                      Remove
+                      {translate('app.passkey.remove')}
                     </Button>
                   }
                   sx={{ px: 0 }}
                 >
                   <ListItemText
-                    primary={passkey.deviceType === 'multiDevice' ? 'Synced passkey' : 'Device-bound passkey'}
+                    primary={
+                      passkey.deviceType === 'multiDevice'
+                        ? translate('app.passkey.synced')
+                        : translate('app.passkey.device_bound')
+                    }
                     secondary={
                       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 0.5 }}>
-                        <Chip size="small" label={passkey.backedUp ? 'Backed up' : 'Not backed up'} />
+                        <Chip
+                          size="small"
+                          label={
+                            passkey.backedUp
+                              ? translate('app.passkey.backed_up')
+                              : translate('app.passkey.not_backed_up')
+                          }
+                        />
                         <Chip
                           size="small"
                           label={
                             formatTimestamp(passkey.lastUsedAt)
-                              ? `Last used ${formatTimestamp(passkey.lastUsedAt)}`
-                              : 'Not used yet'
+                              ? translate('app.passkey.last_used', { date: formatTimestamp(passkey.lastUsedAt) })
+                              : translate('app.passkey.never_used')
                           }
                         />
                         <Chip
                           size="small"
                           label={
                             formatTimestamp(passkey.createdAt)
-                              ? `Created ${formatTimestamp(passkey.createdAt)}`
-                              : 'Created time unavailable'
+                              ? translate('app.passkey.created', { date: formatTimestamp(passkey.createdAt) })
+                              : translate('app.passkey.created_unknown')
                           }
                         />
                       </Box>

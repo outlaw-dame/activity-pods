@@ -1,14 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Checkbox, FormControlLabel, Paper, Stack, Typography } from '@mui/material';
+import { useTranslate } from 'react-admin';
 import urlJoin from 'url-join';
 
-const messages: Record<string, string> = {
-  loading: 'Loading the application’s permissions…',
-  denied: 'You declined access.',
-  consent_recorded: 'Your consent was recorded. Account setup is pending.',
-  consent_claimed: 'The provider is checking your consent. Reload to check its status.',
-  unavailable: 'The provider could not confirm your enrollment. Reload to check its status.'
-};
+/** The states with a message of their own, under app.signup_consent. */
+const STATES_WITH_MESSAGE = ['loading', 'denied', 'consent_recorded', 'consent_claimed'];
 
 /** The provider's view of this browser's signup enrollment. */
 interface EnrollmentSession {
@@ -36,6 +32,7 @@ async function request(path: string, body: Record<string, unknown>, signal: Abor
 }
 
 export default function SignupConsent({ resumeInteraction = false }: { resumeInteraction?: boolean }) {
+  const translate = useTranslate();
   const [session, setSession] = useState<EnrollmentSession>({ state: 'loading' });
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -107,25 +104,29 @@ export default function SignupConsent({ resumeInteraction = false }: { resumeInt
     const href = resumeInteraction ? urlJoin(CONFIG.BACKEND_URL, '.oidc/login-completed?enrolled=1') : '/login';
     return (
       <Stack spacing={2}>
-        <Typography role="status">Your account is ready.</Typography>
+        <Typography role="status">{translate('app.signup_consent.ready')}</Typography>
         <Button href={href} variant="contained">
-          Continue to sign in
+          {translate('app.signup_consent.continue_to_sign_in')}
         </Button>
       </Stack>
     );
   }
   if (session.state !== 'awaiting_consent') {
-    return <Typography role="status">{messages[session.state] || messages.unavailable}</Typography>;
+    return (
+      <Typography role="status">
+        {translate(`app.signup_consent.${STATES_WITH_MESSAGE.includes(session.state) ? session.state : 'unavailable'}`)}
+      </Typography>
+    );
   }
   return (
     <Paper sx={{ p: 3, maxWidth: 520, overflowWrap: 'anywhere' }}>
       <Stack spacing={2}>
         <Typography variant="h5" component="h1">
-          Review application access
+          {translate('app.signup_consent.title')}
         </Typography>
         <Typography>{session.appUri}</Typography>
         {session.requirements!.required.map(id => (
-          <Typography key={id}>Required: {id}</Typography>
+          <Typography key={id}>{translate('app.signup_consent.required', { permission: id })}</Typography>
         ))}
         {session.requirements!.optional.map(id => (
           <FormControlLabel
@@ -143,10 +144,10 @@ export default function SignupConsent({ resumeInteraction = false }: { resumeInt
           />
         ))}
         <Button variant="contained" disabled={busy} onClick={() => decide(true)}>
-          Allow access
+          {translate('app.signup_consent.allow')}
         </Button>
         <Button disabled={busy} onClick={() => decide(false)}>
-          Decline
+          {translate('app.signup_consent.decline')}
         </Button>
       </Stack>
     </Paper>

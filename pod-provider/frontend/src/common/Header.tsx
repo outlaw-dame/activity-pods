@@ -1,6 +1,6 @@
 import React from 'react';
 import { Helmet } from 'react-helmet';
-import { useTranslate } from 'react-admin';
+import { useLocaleState, useTranslate } from 'react-admin';
 import PropTypes from 'prop-types';
 
 /**
@@ -20,6 +20,7 @@ interface HeaderProps {
 
 const Header = ({ title, titleVariables, keywords, description }: HeaderProps) => {
   const translate = useTranslate();
+  const [locale] = useLocaleState();
 
   const translatedTitle = React.useMemo(() => {
     const translatedTitle = translate(title, {
@@ -38,6 +39,8 @@ const Header = ({ title, titleVariables, keywords, description }: HeaderProps) =
 
   return (
     <Helmet>
+      {/* Screen readers and the browser's own translation go by the page's language. */}
+      <html lang={locale} />
       <title>{translatedTitle}</title>
       {keywords && <meta name="keywords" content={keywords} />}
       <meta name="description" content={effectiveDescription} />

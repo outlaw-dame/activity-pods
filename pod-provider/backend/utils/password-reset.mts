@@ -32,6 +32,7 @@ export interface ResetRedis {
 }
 
 export interface ResetAccount {
+  username?: unknown;
   webId?: unknown;
   resetPasswordToken?: unknown;
   email?: unknown;

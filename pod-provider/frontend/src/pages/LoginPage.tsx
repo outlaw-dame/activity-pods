@@ -30,33 +30,36 @@ interface PageShellProps {
   titleKey: string;
 }
 
-const PageShell = ({ children, titleKey }: PageShellProps) => (
-  <>
-    <Header title={titleKey} />
-    <Box
-      component="main"
-      sx={{
-        minHeight: '100vh',
-        boxSizing: 'border-box',
-        backgroundColor: colors.page,
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        px: 2,
-        pt: { xs: 8, sm: '172px' },
-        pb: 4
-      }}
-    >
-      <Wordmark component={Link} to="/" sx={{ mb: '32px' }}>
-        welcome.
-      </Wordmark>
-      <Box sx={{ width: '100%', maxWidth: 357, display: 'flex', flexDirection: 'column', gap: 1 }}>
-        {children}
-        <FooterCard />
+const PageShell = ({ children, titleKey }: PageShellProps) => {
+  const translate = useTranslate();
+  return (
+    <>
+      <Header title={titleKey} />
+      <Box
+        component="main"
+        sx={{
+          minHeight: '100vh',
+          boxSizing: 'border-box',
+          backgroundColor: colors.page,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          px: 2,
+          pt: { xs: 8, sm: '172px' },
+          pb: 4
+        }}
+      >
+        <Wordmark component={Link} to="/" sx={{ mb: '32px' }}>
+          {translate('app.login.welcome')}
+        </Wordmark>
+        <Box sx={{ width: '100%', maxWidth: 357, display: 'flex', flexDirection: 'column', gap: 1 }}>
+          {children}
+          <FooterCard />
+        </Box>
       </Box>
-    </Box>
-  </>
-);
+    </>
+  );
+};
 
 // ─── Shared styles ────────────────────────────────────────────────────────────
 
@@ -91,13 +94,14 @@ const validFieldSx = {
 
 // ─── Username shape validator (mirrors backend Stage A) ───────────────────────
 
+/** The message key of what is wrong with the username's shape, if anything. */
 function getLocalUsernameError(u: string): string | null {
-  if (!u || u.length < 3) return 'Username must be at least 3 characters';
-  if (u.length > 30) return 'Username must be at most 30 characters';
-  if (!/^[a-z0-9._-]+$/.test(u)) return 'Username may only contain letters, digits, dots, underscores, and hyphens';
-  if (/^[._-]/.test(u) || /[._-]$/.test(u)) return 'Username must not start or end with punctuation';
-  if (/[._-]{2,}/.test(u)) return 'Username must not contain consecutive punctuation characters';
-  if (/^\d+$/.test(u)) return 'Username must not be all numbers';
+  if (!u || u.length < 3) return 'app.login.username_too_short';
+  if (u.length > 30) return 'app.login.username_too_long';
+  if (!/^[a-z0-9._-]+$/.test(u)) return 'app.login.username_characters';
+  if (/^[._-]/.test(u) || /[._-]$/.test(u)) return 'app.login.username_edge_punctuation';
+  if (/[._-]{2,}/.test(u)) return 'app.login.username_double_punctuation';
+  if (/^\d+$/.test(u)) return 'app.login.username_only_numbers';
   return null;
 }
 
@@ -232,7 +236,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
     const localErr = getLocalUsernameError(u);
     if (localErr) {
-      setErrors(prev => ({ ...prev, username: localErr }));
+      setErrors(prev => ({ ...prev, username: translate(localErr) }));
       setUsernameStatus('idle');
       setSuggestions([]);
       return;
@@ -279,28 +283,28 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
       clearTimeout(timer);
       controller.abort();
     };
-  }, [username]);
+  }, [username, translate]);
 
   const validate = () => {
     const errs: SignUpErrors = {};
     const u = username.trim().toLowerCase();
     const usernameErr = getLocalUsernameError(u);
     if (usernameErr) {
-      errs.username = usernameErr;
+      errs.username = translate(usernameErr);
     } else if (usernameStatus === 'taken') {
-      errs.username = 'Username already taken';
+      errs.username = translate('app.login.username_taken');
     } else if (usernameStatus === 'blocked') {
-      errs.username = 'Username not available';
+      errs.username = translate('app.login.username_unavailable');
     }
-    if (!password || password.length < 8) errs.password = 'Password must be at least 8 characters';
+    if (!password || password.length < 8) errs.password = translate('app.login.password_too_short', { count: 8 });
     else if (!verifiedTransaction && password !== passwordConfirmation) {
-      errs.passwordConfirmation = 'Passwords do not match';
+      errs.passwordConfirmation = translate('app.login.passwords_differ');
     }
     if (invitationRequired && !verifiedTransaction && !invitationCode.trim()) {
-      errs.invitationCode = 'An invitation code is required to sign up here';
+      errs.invitationCode = translate('app.login.invitation_required');
     } else if (invitationRequired && !verifiedTransaction && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(invitationCode.trim())) {
       // An invitation's id (a 26-character ULID) is shown next to its code, but only the code admits a signup.
-      errs.invitationCode = "That's the invitation's id, not its code. Paste the longer code instead.";
+      errs.invitationCode = translate('app.login.invitation_is_id');
     }
     return errs;
   };
@@ -328,7 +332,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           body: JSON.stringify({ invitation, account })
         });
         if (!verification.ok) {
-          notify('Signup verification failed. Check your invitation or request a new one.', { type: 'error' });
+          notify(translate('app.login.invitation_verification_failed'), { type: 'error' });
           return;
         }
         setInvitation('');
@@ -357,10 +361,17 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        const msg = data?.message || data?.error || 'Sign-up failed. Please try again.';
+        const msg = data?.message || data?.error || translate('app.login.signup_failed');
         if (data?.type === 'SIGNUP_INVITATION_REQUIRED' || data?.type === 'SIGNUP_INVITATION_INVALID') {
           setInvitationRequired(true);
-          setErrors({ invitationCode: msg });
+          setErrors({
+            // The provider's own text is English; these two answers have a translation here.
+            invitationCode: translate(
+              data.type === 'SIGNUP_INVITATION_REQUIRED'
+                ? 'app.login.invitation_required'
+                : 'app.login.invitation_invalid'
+            )
+          });
         } else if (msg.toLowerCase().includes('username')) setErrors({ username: msg });
         else if (msg.toLowerCase().includes('email')) setErrors({ email: msg });
         else notify(msg, { type: 'error' });
@@ -376,7 +387,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
       if (!token || !webId) {
         // Backend returns 200+empty body when username is already taken (Moleculer plain-Error quirk)
-        setErrors({ username: 'Username already taken. Please choose another.' });
+        setErrors({ username: translate('app.login.username_taken_choose_another') });
         return;
       }
 
@@ -400,26 +411,26 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
     <PageShell titleKey="app.titles.signup">
       <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
         <Typography component="h1" sx={titleSx}>
-          Sign-Up
+          {translate('app.login.signup')}
         </Typography>
-        <Typography sx={subtitleSx}>Create your personal space.</Typography>
+        <Typography sx={subtitleSx}>{translate('app.login.signup_subtitle')}</Typography>
 
-        <Typography sx={labelSx}>Username</Typography>
+        <Typography sx={labelSx}>{translate('app.login.username')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
           fullWidth
           size="small"
-          placeholder="username"
+          placeholder={translate('app.login.username_placeholder')}
           value={username}
           onChange={e => setUsername(e.target.value)}
           error={!!errors.username}
-          helperText={errors.username || 'Use only local username (no @), e.g. myname'}
+          helperText={errors.username || translate('app.login.username_help')}
           sx={{
             ...(errors.username ? errorFieldSx : usernameStatus === 'available' ? validFieldSx : fieldSx),
             mb: 1
           }}
-          inputProps={{ 'aria-label': 'Username', autoComplete: 'off', spellCheck: false }}
+          inputProps={{ 'aria-label': translate('app.login.username'), autoComplete: 'off', spellCheck: false }}
           InputProps={{
             endAdornment: (
               <InputAdornment position="end" sx={{ mr: 0.25 }}>
@@ -434,7 +445,9 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
 
         {suggestions.length > 0 && (
           <Box sx={{ mb: 2 }}>
-            <Typography sx={{ fontSize: 11, color: colors.muted, mb: 0.75 }}>Try one of these:</Typography>
+            <Typography sx={{ fontSize: 11, color: colors.muted, mb: 0.75 }}>
+              {translate('app.login.username_suggestions')}
+            </Typography>
             <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
               {suggestions.map(s => (
                 <Chip
@@ -453,23 +466,23 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           </Box>
         )}
 
-        <Typography sx={labelSx}>E-Mail</Typography>
+        <Typography sx={labelSx}>{translate('app.login.email')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
           fullWidth
           size="small"
           type="email"
-          placeholder="mailadress@gmail.com"
+          placeholder={translate('app.login.email_placeholder')}
           value={email}
           onChange={e => setEmail(e.target.value)}
           error={!!errors.email}
           helperText={errors.email}
           sx={{ ...fieldSx, mb: 2 }}
-          inputProps={{ 'aria-label': 'E-Mail' }}
+          inputProps={{ 'aria-label': translate('app.login.email') }}
         />
 
-        <Typography sx={labelSx}>Password</Typography>
+        <Typography sx={labelSx}>{translate('app.login.password')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
@@ -482,7 +495,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           error={!!errors.password}
           helperText={errors.password}
           sx={{ ...(errors.password ? errorFieldSx : fieldSx), mb: verifiedTransaction ? 3 : '4px' }}
-          inputProps={{ 'aria-label': 'Password' }}
+          inputProps={{ 'aria-label': translate('app.login.password') }}
           InputProps={{
             endAdornment: (
               <InputAdornment position="end">
@@ -490,7 +503,9 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
                   size="small"
                   onClick={() => setShowPassword(v => !v)}
                   edge="end"
-                  aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+                  aria-label={
+                    showPassword ? translate('app.login.hide_characters') : translate('app.login.show_characters')
+                  }
                 >
                   {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
                 </IconButton>
@@ -512,13 +527,13 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
             error={!!errors.passwordConfirmation}
             helperText={errors.passwordConfirmation}
             sx={{ ...(errors.passwordConfirmation ? errorFieldSx : fieldSx), mb: 3 }}
-            inputProps={{ 'aria-label': 'Confirm password', autoComplete: 'new-password' }}
+            inputProps={{ 'aria-label': translate('app.login.confirm_password'), autoComplete: 'new-password' }}
           />
         )}
 
         {invitationRequired && !verifiedTransaction && (
           <>
-            <Typography sx={labelSx}>Invitation code</Typography>
+            <Typography sx={labelSx}>{translate('app.login.invitation_code')}</Typography>
             {/* A plain text field: as a second password field, browsers (Safari's suggested strong password,
                 password managers) fill it with the new account's password, and the masked value hides that. */}
             <TextField
@@ -528,16 +543,14 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
               size="small"
               type="text"
               name="invitation-code"
-              placeholder="Invitation code"
+              placeholder={translate('app.login.invitation_code')}
               value={invitationCode}
               onChange={e => setInvitationCode(e.target.value)}
               error={!!errors.invitationCode}
-              helperText={
-                errors.invitationCode || 'This provider is invitation-only. Paste the code its operator gave you.'
-              }
+              helperText={errors.invitationCode || translate('app.login.invitation_code_help')}
               sx={{ ...fieldSx, mb: 2 }}
               inputProps={{
-                'aria-label': 'Invitation code',
+                'aria-label': translate('app.login.invitation_code'),
                 autoComplete: 'off',
                 autoCapitalize: 'none',
                 autoCorrect: 'off',
@@ -552,25 +565,25 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           <TextField
             variant="outlined"
             margin="none"
-            label="Local signup invitation"
+            label={translate('app.login.local_invitation')}
             type="password"
             fullWidth
             autoComplete="off"
             size="small"
             value={invitation}
             onChange={event => setInvitation(event.target.value)}
-            helperText="Enter the invitation from your local provider, or leave blank if already verified."
+            helperText={translate('app.login.local_invitation_help')}
             sx={{ mb: 2 }}
           />
         )}
         <Button type="submit" variant="contained" disabled={loading} sx={centeredButtonSx}>
-          {loading ? <CircularProgress size={20} sx={{ color: '#fff' }} /> : 'Sign-Up'}
+          {loading ? <CircularProgress size={20} sx={{ color: '#fff' }} /> : translate('app.login.signup')}
         </Button>
 
         <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
-          Have an account already?{' '}
+          {translate('app.login.have_account')}{' '}
           <Link to={loginHref} style={linkStyle}>
-            Log-In
+            {translate('app.login.login')}
           </Link>
         </Typography>
       </SurfaceCard>
@@ -650,7 +663,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
   const handleSubmit = async (e: FormEvent, options: { redirectAfterLogin?: string } = {}) => {
     e.preventDefault();
     if (!identifier || !password) {
-      setPasswordError('Please fill in all fields');
+      setPasswordError(translate('app.login.fill_all_fields'));
       return;
     }
 
@@ -692,9 +705,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
       if (saysPodDisabled(err)) setPasswordError(translate('app.notification.pod_disabled'));
       else
         setPasswordError(
-          err instanceof TypeError
-            ? 'Unable to log in right now. Check your connection and try again.'
-            : 'Invalid username/email or password.'
+          err instanceof TypeError ? translate('app.login.login_unreachable') : translate('app.login.login_invalid')
         );
     } finally {
       setLoading(false);
@@ -711,7 +722,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
       // The Pod no longer accepts that sign-in (a password change ends it), so ask for the password.
       setPodSession(null);
       setIdentifier(podSession!.username);
-      setPasswordError('Please enter your password to continue.');
+      setPasswordError(translate('app.login.enter_password_to_continue'));
       setLoading(false);
     }
   };
@@ -722,7 +733,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
     try {
       const { token, webId } = await signInWithPasskey();
       if (!token || !webId) {
-        throw new Error('Passkey sign-in did not return an account token.');
+        throw new Error(translate('app.passkey.no_token'));
       }
 
       localStorage.setItem('token', token);
@@ -735,7 +746,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
       const redirectTargetResolved = resolvePostLoginTarget(redirectTarget || '/network');
       window.location.href = redirectTargetResolved.url;
     } catch (err) {
-      notify((err as Error).message || 'Passkey sign-in failed.', { type: 'error' });
+      notify((err as Error).message || translate('app.passkey.sign_in_failed'), { type: 'error' });
     } finally {
       setPasskeyLoading(false);
     }
@@ -747,9 +758,9 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
     <PageShell titleKey="app.titles.login">
       <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
         <Typography component="h1" sx={titleSx}>
-          Log-In
+          {translate('app.login.login')}
         </Typography>
-        <Typography sx={subtitleSx}>Join back in where you left off.</Typography>
+        <Typography sx={subtitleSx}>{translate('app.login.login_subtitle')}</Typography>
         {interactionId && (
           <Typography sx={{ fontSize: 14, color: colors.muted, mb: 2, textAlign: 'center' }}>
             {appHost && APP_HOST.test(appHost)
@@ -768,29 +779,29 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
               disabled={loading || passkeyLoading}
               sx={{ mb: 1 }}
             >
-              Continue as {podSession.username}
+              {translate('app.login.continue_as', { username: podSession.username })}
             </Button>
             <Typography sx={{ fontSize: 14, color: colors.muted, mb: 2, textAlign: 'center' }}>
-              or use another account
+              {translate('app.login.or_other_account')}
             </Typography>
           </>
         )}
 
-        <Typography sx={labelSx}>Username or E-Mail Address</Typography>
+        <Typography sx={labelSx}>{translate('app.login.identifier')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
           fullWidth
           size="small"
-          placeholder="username or email"
+          placeholder={translate('app.login.identifier_placeholder')}
           value={identifier}
           onChange={e => setIdentifier(e.target.value)}
           sx={{ ...fieldSx, mb: 1 }}
-          inputProps={{ 'aria-label': 'Username or E-Mail' }}
+          inputProps={{ 'aria-label': translate('app.login.identifier_short') }}
           autoComplete="username"
         />
 
-        <Typography sx={labelSx}>Password</Typography>
+        <Typography sx={labelSx}>{translate('app.login.password')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
@@ -803,7 +814,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
           error={!!passwordError}
           helperText={passwordError}
           sx={passwordError ? { ...errorFieldSx, mb: '4px' } : { ...fieldSx, mb: '4px' }}
-          inputProps={{ 'aria-label': 'Password' }}
+          inputProps={{ 'aria-label': translate('app.login.password') }}
           autoComplete="current-password"
           InputProps={{
             endAdornment: (
@@ -812,7 +823,9 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
                   size="small"
                   onClick={() => setShowPassword(v => !v)}
                   edge="end"
-                  aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+                  aria-label={
+                    showPassword ? translate('app.login.hide_characters') : translate('app.login.show_characters')
+                  }
                 >
                   {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
                 </IconButton>
@@ -822,7 +835,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
         />
 
         <Link to="/login?reset_password=1" style={{ ...mutedLinkStyle, padding: '0 4px' }}>
-          Forgot password?
+          {translate('app.login.forgot_password')}
         </Link>
 
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1, mt: 3, mb: 1 }}>
@@ -839,17 +852,17 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
               '&:hover': { backgroundColor: theme => alpha(theme.palette.primary.main, 0.18) }
             }}
           >
-            {passkeyLoading ? 'Waiting for passkey…' : 'Use Passkey'}
+            {passkeyLoading ? translate('app.passkey.waiting') : translate('app.passkey.use')}
           </Button>
           <Button type="submit" variant="contained" disabled={loading || passkeyLoading}>
-            {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Log-In'}
+            {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : translate('app.login.login')}
           </Button>
         </Box>
 
         <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
-          New here?{' '}
+          {translate('app.login.new_here')}{' '}
           <Link to={signupHref} style={linkStyle}>
-            Sign-Up
+            {translate('app.login.signup')}
           </Link>
         </Typography>
       </SurfaceCard>
@@ -881,6 +894,7 @@ async function postAuth(
 }
 
 const ResetRequestForm = () => {
+  const translate = useTranslate();
   const [email, setEmail] = useState('');
   const [loading, setLoading] = useState(false);
   const [sent, setSent] = useState(false);
@@ -889,17 +903,17 @@ const ResetRequestForm = () => {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!email.trim().includes('@')) {
-      setError('Enter the email address of your account.');
+      setError(translate('app.login.email_missing'));
       return;
     }
     setError('');
     setLoading(true);
     try {
       const failure = await postAuth('auth/reset_password', { email: email.trim() });
-      if (failure) setError('We could not send the link just now. Try again in a few minutes.');
+      if (failure) setError(translate('app.login.reset_send_failed'));
       else setSent(true);
     } catch {
-      setError('We could not reach the server. Check your connection and try again.');
+      setError(translate('app.login.server_unreachable'));
     } finally {
       setLoading(false);
     }
@@ -909,40 +923,37 @@ const ResetRequestForm = () => {
     <PageShell titleKey="app.titles.login">
       <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
         <Typography component="h1" sx={titleSx}>
-          Reset password
+          {translate('app.login.reset_password')}
         </Typography>
         {sent ? (
-          <Typography sx={{ fontSize: 14, lineHeight: 1.4, mb: 3 }}>
-            If an account uses that address, we have emailed it a link to set a new password. The link works once, for
-            one hour.
-          </Typography>
+          <Typography sx={{ fontSize: 14, lineHeight: 1.4, mb: 3 }}>{translate('app.login.reset_sent')}</Typography>
         ) : (
           <>
-            <Typography sx={subtitleSx}>We will email you a link to set a new password.</Typography>
-            <Typography sx={labelSx}>E-Mail Address</Typography>
+            <Typography sx={subtitleSx}>{translate('app.login.reset_subtitle')}</Typography>
+            <Typography sx={labelSx}>{translate('app.login.email_address')}</Typography>
             <TextField
               variant="outlined"
               margin="none"
               fullWidth
               size="small"
               type="email"
-              placeholder="you@example.org"
+              placeholder={translate('app.login.email_example')}
               value={email}
               onChange={e => setEmail(e.target.value)}
               error={!!error}
               helperText={error}
               sx={error ? { ...errorFieldSx, mb: 3 } : { ...fieldSx, mb: 3 }}
-              inputProps={{ 'aria-label': 'E-Mail' }}
+              inputProps={{ 'aria-label': translate('app.login.email') }}
               autoComplete="email"
             />
             <Button type="submit" variant="contained" disabled={loading} sx={centeredButtonSx}>
-              {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Email me a link'}
+              {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : translate('app.login.send_link')}
             </Button>
           </>
         )}
         <Box sx={{ display: 'flex', justifyContent: 'center' }}>
           <Link to="/login" style={mutedLinkStyle}>
-            Back to log-in
+            {translate('app.login.back_to_login')}
           </Link>
         </Box>
       </SurfaceCard>
@@ -951,6 +962,7 @@ const ResetRequestForm = () => {
 };
 
 const NewPasswordForm = ({ token }: { token: string }) => {
+  const translate = useTranslate();
   const navigate = useNavigate();
   const notify = useNotify();
   const [email, setEmail] = useState('');
@@ -970,30 +982,30 @@ const NewPasswordForm = ({ token }: { token: string }) => {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!email.trim().includes('@')) return setError('Enter the email address of your account.');
+    if (!email.trim().includes('@')) return setError(translate('app.login.email_missing'));
     if (password.length < RESET_MIN_PASSWORD_LENGTH) {
-      return setError(`The password needs at least ${RESET_MIN_PASSWORD_LENGTH} characters.`);
+      return setError(translate('app.login.new_password_too_short', { count: RESET_MIN_PASSWORD_LENGTH }));
     }
-    if (password !== confirm) return setError('The two passwords are not the same.');
+    if (password !== confirm) return setError(translate('app.login.new_passwords_differ'));
     setError('');
     setLoading(true);
     try {
       const failure = await postAuth('auth/new_password', { email: email.trim(), token, password });
       if (!failure) {
-        notify('Your password is set. You can log in now.', { type: 'success' });
+        notify(translate('app.login.new_password_set'), { type: 'success' });
         navigate('/login', { replace: true });
         return;
       }
       if (failure.type === 'PASSWORD_RESET_INVALID') {
         setLinkInvalid(true);
-        setError('This link is invalid or has expired, or the email address is not the one it was sent to.');
+        setError(translate('app.login.reset_link_invalid'));
       } else if (failure.type === 'PASSWORD_RESET_WEAK_PASSWORD') {
-        setError(`The password needs at least ${RESET_MIN_PASSWORD_LENGTH} characters.`);
+        setError(translate('app.login.new_password_too_short', { count: RESET_MIN_PASSWORD_LENGTH }));
       } else {
-        setError('We could not set the password just now. Try again in a few minutes.');
+        setError(translate('app.login.new_password_failed'));
       }
     } catch {
-      setError('We could not reach the server. Check your connection and try again.');
+      setError(translate('app.login.server_unreachable'));
     } finally {
       setLoading(false);
     }
@@ -1006,7 +1018,7 @@ const NewPasswordForm = ({ token }: { token: string }) => {
           size="small"
           onClick={() => setShowPassword(v => !v)}
           edge="end"
-          aria-label={showPassword ? 'Hide characters' : 'Show characters'}
+          aria-label={showPassword ? translate('app.login.hide_characters') : translate('app.login.show_characters')}
         >
           {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
         </IconButton>
@@ -1018,11 +1030,11 @@ const NewPasswordForm = ({ token }: { token: string }) => {
     <PageShell titleKey="app.titles.login">
       <SurfaceCard component="form" onSubmit={handleSubmit} sx={{ pb: 3 }}>
         <Typography component="h1" sx={titleSx}>
-          Set a new password
+          {translate('app.login.set_new_password')}
         </Typography>
-        <Typography sx={subtitleSx}>Use the email address the link was sent to.</Typography>
+        <Typography sx={subtitleSx}>{translate('app.login.set_new_password_subtitle')}</Typography>
 
-        <Typography sx={labelSx}>E-Mail Address</Typography>
+        <Typography sx={labelSx}>{translate('app.login.email_address')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
@@ -1032,11 +1044,11 @@ const NewPasswordForm = ({ token }: { token: string }) => {
           value={email}
           onChange={e => setEmail(e.target.value)}
           sx={{ ...fieldSx, mb: 1 }}
-          inputProps={{ 'aria-label': 'E-Mail' }}
+          inputProps={{ 'aria-label': translate('app.login.email') }}
           autoComplete="email"
         />
 
-        <Typography sx={labelSx}>New password</Typography>
+        <Typography sx={labelSx}>{translate('app.login.new_password')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
@@ -1046,12 +1058,12 @@ const NewPasswordForm = ({ token }: { token: string }) => {
           value={password}
           onChange={e => setPassword(e.target.value)}
           sx={{ ...fieldSx, mb: 1 }}
-          inputProps={{ 'aria-label': 'New password' }}
+          inputProps={{ 'aria-label': translate('app.login.new_password') }}
           autoComplete="new-password"
           InputProps={passwordAdornment}
         />
 
-        <Typography sx={labelSx}>Repeat the new password</Typography>
+        <Typography sx={labelSx}>{translate('app.login.repeat_new_password')}</Typography>
         <TextField
           variant="outlined"
           margin="none"
@@ -1063,24 +1075,24 @@ const NewPasswordForm = ({ token }: { token: string }) => {
           error={!!error}
           helperText={error}
           sx={error ? { ...errorFieldSx, mb: 3 } : { ...fieldSx, mb: 3 }}
-          inputProps={{ 'aria-label': 'Repeat the new password' }}
+          inputProps={{ 'aria-label': translate('app.login.repeat_new_password') }}
           autoComplete="new-password"
         />
 
         <Button type="submit" variant="contained" disabled={loading} sx={centeredButtonSx}>
-          {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Set password'}
+          {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : translate('app.login.set_password')}
         </Button>
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
           {linkInvalid && (
             <>
               <Link to="/login?reset_password=1" style={linkStyle}>
-                Send a new link
+                {translate('app.login.send_new_link')}
               </Link>
               <Typography sx={{ color: colors.muted, fontSize: 14 }}>·</Typography>
             </>
           )}
           <Link to="/login" style={mutedLinkStyle}>
-            Back to log-in
+            {translate('app.login.back_to_login')}
           </Link>
         </Box>
       </SurfaceCard>

@@ -21,6 +21,9 @@ export default {
     },
     fr: {
       name: 'Étiquette |||| Étiquettes'
+    },
+    es: {
+      name: 'Etiqueta |||| Etiquetas'
     }
   }
 };

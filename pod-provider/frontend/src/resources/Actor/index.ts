@@ -11,7 +11,7 @@ export default {
   },
   translations: {
     en: {
-      name: 'Utilisateur |||| Utilisateurs',
+      name: 'User |||| Users',
       fields: {
         id: 'User ID',
         preferredUsername: 'User ID',
@@ -22,7 +22,7 @@ export default {
       }
     },
     fr: {
-      name: 'User |||| Users',
+      name: 'Utilisateur |||| Utilisateurs',
       fields: {
         id: 'Identifiant',
         preferredUsername: 'Identifiant',
@@ -30,6 +30,17 @@ export default {
         summary: 'En deux mots',
         icon: 'Avatar',
         'dc:created': "Date d'inscription"
+      }
+    },
+    es: {
+      name: 'Persona |||| Personas',
+      fields: {
+        id: 'Nombre de usuario',
+        preferredUsername: 'Nombre de usuario',
+        name: 'Nombre',
+        summary: 'Sobre ti',
+        icon: 'Avatar',
+        'dc:created': 'Fecha de registro'
       }
     }
   }

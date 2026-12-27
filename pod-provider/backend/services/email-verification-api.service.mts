@@ -19,6 +19,8 @@ import { createRequire } from 'node:module';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import moleculer from 'moleculer';
 import { retryWithBackoff } from '../utils/backoff.mts';
+import { mailLanguage, pickTranslation } from '../utils/mail-language.mts';
+import { verificationCodeMail } from '../utils/mail-texts.mts';
 import { verifyOwnerSession } from '../utils/owner-session.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import {
@@ -105,16 +107,17 @@ export const EmailVerificationApiService = {
         findAccount: id => this.findAccount(ctx, id),
         dailyLimit: this.settings.dailyLimit,
         logger: this.logger,
-        sendEmail: (to, code) => {
-          const content = `Your verification code is ${code}. It works for ${CODE_TTL_SECONDS / 60} minutes.\n\n` +
-            'If you did not create an account, you can ignore this email.';
+        sendEmail: async (to, code) => {
+          const language = await mailLanguage(ctx, webId);
+          const { title, content } = verificationCodeMail(code, CODE_TTL_SECONDS / 60, instanceName);
+          const text = pickTranslation(content, language)!;
           return ctx.call('mail-notifications.send', {
             to,
             template: 'single-mail',
             data: {
-              title: `${code} is your ${instanceName} code`,
-              content,
-              contentWithBr: content.replace(/\n/g, '<br />'),
+              title: pickTranslation(title, language),
+              content: text,
+              contentWithBr: text.replace(/\n/g, '<br />'),
               actions: [],
               color
             }

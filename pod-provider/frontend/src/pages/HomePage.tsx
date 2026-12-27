@@ -128,12 +128,11 @@ const HomePage = () => {
                 fontWeight: 700,
                 color: '#1a1a1a',
                 lineHeight: 1.25,
+                whiteSpace: 'pre-line',
                 mb: 2
               }}
             >
-              Pod Provider for the
-              <br />
-              Memory Application
+              {translate('app.landing.title')}
             </Typography>
             <Typography
               sx={{
@@ -144,8 +143,7 @@ const HomePage = () => {
                 lineHeight: 1.6
               }}
             >
-              Your data belongs to you. Memory gives you a personal Pod — a private, portable space where you decide
-              what to store, who to share with, and which apps to trust. Simple, secure, and entirely yours.
+              {translate('app.landing.description')}
             </Typography>
             <Box sx={{ display: 'flex', gap: 1.5 }}>
               <Button
@@ -162,7 +160,7 @@ const HomePage = () => {
                   '&:hover': { backgroundColor: '#4a46d4' }
                 }}
               >
-                Sign-Up
+                {translate('app.login.signup')}
               </Button>
               <Button
                 variant="outlined"
@@ -179,7 +177,7 @@ const HomePage = () => {
                   '&:hover': { backgroundColor: 'rgba(0,0,0,0.06)', borderColor: '#1a1a1a' }
                 }}
               >
-                Log-In
+                {translate('app.login.login')}
               </Button>
             </Box>
           </Box>
@@ -195,7 +193,9 @@ const HomePage = () => {
               backgroundColor: '#fff'
             }}
           >
-            <Typography sx={{ fontWeight: 700, fontSize: 22, mb: 2.5, color: '#1a1a1a' }}>Usage</Typography>
+            <Typography sx={{ fontWeight: 700, fontSize: 22, mb: 2.5, color: '#1a1a1a' }}>
+              {translate('app.steps.title')}
+            </Typography>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               {usageItems.map((item, idx) => (
                 <Box key={idx} sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-start' }}>

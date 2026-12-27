@@ -36,6 +36,14 @@ export default {
         'vcard:hasAddress': 'Adresse',
         'vcard:note': 'Indications'
       }
+    },
+    es: {
+      name: 'Dirección |||| Direcciones',
+      fields: {
+        'vcard:given-name': 'Nombre del lugar',
+        'vcard:hasAddress': 'Dirección',
+        'vcard:note': 'Indicaciones'
+      }
     }
   }
 };

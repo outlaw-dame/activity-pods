@@ -31,6 +31,16 @@ export default {
         'vcard:photo': 'Photo',
         'vcard:hasAddress': 'Adresse du domicile'
       }
+    },
+    es: {
+      name: 'Perfil |||| Perfiles',
+      fields: {
+        'vcard:given-name': 'Nombre',
+        'vcard:family-name': 'Apellidos',
+        'vcard:note': 'Sobre ti',
+        'vcard:photo': 'Foto',
+        'vcard:hasAddress': 'Domicilio'
+      }
     }
   }
 };

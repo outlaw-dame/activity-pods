@@ -69,6 +69,9 @@ import {
 
 /** An activity, a post or an actor, as the handlers read them. */
 type ApDocument = Record<string, unknown>;
+/** Calls made as a Pod's owner, for the answer that owner's policy gives (no app or person token comes with it). */
+const ownerMeta = (ownerUri: string) => ({ webId: ownerUri, impersonatedUser: undefined, dataset: getDatasetFromUri(ownerUri) });
+
 /** Why a QuoteRequest is not accepted: `final` ones are answered with a Reject, the others with nothing. */
 interface Refusal {
   reason: string;
@@ -238,15 +241,21 @@ export const QuoteAuthorizationService = {
           return;
         }
 
-        await ctx.call('activitypub.outbox.post', {
-          collectionUri: recipient.outbox,
-          '@context': quoteAuthorizationContext(),
-          type: 'Accept',
-          actor: recipientUri,
-          object: requestId,
-          result: stampUri,
-          to: requestorUri
-        });
+        // Sent as the quoted post's author: the inbox runs as the system, and the outbox takes activities only
+        // from a Pod's owner or the apps it registered (middlewares/app-control.mts).
+        await ctx.call(
+          'activitypub.outbox.post',
+          {
+            collectionUri: recipient.outbox,
+            '@context': quoteAuthorizationContext(),
+            type: 'Accept',
+            actor: recipientUri,
+            object: requestId,
+            result: stampUri,
+            to: requestorUri
+          },
+          { meta: ownerMeta(recipientUri) }
+        );
       }
     }
   },
@@ -256,14 +265,18 @@ export const QuoteAuthorizationService = {
       ctx: QuoteAuthorizationContext,
       { recipient, recipientUri, requestorUri, requestId }: RejectInput
     ) {
-      await ctx.call('activitypub.outbox.post', {
-        collectionUri: recipient.outbox,
-        '@context': AS_CONTEXT,
-        type: 'Reject',
-        actor: recipientUri,
-        object: requestId,
-        to: requestorUri
-      });
+      await ctx.call(
+        'activitypub.outbox.post',
+        {
+          collectionUri: recipient.outbox,
+          '@context': AS_CONTEXT,
+          type: 'Reject',
+          actor: recipientUri,
+          object: requestId,
+          to: requestorUri
+        },
+        { meta: ownerMeta(recipientUri) }
+      );
     },
 
     /**

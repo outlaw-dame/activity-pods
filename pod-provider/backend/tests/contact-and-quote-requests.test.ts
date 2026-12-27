@@ -366,6 +366,12 @@ describe("quote requests: the quoted post's author answers, with a stamp anyone 
   const accepted = (posted: Params[]) => posted.length === 1 && posted[0]!.type === 'Accept';
   const rejected = (posted: Params[]) => posted.length === 1 && posted[0]!.type === 'Reject';
 
+  test('the answer is sent as the quoted post’s author, so the outbox takes it from an inbox that runs as the system', async () => {
+    await receive(pod(), request());
+    const call = (lastCtx.call as jest.Mock).mock.calls.find(([action]) => action === 'activitypub.outbox.post');
+    expect(call?.[2]).toEqual({ meta: { webId: ALICE, impersonatedUser: undefined, dataset: expect.any(String) } });
+  });
+
   test('an approved quote gets an Accept whose result is the URI of a stored stamp (FEP-044f form)', async () => {
     const answers = pod();
     const posted = await receive(answers, request());

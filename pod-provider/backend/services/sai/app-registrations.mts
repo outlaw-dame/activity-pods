@@ -235,11 +235,17 @@ export const AppRegistrationsService = {
         if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED === 'true') await beginRegistrationMutation(ctx, stored);
       },
       async delete(ctx: AppRegistrationsContext) {
-        if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED !== 'true' && !nativeScopedEndpointEnabled()) return;
         const resource = await ctx.call<LdResource>('app-registrations.get', {
           resourceUri: ctx.params.resourceUri,
           webId: 'system'
         });
+        // The app's sign-ins until now renew no more, even if it is registered again. Before the delete, so that a
+        // failure stops the removal rather than leaving renewals that would come back with a new registration.
+        await ctx.call('solid-oidc.fenceAppSignIns', {
+          podOwner: resource['interop:registeredBy'],
+          appUri: resource['interop:registeredAgent']
+        });
+        if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED !== 'true' && !nativeScopedEndpointEnabled()) return;
         await beginScopedLifecycle(ctx,resource,'delete');
         if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED === 'true') await beginRegistrationMutation(ctx, resource);
       }

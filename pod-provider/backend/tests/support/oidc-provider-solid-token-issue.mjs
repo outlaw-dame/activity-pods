@@ -9,6 +9,8 @@
 // interaction is not under test), then the steps run in order against /token:
 // - { grant: 'code', dpop } exchanges the (one) authorization code;
 // - { grant: 'refresh', dpop } uses the refresh token of the latest step that returned one.
+// A plan's `unboundRefresh: true` lets a public client get a refresh token from a code exchange without DPoP, as
+// one issued before config/oidc.js required DPoP for that, which can still be in use.
 // A step's `enforce` (true/false) sets APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED for that request; omitted, the
 // variable stays as the parent set it. "dpop" and "nodpop" are the plans
 // [code, refresh] with and without DPoP proofs.
@@ -62,6 +64,10 @@ config.clients = [{
   grant_types: ['authorization_code', 'refresh_token'],
   response_types: ['code']
 }];
+if (plan.unboundRefresh) {
+  config.issueRefreshToken = async (ctx, client, code) =>
+    client.grantTypeAllowed('refresh_token') && code.scopes.has('offline_access');
+}
 const provider = new Provider(issuer, config);
 server.on('request', provider.callback());
 

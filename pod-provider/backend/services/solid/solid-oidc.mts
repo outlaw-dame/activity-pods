@@ -10,7 +10,12 @@ import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
 import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
 import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
-import { installOidcAppApproval, redirectHost } from '../../utils/oidc-app-approval.mts';
+import {
+  APP_SIGNIN_FENCE_SECONDS,
+  appSignInFenceKey,
+  installOidcAppApproval,
+  redirectHost
+} from '../../utils/oidc-app-approval.mts';
 
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
 interface WebErrorsUsed {
@@ -156,7 +161,16 @@ export const SolidOidcService = {
     installOidcAppApproval(config, {
       Check: interactionPolicy.Check,
       isApproved: (podOwner, appUri) =>
-        this.broker.call('app-registrations.isRegistered', { appUri, podOwner }, { timeout: 5000, retries: 0 })
+        this.broker.call('app-registrations.isRegistered', { appUri, podOwner }, { timeout: 5000, retries: 0 }),
+      // When the app was last removed from the account (fenceAppSignIns); a renewal of an older sign-in is refused.
+      fencedAt: async (podOwner, appUri) => {
+        if (!this.dpopRedis) throw new Error('OIDC store unavailable');
+        const stored = await this.dpopRedis.get(appSignInFenceKey(podOwner, appUri));
+        if (stored === null) return undefined;
+        const removedAt = Number(stored);
+        if (!Number.isSafeInteger(removedAt) || removedAt <= 0) throw new Error('Invalid app sign-in fence');
+        return removedAt;
+      }
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -297,6 +311,21 @@ export const SolidOidcService = {
       }
       ctx.meta.webId = 'anon';
       return Promise.reject(new E.UnAuthorizedError(E.ERR_NO_TOKEN));
+    },
+    /**
+     * Records that an app was removed from an account: the refresh tokens of its sign-ins until now renew no more,
+     * even if the app is registered again (utils/oidc-app-approval.mts). Called before the registration is deleted,
+     * so a failure here stops the removal. Not published on the API gateway.
+     */
+    fenceAppSignIns: {
+      visibility: 'public',
+      params: { podOwner: { type: 'string', max: 2048 }, appUri: { type: 'string', max: 2048 } },
+      async handler(this: SolidOidcServiceThis, ctx: { params: { podOwner: string; appUri: string } }) {
+        if (!this.dpopRedis) throw new Error('OIDC store unavailable');
+        const { podOwner, appUri } = ctx.params;
+        await this.dpopRedis.set(appSignInFenceKey(podOwner, appUri), String(Date.now()), 'EX', APP_SIGNIN_FENCE_SECONDS);
+        return true;
+      }
     },
     async proxyConfig(this: SolidOidcServiceThis) {
       const res = await fetch(`${this.settings.baseUrl}.oidc/auth/.well-known/openid-configuration`);

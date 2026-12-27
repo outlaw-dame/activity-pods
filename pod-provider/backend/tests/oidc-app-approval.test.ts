@@ -37,10 +37,19 @@ test('only approved apps sign in silently; any other app needs the person to con
     // Renewals. Before: grant_types and offline_access were dropped and the grant lived 30 seconds, so no app could
     // renew a sign-in; prompt=consent was refused outright.
     plainRefreshToken: false,
+    // A refresh token only for a code exchange with a DPoP proof, and bound to that key.
+    consentNoDpopRefreshToken: false,
     consent: { prompted: true, refreshToken: true },
     offlineGrantSeconds: 31536000,
     renewed: 200,
+    renewedAgain: 200,
+    renewedWithoutKey: 'invalid_grant',
+    renewedWithOtherKey: 'invalid_grant',
+    renewedByOtherApp: 'invalid_grant',
+    // Removed, then registered again: the old sign-ins renew no more; a new one does.
     renewedAfterRemoval: 'invalid_grant',
+    renewedAfterReapproval: 'invalid_grant',
+    newSignInRenews: 200,
     registryDown: true,
     askedFor: [
       'https://pod.example/alice https://other.example/app',
@@ -104,6 +113,23 @@ describe('refreshNeedsApproval', () => {
     const codeCtx = { oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP } } };
     expect(await refreshNeedsApproval(codeCtx, WEBID, { clientId: APP }, no)).toBe(false);
     expect(no).not.toHaveBeenCalled();
+  });
+
+  test('a sign-in made before the app was last removed renews no more', async () => {
+    const yes = async () => true;
+    const at = (iat: unknown) => ({ oidc: { ...refreshCtx.oidc, entities: { Grant: { iat } } } });
+    const removed = Date.parse('2026-12-27T05:00:00Z');
+    const fence = async () => removed;
+    expect(await refreshNeedsApproval(at(removed / 1000 - 60), WEBID, { clientId: APP }, yes, fence)).toBe(true);
+    expect(await refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, fence)).toBe(false);
+    // No grant time: refused. Never removed: renews.
+    expect(await refreshNeedsApproval(at(undefined), WEBID, { clientId: APP }, yes, fence)).toBe(true);
+    expect(await refreshNeedsApproval(at(0), WEBID, { clientId: APP }, yes, async () => undefined)).toBe(false);
+    // The fence can't be read: refused.
+    const down = async () => {
+      throw new Error('down');
+    };
+    expect(await refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, down)).toBe(true);
   });
 
   test('a renewal needs the app still approved, and fails closed', async () => {

@@ -356,7 +356,8 @@ describe('SAI authorization and app-registration pre-mutation barriers', () => {
         return testBegin();
       }
     });
-    expect(seen).toEqual(['app-registrations.get', 'collective-consent-fence.begin']);
+    // The app's sign-ins are fenced first, so its old refresh tokens never renew again (solid-oidc.fenceAppSignIns).
+    expect(seen).toEqual(['app-registrations.get', 'solid-oidc.fenceAppSignIns', 'collective-consent-fence.begin']);
   });
 
   test('unrelated SAI apps never add Group broker calls or Fuseki mutations', async () => {

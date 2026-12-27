@@ -78,7 +78,8 @@ module.exports = (settings, privateJwk) => ({
     introspection: { enabled: true },
     registration: { enabled: true },
     // The /.oidc/auth/session/end endpoint is being called when you disconnect from the Pod provider
-    // It has the effect of destroying the session and grants of the logged user
+    // It has the effect of destroying the session and the grants of the logged user's apps, except those with
+    // offline_access: as in OpenID Connect, an app the person let stay signed in keeps renewing until it is removed
     // The code below automatically accept the global logout, to avoid showing an additional form to the user
     rpInitiatedLogout: {
       enabled: true,
@@ -158,12 +159,22 @@ module.exports = (settings, privateJwk) => ({
       clientId: ctx.oidc.client.clientId,
       accountId: ctx.oidc.session.accountId
     });
-    // offline_access only when this request kept it: oidc-provider drops it unless the app registered the
-    // refresh_token grant and asked with prompt=consent. Such a grant lives as long as its refresh tokens (ttl.Grant).
+    // offline_access only when this request kept it (oidc-provider drops it unless the app registered the
+    // refresh_token grant and asked with prompt=consent) and the person has just answered the consent prompt on the
+    // login page. loadGrant also runs before that interaction; a grant made then stays short and is not used.
+    // Such a grant lives as long as its refresh tokens (ttl.Grant).
     const requested = new Set(String(ctx.oidc.params?.scope || '').split(' '));
-    grant.addOIDCScope(requested.has('offline_access') ? 'openid profile offline_access webid' : 'openid profile webid');
+    const offline = requested.has('offline_access') && Boolean(ctx.oidc.result?.consent);
+    grant.addOIDCScope(offline ? 'openid profile offline_access webid' : 'openid profile webid');
     await grant.save();
     return grant;
+  },
+  // A public client (an app, with no secret) gets a refresh token only from a code exchange that sent a DPoP
+  // proof, so the refresh token is bound to the app's key and oidc-provider refuses a renewal without that key: an
+  // unbound one would work for anyone who copied it. A client that authenticates with a secret is as before.
+  async issueRefreshToken(ctx, client, code) {
+    if (!client.grantTypeAllowed('refresh_token') || !code.scopes.has('offline_access')) return false;
+    return client.clientAuthMethod !== 'none' || Boolean(ctx.oidc.entities?.AccessToken?.jkt);
   },
   // Solid OIDC requires pkce https://solid.github.io/solid-oidc/#concepts
   pkce: { methods: ['S256'], required: () => true },

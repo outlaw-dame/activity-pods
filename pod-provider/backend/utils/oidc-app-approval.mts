@@ -12,8 +12,12 @@
  * The check fails closed: when the registration cannot be read, the person is asked.
  *
  * Renewals follow the same rule: a refresh token works only while the app is still a registered app of the
- * account, so removing an app ends its renewals even though its grant lives as long as its refresh tokens.
+ * account, so removing an app ends its renewals even though its grant lives as long as its refresh tokens. Removing
+ * an app also records when (solid-oidc.fenceAppSignIns), and a refresh token from a sign-in made before that is refused
+ * for good, so registering the app again does not bring back the renewals it had before.
  */
+
+import { createHash } from 'node:crypto';
 
 type InteractionPolicy = typeof import('oidc-provider').interactionPolicy;
 type CheckClass = InteractionPolicy['Check'];
@@ -59,7 +63,7 @@ export async function appNeedsApproval(ctx: ApprovalContext, isApproved: AppAppr
  */
 export function installOidcAppApproval(
   config: Record<string, unknown>,
-  { Check, isApproved }: { Check: CheckClass; isApproved: AppApproved }
+  { Check, isApproved, fencedAt }: { Check: CheckClass; isApproved: AppApproved; fencedAt?: AppSignInFence }
 ): void {
   const interactions = config.interactions as
     | { policy?: { get: (name: string) => { checks: LoginChecks } | undefined } }
@@ -81,28 +85,59 @@ export function installOidcAppApproval(
   // No account for a renewal of an app that is no longer approved: oidc-provider answers invalid_grant.
   const findAccount = config.findAccount as FindAccount;
   config.findAccount = (async (ctx, sub, token) => {
-    if (await refreshNeedsApproval(ctx, sub, token, isApproved)) return undefined;
+    if (await refreshNeedsApproval(ctx, sub, token, isApproved, fencedAt)) return undefined;
     return findAccount(ctx, sub, token);
   }) satisfies FindAccount;
 }
 
-interface TokenContext {
-  oidc?: { params?: { grant_type?: unknown }; client?: { clientId?: unknown } };
+/** When the app was last removed from the account, in milliseconds; undefined when it never was. */
+export type AppSignInFence = (podOwner: string, appUri: string) => Promise<number | undefined>;
+
+/** The Redis key (under the OIDC adapter's prefix) of an account's removal time for one app. */
+export function appSignInFenceKey(podOwner: string, appUri: string): string {
+  return 'app-signin-fence:' + createHash('sha256').update(podOwner).update('\0').update(appUri).digest('hex');
 }
-type FindAccount = (ctx: TokenContext, sub: string, token?: { clientId?: unknown }) => Promise<unknown>;
+
+/**
+ * How long a removal time is kept: as long as a refresh token issued before it could still be renewed (its grant's
+ * year, ttl.Grant in config/oidc.js) and one more day for the last refresh token's own lifetime.
+ */
+export const APP_SIGNIN_FENCE_SECONDS = 31536000 + 86400;
+
+interface TokenContext {
+  oidc?: {
+    params?: { grant_type?: unknown };
+    client?: { clientId?: unknown };
+    // oidc-provider loads the refresh token's grant before it looks the account up. A grant is made for each sign-in
+    // (config/oidc.js loadExistingGrant), so its iat is when this chain of refresh tokens began.
+    entities?: { Grant?: { iat?: unknown } };
+  };
+}
+interface RenewedToken {
+  clientId?: unknown;
+}
+type FindAccount = (ctx: TokenContext, sub: string, token?: RenewedToken) => Promise<unknown>;
 
 /** Whether this token request renews a sign-in for an app that is not (or no longer) approved. Fails closed. */
 export async function refreshNeedsApproval(
   ctx: TokenContext,
   sub: unknown,
-  token: { clientId?: unknown } | undefined,
-  isApproved: AppApproved
+  token: RenewedToken | undefined,
+  isApproved: AppApproved,
+  fencedAt?: AppSignInFence
 ): Promise<boolean> {
   if (ctx?.oidc?.params?.grant_type !== 'refresh_token') return false;
   const clientId = token?.clientId ?? ctx.oidc?.client?.clientId;
   if (typeof sub !== 'string' || !sub || typeof clientId !== 'string' || !clientId) return true;
   try {
-    return (await isApproved(sub, clientId)) !== true;
+    if ((await isApproved(sub, clientId)) !== true) return true;
+    if (!fencedAt) return false;
+    const removedAt = await fencedAt(sub, clientId);
+    if (removedAt === undefined) return false;
+    // A sign-in before the app was last removed renews no more, or one whose time is unknown. Not the token's
+    // authTime: a remembered browser session keeps the time of the person's first sign-in, long before the removal.
+    const grantedAt = ctx.oidc?.entities?.Grant?.iat;
+    return !(typeof grantedAt === 'number' && Number.isFinite(grantedAt) && grantedAt * 1000 > removedAt);
   } catch {
     return true;
   }

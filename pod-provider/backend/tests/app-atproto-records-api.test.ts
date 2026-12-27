@@ -6,6 +6,7 @@ const {
   AppAtprotoRecordsApiService: service,
   validateTarget,
   validateRecord,
+  validateOwnFile,
   upstreamFromEnv
 } = require('../services/app-atproto-records-api.service.mts');
 
@@ -287,5 +288,72 @@ describe('update', () => {
     );
     await expect(answer).rejects.toThrow('Only posts');
     expect(calls).toEqual([]);
+  });
+});
+
+describe('media for a Bluesky post', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+  const file = `${ALICE}/data/semapps/file/1`;
+
+  test('asks the sidecar for the blob of a file on the account’s own Pod', async () => {
+    const calls: FetchCall[] = [];
+    const answer = {
+      blob: { $type: 'blob', ref: { $link: 'bafk' }, mimeType: 'image/webp', size: 9 },
+      width: 4,
+      height: 3
+    };
+    global.fetch = jest.fn(async (url, init) => {
+      calls.push({ url: String(url), init: init as FetchCall['init'], body: JSON.parse(init!.body as string) });
+      return new Response(JSON.stringify(answer), { status: 200 });
+    });
+    const ctx = ctxFor({
+      webId: APP,
+      impersonatedUser: ALICE,
+      params: { url: file, canonicalAccountId: `${BASE}/bob` }
+    });
+    expect(await service.actions.media.handler.call(instance(), ctx)).toEqual(answer);
+    expect(calls).toMatchObject([
+      { url: 'http://sidecar.internal:8080/api/internal/atproto/media', body: { canonicalAccountId: ALICE, url: file } }
+    ]);
+    expect(calls[0]!.init.headers.authorization).toBe('Bearer internal');
+  });
+
+  test('never reads a file outside that Pod, and needs the right to publish', async () => {
+    global.fetch = jest.fn();
+    const ask = (url: unknown, options: Partial<CtxOptions> = {}) =>
+      service.actions.media.handler.call(
+        instance(),
+        ctxFor({ webId: APP, impersonatedUser: ALICE, params: { url }, ...options })
+      );
+    for (const url of [
+      `${BASE}/bob/data/semapps/file/1`,
+      `${BASE}/alice-2/data/file`,
+      `${ALICE}/../bob/data/file`,
+      `${ALICE}/%2e%2e/bob/data/file`,
+      `${ALICE}/..%2fbob/data/file`,
+      'https://elsewhere.example/alice/data/file',
+      'http://pod.example/alice/data/file'
+    ]) {
+      await expect(ask(url)).rejects.toMatchObject({ code: 403 });
+    }
+    for (const url of [undefined, '', 'data/file']) await expect(ask(url)).rejects.toMatchObject({ code: 400 });
+    await expect(ask(file, { rights: [] })).rejects.toMatchObject({ code: 403 });
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(validateOwnFile(`${file}?x=1#y`, ALICE)).toBe(file);
+  });
+
+  test('passes on why a file can’t be used, but never the servers’ own 401', async () => {
+    const ask = async (status: number, error: string) => {
+      global.fetch = jest.fn(async () => new Response(JSON.stringify({ error, message: error }), { status }));
+      const ctx = ctxFor({ webId: ALICE, params: { url: file } });
+      const result = await service.actions.media.handler.call(instance(), ctx);
+      return [ctx.meta.$statusCode, result.error];
+    };
+    expect(await ask(422, 'TooLarge')).toEqual([422, 'TooLarge']);
+    expect(await ask(404, 'NotFound')).toEqual([404, 'NotFound']);
+    expect(await ask(401, 'Unauthorized')).toEqual([502, 'Unauthorized']);
   });
 });

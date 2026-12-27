@@ -1,6 +1,7 @@
 /**
  * ATProto record writes for the signed-in account's own apps: POST /api/atproto/records (create),
- * POST /api/atproto/records/update (posts only) and POST /api/atproto/records/delete.
+ * POST /api/atproto/records/update (posts only) and POST /api/atproto/records/delete. A post's pictures and video come
+ * first, through POST /api/atproto/records/media.
  *
  * An app signs in to the Pod with Solid-OIDC and holds no ATProto credential, yet a reply, like or repost of a
  * Bluesky post has to be written to the account's ATProto repo. This route lets it do that without ever calling
@@ -20,6 +21,12 @@
  * Only a post can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
  * fediverse version with it, and refuses the edit where AT_POST_EDITING=false.
  *
+ * Media: `{ url }` names a file on the account's own Pod (one the app uploaded there). The answer is the blob to put in
+ * the record's embed, `{ blob, width, height, presentation }`, made by the media pipeline as for a fediverse post: no
+ * location or other metadata, within Bluesky's limits, and a GIF as a video with presentation "gif". The pipeline reads
+ * the file from the Pod itself, so nothing passes through the app. An address outside the account's Pod is refused:
+ * the file is read with the server's own rights, so another account's private file must never be named here.
+ *
  * Off switch: APP_ATPROTO_RECORDS=false.
  */
 import moleculer from 'moleculer';
@@ -38,6 +45,8 @@ const FOLLOW_SUBJECT = /^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253}(%3A[0-9]
 const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
 const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
 const TIMEOUT_MS = 15_000;
+/** A video may have to be converted first; the sidecar gives the pipeline 150 seconds. */
+const MEDIA_TIMEOUT_MS = 170_000;
 
 interface ApiContext {
   params: Record<string, unknown>;
@@ -100,6 +109,28 @@ export function validateRecord(collection: string, record: unknown): Record<stri
   return record as Record<string, unknown>;
 }
 
+/** A file on the account's own Pod, or a 400/403. Compared as a parsed address, so `..` can't leave the Pod. */
+export function validateOwnFile(value: unknown, account: string): string {
+  let url: URL;
+  try {
+    url = new URL(typeof value === 'string' && value.length <= 2048 ? value : '');
+  } catch {
+    throw new MoleculerError('url must be the address of a file on the Pod', 400, 'InvalidRequest');
+  }
+  const own = new URL(account);
+  const pod = `${own.pathname.replace(/\/$/u, '')}/`;
+  if (
+    url.origin !== own.origin ||
+    !url.pathname.startsWith(pod) ||
+    /%2e|%2f|%5c/iu.test(url.pathname) ||
+    url.username ||
+    url.password
+  ) {
+    throw new MoleculerError('Only a file on the account’s own Pod can be used', 403, 'Forbidden');
+  }
+  return `${url.origin}${url.pathname}`;
+}
+
 const noStore = (ctx: ApiContext) => {
   ctx.meta.$responseHeaders = {
     ...(ctx.meta.$responseHeaders || {}),
@@ -145,6 +176,7 @@ const AppAtprotoRecordsApiService = {
         onBeforeCall: (ctx: ApiContext) => noStore(ctx),
         aliases: {
           'POST /': 'app-atproto-records-api.create',
+          'POST /media': 'app-atproto-records-api.media',
           'POST /update': 'app-atproto-records-api.update',
           'POST /delete': 'app-atproto-records-api.remove'
         }
@@ -171,6 +203,27 @@ const AppAtprotoRecordsApiService = {
             record
           })
         );
+      }
+    },
+    media: {
+      async handler(this: ServiceThis, ctx: ApiContext) {
+        const account = await this.resolveWriter(ctx);
+        const url = validateOwnFile(ctx.params.url, account);
+        if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');
+        const response = await fetch(new URL('/api/internal/atproto/media', this.settings.upstream), {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            authorization: `Bearer ${this.settings.token}`
+          },
+          body: JSON.stringify({ canonicalAccountId: account, url }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS)
+        });
+        const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+        // A 401 here is between the servers; an app would take it for its own sign-in having ended.
+        return relay(ctx, { status: response.status === 401 ? 502 : response.status, body });
       }
     },
     update: {

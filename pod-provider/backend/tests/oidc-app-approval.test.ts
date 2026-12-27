@@ -11,6 +11,9 @@ process.env.SEMAPPS_COOKIE_SECRET ||= 'test-only-oidc-app-approval-secret';
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
+  APP_SIGNIN_FENCE_SECONDS,
+  REFRESH_TOKEN_SECONDS,
+  SignInCheckUnavailable,
   appNeedsApproval,
   appSignInFenceKey,
   predatesRemoval,
@@ -48,11 +51,23 @@ test('only approved apps sign in silently; any other app needs the person to con
     consentNoDpopRefreshToken: false,
     consent: { prompted: true, refreshToken: true },
     offlineGrantSeconds: 31536000,
+    // Two weeks, replaced with a fresh two weeks once a tenth has passed. Before: a day, replaced only after 70% of it,
+    // so a token renewed early expired unreplaced.
+    refreshTokenSeconds: 1209600,
     renewed: 200,
+    renewedKeepsFreshToken: true,
+    retriedRenewal: 200,
+    renewedLaterReplaces: true,
+    renewedTokenSeconds: 1209600,
     renewedAgain: 200,
     renewedWithoutKey: 'invalid_grant',
     renewedWithOtherKey: 'invalid_grant',
     renewedByOtherApp: 'invalid_grant',
+    // An outage is refused as one to retry, not as an ended sign-in. Before: invalid_grant, so apps dropped the token.
+    renewedDuringOutage: { status: 503, error: 'temporarily_unavailable' },
+    renewedAfterOutage: 200,
+    spentTokenReused: 'invalid_grant',
+    newestAfterReuse: 'invalid_grant',
     // Removed, then registered again: the old sign-ins renew no more; a new one does.
     renewedAfterRemoval: 'invalid_grant',
     renewedAfterReapproval: 'invalid_grant',
@@ -133,21 +148,38 @@ describe('refreshNeedsApproval', () => {
     // No grant time: refused. Never removed: renews.
     expect(await refreshNeedsApproval(at(undefined), WEBID, { clientId: APP }, yes, fence)).toBe(true);
     expect(await refreshNeedsApproval(at(0), WEBID, { clientId: APP }, yes, async () => undefined)).toBe(false);
-    // The fence can't be read: refused.
+    // The fence can't be read: refused, as a request to retry.
     const down = async () => {
       throw new Error('down');
     };
-    expect(await refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, down)).toBe(true);
+    await expect(refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, down)).rejects.toThrow(
+      SignInCheckUnavailable
+    );
   });
 
-  test('a renewal needs the app still approved, and fails closed', async () => {
+  test('a code exchange during an outage is refused outright: the code is already used up', async () => {
+    const codeCtx = {
+      oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP }, entities: { Grant: { iat: 1 } } }
+    };
+    const down = async () => {
+      throw new Error('down');
+    };
+    expect(await refreshNeedsApproval(codeCtx, WEBID, { clientId: APP }, async () => true, down)).toBe(true);
+  });
+
+  test('a renewal needs the app still approved; an unreadable registry refuses it as one to retry', async () => {
     expect(await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => true)).toBe(false);
     expect(await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => false)).toBe(true);
-    expect(
-      await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => {
-        throw new Error('down');
-      })
-    ).toBe(true);
+    const refused = refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => {
+      throw new Error('down');
+    });
+    await expect(refused).rejects.toThrow(SignInCheckUnavailable);
+    await expect(refused).rejects.toMatchObject({
+      status: 503,
+      statusCode: 503,
+      expose: true,
+      error: 'temporarily_unavailable'
+    });
     expect(await refreshNeedsApproval(refreshCtx, undefined, { clientId: APP }, async () => true)).toBe(true);
   });
 });
@@ -210,7 +242,7 @@ describe("an app's removal", () => {
     expect(await self.idTokenPredatesRemoval(before)).toBe(false);
     await fence({ podOwner: WEBID, appUri: APP });
     const kept = store.get(appSignInFenceKey(WEBID, APP));
-    expect(kept?.ex).toBe(31536000 + 86400);
+    expect(kept?.ex).toBe(31536000 + 1209600);
     expect(await self.appSignInFencedAt(WEBID, APP)).toBe(Number(kept?.value));
     expect(await self.idTokenPredatesRemoval(before)).toBe(true);
     // A sign-in after the removal, and other apps, are unaffected.
@@ -218,13 +250,33 @@ describe("an app's removal", () => {
     expect(await self.idTokenPredatesRemoval({ ...before, azp: 'https://other.example/app' })).toBe(false);
   });
 
-  test('fails closed when the store is unreadable or holds garbage', async () => {
+  test('an unreadable store refuses the request with a 503 to retry, not a 401 that ends the sign-in', async () => {
     const { self, store } = service();
     store.set(appSignInFenceKey(WEBID, APP), { value: 'not a time', ex: 1 });
     await expect(self.appSignInFencedAt(WEBID, APP)).rejects.toThrow();
-    expect(await self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).toBe(true);
+    await expect(self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).rejects.toThrow();
     self.dpopRedis = null;
-    expect(await self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).toBe(true);
+    await expect(self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).rejects.toThrow();
+    // Through the gateway's own checks.
+    for (const action of ['authenticate', 'authorize'] as const) {
+      const meta: Record<string, unknown> = {};
+      const ctx = {
+        params: { req: { headers: { authorization: 'Bearer token' } } },
+        meta,
+        call: async () => ({ webid: WEBID, azp: APP, iat: 1 })
+      };
+      await expect(
+        (SolidOidcService.actions[action] as (ctx: unknown) => Promise<unknown>).call(self, ctx)
+      ).rejects.toMatchObject({ code: 503 });
+      expect(meta.webId).toBe('anon');
+    }
+  });
+
+  test('renewal tokens live as long as the fence assumes', () => {
+    const config = require('../config/oidc.js');
+    const { ttl } = config({ baseUrl: 'https://pod.example/', cookieSecret: 'x'.repeat(32) }, { alg: 'ES256' });
+    expect(ttl.RefreshToken).toBe(REFRESH_TOKEN_SECONDS);
+    expect(APP_SIGNIN_FENCE_SECONDS).toBe(ttl.IdToken + REFRESH_TOKEN_SECONDS);
   });
 });
 

@@ -190,12 +190,12 @@ const UpgradeScreen = ({ application, accessApp, isTrustedApp }: UpgradeScreenPr
         </>
       )}
       <Box display="flex" justifyContent="end">
-        <Button variant="contained" color="secondary" onClick={() => setStep('upgrade')} sx={{ ml: 10 }}>
+        <Button variant="contained" onClick={() => setStep('upgrade')} sx={{ ml: 10 }}>
           {translate('app.action.accept')}
         </Button>
         {missingAccessNeeds.required.length === 0 ? (
           <Button
-            variant="contained"
+            variant="outlined"
             onClick={() => {
               // Ignore any optional toggles the owner previously changed;
               // persist *only* existing grants + new required rights.
@@ -208,7 +208,7 @@ const UpgradeScreen = ({ application, accessApp, isTrustedApp }: UpgradeScreenPr
             {translate('app.action.skip_optional_permissions')}
           </Button>
         ) : (
-          <Button variant="contained" onClick={() => setRejectDialogOpen(true)} sx={{ ml: 1 }}>
+          <Button variant="outlined" onClick={() => setRejectDialogOpen(true)} sx={{ ml: 1 }}>
             {translate('app.action.reject')}
           </Button>
         )}
@@ -219,7 +219,7 @@ const UpgradeScreen = ({ application, accessApp, isTrustedApp }: UpgradeScreenPr
           <DialogContentText>{translate('app.message.app_upgrade_cancel_description')}</DialogContentText>
         </DialogContent>
         <DialogActions>
-          <Button variant="contained" color="secondary" onClick={() => setRejectDialogOpen(false)}>
+          <Button variant="outlined" onClick={() => setRejectDialogOpen(false)}>
             {translate('ra.action.cancel')}
           </Button>
           <Button variant="contained" color="error" onClick={onRemove}>

@@ -4,6 +4,8 @@ import { internalTokenMatches } from '../../lib/internal-bearer-token.mts';
 import { resolveOauthSessionSecret } from '../../lib/oauth-session-secret.mts';
 import { sanitizeErrorMessage, parseBoolean } from '../../utils/oauth-security.mts';
 import { describePermissions } from '../../utils/oauth-permissions.mts';
+import { renderApprovalPage } from '../../utils/approval-page.mts';
+import { DEFAULT_COLOR_PRIMARY } from '../frontend-config.mts';
 import crypto from 'crypto';
 
 /** The request details the route hooks copy into ctx.meta, and the response details the actions set there. */
@@ -68,9 +70,11 @@ interface ErrorLike {
 }
 /** What the authorize page shows besides the authorization context. */
 interface AuthorizePageState {
-  csrfCookieName: string;
+  csrfCookieName?: string;
   hasSession: boolean;
   webId: string;
+  /** The app's name and logo from its client metadata, when they could be read. */
+  app?: { name?: string; logoUri?: string };
 }
 /** The parts of the service the lifecycle handlers, the actions and the methods use. */
 interface OauthApiServiceThis {
@@ -105,11 +109,10 @@ interface OauthApiServiceThis {
   prefersHtml: (ctx: OauthApiContext) => boolean;
   setHtmlResponse: (ctx: OauthApiContext) => void;
   renderAuthorizePage: (context: Record<string, unknown>, state: AuthorizePageState) => string;
+  clientDisplay: (ctx: OauthApiContext, clientId: string) => Promise<{ name?: string; logoUri?: string }>;
   accountUsernameFor: (ctx: OauthApiContext, typed: string) => Promise<string>;
   escapeHtml: (value: unknown) => string;
   describeSpaceGrants: (scope: string) => string[];
-  renderPermissions: (scope: string) => string;
-  renderSpaceGrants: (scope: string) => string;
   signSessionPayload: (payload: string) => string;
   buildSessionToken: (webId: unknown, sessionId: unknown, credentialSeal: unknown) => string;
   getSession: (ctx: OauthApiContext) => BrowserSession | null;
@@ -135,9 +138,23 @@ interface OauthApiServiceThis {
 const { MoleculerError } = moleculer.Errors;
 // config/config.js is still CommonJS. The modules imported above read no environment variable when they load.
 const require = createRequire(import.meta.url);
-const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
+const CONFIG = require('../../config/config.js') as { BASE_URL?: string; COLOR_PRIMARY?: string; PROVIDER_APPS?: string };
 
 const baseUrl = process.env.SEMAPPS_HOME_URL || CONFIG.BASE_URL || '';
+
+/** The Pod's primary colour, as its frontend uses it (services/frontend-config.mts). */
+function primaryColor(): string {
+  const configured = typeof CONFIG.COLOR_PRIMARY === 'string' ? CONFIG.COLOR_PRIMARY.trim() : '';
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/u.test(configured)
+    ? configured
+    : DEFAULT_COLOR_PRIMARY;
+}
+
+/** An app the provider lists as its own (PROVIDER_APPS), which the frontend marks as verified too. */
+function verifiedApp(clientId: string): boolean {
+  if (!clientId || typeof CONFIG.PROVIDER_APPS !== 'string') return false;
+  return CONFIG.PROVIDER_APPS.split(',').map(uri => uri.trim()).includes(clientId);
+}
 
 export const OauthApiService = {
   name: 'oauth-api',
@@ -332,7 +349,8 @@ export const OauthApiService = {
         return this.renderAuthorizePage(payload, {
           csrfCookieName: this.settings.csrfCookieName,
           hasSession: !!existingSession,
-          webId: existingSession?.webId || ''
+          webId: existingSession?.webId || '',
+          app: await this.clientDisplay(ctx, String(context.client_id || ''))
         });
       }
 
@@ -922,71 +940,52 @@ export const OauthApiService = {
     setHtmlResponse(this: OauthApiServiceThis, ctx: OauthApiContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
-        'Content-Type': 'text/html; charset=utf-8'
+        'Content-Type': 'text/html; charset=utf-8',
+        // The approval page runs no script, loads only the app's https logo, and is never shown inside another site.
+        // No form-action: browsers apply it to the redirect to the app after the decision.
+        'Content-Security-Policy':
+          "default-src 'none'; style-src 'unsafe-inline'; img-src https:; frame-ancestors 'none'; base-uri 'none'",
+        'X-Frame-Options': 'DENY'
       };
     },
 
+    /**
+     * The approval page, drawn and worded like the Pod's approval screen for Solid-OIDC apps (utils/approval-page.mts)
+     * so every app asks the same way. Its forms post to this address only.
+     */
     renderAuthorizePage(this: OauthApiServiceThis, context: Record<string, unknown>, state: AuthorizePageState) {
-      const requestUri = this.escapeHtml(String(context.request_uri || ''));
-      const challenge = this.escapeHtml(String(context.consent_challenge || ''));
-      const clientId = this.escapeHtml(String(context.client_id || ''));
-      const scope = this.escapeHtml(String(context.scope || ''));
-      const loginHint = this.escapeHtml(String(context.login_hint || ''));
-      const webId = this.escapeHtml(String(state.webId || ''));
+      const scope = String(context.scope || '');
+      const clientId = String(context.client_id || '');
+      return renderApprovalPage({
+        requestUri: String(context.request_uri || ''),
+        consentChallenge: String(context.consent_challenge || ''),
+        clientId,
+        scope,
+        permissions: describePermissions(scope),
+        spaces: this.describeSpaceGrants(scope),
+        loginHint: String(context.login_hint || ''),
+        app: { ...state.app, verified: verifiedApp(clientId) },
+        session: { signedIn: state.hasSession, webId: state.webId },
+        primaryColor: primaryColor()
+      });
+    },
 
-      return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Authorize Client</title>
-  <style>
-    :root { color-scheme: light; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; background: #f6f8fb; color: #1a1f36; }
-    .wrap { max-width: 720px; margin: 40px auto; padding: 0 16px; }
-    .card { background: #fff; border: 1px solid #dbe2ef; border-radius: 14px; padding: 20px; box-shadow: 0 6px 24px rgba(27, 39, 51, 0.08); }
-    h1 { margin: 0 0 10px; font-size: 24px; }
-    p { margin: 8px 0; line-height: 1.5; }
-    code { background: #f1f5ff; padding: 2px 6px; border-radius: 6px; }
-    input[type='text'], input[type='password'] { width: 100%; padding: 10px; border: 1px solid #c9d3e7; border-radius: 8px; margin-top: 6px; }
-    .row { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
-    button { border: 0; border-radius: 8px; padding: 10px 14px; cursor: pointer; font-weight: 600; }
-    .ok { background: #0f766e; color: #fff; }
-    .deny { background: #b91c1c; color: #fff; }
-    .alt { background: #1d4ed8; color: #fff; }
-    .muted { color: #445; font-size: 14px; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="card">
-      <h1>Authorize Application</h1>
-      <p>Client: <code>${clientId}</code></p>
-      <p>Requested scope: <code>${scope || 'atproto'}</code></p>
-      ${this.renderPermissions(String(context.scope || ''))}
-      ${this.renderSpaceGrants(String(context.scope || ''))}
-      <p class="muted">Login hint: ${loginHint || 'none'}</p>
-      ${state.hasSession ? `<p class="muted">Signed in as <code>${webId}</code></p>` : `
-      <form method="post" action="/oauth/session/login">
-        <input type="hidden" name="request_uri" value="${requestUri}" />
-        <input type="hidden" name="consent_challenge" value="${challenge}" />
-        <label>Handle, username or email<input type="text" name="username" autocomplete="username" autocapitalize="none" required /></label>
-        <label>Password<input type="password" name="password" autocomplete="current-password" required /></label>
-        <div class="row"><button class="alt" type="submit">Sign In</button></div>
-      </form>`}
-      <hr style="border:0;border-top:1px solid #e5ebf5;margin:16px 0;" />
-      <form method="post" action="/oauth/authorize">
-        <input type="hidden" name="request_uri" value="${requestUri}" />
-        <input type="hidden" name="consent_challenge" value="${challenge}" />
-        <div class="row">
-          <button class="ok" type="submit" name="decision" value="approve">Approve</button>
-          <button class="deny" type="submit" name="decision" value="deny">Deny</button>
-        </div>
-      </form>
-    </div>
-  </div>
-</body>
-</html>`;
+    /**
+     * The app's name and logo from its client metadata, which the request already fetched. Display only: when it
+     * cannot be read, the page names the app by its address.
+     */
+    async clientDisplay(this: OauthApiServiceThis, ctx: OauthApiContext, clientId: string) {
+      if (!clientId) return {};
+      try {
+        const metadata = await ctx.call<Record<string, unknown> | null>('oauth-client-metadata.resolveClientMetadata', {
+          clientId
+        });
+        const name = typeof metadata?.client_name === 'string' ? metadata.client_name.slice(0, 200) : undefined;
+        const logoUri = typeof metadata?.logo_uri === 'string' ? metadata.logo_uri : undefined;
+        return { name, logoUri };
+      } catch {
+        return {};
+      }
     },
 
     /**
@@ -1009,7 +1008,7 @@ export const OauthApiService = {
         const params = new URLSearchParams(query);
         const authority = params.get('authority') || 'self';
         const whose =
-          authority === 'self' ? 'your own' : authority === '*' ? "anyone's" : `${authority}'s`;
+          authority === 'self' ? 'my own' : authority === '*' ? "anyone's" : `${authority}'s`;
         const kind = type === '*' ? 'any type' : type;
         const actions = params.getAll('action');
         const effective = actions.length ? actions : ['read', 'create', 'update', 'delete'];
@@ -1017,7 +1016,7 @@ export const OauthApiService = {
         const writes = effective.filter(a => a === 'create' || a === 'update' || a === 'delete');
         const parts: string[] = [];
         if (effective.includes('read')) parts.push('read everything in them');
-        else if (effective.includes('read_self')) parts.push('read your own records in them');
+        else if (effective.includes('read_self')) parts.push('read my own records in them');
         if (writes.length) {
           parts.push(
             collections.length === 0
@@ -1030,20 +1029,6 @@ export const OauthApiService = {
         lines.push(`Spaces of ${kind}, ${whose}: ${parts.length ? parts.join('; ') : 'nothing'}`);
       }
       return lines;
-    },
-
-    /** What the app may do outside spaces, in plain words. The sidecar enforces it (at-adapter/oauth/OAuthScopePolicy). */
-    renderPermissions(this: OauthApiServiceThis, scope: string) {
-      const lines = describePermissions(scope);
-      const items = lines.map(line => `<li>${this.escapeHtml(line)}</li>`).join('');
-      return `<p>If you approve, this app can:</p><ul>${items}</ul>`;
-    },
-
-    renderSpaceGrants(this: OauthApiServiceThis, scope: string) {
-      const lines = this.describeSpaceGrants(scope);
-      if (!lines.length) return '';
-      const items = lines.map(line => `<li>${this.escapeHtml(line)}</li>`).join('');
-      return `<p>This app is asking for access to spaces:</p><ul class="muted">${items}</ul>`;
     },
 
     /**

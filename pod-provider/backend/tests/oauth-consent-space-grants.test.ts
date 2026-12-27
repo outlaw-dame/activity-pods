@@ -5,7 +5,6 @@ const { OauthApiService: serviceDefinition } = require('../services/oauth/oauth-
 // The service methods the tests call, bound to a bare object as `this`.
 interface ConsentPageMethods {
   describeSpaceGrants(scope: string): string[];
-  renderSpaceGrants(scope: string): string;
   renderAuthorizePage(context: Record<string, unknown>, state: { hasSession: boolean; webId: string }): string;
 }
 type ServiceMethod = (this: unknown, ...args: unknown[]) => unknown;
@@ -24,21 +23,23 @@ describe('oauth consent: space grants in plain words', () => {
         'space:*?authority=*&action=read_self space:com.example.club?authority=did:plc:abc&manage=update space:com.example.bare'
     );
     expect(lines).toEqual([
-      'Spaces of com.example.group, your own: read everything in them; create records in com.example.note',
-      "Spaces of any type, anyone's: read your own records in them",
+      'Spaces of com.example.group, my own: read everything in them; create records in com.example.note',
+      "Spaces of any type, anyone's: read my own records in them",
       "Spaces of com.example.club, did:plc:abc's: read everything in them; write nothing (no collections named); update the spaces themselves",
-      'Spaces of com.example.bare, your own: read everything in them; write nothing (no collections named)'
+      'Spaces of com.example.bare, my own: read everything in them; write nothing (no collections named)'
     ]);
   });
 
   test('renders escaped list items on the approval page, and nothing without space grants', () => {
     const svc = service();
-    expect(svc.renderSpaceGrants('atproto transition:generic')).toBe('');
+    expect(
+      svc.renderAuthorizePage({ scope: 'atproto transition:generic' }, { hasSession: true, webId: '' })
+    ).not.toContain('<p class="sub">Spaces</p>');
     const html = svc.renderAuthorizePage(
       { scope: 'atproto space:<b>?collection=%3Cx%3E', client_id: 'https://app.example/client-metadata.json' },
       { hasSession: true, webId: 'https://pods.example/alice' }
     );
-    expect(html).toContain('This app is asking for access to spaces');
+    expect(html).toContain('<p class="sub">Spaces</p>');
     expect(html).not.toContain('<b>');
     expect(html).toContain('&lt;b&gt;');
   });

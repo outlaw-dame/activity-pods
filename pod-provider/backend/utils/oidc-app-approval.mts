@@ -82,7 +82,8 @@ export function installOidcAppApproval(
     )
   );
 
-  // No account for a renewal of an app that is no longer approved: oidc-provider answers invalid_grant.
+  // No account for a renewal of an app that is no longer approved: oidc-provider answers invalid_grant. A check that
+  // can't be made throws, and oidc-provider answers with its status (503).
   const findAccount = config.findAccount as FindAccount;
   config.findAccount = (async (ctx, sub, token) => {
     if (await refreshNeedsApproval(ctx, sub, token, isApproved, fencedAt)) return undefined;
@@ -98,11 +99,32 @@ export function appSignInFenceKey(podOwner: string, appUri: string): string {
   return 'app-signin-fence:' + createHash('sha256').update(podOwner).update('\0').update(appUri).digest('hex');
 }
 
+/** How long a renewal token lasts (ttl.RefreshToken in config/oidc.js); a renewal after a tenth of it replaces it. */
+export const REFRESH_TOKEN_SECONDS = 14 * 86400;
+
 /**
- * How long a removal time is kept: as long as a refresh token issued before it could still be renewed (its grant's
- * year, ttl.Grant in config/oidc.js) and one more day for the last refresh token's own lifetime.
+ * How long a removal time is kept: as long as anything issued before it could still work. That is a year for an ID
+ * token (ttl.IdToken) and for a sign-in's grant (ttl.Grant), which every renewal looks up, plus the lifetime of the
+ * last renewal token issued under that grant.
  */
-export const APP_SIGNIN_FENCE_SECONDS = 31536000 + 86400;
+export const APP_SIGNIN_FENCE_SECONDS = 31536000 + REFRESH_TOKEN_SECONDS;
+
+/**
+ * A renewal check that couldn't be made, such as the app registry or the removal times being unreachable. The token
+ * endpoint answers 503 temporarily_unavailable rather than invalid_grant: apps take invalid_grant as final and drop
+ * their renewal token, while this only has to be retried. Shaped as oidc-provider's own errors (status, expose).
+ */
+export class SignInCheckUnavailable extends Error {
+  readonly status = 503;
+  readonly statusCode = 503;
+  readonly expose = true;
+  readonly error = 'temporarily_unavailable';
+  readonly error_description = 'The sign-in could not be checked just now; try again shortly';
+  constructor() {
+    super('temporarily_unavailable');
+    this.name = 'SignInCheckUnavailable';
+  }
+}
 
 interface TokenContext {
   oidc?: {
@@ -130,7 +152,9 @@ export function predatesRemoval(issuedAt: unknown, removedAt: number | undefined
 /**
  * Whether the token endpoint refuses this request. A renewal needs the app still approved; a renewal or a code
  * exchange of a sign-in made before the app was last removed is refused, so a code or a refresh token from then
- * works no more once the app is registered again. Fails closed.
+ * works no more once the app is registered again. When that can't be checked, a renewal throws
+ * SignInCheckUnavailable, which refuses it as one to retry. A code exchange is refused outright: oidc-provider has
+ * already used the code up, so a retry could not succeed.
  */
 export async function refreshNeedsApproval(
   ctx: TokenContext,
@@ -152,6 +176,7 @@ export async function refreshNeedsApproval(
     // person's first sign-in, long before the removal.
     return predatesRemoval(ctx.oidc?.entities?.Grant?.iat, await fencedAt(sub, clientId));
   } catch {
+    if (renewal) throw new SignInCheckUnavailable();
     return true;
   }
 }

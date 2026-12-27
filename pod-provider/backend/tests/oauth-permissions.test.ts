@@ -75,16 +75,43 @@ describe('the approval page', () => {
           'blob:image/* blob:application/x-sqlite3 rpc:com.example.getThing?aud=did:web:api.example%23svc'
       )
     ).toEqual([
-      'See your account name and that you signed in',
-      'Create posts',
-      'Create, update and delete com.example.a records and com.example.b records',
-      'Delete any public record',
-      'Upload images',
-      'Upload application/x-sqlite3 files',
-      'Call com.example.getThing as you on did:web:api.example#svc'
+      'See my account name and that I signed in',
+      'Create posts for me',
+      'Create, update and delete com.example.a records and com.example.b records for me',
+      'Delete any of my public records',
+      'Upload images for me',
+      'Upload application/x-sqlite3 files for me',
+      'Call com.example.getThing as me on did:web:api.example#svc'
     ]);
-    expect(describePermissions('atproto transition:generic')[1]).toMatch('any public record');
+    expect(describePermissions('atproto transition:generic')[1]).toMatch('any of my public records');
     expect(describePermissions('atproto account:email')[1]).toMatch('does not let apps');
+  });
+
+  test("says what people know in the words of the Pod's Solid-OIDC approval screen", () => {
+    expect(
+      describePermissions(
+        'atproto repo:app.bsky.graph.follow repo?collection=app.bsky.feed.like&collection=app.bsky.feed.repost&action=create&action=delete ' +
+          'repo?collection=app.bsky.feed.post&collection=com.example.note'
+      )
+    ).toEqual([
+      'See my account name and that I signed in',
+      'Follow and unfollow people for me',
+      'Update follows for me',
+      'Like and unlike posts for me',
+      'Boost and unboost posts for me',
+      'Post, reply, edit and delete posts as me',
+      'Create, update and delete com.example.note records for me'
+    ]);
+    // Editing is named whenever the app may update, and left out only when it may not.
+    expect(describePermissions('atproto repo:app.bsky.feed.post?action=create&action=delete')[1]).toBe(
+      'Post, reply and delete posts as me'
+    );
+    expect(describePermissions('atproto repo:app.bsky.feed.post')[1]).toBe('Post, reply, edit and delete posts as me');
+    expect(describePermissions('atproto repo:app.bsky.feed.post?action=create&action=update')[1]).toBe(
+      'Create and update posts for me'
+    );
+    // Without both create and delete, the actions are named as they are.
+    expect(describePermissions('atproto repo:app.bsky.graph.follow?action=create')[1]).toBe('Create follows for me');
   });
 
   test('shows them, escaped', () => {
@@ -95,7 +122,7 @@ describe('the approval page', () => {
       { scope: 'atproto repo:com.example.note', client_id: 'https://app.example/<b>' },
       { hasSession: true, webId: 'https://pods.example/alice' }
     );
-    expect(html).toContain('<li>Create, update and delete com.example.note records</li>');
+    expect(html).toContain('<span>Create, update and delete com.example.note records for me</span>');
     expect(html).not.toContain('<b>');
   });
 });

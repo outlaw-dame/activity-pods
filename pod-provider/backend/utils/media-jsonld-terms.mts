@@ -50,6 +50,8 @@ export const mediaTerms = {
     // The actor's pinned posts (Mastodon's spelling). Without @type @id the collection URI would be read as a
     // string, and Mastodon would not find the collection a pin is added to.
     featured: { '@id': 'toot:featured', '@type': '@id' },
+    // The hashtags the actor shows on their profile (services/activitypub-featured-tags.service.mts).
+    featuredTags: { '@id': 'toot:featuredTags', '@type': '@id' },
     digestMultibase: { '@id': `${SEC}digestMultibase`, '@type': `${SEC}multibase` },
     // A plain string ("gif"); no @type, so it is stored as xsd:string.
     presentation: { '@id': PRESENTATION },

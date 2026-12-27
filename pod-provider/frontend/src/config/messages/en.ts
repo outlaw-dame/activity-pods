@@ -235,6 +235,11 @@ export default {
       read_inbox: 'Read my inbox',
       read_outbox: 'Read my outbox',
       post_outbox: 'Post in my outbox',
+      post_outbox_help:
+        'The app can post, reply, edit and delete its posts as me. Until it asks for the follow and like permissions below, this also lets it follow, like and boost for me.',
+      follow: 'Follow and unfollow people for me',
+      follow_help: 'The app can also accept or decline follow requests for me.',
+      interact: 'Like, boost and react to posts for me',
       query_sparql_endpoint: 'Search on my data',
       create_social_group: 'Create social communities through my provider',
       read_social_groups: 'Read communities I am allowed to access',
@@ -254,7 +259,7 @@ export default {
         'The app uses them to hide what I asked to hide, the same way my other apps do. It also sees the hashtags and feeds I follow. It cannot change any of these.',
       write_moderation: 'Change my filters and moderation settings, and mute accounts for me',
       write_moderation_help:
-        'The app can read my filters, mutes, blocks and moderation settings, add, change and remove filters and settings, and mute accounts for me (a mute applies in every app). A block it adds stays in Settings only, and it can remove a block or mute only if I also let it block or mute for me. It can also see, follow and unfollow hashtags and feeds for me.',
+        'The app can read my filters, mutes, blocks and moderation settings, add, change and remove filters and settings, and mute accounts for me (a mute applies in every app). A block it adds stays in Settings only, and it can remove a block or mute only if I also let it block or mute for me. It can also see, follow and unfollow hashtags and feeds for me, and send reports for me.',
       unknown: 'Unknown special right "%{key}"'
     },
     card: {

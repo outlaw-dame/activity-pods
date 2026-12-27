@@ -1,12 +1,20 @@
 import urlJoin from 'url-join';
 import moleculerWeb from 'moleculer-web';
 import moleculer from 'moleculer';
-import { arrayOf, hasType, getWebIdFromUri, getParentContainerUri } from '@semapps/ldp';
+import { arrayOf, getWebIdFromUri, getParentContainerUri } from '@semapps/ldp';
 import { FULL_ACTIVITY_TYPES, FULL_ACTOR_TYPES } from '@semapps/activitypub';
 import { MIME_TYPES, negotiateTypeMime } from '@semapps/mime-types';
 import { executeAppSparqlQuery } from '../services/utils/app-sparql-sandbox.mts';
 import { isLegacyWholeRegistrationAuthorization } from '../services/utils/sai-v23-policy.mts';
 import { assertSafeTarget as defaultAssertSafeTarget, UnsafeTargetError } from '../utils/oauth-http.mts';
+import {
+  USE_DESCRIPTION,
+  answerUses,
+  missingUse,
+  outboxUses,
+  undoUses,
+  type RightUse
+} from '../lib/app-outbox-rights.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -262,6 +270,73 @@ const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner
 };
 
 /** The types an app may write: its grants' types and the default ones, but never an activity or an actor. */
+const AS_CREATE = FULL_ACTIVITY_TYPES.CREATE as string;
+const AS_UPDATE = FULL_ACTIVITY_TYPES.UPDATE as string;
+
+const AS_PREFIX = 'https://www.w3.org/ns/activitystreams#';
+/**
+ * The full IRIs of a JSON-LD node's types, in the context given (an activity's own context for its object), together
+ * with the ActivityStreams IRI of each bare or `as:` name. ActivityPub servers read a bare `Follow` as Follow with or
+ * without a context, so it must count as one here too, whatever the expansion makes of it.
+ */
+const expandTypesOf = async (ctx: AppControlContext, node: unknown, context: unknown): Promise<string[]> => {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return [];
+  const types = arrayOf((node as JsonRecord).type || (node as JsonRecord)['@type']);
+  if (types.length === 0) return [];
+  const expanded = (await ctx.call('jsonld.parser.expandTypes', { types, context })) as unknown[];
+  const named = types.flatMap((type: unknown) => {
+    if (typeof type !== 'string') return [];
+    if (type.startsWith('as:')) return [AS_PREFIX + type.slice(3)];
+    return /^[A-Za-z][A-Za-z0-9]*$/.test(type) ? [AS_PREFIX + type] : [];
+  });
+  return [...new Set([...arrayOf(expanded), ...named].filter((t): t is string => typeof t === 'string'))];
+};
+
+/** The stored resource at `uri`, read as the system: undefined when it can't be read. */
+const storedResource = async (ctx: AppControlContext, uri: string | undefined): Promise<JsonRecord | undefined> => {
+  if (!uri) return undefined;
+  try {
+    return (await ctx.call('ldp.resource.get', { resourceUri: uri, accept: MIME_TYPES.JSON, webId: 'system' })) as JsonRecord;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * The types of the activity an Undo undoes. An object given with its id is the stored activity, which must be the
+ * owner's own: an inline copy's type is not trusted over it. An inline object with no id (an Undo of a Follow
+ * written out, as Mastodon and Memory send it) counts by its type. Anything else is refused.
+ */
+const undoneTypes = async (ctx: AppControlContext, activity: JsonRecord, podOwner: string): Promise<string[]> => {
+  const object = activity.object;
+  const uri = getObjectUri(object);
+  if (uri) {
+    const stored = await storedResource(ctx, uri);
+    if (!stored || getObjectUri(stored.actor) !== podOwner) {
+      throw new E.ForbiddenError('An application may only undo an activity of the owner that exists');
+    }
+    return expandTypesOf(ctx, stored, stored['@context']);
+  }
+  const inline = await expandTypesOf(ctx, object, activity['@context']);
+  if (inline.length === 0) throw new E.ForbiddenError('An Undo must say what it undoes');
+  return inline;
+};
+
+/**
+ * The types of what an Accept or Reject answers. An object with an id is the stored activity (a follow request in
+ * the inbox), whatever an inline copy claims; when it can't be read, nothing, so the answer counts as 'other'. An
+ * inline object with no id counts by its type.
+ */
+const answeredTypes = async (ctx: AppControlContext, activity: JsonRecord): Promise<string[]> => {
+  const object = activity.object;
+  const uri = getObjectUri(object);
+  if (uri) {
+    const stored = await storedResource(ctx, uri);
+    return stored ? expandTypesOf(ctx, stored, stored['@context']) : [];
+  }
+  return expandTypesOf(ctx, object, activity['@context']);
+};
+
 const getWritableTypes = async (ctx: AppControlContext, appUri: unknown, podOwner: unknown) =>
   (await getAllowedTypes(ctx, appUri, podOwner, 'acl:Write')).filter(t => !ACTIVITY_AND_ACTOR_TYPES.has(t));
 
@@ -435,16 +510,32 @@ export const AppControlMiddleware = ({
           appUri,
           podOwner
         })) as string[];
-        if (!specialRights.includes('apods:PostOutbox')) {
-          throw new E.ForbiddenError(`The application has no permission to post to the outbox (apods:PostOutbox)`);
-        }
 
+        // What the activity does decides the right it needs (lib/app-outbox-rights.mts). Types are compared after
+        // JSON-LD expansion, so `as:Follow` or the full IRI is read as Follow.
+        const activityTypes = await expandTypesOf(ctx, activity, activity['@context']);
+        const outboxUse = outboxUses(activityTypes);
         // Moving the account to another actor is account management: the owner does it, never an app.
-        if (hasType(activity, 'Move')) {
+        if (outboxUse.has('move')) {
           throw new E.ForbiddenError('Applications may not move the account (Move)');
         }
+        const uses = new Set<RightUse>();
+        for (const use of outboxUse) {
+          if (use === 'undo') {
+            for (const undone of undoUses(await undoneTypes(ctx, activity, podOwner))) uses.add(undone);
+          } else if (use === 'answer') {
+            for (const answered of answerUses(await answeredTypes(ctx, activity))) uses.add(answered);
+          } else {
+            uses.add(use);
+          }
+        }
+        const missing = missingUse(uses, specialRights);
+        if (missing) {
+          throw new E.ForbiddenError(`The application has no permission to ${USE_DESCRIPTION[missing]}`);
+        }
 
-        if (hasType(activity, 'Create') || hasType(activity, 'Update') || hasType(activity, 'Delete')) {
+        if (outboxUse.has('post')) {
+          const isCreate = activityTypes.includes(AS_CREATE);
           const allowedTypes = await getWritableTypes(ctx, appUri, podOwner);
           let resourceTypes: string[];
           let resourceUri: string | undefined;
@@ -458,7 +549,7 @@ export const AppControlMiddleware = ({
                 })) as string[])
               : [];
 
-          if (hasType(activity, 'Create')) {
+          if (isCreate) {
             resourceTypes = inlineTypes;
           } else {
             resourceUri = getObjectUri(activity.object);
@@ -481,7 +572,7 @@ export const AppControlMiddleware = ({
           if (includesActor(resourceTypes) || includesActor(inlineTypes)) {
             // The owner's own profile, with apods:UpdateWebId, may be updated; no actor is ever created or deleted.
             const ownProfileUpdate =
-              hasType(activity, 'Update') &&
+              activityTypes.includes(AS_UPDATE) &&
               resourceUri === podOwner &&
               specialRights.includes('apods:UpdateWebId') &&
               !includesActivityOrActor(inlineTypes.filter(t => !ACTOR_TYPES.has(t)));

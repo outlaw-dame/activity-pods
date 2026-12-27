@@ -20,6 +20,8 @@ import SurfaceCard from '../../layout/SurfaceCard';
 import { colors } from '../../config/tokens';
 import SettingsItem from './SettingsItem';
 import { dashboardApi } from './dashboardApi';
+import { federationSummary, healthSummary } from '../../utils/providerStatus';
+import type { ProviderStatus, StatusRow } from '../../utils/providerStatus';
 
 const CONFIGURATION_ITEMS = [
   { to: '/settings/provider/moderation', icon: <GavelIcon />, label: 'app.setting.provider_moderation' },
@@ -91,6 +93,27 @@ const StatCard = ({ label, query, value, delta, color = colors.dark, to, childre
   );
 };
 
+const TONES = { good: colors.successText, bad: colors.dangerText, neutral: colors.muted };
+
+/** The parts behind a card's headline, one per line. */
+const StatusRows = ({ rows }: { rows: StatusRow[] }) => {
+  const translate = useTranslate();
+  return (
+    <Box component="dl" sx={{ m: 0, mt: 0.5, fontSize: 13, lineHeight: 1.6 }}>
+      {rows.map(({ label, value, tone }) => (
+        <Box key={label} sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
+          <Box component="dt" sx={{ color: colors.muted }}>
+            {translate(label)}
+          </Box>
+          <Box component="dd" sx={{ m: 0, fontWeight: 500, color: TONES[tone] }}>
+            {typeof value === 'number' ? value : translate(value)}
+          </Box>
+        </Box>
+      ))}
+    </Box>
+  );
+};
+
 const SettingsProviderDashboardPage = () => {
   useCheckAuthenticated(undefined);
   const translate = useTranslate();
@@ -98,6 +121,11 @@ const SettingsProviderDashboardPage = () => {
 
   const options = { retry: false };
   const statsQuery = useQuery('providerStats', () => dashboardApi.getProviderStats(), options);
+  // Asked again every minute, so a page left open keeps telling the truth.
+  const statusQuery = useQuery<ProviderStatus>('providerStatus', () => dashboardApi.getProviderStatus(), {
+    ...options,
+    refetchInterval: 60_000
+  });
   const incidentsQuery = useQuery(
     'providerOpenIncidents',
     () => dashboardApi.listModerationCases({ status: 'open', limit: 1 }),
@@ -112,7 +140,11 @@ const SettingsProviderDashboardPage = () => {
   const stats = statsQuery.data;
   const incidents = incidentsQuery.data?.total;
   const moderationSource = moderationQuery.data?.data;
-  const hasError = statsQuery.isError || incidentsQuery.isError || moderationQuery.isError;
+  // A failed refresh keeps the last answer in data, which may no longer be true.
+  const status = statusQuery.isError ? undefined : statusQuery.data;
+  const health = status && healthSummary(status);
+  const federation = status && federationSummary(status);
+  const hasError = statsQuery.isError || statusQuery.isError || incidentsQuery.isError || moderationQuery.isError;
 
   let moderationStatus = 'app.dashboard.unavailable';
   if (moderationQuery.isSuccess) {
@@ -163,6 +195,25 @@ const SettingsProviderDashboardPage = () => {
             value={stats?.announcements}
             to="/settings/provider/announcements"
           />
+        </Box>
+
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' }, gap: '10px' }}>
+          <StatCard
+            label="app.dashboard.system_health"
+            query={statusQuery}
+            value={health && translate(health.headline)}
+            color={health && TONES[health.tone]}
+          >
+            {health && <StatusRows rows={health.rows} />}
+          </StatCard>
+          <StatCard
+            label="app.dashboard.federation_status"
+            query={statusQuery}
+            value={federation && translate(federation.headline)}
+            color={federation && TONES[federation.tone]}
+          >
+            {federation && <StatusRows rows={federation.rows} />}
+          </StatCard>
         </Box>
 
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' }, gap: '10px' }}>

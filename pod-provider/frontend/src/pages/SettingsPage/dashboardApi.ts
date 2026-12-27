@@ -272,6 +272,8 @@ export const dashboardApi = {
   // ─── Provider platform management ────────────────────────────────────────
   getProviderStats: () => req('provider/stats'),
 
+  getProviderStatus: () => req('provider/status'),
+
   listProviderPods: () => req('provider/pods'),
 
   setProviderPodDisabled: (webId: string, disabled: boolean) =>

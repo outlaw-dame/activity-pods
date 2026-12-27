@@ -58,8 +58,7 @@ function fakeRedis() {
         del: (key: string) => step(() => hashes.delete(key)),
         expire: () => multi,
         exec: async () => {
-          if (state.down || (state.failing && keys.some(key => key.startsWith(state.failing))))
-            throw new Error('Connection is closed.');
+          if (state.down) throw new Error('Connection is closed.');
           steps.forEach(run => run());
         }
       };

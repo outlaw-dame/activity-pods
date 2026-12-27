@@ -9,6 +9,13 @@ const {
   translationError,
   wordsOf
 } = require('../utils/translation.mts');
+const {
+  fetchPublic,
+  openOwnTranslation,
+  ownTranslationKey,
+  readOwnTranslation,
+  sealOwnTranslation
+} = require('../utils/translation-own.mts');
 const { TranslationApiService } = require('../services/translation-api.service.mts');
 
 const ALICE = 'https://pod.example/alice';
@@ -280,7 +287,7 @@ describe('the API', () => {
     Object.assign(process.env, env);
     TranslationApiService.created.call(self);
     process.env = before;
-    if (self.client) self.client = client;
+    if (self.provider) self.provider.client = client;
     self.usageRedis = async () => redis;
     const call = (action: string, params: object = {}, meta: object = { webId: ALICE }, registered = true) =>
       TranslationApiService.actions[action].call(self, {
@@ -366,8 +373,8 @@ describe('the API', () => {
 
   test('a refused request gives its characters back, and the log has no text in it', async () => {
     const { self, call, used, logged } = setUp();
-    self.client = createTranslationClient(self.translation, { fetchImpl: answering({ status: 402 }).fetchImpl });
-    self.client.languages = async () => LANGUAGES;
+    self.provider.client = createTranslationClient(self.provider.settings, { fetchImpl: answering({ status: 402 }).fetchImpl });
+    self.provider.client.languages = async () => LANGUAGES;
     await expect(call('translate', { texts: ['private words'], target: 'en' })).rejects.toMatchObject({
       type: 'TRANSLATION_CREDIT_USED_UP'
     });
@@ -405,7 +412,8 @@ describe('the API', () => {
   test('when off, the status says so and nothing else works', async () => {
     const { call } = setUp({ TRANSLATION_SERVICE: '' });
     expect(await call('status')).toEqual({
-      available: false, service: null, limits: { texts: 50, characters: 20_000 }
+      available: false, service: null, providerService: null, own: null, ownServices: [],
+      limits: { texts: 50, characters: 20_000 }
     });
     await expect(call('translate', { texts: ['x'], target: 'en' })).rejects.toMatchObject({ type: 'TRANSLATION_OFF' });
   });
@@ -415,5 +423,153 @@ describe('the API', () => {
     expect((await call('languages')).languages).toContainEqual({
       tag: 'en-US', name: 'English (American)', source: false, target: true
     });
+  });
+
+  describe("an account's own service", () => {
+    const BOB = { webId: 'https://pod.example/bob' };
+    const setUpOwn = (env: Record<string, string> = PROTON) => {
+      const base = setUp(env);
+      const rows = new Map<string, { service: string; sealed: string }>();
+      const made: { settings: any; options: any }[] = [];
+      const own = {
+        languages: jest.fn(async (): Promise<object[]> => LANGUAGES),
+        translate: jest.fn(async ({ texts }: { texts: string[] }) => texts.map(text => ({ text: `own ${text}`, source: 'fr' })))
+      };
+      base.self.ownTranslations = {
+        key: ownTranslationKey(Buffer.alloc(32, 7)),
+        store: {
+          get: async (account: string) => rows.get(account) ?? null,
+          set: async (account: string, row: { service: string; sealed: string }) => void rows.set(account, row),
+          remove: async (account: string) => void rows.delete(account)
+        }
+      };
+      base.self.createClient = (settings: object, options: object) => {
+        made.push({ settings, options });
+        return own;
+      };
+      return { ...base, rows, made, own };
+    };
+    const refusal = (status: number) => Object.assign(new Error('no'), { name: 'ServiceError', status });
+
+    test('is used for that account only, outside the daily limits, and the key is never answered', async () => {
+      const { call, client, own, rows, used, made } = setUpOwn();
+      const status = await call('setOwn', { service: 'deepl', key: ' my-key ' });
+      expect(status).toMatchObject({
+        available: true,
+        service: { id: 'deepl' },
+        providerService: { id: 'proton' },
+        own: { service: { id: 'deepl' }, free: false, readable: true, url: null }
+      });
+      expect(JSON.stringify([status, [...rows]])).not.toContain('my-key');
+      expect(made[0]!.settings).toMatchObject({ apiKey: 'my-key', baseUrl: 'https://api.deepl.com' });
+
+      const mine = await call('translate', { texts: ['oui'], target: 'en' });
+      expect(mine).toMatchObject({ service: { id: 'deepl' }, translations: [{ text: 'own oui' }] });
+      expect(used()).toEqual([]);
+      const bobs = await call('translate', { texts: ['oui'], target: 'en' }, BOB);
+      expect(bobs).toMatchObject({ service: { id: 'proton' }, translations: [{ text: 'OUI' }] });
+      expect(own.translate).toHaveBeenCalledTimes(1);
+      expect(client.translate).toHaveBeenCalledTimes(1);
+
+      expect(await call('removeOwn')).toMatchObject({ service: { id: 'proton' }, own: null });
+      expect(await call('translate', { texts: ['oui'], target: 'en' })).toMatchObject({ service: { id: 'proton' } });
+    });
+
+    test('works where the provider has none', async () => {
+      const { call } = setUpOwn({});
+      expect(await call('status')).toMatchObject({ available: false, own: null });
+      expect((await call('status')).ownServices).toHaveLength(3);
+      await call('setOwn', { service: 'proton', key: 'k' });
+      expect(await call('translate', { texts: ['oui'], target: 'en' })).toMatchObject({ service: { id: 'proton' } });
+      await expect(call('translate', { texts: ['oui'], target: 'en' }, BOB)).rejects.toMatchObject({ type: 'TRANSLATION_OFF' });
+    });
+
+    test('a key replaced elsewhere counts at once', async () => {
+      const { self, call, rows, made } = setUpOwn();
+      await call('setOwn', { service: 'deepl', key: 'one' });
+      await call('translate', { texts: ['oui'], target: 'en' });
+      const details = { service: 'deepl', key: 'two', url: null };
+      rows.set(ALICE, { service: 'deepl', sealed: sealOwnTranslation(self.ownTranslations.key, ALICE, details) });
+      await call('translate', { texts: ['oui'], target: 'en' });
+      expect(made.at(-1)!.settings.apiKey).toBe('two');
+    });
+
+    test('a service that does not work is not saved', async () => {
+      const { call, own, rows } = setUpOwn();
+      own.languages.mockRejectedValueOnce(new TypeError('fetch failed'));
+      const server = { service: 'libretranslate', url: 'https://lt.example' };
+      await expect(call('setOwn', server)).rejects.toMatchObject({ code: 422, type: 'TRANSLATION_SERVER_FAILED' });
+      // A list of languages with nothing to translate to.
+      await expect(call('setOwn', server)).rejects.toMatchObject({ type: 'TRANSLATION_SERVER_FAILED' });
+      own.languages.mockResolvedValue([{ code: 'en', name: 'English', source: true, target: true, targets: ['en', 'fr'] }]);
+      own.translate.mockRejectedValueOnce(refusal(403));
+      await expect(call('setOwn', server)).rejects.toMatchObject({ code: 422 });
+      expect(rows.size).toBe(0);
+      expect(await call('setOwn', server)).toMatchObject({ own: { url: 'https://lt.example' } });
+    });
+
+    test('a refused key is told apart from the provider being refused', async () => {
+      const { self, call } = setUpOwn();
+      const { fetchImpl } = answering({ status: 403 });
+      self.createClient = (settings: object) => createTranslationClient(settings, { fetchImpl });
+      await expect(call('setOwn', { service: 'deepl', key: 'x' })).rejects.toMatchObject({
+        code: 422,
+        type: 'TRANSLATION_KEY_REFUSED'
+      });
+    });
+
+    test("when it can't be read, the provider's service does not step in", async () => {
+      const { self, call, client } = setUpOwn();
+      await call('setOwn', { service: 'deepl', key: 'x' });
+      const { key, store } = self.ownTranslations;
+      self.ownEngines.clear();
+      self.ownTranslations = { store, key: ownTranslationKey(Buffer.alloc(32, 8)) };
+      expect(await call('status')).toMatchObject({ own: { readable: false } });
+      await expect(call('translate', { texts: ['oui'], target: 'en' })).rejects.toMatchObject({ type: 'TRANSLATION_KEY_LOST' });
+      self.ownTranslations = { key, store: { get: async () => Promise.reject(new Error('down')) } };
+      await expect(call('translate', { texts: ['oui'], target: 'en' })).rejects.toMatchObject({ code: 503 });
+      expect(client.translate).not.toHaveBeenCalled();
+    });
+
+    test('off on this provider', async () => {
+      const { call } = setUp();
+      expect(await call('status')).toMatchObject({ own: null, ownServices: [] });
+      await expect(call('setOwn', { service: 'deepl', key: 'x' })).rejects.toMatchObject({ code: 409 });
+    });
+
+    test('an app has to be registered to set it', async () => {
+      const { call, rows } = setUpOwn();
+      const app = { webId: APP, impersonatedUser: ALICE };
+      await expect(call('setOwn', { service: 'deepl', key: 'x' }, app, false)).rejects.toMatchObject({ code: 403 });
+      expect(rows.size).toBe(0);
+    });
+
+    test.each([
+      [{ service: 'constructor', key: 'x' }],
+      [{ service: 'deepl' }],
+      [{ service: 'deepl', key: 'a\r\nb' }],
+      [{ service: 'proton', key: 'x'.repeat(513) }],
+      [{ service: 'libretranslate' }],
+      [{ service: 'libretranslate', url: 'http://lt.example' }],
+      [{ service: 'libretranslate', url: 'https://me:pw@lt.example' }]
+    ])('%j is refused', input => {
+      expect(() => readOwnTranslation(input)).toThrow(expect.objectContaining({ code: 400 }));
+    });
+
+    test('a sealed row opens for its own account only', () => {
+      const key = ownTranslationKey(Buffer.alloc(32, 7));
+      const details = { service: 'deepl', key: 'x', url: null };
+      const sealed = sealOwnTranslation(key, ALICE, details);
+      expect(openOwnTranslation(key, ALICE, sealed)).toEqual(details);
+      expect(openOwnTranslation(key, BOB.webId, sealed)).toBeNull();
+      expect(openOwnTranslation(key, ALICE, `${sealed}x`)).toBeNull();
+    });
+
+    test.each(['https://127.0.0.1/languages', 'https://[::1]/', 'https://169.254.169.254/latest', 'http://1.1.1.1/'])(
+      'no request goes to %s',
+      async url => {
+        await expect(fetchPublic(url, { signal: AbortSignal.timeout(1000) })).rejects.toThrow();
+      }
+    );
   });
 });

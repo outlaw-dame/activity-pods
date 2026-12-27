@@ -28,20 +28,30 @@ const NOW = Date.parse('2026-12-27T14:30:00Z');
 function fakeRedis() {
   const hashes = new Map<string, Map<string, string>>();
   const strings = new Map<string, string>();
-  const state = { down: false, failing: '' };
+  const state = { down: false, daysFail: false };
   const hash = (key: string) => hashes.get(key) ?? hashes.set(key, new Map()).get(key)!;
   const client = {
     get: async (key: string) => strings.get(key) ?? null,
     hgetall: async (key: string) => Object.fromEntries(hashes.get(key) ?? []),
     hmget: async (key: string, ...fields: string[]) => fields.map(field => hashes.get(key)?.get(field) ?? null),
+    // The one script: a day's total from its hours (utils/pod-traffic.mts).
+    eval: async (_script: string, count: number, ...args: (string | number)[]) => {
+      if (state.daysFail) throw new Error('Connection is closed.');
+      const [day, first, ...hours] = args.slice(0, count) as string[];
+      const sum = (keys: string[], field: string) =>
+        keys.reduce((total, key) => total + Number(hashes.get(key)?.get(field) ?? 0), 0);
+      const both = (keys: string[]) => sum(keys, ':sent') + sum(keys, ':received');
+      if (both(hours) < both([day as string])) return 0;
+      for (const field of [':sent', ':received']) hash(day as string).set(field, String(sum(hours, field)));
+      if (!strings.has(first as string)) strings.set(first as string, String(args[count + 1]));
+      return 1;
+    },
     multi() {
       const steps: (() => void)[] = [];
-      const keys: string[] = [];
       const multi = {
         hincrby: (key: string, field: string, by: number) =>
           step(() => hash(key).set(field, String(Number(hash(key).get(field) ?? 0) + by))),
         hset: (key: string, ...pairs: string[]) =>
-          keys.push(key) &&
           step(() => pairs.forEach((value, i) => i % 2 && hash(key).set(pairs[i - 1] as string, value))),
         set: (key: string, value: string) => step(() => strings.has(key) || strings.set(key, value)),
         del: (key: string) => step(() => hashes.delete(key)),
@@ -194,11 +204,11 @@ describe('the traffic meter', () => {
     const day = trafficDayKey(NOW);
     now = NOW + HOUR;
     const before = Number(redis.hashes.get(day)?.get(':sent'));
-    redis.state.failing = 'apods:traffic-day:';
+    redis.state.daysFail = true;
     await send('/alice/photo');
     await meter.flush();
     expect(Number(redis.hashes.get(day)?.get(':sent'))).toBe(before);
-    redis.state.failing = '';
+    redis.state.daysFail = false;
     await meter.flush();
     expect(Number(redis.hashes.get(day)?.get(':sent'))).toBeGreaterThan(before + 50_000);
   });

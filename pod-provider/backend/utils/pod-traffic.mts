@@ -40,7 +40,6 @@ const USERNAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 
 interface TrafficMulti {
   hincrby: (key: string, field: string, by: number) => TrafficMulti;
-  hset: (key: string, ...pairs: string[]) => TrafficMulti;
   expire: (key: string, seconds: number) => TrafficMulti;
   set: (key: string, value: string, mode: 'NX') => TrafficMulti;
   exec: () => Promise<unknown>;
@@ -50,6 +49,7 @@ export interface TrafficRedis {
   get: (key: string) => Promise<string | null>;
   hgetall: (key: string) => Promise<Record<string, string>>;
   hmget: (key: string, ...fields: string[]) => Promise<(string | null)[]>;
+  eval: (script: string, keyCount: number, ...args: (string | number)[]) => Promise<unknown>;
 }
 type Connect = () => Promise<TrafficRedis>;
 const sharedRedis: Connect = async () => (await providerInvitationRedis()) as unknown as TrafficRedis;
@@ -61,24 +61,29 @@ export const trafficKey = (at: number): string => `${TRAFFIC_KEY_PREFIX}${new Da
 export const trafficDayKey = (at: number): string =>
   `${TRAFFIC_DAY_KEY_PREFIX}${new Date(at).toISOString().slice(0, 10)}`;
 
-/** Adds up what the hours of a day (UTC) hold and keeps it as the day's total. Doing it again changes nothing. */
+/**
+ * Adds up a day's hours and keeps the sum as its total, as one step: several servers may do so at the same time. A total
+ * never goes down, since a very late write can find hours of its day already gone.
+ */
+const KEEP_DAY = `
+local sent, received = 0, 0
+for i = 3, #KEYS do
+  local hour = redis.call('HMGET', KEYS[i], ':sent', ':received')
+  sent = sent + (tonumber(hour[1] or 0) or 0)
+  received = received + (tonumber(hour[2] or 0) or 0)
+end
+local kept = redis.call('HMGET', KEYS[1], ':sent', ':received')
+if sent + received < (tonumber(kept[1] or 0) or 0) + (tonumber(kept[2] or 0) or 0) then return 0 end
+redis.call('HSET', KEYS[1], ':sent', string.format('%.0f', sent), ':received', string.format('%.0f', received))
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[2], ARGV[2], 'NX')
+return 1`;
+
 async function keepDay(client: TrafficRedis, day: string): Promise<void> {
   const start = Date.parse(`${day}T00:00:00Z`);
-  const hours = await Promise.all(
-    Array.from({ length: 24 }, (_, hour) => client.hmget(trafficKey(start + hour * HOUR_MS), ':sent', ':received'))
-  );
-  const sum = (index: number) => hours.reduce((total, values) => total + (Number(values[index]) || 0), 0);
-  const [sent, received] = [sum(0), sum(1)];
-  const key = trafficDayKey(start);
-  const kept = await client.hmget(key, ':sent', ':received');
-  // A total never goes down: a very late write can find hours of its day already gone.
-  if (sent + received < (Number(kept[0]) || 0) + (Number(kept[1]) || 0)) return;
-  await client
-    .multi()
-    .set(TRAFFIC_FIRST_DAY_KEY, day, 'NX')
-    .hset(key, ':sent', String(sent), ':received', String(received))
-    .expire(key, KEEP_DAY_SECONDS)
-    .exec();
+  const hours = Array.from({ length: 24 }, (_, hour) => trafficKey(start + hour * HOUR_MS));
+  const keys = [trafficDayKey(start), TRAFFIC_FIRST_DAY_KEY, ...hours];
+  await client.eval(KEEP_DAY, keys.length, ...keys, KEEP_DAY_SECONDS, day);
 }
 
 const hostOf = (host: string | undefined): string => (host || '').toLowerCase().replace(/:\d+$/, '');

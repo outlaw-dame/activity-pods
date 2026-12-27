@@ -44,6 +44,8 @@ import {
 import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
 import { sameIri } from '../../lib/actor-binding.mts';
 import { cannotDisable, countOpenIncidents } from '../../lib/provider-pods.mts';
+import { readProviderStatus } from '../../lib/provider-status.mts';
+import { providerInvitationRedis } from '../../utils/provider-invitations.mts';
 import { podCreationDates } from '../../lib/pod-created-at.mts';
 import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
@@ -1240,6 +1242,7 @@ export const UserSettingsApiService = {
           'DELETE /spam/domains': 'user-settings-api.spamDomainRemove',
           // Provider-only platform management routes
           'GET /provider/stats': 'user-settings-api.providerStats',
+          'GET /provider/status': 'user-settings-api.providerStatus',
           'GET /provider/pods': 'user-settings-api.providerListPods',
           'POST /provider/pods/disable': 'user-settings-api.providerDisablePod',
           'POST /provider/pods/enable': 'user-settings-api.providerEnablePod',
@@ -1642,6 +1645,26 @@ export const UserSettingsApiService = {
         ).length,
         mrf: mrfSummary
       };
+    },
+
+    /** Whether the servers behind the Pods, and each network, are working right now (lib/provider-status.mts). */
+    async providerStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = this.requireWebId(ctx);
+      this.requireProvider(webId);
+      return readProviderStatus({
+        storage: () =>
+          ctx.call(
+            'triplestore.query',
+            { query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1', dataset: 'settings', webId: 'system' },
+            { retries: 0 }
+          ),
+        cache: async () => {
+          const redis = (await providerInvitationRedis()) as unknown as { ping: () => Promise<string> };
+          return redis.ping();
+        },
+        // 503 while it starts or stops, with a body that says which.
+        federation: async signal => (await fetch(`${this.settings.mrfAdminBaseUrl}/ready`, { signal })).json()
+      });
     },
 
     async providerListPods(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {

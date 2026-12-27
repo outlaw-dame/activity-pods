@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { chartPaths, formatBytes, formatShare } from './providerUsage';
+import { chartPaths, formatBytes, formatShare, sumOfDays } from './providerUsage';
 
 describe('formatBytes', () => {
   it('picks the unit and keeps three digits at most', () => {
@@ -20,6 +20,14 @@ describe('formatShare', () => {
     expect(formatShare(0, 1000, 'en')).toBe('0%');
     expect(formatShare(670, 1000, 'en')).toBe('67%');
     expect(formatShare(5, 0, 'en')).toBe('0%');
+  });
+});
+
+describe('sumOfDays', () => {
+  it('adds up the measured days, and says when they begin', () => {
+    const day = { at: '2026-12-27T00:00:00.000Z', sent: 5, received: 2 };
+    expect(sumOfDays([null, day, { ...day, at: '2026-12-28T00:00:00.000Z' }])).toEqual({ bytes: 14, since: day.at });
+    expect(sumOfDays([null, null])).toEqual({ bytes: 0, since: null });
   });
 });
 

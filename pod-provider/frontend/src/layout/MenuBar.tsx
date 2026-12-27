@@ -3,11 +3,12 @@ import { useTranslate, Link } from 'react-admin';
 import { Box, Container, Breadcrumbs } from '@mui/material';
 import makeStyles from '@mui/styles/makeStyles';
 import useRealmContext from '../hooks/useRealmContext';
+import { colors } from '../config/tokens';
 import type { Theme } from '@mui/material/styles';
 
 const useStyles = makeStyles((theme: Theme) => ({
   menuBar: {
-    backgroundColor: 'white',
+    backgroundColor: colors.card,
     borderBottomColor: theme.palette.primary.main,
     borderBottomStyle: 'solid',
     borderBottomWidth: 4,
@@ -16,7 +17,7 @@ const useStyles = makeStyles((theme: Theme) => ({
   },
   link: {
     fontSize: '14pt',
-    color: 'black',
+    color: theme.palette.black.main,
     fontWeight: '300',
     lineHeight: '2.2em'
   }

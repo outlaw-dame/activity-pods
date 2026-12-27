@@ -100,15 +100,28 @@ export default {
         bandwidth: 'Bande passante',
         storage: 'Stockage',
         average: 'Moy. : %{size} par heure',
-        of_total: 'sur %{size}',
         bandwidth_detail: '%{sent} envoyés, %{received} reçus ces dernières 24 heures.',
+        days_total: '%{size} ces 30 derniers jours',
+        since_total: '%{size} depuis le %{date}',
+        top_pods: 'Les plus actifs ces dernières 24 heures',
         bandwidth_scope:
-          "Ce serveur uniquement : les médias du CDN et le trafic propre au serveur de fédération n'y sont pas.",
-        storage_detail: '%{percent} utilisés, mesuré %{ago}.',
+          'Le trafic du serveur de fédération vaut pour tous les Pods à la fois : les Pods ci-dessus ne montrent que celui de ce serveur.',
+        storage_detail: 'Mesuré %{ago}. Le disque de %{total} de ce serveur est rempli à %{percent}.',
         storage_scope:
-          "Fichiers envoyés et dépôts ATProto. Les publications sont dans la base de données, qui n'y est pas.",
+          "Un média du CDN n'est stocké qu'une fois, quel que soit le nombre de Pods qui l'utilisent : il compte dans tout le reste.",
         storage_scope_uploads:
-          "Fichiers envoyés uniquement. Les dépôts ATProto, sur d'autres serveurs, et les publications, dans la base de données, n'y sont pas.",
+          "Un média du CDN n'est stocké qu'une fois, quel que soit le nombre de Pods qui l'utilisent : il compte dans tout le reste. Les dépôts ATProto sont sur d'autres serveurs et n'y sont pas.",
+        source_pods: 'Pods et connexion',
+        source_federation: 'Serveur de fédération',
+        source_cdn: 'Médias servis par le CDN',
+        source_files: 'Fichiers envoyés et dépôts',
+        source_uploads: 'Fichiers envoyés',
+        source_database: 'Publications et profils',
+        source_media: 'Médias stockés pour le CDN',
+        column_day: '24 heures',
+        column_month: '30 jours',
+        not_counted: 'Non compté',
+        largest_pods: 'Les plus gros Pods',
         everything_else: 'Tout le reste',
         not_measured:
           'Rien de mesuré pour le moment. Les premiers chiffres arrivent peu après le démarrage du serveur.',
@@ -265,6 +278,7 @@ export default {
       settings_email: 'Modifier mon mail',
       settings_password: 'Modifier mon mot de passe',
       settings_locale: 'Changer ma langue',
+      settings_appearance: 'Apparence',
       add_contact: 'Demander une mise en relation',
       create_profile: 'Créez votre profil',
       authorize: 'Autorisation requise',
@@ -289,6 +303,10 @@ export default {
       app_permissions: "Permissions de l'application"
     },
     setting: {
+      appearance: 'Apparence',
+      appearance_auto: 'Automatique, comme cet appareil',
+      appearance_light: 'Clair',
+      appearance_dark: 'Sombre',
       profiles: 'Mes profils',
       profile: '%{smart_count} profil |||| %{smart_count} profils',
       private_profile: 'Profil privé',
@@ -411,6 +429,7 @@ export default {
       profile_picture: 'Photo de profil'
     },
     helper: {
+      appearance: 'S’applique uniquement à ce navigateur.',
       adjust_profile_picture:
         'Faites glisser la photo pour la déplacer et utilisez le curseur ou pincez pour zoomer. Le cercle montre ce que les autres verront.',
       profile_picture: 'Touchez le cadre pour choisir une photo sur votre appareil, puis enregistrez.',

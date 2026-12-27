@@ -241,7 +241,7 @@ const TagsListEdit = (props: TagsListEditProps) => {
           size="small"
           onDelete={() => handleDeleteTag(tag.id)}
           label={tag.name}
-          sx={{ backgroundColor: tag.color, border: 0, mr: 1, mb: 1 }}
+          sx={{ backgroundColor: tag.color, ...(tag.color && { color: '#373737' }), border: 0, mr: 1, mb: 1 }}
         />
       ))}
       <Chip
@@ -260,6 +260,7 @@ const TagsListEdit = (props: TagsListEditProps) => {
               label={tag.name}
               sx={{
                 backgroundColor: tag.color,
+                ...(tag.color && { color: '#373737' }),
                 border: 0
               }}
               onClick={() => handleAddTag(tag.id)}

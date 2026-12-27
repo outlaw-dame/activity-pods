@@ -14,11 +14,12 @@ import {
 import makeStyles from '@mui/styles/makeStyles';
 import PlaceIcon from '@mui/icons-material/Place';
 import List from '../../layout/List';
+import { colors } from '../../config/tokens';
 import type { Identifier } from 'react-admin';
 
 const useStyles = makeStyles(() => ({
   listItem: {
-    backgroundColor: 'white',
+    backgroundColor: colors.card,
     marginBottom: 8,
     padding: 0,
     boxShadow: '0px 2px 1px -1px rgb(0 0 0 / 20%), 0px 1px 1px 0px rgb(0 0 0 / 14%), 0px 1px 3px 0px rgb(0 0 0 / 12%)'

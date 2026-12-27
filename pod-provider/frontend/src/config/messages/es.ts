@@ -100,15 +100,28 @@ export default {
         bandwidth: 'Ancho de banda',
         storage: 'Almacenamiento',
         average: 'Media: %{size} por hora',
-        of_total: 'de %{size}',
-        bandwidth_detail: 'Enviado: %{sent}; recibido: %{received} en las últimas 24 horas.',
+        bandwidth_detail: '%{sent} enviados y %{received} recibidos en las últimas 24 horas.',
+        days_total: '%{size} en los últimos 30 días',
+        since_total: '%{size} desde el %{date}',
+        top_pods: 'Los que más movieron en las últimas 24 horas',
         bandwidth_scope:
-          'Solo este servidor: no incluye los archivos servidos por la CDN ni el tráfico propio del servidor de federación.',
-        storage_detail: '%{percent} en uso, medido %{ago}.',
+          'Lo que mueve el servidor de federación es de todos los Pods juntos, así que los Pods de arriba solo muestran lo que movió este servidor.',
+        storage_detail: 'Medido %{ago}. El disco de %{total} de este servidor está lleno al %{percent}.',
         storage_scope:
-          'Archivos subidos y repositorios de ATProto. Las publicaciones están en la base de datos, que no se incluye.',
+          'El contenido multimedia del CDN se guarda una sola vez, lo usen los Pods que lo usen, así que cuenta en todo lo demás.',
         storage_scope_uploads:
-          'Solo archivos subidos. Los repositorios de ATProto están en otros servidores y las publicaciones en la base de datos, que no se incluyen.',
+          'El contenido multimedia del CDN se guarda una sola vez, lo usen los Pods que lo usen, así que cuenta en todo lo demás. Los repositorios ATProto están en otros servidores y no se incluyen.',
+        source_pods: 'Pods e inicio de sesión',
+        source_federation: 'Servidor de federación',
+        source_cdn: 'Multimedia servida por el CDN',
+        source_files: 'Archivos subidos y repositorios',
+        source_uploads: 'Archivos subidos',
+        source_database: 'Publicaciones y perfiles',
+        source_media: 'Multimedia guardada para el CDN',
+        column_day: '24 horas',
+        column_month: '30 días',
+        not_counted: 'Sin contar',
+        largest_pods: 'Los Pods más grandes',
         everything_else: 'Todo lo demás',
         not_measured:
           'Aún no hay mediciones. Las primeras cifras aparecen unos minutos después de arrancar el servidor.',
@@ -270,6 +283,7 @@ export default {
       settings_email: 'Cambiar el correo',
       settings_password: 'Cambiar la contraseña',
       settings_locale: 'Cambiar el idioma',
+      settings_appearance: 'Apariencia',
       add_contact: 'Enviar una solicitud de conexión',
       create_profile: 'Crea tu perfil',
       authorize: 'Se necesita tu autorización',
@@ -294,6 +308,10 @@ export default {
       export_pod: 'Puedes exportar y descargar todos tus datos como copia de seguridad. Puede tardar un poco.'
     },
     setting: {
+      appearance: 'Apariencia',
+      appearance_auto: 'Automática, como este dispositivo',
+      appearance_light: 'Clara',
+      appearance_dark: 'Oscura',
       profiles: 'Mis perfiles',
       profile: '%{smart_count} perfil |||| %{smart_count} perfiles',
       private_profile: 'Perfil privado',
@@ -416,6 +434,7 @@ export default {
       profile_picture: 'Foto de perfil'
     },
     helper: {
+      appearance: 'Se aplica solo a este navegador.',
       adjust_profile_picture:
         'Arrastra la foto para moverla y usa el control o pellizca para acercarla. El círculo muestra lo que verán los demás.',
       profile_picture: 'Toca el recuadro para elegir una foto de tu dispositivo y luego pulsa Guardar.',

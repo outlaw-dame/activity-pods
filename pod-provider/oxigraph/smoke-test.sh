@@ -68,6 +68,11 @@ ask() {
 }
 check 'reads it back' "$(ask)" '{"head":{},"boolean":true}'
 
+# The size of each dataset (patch 0006)
+check 'the sizes need the password' "$(status "$url/\$/sizes")" 401
+check 'tells the size of a dataset' \
+  "$(curl -s "${auth[@]}" "$url/\$/sizes" | grep -Eq '^\{"sizes":\{"alice":[1-9][0-9]+\}\}$' && echo yes || echo no)" yes
+
 # A backup dump (patch 0005) ends with a completion line counting its quads; a plain dump does not.
 dump="$(curl -s "${auth[@]}" "$url/alice/data?backup=1")"
 check 'a backup dump ends with its completion line' "$(printf '%s\n' "$dump" | tail -n 1)" '# complete quads=2'

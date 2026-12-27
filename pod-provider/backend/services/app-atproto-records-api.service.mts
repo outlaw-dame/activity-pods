@@ -27,10 +27,16 @@
  * the file from the Pod itself, so nothing passes through the app. An address outside the account's Pod is refused:
  * the file is read with the server's own rights, so another account's private file must never be named here.
  *
+ * A video's captions come as their text, `{ vtt }` in place of `{ url }`: WebVTT of at most 20,000 bytes, which is the
+ * most Bluesky takes. The answer is `{ blob }`.
+ *
  * Off switch: APP_ATPROTO_RECORDS=false.
  */
 import moleculer from 'moleculer';
 import { resolveActingAccount, type ActingAccountContext } from '../utils/app-acting-account.mts';
+import { readableOwnFile, validateOwnFile } from '../utils/own-file.mts';
+
+export { validateOwnFile };
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -107,28 +113,6 @@ export function validateRecord(collection: string, record: unknown): Record<stri
     }
   }
   return record as Record<string, unknown>;
-}
-
-/** A file on the account's own Pod, or a 400/403. Compared as a parsed address, so `..` can't leave the Pod. */
-export function validateOwnFile(value: unknown, account: string): string {
-  let url: URL;
-  try {
-    url = new URL(typeof value === 'string' && value.length <= 2048 ? value : '');
-  } catch {
-    throw new MoleculerError('url must be the address of a file on the Pod', 400, 'InvalidRequest');
-  }
-  const own = new URL(account);
-  const pod = `${own.pathname.replace(/\/$/u, '')}/`;
-  if (
-    url.origin !== own.origin ||
-    !url.pathname.startsWith(pod) ||
-    /%2e|%2f|%5c/iu.test(url.pathname) ||
-    url.username ||
-    url.password
-  ) {
-    throw new MoleculerError('Only a file on the account’s own Pod can be used', 403, 'Forbidden');
-  }
-  return `${url.origin}${url.pathname}`;
 }
 
 const noStore = (ctx: ApiContext) => {
@@ -208,19 +192,11 @@ const AppAtprotoRecordsApiService = {
     media: {
       async handler(this: ServiceThis, ctx: ApiContext) {
         const account = await this.resolveWriter(ctx);
-        const url = validateOwnFile(ctx.params.url, account);
-        // The file is read with the server's own access, so an app must be able to read it itself: an upload of the
-        // owner's or of another app is closed to it, though it is on the same Pod.
-        const caller = String(ctx.meta.webId || '').trim();
-        if (caller !== account) {
-          const rights = await ctx.call<{ read?: unknown } | null>('webacl.resource.hasRights', {
-            resourceUri: url,
-            rights: { read: true },
-            webId: caller
-          });
-          if (rights?.read !== true)
-            throw new MoleculerError('The application may not read this file', 403, 'Forbidden');
+        const { vtt } = ctx.params;
+        if (vtt !== undefined && (typeof vtt !== 'string' || ctx.params.url !== undefined)) {
+          throw new MoleculerError('Name a file with url, or give captions with vtt', 400, 'InvalidRequest');
         }
+        const media = vtt === undefined ? { url: await readableOwnFile(ctx, ctx.params.url, account) } : { vtt };
         if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');
         const response = await fetch(new URL('/api/internal/atproto/media', this.settings.upstream), {
           method: 'POST',
@@ -229,7 +205,7 @@ const AppAtprotoRecordsApiService = {
             'content-type': 'application/json',
             authorization: `Bearer ${this.settings.token}`
           },
-          body: JSON.stringify({ canonicalAccountId: account, url }),
+          body: JSON.stringify({ canonicalAccountId: account, ...media }),
           redirect: 'error',
           signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS)
         });

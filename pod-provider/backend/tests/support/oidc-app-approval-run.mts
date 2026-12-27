@@ -107,6 +107,21 @@ installOidcAppApproval(config, {
   fencedAt: async (_podOwner: string, appUri: string) => removedAt.get(appUri)
 });
 const provider = new Provider(issuer, config);
+
+// Makes the next save of a refresh token fail once, as a refused or interrupted store write would.
+let failNextRefreshTokenSave = false;
+{
+  const RefreshToken = (provider as unknown as { RefreshToken: { prototype: { save(...args: unknown[]): unknown } } })
+    .RefreshToken;
+  const save = RefreshToken.prototype.save;
+  RefreshToken.prototype.save = async function (this: unknown, ...args: unknown[]) {
+    if (failNextRefreshTokenSave) {
+      failNextRefreshTokenSave = false;
+      throw new Error('store write failed');
+    }
+    return save.apply(this, args);
+  };
+}
 const callback = provider.callback();
 const service = {
   oidc: provider,
@@ -381,6 +396,15 @@ try {
   out.oldCodeAfterReapproval = (await redeem(pendingCode, key)).status;
   const after = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
   out.newSignInRenews = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
+
+  // A replacement token that can't be saved leaves the app's token working, so its retry renews. Before
+  // (scripts/patch-oidc-provider-rotate-order.js): the old token was already marked used, the retry looked like
+  // reuse, and the whole sign-in was revoked.
+  await ageRefreshToken(after.refreshToken ?? '', 0.11);
+  failNextRefreshTokenSave = true;
+  const failedSave = await refresh(APPROVED, after.refreshToken ?? '', key);
+  out.failedReplacement = { status: failedSave.status, error: failedSave.error };
+  out.retryAfterFailedReplacement = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
 
   // When the registrations cannot be read, the person is asked, even for the approved app.
   registryDown = true;

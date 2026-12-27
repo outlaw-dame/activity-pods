@@ -113,7 +113,11 @@ describe('oidc-provider DPoP-bound Solid-OIDC ID token patch', () => {
 
   test('postinstall applies the patch after the existing patch chain', () => {
     const { scripts } = JSON.parse(fs.readFileSync(path.join(backend, 'package.json'), 'utf8'));
-    expect(scripts.postinstall.trim()).toMatch(/&& node scripts\/patch-oidc-provider-solid-token\.js$/);
+    // Only the refresh token rotation order patch (patch-oidc-provider-rotate-order.js), which doesn't touch these
+    // edits, comes after it.
+    expect(scripts.postinstall.trim()).toMatch(
+      /&& node scripts\/patch-oidc-provider-solid-token\.js && node scripts\/patch-oidc-provider-rotate-order\.js$/
+    );
   });
 
   test('unpatched oidc-provider issues a bearer ID token that the enforcing verifier rejects', async () => {

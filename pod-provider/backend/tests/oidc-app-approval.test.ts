@@ -24,62 +24,79 @@ const { SolidOidcService } = require('../services/solid/solid-oidc.mts');
 
 jest.setTimeout(60000);
 
-test('only approved apps sign in silently; any other app needs the person to continue', () => {
+const EXPECTED_SIGN_IN_RUN = {
+  first: { prompted: true, appHost: 'paper.example', redeemed: 200 },
+  approvedRemembered: { prompted: false, webid: 'https://pod.example/alice' },
+  approvedNone: true,
+  // Before the fix all three went straight to the app with a code.
+  otherNone: 'login_required',
+  otherNoClick: { prompted: true, appHost: 'other.example', code: null },
+  otherClicked: { prompted: true, redeemed: 200 },
+  otherAgain: true,
+  otherApproved: false,
+  otherRemoved: 'login_required',
+  // Renewals. Before: grant_types and offline_access were dropped and the grant lived 30 seconds, so no app could
+  // renew a sign-in; prompt=consent was refused outright.
+  plainRefreshToken: false,
+  // A refresh token only for a code exchange with a DPoP proof, and bound to that key.
+  consentNoDpopRefreshToken: false,
+  consent: { prompted: true, refreshToken: true },
+  offlineGrantSeconds: 31536000,
+  // Two weeks, replaced with a fresh two weeks once a tenth has passed. Before: a day, replaced only after 70% of it,
+  // so a token renewed early expired unreplaced.
+  refreshTokenSeconds: 1209600,
+  renewed: 200,
+  renewedKeepsFreshToken: true,
+  retriedRenewal: 200,
+  renewedLaterReplaces: true,
+  renewedTokenSeconds: 1209600,
+  renewedAgain: 200,
+  renewedWithoutKey: 'invalid_grant',
+  renewedWithOtherKey: 'invalid_grant',
+  renewedByOtherApp: 'invalid_grant',
+  // An outage is refused as one to retry, not as an ended sign-in. Before: invalid_grant, so apps dropped the token.
+  renewedDuringOutage: { status: 503, error: 'temporarily_unavailable' },
+  renewedAfterOutage: 200,
+  spentTokenReused: 'invalid_grant',
+  newestAfterReuse: 'invalid_grant',
+  // Removed, then registered again: the old sign-ins renew no more; a new one does.
+  renewedAfterRemoval: 'invalid_grant',
+  renewedAfterReapproval: 'invalid_grant',
+  oldCodeAfterReapproval: 400,
+  newSignInRenews: 200,
+  registryDown: true,
+  askedFor: [
+    'https://pod.example/alice https://other.example/app',
+    'https://pod.example/alice https://paper.example/app'
+  ]
+};
+
+function signInRun(env: Record<string, string | undefined> = {}) {
   const script = path.join(__dirname, 'support', 'oidc-app-approval-run.mts');
   const result = spawnSync(process.execPath, [script], {
-    env: { ...process.env },
+    env: { ...process.env, ...env },
     encoding: 'utf8',
     timeout: 45000
   });
   if (result.status !== 0) throw new Error(`run failed:\n${result.stderr}`);
-  const out = JSON.parse(result.stdout.trim().split('\n').pop());
-  expect(out).toEqual({
-    first: { prompted: true, appHost: 'paper.example', redeemed: 200 },
-    approvedRemembered: { prompted: false, webid: 'https://pod.example/alice' },
-    approvedNone: true,
-    // Before the fix all three went straight to the app with a code.
-    otherNone: 'login_required',
-    otherNoClick: { prompted: true, appHost: 'other.example', code: null },
-    otherClicked: { prompted: true, redeemed: 200 },
-    otherAgain: true,
-    otherApproved: false,
-    otherRemoved: 'login_required',
-    // Renewals. Before: grant_types and offline_access were dropped and the grant lived 30 seconds, so no app could
-    // renew a sign-in; prompt=consent was refused outright.
-    plainRefreshToken: false,
-    // A refresh token only for a code exchange with a DPoP proof, and bound to that key.
-    consentNoDpopRefreshToken: false,
-    consent: { prompted: true, refreshToken: true },
-    offlineGrantSeconds: 31536000,
-    // Two weeks, replaced with a fresh two weeks once a tenth has passed. Before: a day, replaced only after 70% of it,
-    // so a token renewed early expired unreplaced.
-    refreshTokenSeconds: 1209600,
-    renewed: 200,
-    renewedKeepsFreshToken: true,
-    retriedRenewal: 200,
-    renewedLaterReplaces: true,
-    renewedTokenSeconds: 1209600,
-    renewedAgain: 200,
-    renewedWithoutKey: 'invalid_grant',
-    renewedWithOtherKey: 'invalid_grant',
-    renewedByOtherApp: 'invalid_grant',
-    // An outage is refused as one to retry, not as an ended sign-in. Before: invalid_grant, so apps dropped the token.
-    renewedDuringOutage: { status: 503, error: 'temporarily_unavailable' },
-    renewedAfterOutage: 200,
-    spentTokenReused: 'invalid_grant',
-    newestAfterReuse: 'invalid_grant',
-    // Removed, then registered again: the old sign-ins renew no more; a new one does.
-    renewedAfterRemoval: 'invalid_grant',
-    renewedAfterReapproval: 'invalid_grant',
-    oldCodeAfterReapproval: 400,
-    newSignInRenews: 200,
-    registryDown: true,
-    askedFor: [
-      'https://pod.example/alice https://other.example/app',
-      'https://pod.example/alice https://paper.example/app'
-    ]
-  });
+  return JSON.parse(result.stdout.trim().split('\n').pop());
+}
+
+// The real Redis store (config/oidc-adapter.js), as on the server, when the run has one; CI's Redis step requires it.
+const OIDC_TEST_REDIS_URL = process.env.OIDC_TEST_REDIS_URL;
+const testWithRedis = OIDC_TEST_REDIS_URL || process.env.OIDC_TEST_REDIS_REQUIRED === 'true' ? test : test.skip;
+
+testWithRedis('on the Pod\'s own Redis store, sign-ins and renewals end the same', () => {
+  if (!OIDC_TEST_REDIS_URL) throw new Error('OIDC_TEST_REDIS_URL is required');
+  // Before: a two-week refresh token was refused by the store's one-day limit, and every sign-in or renewal that
+  // saved one ended in a bare 500.
+  expect(signInRun({ OIDC_RUN_REDIS_URL: OIDC_TEST_REDIS_URL })).toEqual(EXPECTED_SIGN_IN_RUN);
 });
+
+test('only approved apps sign in silently; any other app needs the person to continue', () => {
+  expect(signInRun({ OIDC_RUN_REDIS_URL: undefined })).toEqual(EXPECTED_SIGN_IN_RUN);
+});
+
 
 describe('appNeedsApproval', () => {
   const WEBID = 'https://pods.example.org/alice';

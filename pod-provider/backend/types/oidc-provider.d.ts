@@ -18,6 +18,8 @@ declare module 'oidc-provider' {
     constructor(issuer: string, configuration: object);
     /** Whether the provider trusts reverse proxy headers. */
     proxy: boolean;
+    /** The provider is an EventEmitter; server_error carries an error it answered with a bare 500. */
+    on(event: 'server_error', listener: (ctx: unknown, err: unknown) => void): this;
     callback(): (req: IncomingMessage, res: ServerResponse, next?: (error?: unknown) => void) => unknown;
     interactionDetails(req: IncomingMessage, res: ServerResponse): Promise<Interaction>;
     interactionResult(

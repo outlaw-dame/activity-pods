@@ -66,6 +66,8 @@ interface OidcContext {
 interface OidcProvider {
   proxy: boolean;
   callback: () => unknown;
+  // oidc-provider is an EventEmitter (Koa application); only its server_error event is used.
+  on: (event: 'server_error', listener: (ctx: unknown, err: unknown) => void) => unknown;
   interactionDetails: (req: OidcRequest, res: ServerResponse) => Promise<Interaction>;
   interactionResult: (
     req: OidcRequest,
@@ -75,6 +77,10 @@ interface OidcProvider {
   ) => Promise<string>;
 }
 /** The parts of the service the actions, the methods and the lifecycle handlers use. */
+interface ServerErrorContext {
+  oidc?: { route?: unknown; params?: { grant_type?: unknown }; client?: { clientId?: unknown } };
+}
+
 type DpopHook = 'authenticate' | 'authorize';
 
 interface SolidOidcServiceThis {
@@ -86,7 +92,8 @@ interface SolidOidcServiceThis {
   oidc: OidcProvider | null;
   verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
   observeDpop: (req: OidcRequest, token: string, payload: TokenPayload, hook: DpopHook) => Promise<void>;
-  logger?: { info: (...args: unknown[]) => void };
+  logger?: { info: (...args: unknown[]) => void; error?: (...args: unknown[]) => void };
+  logServerError: (ctx: unknown, err: unknown) => void;
   appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
   idTokenPredatesRemoval: (payload: TokenPayload) => Promise<boolean>;
   browserInteraction: (req: OidcRequest, res: ServerResponse, submit: boolean) => Promise<void>;
@@ -191,6 +198,9 @@ export const SolidOidcService = {
         });
 
       this.oidc = new Provider(this.settings.baseUrl, config);
+      // oidc-provider answers an unexpected error with a bare server_error (500) and logs nothing, so a failed sign-in
+      // or renewal left no trace. Log what failed and where, never a token, code or request body.
+      this.oidc.on('server_error', (ctx: unknown, err: unknown) => this.logServerError(ctx, err));
 
       // Allow provider to interpret reverse proxy headers.
       this.oidc.proxy = true;
@@ -393,6 +403,27 @@ export const SolidOidcService = {
      * and logs each outcome once an hour, so enforcing can wait until every app that signs in sends one everywhere. It
      * never refuses a request, and never logs a token or a proof.
      */
+    /**
+     * Logs an unexpected error that oidc-provider answered with server_error: its route, grant type and app, and the
+     * error's name, message and first stack frames. Nothing from the request body, tokens or codes.
+     */
+    logServerError(this: SolidOidcServiceThis, ctx: unknown, err: unknown) {
+      try {
+        const oidc = (ctx as ServerErrorContext | undefined)?.oidc;
+        const text = (value: unknown, max: number) => (typeof value === 'string' ? value.slice(0, max) : undefined);
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.logger?.error?.('[solid-oidc] server_error', {
+          route: text(oidc?.route, 64),
+          grantType: text(oidc?.params?.grant_type, 64),
+          app: text(oidc?.client?.clientId, 512),
+          name: text(error.name, 128),
+          message: text(error.message, 500),
+          stack: (error.stack ?? '').split('\n').slice(1, 8).join('\n')
+        });
+      } catch {
+        // Logging must never change the answer.
+      }
+    },
     async observeDpop(
       this: SolidOidcServiceThis,
       req: OidcRequest,

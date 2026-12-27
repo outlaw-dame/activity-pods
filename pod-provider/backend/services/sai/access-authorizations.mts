@@ -157,21 +157,31 @@ async function revokeContainerRights(ctx: AccessAuthorizationsContext, podOwner:
 }
 
 /**
- * The grants of the old rules (see grantContainerRights), on each container where the owner did not approve a data
- * grant for the app: a data grant on the same container gives the app the same WebACL rights, which stay.
+ * The grants of the old rules (see grantContainerRights): write on each container, and read and write on everything in
+ * it. A data grant the owner approved on the same container gives the app the same WebACL triples for the modes it
+ * names (data-authorizations.mts), so a mode stays when one of the app's data authorizations on that container names it,
+ * and goes otherwise.
  */
 async function removeLegacyContainerRights(
   ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, collectionsUri: string, filesUri: string
 ) {
-  const dataAuthorizations = await call(ctx, 'data-authorizations.getForApp', { appUri, podOwner });
-  const granted = new Set(
-    (arrayOf(dataAuthorizations) as unknown[]).map((a: unknown) => (a as LdResource | null)?.['interop:hasDataRegistration'])
-  );
+  const dataAuthorizations = (arrayOf(await call(ctx, 'data-authorizations.getForApp', { appUri, podOwner })) as unknown[])
+    .filter((a: unknown): a is LdResource => !!a && typeof a === 'object');
   for (const resourceUri of [collectionsUri, filesUri]) {
-    if (granted.has(resourceUri)) continue;
+    const modes = new Set(
+      dataAuthorizations
+        .filter((a: LdResource) => a['interop:hasDataRegistration'] === resourceUri)
+        .flatMap((a: LdResource) => arrayOf(a['interop:accessMode']) as string[])
+    );
+    const read = !modes.has('acl:Read');
+    const write = !modes.has('acl:Write');
+    if (!read && !write) continue;
     await call(ctx, 'webacl.resource.removeRights', {
       resourceUri,
-      rights: { user: { uri: appUri, write: true }, default: { user: { uri: appUri, read: true, write: true } } },
+      rights: {
+        user: { uri: appUri, write },
+        default: { user: { uri: appUri, read, write } }
+      },
       webId: 'system'
     });
   }

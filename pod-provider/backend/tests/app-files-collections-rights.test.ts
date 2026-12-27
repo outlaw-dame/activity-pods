@@ -85,7 +85,7 @@ class Wac {
 interface Setup {
   wac: Wac;
   authorizations: { grantee: string; rights: string[] }[];
-  dataAuthorizations: { grantee: string; registration: string }[];
+  dataAuthorizations: { grantee: string; registration: string; modes: string[] }[];
   calls: [string, any, any?][];
   ctx: (params?: Record<string, unknown>) => any;
 }
@@ -117,7 +117,7 @@ function setup(): Setup {
       case 'data-authorizations.getForApp':
         return s.dataAuthorizations
           .filter(a => a.grantee === args.appUri)
-          .map(a => ({ 'interop:hasDataRegistration': a.registration }));
+          .map(a => ({ 'interop:hasDataRegistration': a.registration, 'interop:accessMode': a.modes }));
       case 'webacl.resource.addRights':
         wac.apply(args.resourceUri, args.additionalRights || args.newRights, true);
         return undefined;
@@ -313,7 +313,7 @@ describe('files and collections an app can reach', () => {
 
   test('a data grant the owner approved on the files container stays', async () => {
     const s = setup();
-    s.dataAuthorizations.push({ grantee: appA, registration: FILES });
+    s.dataAuthorizations.push({ grantee: appA, registration: FILES, modes: ['acl:Read', 'acl:Write'] });
     // The data grant's WebACL rights (data-authorizations.mts): the same triples as the old special-rights grant
     s.wac.apply(
       FILES,
@@ -335,6 +335,23 @@ describe('files and collections an app can reach', () => {
       appCreatorGroupUri(owner, appA),
       appCollectionsGroupUri(owner, appA)
     ]);
+  });
+
+  test('a read-only data grant on the files container keeps read, and the old write goes', async () => {
+    const s = setup();
+    s.dataAuthorizations.push({ grantee: appA, registration: FILES, modes: ['acl:Read'] });
+    // The read-only data grant's triples, and the old special-rights grant on top
+    s.wac.apply(FILES, { user: { uri: appA, read: true }, default: { user: { uri: appA, read: true } } }, true);
+    s.wac.apply(
+      FILES,
+      { user: { uri: appA, write: true }, default: { user: { uri: appA, read: true, write: true } } },
+      true
+    );
+    s.authorizations.push({ grantee: appA, rights: [] });
+    await revoke(s, appA, []);
+    expect(s.wac.can(appA, OWNER_UPLOAD, 'read')).toBe(true);
+    expect(s.wac.can(appA, OWNER_UPLOAD, 'write')).toBe(false);
+    expect(s.wac.can(appA, FILES, 'write')).toBe(false);
   });
 
   test('capability-only authorizations give nothing on files or collections', async () => {

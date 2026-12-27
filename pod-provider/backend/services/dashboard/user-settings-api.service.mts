@@ -44,6 +44,8 @@ import {
 import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/moderation-lists.mts';
 import { sameIri } from '../../lib/actor-binding.mts';
 import { cannotDisable, countOpenIncidents } from '../../lib/provider-pods.mts';
+import { podCreationDates } from '../../lib/pod-created-at.mts';
+import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
 import { readLastActivity } from '../../utils/pod-activity.mts';
 import {
@@ -637,7 +639,8 @@ interface PodAccount {
   createdAt?: string;
   'dc:created'?: string;
   created_at?: string;
-  tombstone?: boolean;
+  /** Set when the account was deleted: SemApps keeps the record, so that nobody else takes the name. */
+  deletedAt?: string;
   suspended?: boolean;
   deactivated?: boolean;
   group?: unknown;
@@ -781,6 +784,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   mrfCircuit: CircuitBreaker;
   reportBridgeCircuit: CircuitBreaker;
   _announcements: Announcement[];
+  _podDates: PodDateCache;
   _invitations: Invitation[];
   _auditLog: AuditEntry[];
   _moderationDecisions: ModerationDecision[];
@@ -1165,6 +1169,7 @@ export const UserSettingsApiService = {
 
     // In-memory stores for provider-level data (file-backed on mutations)
     this._announcements = [];
+    this._podDates = new Map();
     this._invitations = [];
     this._auditLog = [];
     this._moderationDecisions = [];
@@ -1597,11 +1602,10 @@ export const UserSettingsApiService = {
       let newThisMonth = 0;
 
       try {
-        const accounts = await ctx.call<PodAccount[]>('auth.account.find');
+        const accounts = await this.findCurrentAccounts(ctx);
         totalPods = accounts.length;
 
-        for (const account of accounts) {
-          const created = account.createdAt || account['dc:created'] || account.created_at;
+        for (const created of await this.podCreationDates(ctx, accounts)) {
           if (created) {
             if (created >= oneWeekAgo) newThisWeek++;
             if (created >= oneMonthAgo) newThisMonth++;
@@ -1639,23 +1643,24 @@ export const UserSettingsApiService = {
 
       let accounts: PodAccount[] = [];
       try {
-        accounts = await ctx.call<PodAccount[]>('auth.account.find');
+        accounts = await this.findCurrentAccounts(ctx);
       } catch (err) {
         throw new MoleculerError(`Could not fetch pod list: ${(err as Error).message}`, 502, 'UPSTREAM_ERROR');
       }
 
-      const { disabled, incidents, lastActive } = await this.readPodDetails(
-        ctx,
-        accounts.map(a => a.webId || a['@id']).filter((id): id is string => Boolean(id))
-      );
-
+      const [dates, { disabled, incidents, lastActive }] = await Promise.all([
+        this.podCreationDates(ctx, accounts),
+        this.readPodDetails(
+          ctx,
+          accounts.map(a => a.webId || a['@id']).filter((id): id is string => Boolean(id))
+        )
+      ]);
       const pods = accounts
-        .filter(a => !a.tombstone)
-        .map(a => ({
+        .map((a, index) => ({
           webId: a.webId || a['@id'],
           username: a.username || a.preferredUsername,
           email: a.email,
-          createdAt: a.createdAt || a['dc:created'] || a.created_at,
+          createdAt: dates[index],
           suspended: a.suspended === true || a.deactivated === true,
           ...this.describePod(a, webId, { disabled, incidents, lastActive })
         }))
@@ -9641,10 +9646,8 @@ export const UserSettingsApiService = {
       const target = typeof input.webId === 'string' ? input.webId.trim() : '';
       if (!target || target.length > 2048) throw new MoleculerError('webId is required', 400, 'VALIDATION_ERROR');
 
-      const account = await ctx.call<(PodAccount & { deletedAt?: unknown }) | null>('auth.account.findByWebId', {
-        webId: target
-      });
-      if (!account || account.webId !== target || account.deletedAt || account.tombstone) {
+      const account = await ctx.call<PodAccount | null>('auth.account.findByWebId', { webId: target });
+      if (!account || account.webId !== target || account.deletedAt) {
         throw new MoleculerError('Pod not found', 404, 'POD_NOT_FOUND');
       }
       // Enabling is always allowed, so a Pod disabled before it became a provider's can be brought back.
@@ -10420,6 +10423,27 @@ export const UserSettingsApiService = {
           error: String((error as ErrorFields | null)?.message || 'sync_failed')
         };
       }
+    },
+
+    /** The provider's accounts, without the deleted ones: their records stay for a year, but their Pods are gone. */
+    async findCurrentAccounts(this: UserSettingsApiServiceThis, ctx: UserSettingsContext): Promise<PodAccount[]> {
+      const accounts = await ctx.call<PodAccount[]>('auth.account.find');
+      return accounts.filter(account => !account.deletedAt);
+    },
+
+    /** When each account's Pod was created, in the same order (lib/pod-created-at.mts). */
+    async podCreationDates(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, accounts: PodAccount[]) {
+      // One line for all of them: with the store down, every older Pod fails.
+      const failures: string[] = [];
+      const dates = await podCreationDates(accounts, {
+        call: (action, params, opts) => ctx.call(action, params, opts),
+        cache: this._podDates,
+        onError: (webId, error) => failures.push(`${webId}: ${(error as Error)?.message}`)
+      });
+      if (failures.length > 0) {
+        this.logger.warn(`[Dashboard] Creation date not read for ${failures.length} Pod(s), first ${failures[0]}`);
+      }
+      return dates;
     },
 
     async runAtprotoAutoSyncSweep(this: UserSettingsApiServiceThis) {

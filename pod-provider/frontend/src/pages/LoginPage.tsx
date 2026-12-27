@@ -585,9 +585,15 @@ interface LogInFormProps {
   onLogin?: () => void;
   interactionId: string | null;
   redirectTarget: string;
+  /** The site an app sign-in goes to, as the Pod's OIDC provider named it. */
+  appHost?: string | null;
 }
 
-const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) => {
+// A host name, with an optional port: nothing else from the address is shown.
+const APP_HOST =
+  /^(?=.{1,253}(?::\d{1,5})?$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?$/i;
+
+const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFormProps) => {
   const translate = useTranslate();
   const login = useLogin();
   const notify = useNotify();
@@ -744,6 +750,13 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }: LogInFormProps) =
           Log-In
         </Typography>
         <Typography sx={subtitleSx}>Join back in where you left off.</Typography>
+        {interactionId && (
+          <Typography sx={{ fontSize: 14, color: colors.muted, mb: 2, textAlign: 'center' }}>
+            {appHost && APP_HOST.test(appHost)
+              ? translate('app.helper.app_sign_in', { host: appHost })
+              : translate('app.helper.app_sign_in_unnamed')}
+          </Typography>
+        )}
 
         {podSession && (
           <>
@@ -1102,7 +1115,11 @@ const LoginPage = () => {
       redirectTarget={redirectTarget}
     />
   ) : (
-    <LogInForm interactionId={interactionId} redirectTarget={redirectTarget} />
+    <LogInForm
+      interactionId={interactionId}
+      redirectTarget={redirectTarget}
+      appHost={interactionId ? searchParams.get('app_host') : null}
+    />
   );
 };
 

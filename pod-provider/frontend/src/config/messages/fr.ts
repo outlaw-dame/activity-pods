@@ -310,6 +310,10 @@ export default {
         "L'application a été mise à jour et requiert maintenant les nouvelles autorisations ci-dessous",
       app_uploads:
         "Une application qui peut utiliser vos données peut aussi envoyer des photos et des vidéos dans votre espace. Elle ne voit et ne modifie que les fichiers et les collections qu'elle a ajoutés, et n'y a plus accès quand vous la retirez.",
+      app_sign_in:
+        "Une application sur %{host} vous demande de vous connecter. Continuez seulement si vous voulez l'utiliser.",
+      app_sign_in_unnamed:
+        "Une application vous demande de vous connecter. Continuez seulement si vous voulez l'utiliser.",
       invite_text_logged_out:
         "Un espace personnel est l'endroit où vous stockez vos données. Tout comme les comptes email, il est décentralisé, ce qui vous permet de choisir un fournisseur de confiance. Au lieu de créer un nouveau compte pour chaque nouvelle application, vous pourrez utiliser le même compte. Les applications compatibles stockeront les données dans votre espace.",
       invite_text_logged_in:

@@ -3,7 +3,9 @@ import en from './en';
 import es from './es';
 import fr from './fr';
 
-type Messages = { [key: string]: string | Messages };
+interface Messages {
+  [key: string]: string | Messages;
+}
 
 const flatten = (messages: Messages, prefix = ''): Record<string, string> =>
   Object.entries(messages).reduce<Record<string, string>>(

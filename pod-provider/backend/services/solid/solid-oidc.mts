@@ -66,6 +66,8 @@ interface OidcContext {
 interface OidcProvider {
   proxy: boolean;
   callback: () => unknown;
+  // oidc-provider is an EventEmitter (Koa application); only its server_error event is used.
+  on: (event: 'server_error', listener: (ctx: unknown, err: unknown) => void) => unknown;
   interactionDetails: (req: OidcRequest, res: ServerResponse) => Promise<Interaction>;
   interactionResult: (
     req: OidcRequest,

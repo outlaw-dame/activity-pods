@@ -25,9 +25,8 @@ test('logs the route, grant type, app and error, without the request body', () =
     request: { body: { refresh_token: 'secret-refresh-token' } }
   };
   const lines = logged(ctx, new TypeError('x is not a function'));
-  expect(lines).toHaveLength(1);
-  expect(lines[0][0]).toBe('[solid-oidc] server_error');
-  expect(lines[0][1]).toMatchObject({
+  expect(lines).toEqual([['[solid-oidc] server_error', expect.any(Object)]]);
+  expect(lines[0]?.[1]).toMatchObject({
     route: 'token',
     grantType: 'refresh_token',
     app: 'https://memory.example/app',

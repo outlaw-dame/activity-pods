@@ -151,7 +151,10 @@ describe('native Solid-OIDC → SAI consent → Group reservation over HTTP', ()
       },
       methods: {
         appSignInFencedAt: solidOidc.methods.appSignInFencedAt,
-        idTokenPredatesRemoval: solidOidc.methods.idTokenPredatesRemoval
+        idTokenPredatesRemoval: solidOidc.methods.idTokenPredatesRemoval,
+        // Logging whether a proof came with the request (DPoP not enforced) must never change the answer.
+        observeDpop: solidOidc.methods.observeDpop,
+        verifyDpopRequest: solidOidc.methods.verifyDpopRequest
       },
       actions: {
         authenticate: solidOidc.actions.authenticate,

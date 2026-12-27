@@ -105,6 +105,7 @@ interface OauthApiServiceThis {
   prefersHtml: (ctx: OauthApiContext) => boolean;
   setHtmlResponse: (ctx: OauthApiContext) => void;
   renderAuthorizePage: (context: Record<string, unknown>, state: AuthorizePageState) => string;
+  accountUsernameFor: (ctx: OauthApiContext, typed: string) => Promise<string>;
   escapeHtml: (value: unknown) => string;
   describeSpaceGrants: (scope: string) => string[];
   renderPermissions: (scope: string) => string;
@@ -369,13 +370,17 @@ export const OauthApiService = {
         throw new MoleculerError('username and password are required', 400, 'INVALID_REQUEST');
       }
 
+      // ATProto apps (Germ, Bluesky's) send people here knowing them by handle or DID, as Bluesky's sign-in page
+      // accepts them; map those to the account's username first. Emails and usernames pass through unchanged.
+      const loginName = await this.accountUsernameFor(ctx, username);
+
       let account;
       try {
         // auth.account.verify returns the authenticated record, including
         // email-login aliases. A separate findByUsername lookup can select
         // a different account or a tombstone after a concurrent mutation.
         account = await this.runSafely(() =>
-          ctx.call<OwnerAccount | null | undefined>('auth.account.verify', { username, password })
+          ctx.call<OwnerAccount | null | undefined>('auth.account.verify', { username: loginName, password })
         );
       } catch {
         throw new MoleculerError('Invalid credentials', 401, 'LOGIN_REQUIRED');
@@ -965,8 +970,8 @@ export const OauthApiService = {
       <form method="post" action="/oauth/session/login">
         <input type="hidden" name="request_uri" value="${requestUri}" />
         <input type="hidden" name="consent_challenge" value="${challenge}" />
-        <label>Username<input type="text" name="username" required /></label>
-        <label>Password<input type="password" name="password" required /></label>
+        <label>Handle, username or email<input type="text" name="username" autocomplete="username" autocapitalize="none" required /></label>
+        <label>Password<input type="password" name="password" autocomplete="current-password" required /></label>
         <div class="row"><button class="alt" type="submit">Sign In</button></div>
       </form>`}
       <hr style="border:0;border-top:1px solid #e5ebf5;margin:16px 0;" />
@@ -1039,6 +1044,29 @@ export const OauthApiService = {
       if (!lines.length) return '';
       const items = lines.map(line => `<li>${this.escapeHtml(line)}</li>`).join('');
       return `<p>This app is asking for access to spaces:</p><ul class="muted">${items}</ul>`;
+    },
+
+    /**
+     * The local username to check a password against: a handle (`alice.example.com`, `@alice.example.com`) or an
+     * ATProto DID is looked up in the account's identity binding; anything else (a username, an email) is used as
+     * typed. A name that matches no account is also used as typed, so the answer stays "Invalid credentials".
+     */
+    async accountUsernameFor(this: OauthApiServiceThis, ctx: OauthApiContext, typed: string): Promise<string> {
+      const name = typed.startsWith('@') && typed.indexOf('@', 1) === -1 ? typed.slice(1) : typed;
+      const isDid = /^did:(plc:[a-z2-7]{24}|web:[a-zA-Z0-9.-]+)$/u.test(name);
+      const isHandle = !isDid && !name.includes('@') && /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/u.test(name);
+      if (!isDid && !isHandle) return typed;
+      try {
+        const binding = await ctx.call<{ webId?: string | null } | null>(
+          isDid ? 'identitybindings.getByDid' : 'identitybindings.getByHandle',
+          isDid ? { atprotoDid: name } : { atprotoHandle: name.toLowerCase() }
+        );
+        if (!binding?.webId) return typed;
+        const owner = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId: binding.webId });
+        return typeof owner?.username === 'string' && owner.username ? owner.username : typed;
+      } catch {
+        return typed;
+      }
     },
 
     escapeHtml(value: unknown) {

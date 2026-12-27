@@ -9,11 +9,10 @@ import type { AutocompleteChangeDetails, AutocompleteChangeReason, AutocompleteP
 type OptionRenderer = (props: HTMLAttributes<HTMLLIElement>, record: RaRecord, selected: boolean) => ReactNode;
 
 /** See the ResourceSelectWithTagsProps typedef below. Any other prop goes to MUI's Autocomplete. */
-export interface ResourceSelectWithTagsProps
-  extends Omit<
-    Partial<AutocompleteProps<Identifier, true, false, false>>,
-    'onChange' | 'renderOption' | 'value' | 'options'
-  > {
+export interface ResourceSelectWithTagsProps extends Omit<
+  Partial<AutocompleteProps<Identifier, true, false, false>>,
+  'onChange' | 'renderOption' | 'value' | 'options'
+> {
   relationshipPredicate: string;
   labelTagPredicate: string;
   colorTagPredicate?: string;
@@ -220,7 +219,7 @@ const ResourceSelectWithTags = (props: ResourceSelectWithTagsProps) => {
           <Chip
             size="small"
             variant="outlined"
-            style={{ backgroundColor: tagColor, marginLeft: '9px' }}
+            style={{ backgroundColor: tagColor, ...(tagColor && { color: '#373737' }), marginLeft: '9px' }}
             label={tag[labelTagPredicate]}
           />
         </li>

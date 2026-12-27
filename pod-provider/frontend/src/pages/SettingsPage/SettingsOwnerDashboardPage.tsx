@@ -11,6 +11,7 @@ import LockIcon from '@mui/icons-material/Lock';
 import GavelIcon from '@mui/icons-material/Gavel';
 import LinkIcon from '@mui/icons-material/Link';
 import TuneIcon from '@mui/icons-material/Tune';
+import ContrastIcon from '@mui/icons-material/Contrast';
 import TranslateIcon from '@mui/icons-material/Translate';
 import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import AppsIcon from '@mui/icons-material/Apps';
@@ -22,6 +23,7 @@ import VpnKeyIcon from '@mui/icons-material/VpnKey';
 import Header from '../../common/Header';
 import useContactLink from '../../hooks/useContactLink';
 import SettingsItem from './SettingsItem';
+import { useColorChoice } from '../../config/colorMode';
 import { availableLocales } from '../../config/i18nProvider';
 
 const SettingsOwnerDashboardPage = () => {
@@ -30,6 +32,7 @@ const SettingsOwnerDashboardPage = () => {
   const authProvider = useAuthProvider();
   const navigate = useNavigate();
   const [locale] = useLocaleState();
+  const colorChoice = useColorChoice();
   const notify = useNotify();
   const [accountSettings, setAccountSettings] = useState<{ email?: string }>({});
 
@@ -85,6 +88,12 @@ const SettingsOwnerDashboardPage = () => {
             icon={<TranslateIcon />}
             label="app.setting.locale"
             value={availableLocales.find(l => l.locale === locale)?.name}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/appearance')}
+            icon={<ContrastIcon />}
+            label="app.setting.appearance"
+            value={translate(`app.setting.appearance_${colorChoice}`)}
           />
           <SettingsItem
             onClick={() => navigate('/settings/identity')}

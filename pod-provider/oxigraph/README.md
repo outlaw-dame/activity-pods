@@ -36,6 +36,8 @@ deployments use it by digest.
   refuses any dump without it. A backup dump opens the dataset writable (with the read-only reopen of patch 0001, a
   plain GET opens it read-only), so a write arriving during the nightly dump does not wait up to 60 s for the
   read-only instance to be upgraded.
+- `patches/0006-dataset-sizes.patch`: `GET /$/sizes` answers the bytes each dataset takes on the disk, from the file
+  system alone (no store is opened), for the provider's Storage card (`backend/utils/usage-sources.mts`).
 - `prepare-source.sh DIR`: fetches the pinned source, vendors and checks the crate, applies the patches. Then
   `docker build DIR`.
 - `smoke-test.sh IMAGE`: what CI checks before publishing.

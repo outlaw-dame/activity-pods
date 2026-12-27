@@ -322,6 +322,10 @@ function isEligibleMediaResource(resourceUri: string, resource: unknown) {
   if (mimeType && !isSupportedMediaMime(mimeType)) {
     return false;
   }
+  // A video's captions: a text file on the Pod, which the pipeline has nothing to do for.
+  if (normalizeMimeType(extractFirstString(resource, ['semapps:mimeType'])) === 'text/vtt') {
+    return false;
+  }
 
   const types = normalizeTypes(resource as MediaResource);
   if (types.some(type => SEMAPPS_FILE_TYPES.has(type))) {

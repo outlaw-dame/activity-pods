@@ -51,6 +51,7 @@ import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
 import { readLastActivity } from '../../utils/pod-activity.mts';
 import { describeUsage } from '../../lib/provider-usage.mts';
+import { readFederationTraffic } from '../../utils/usage-sources.mts';
 import { readTraffic } from '../../utils/pod-traffic.mts';
 import { podNameOf, readStorage } from '../../utils/pod-storage.mts';
 import {
@@ -236,9 +237,7 @@ interface AtprotoPreferences {
 
 /** The ATProto preferences of an account hosted here, read before a label push (see readHostedAtprotoPreferences). */
 type HostedAtprotoPreferencesRead =
-  | { status: 'read'; preferences: unknown[] }
-  | { status: 'skipped' }
-  | { status: 'failed' };
+  { status: 'read'; preferences: unknown[] } | { status: 'skipped' } | { status: 'failed' };
 
 /** The Mastodon-style settings (the "Sensitive content" section) the labels endpoint reads and changes. */
 const SENSITIVE_MEDIA_VALUES: ReadonlySet<string> = new Set(['hide', 'warn', 'off']);
@@ -1683,7 +1682,7 @@ export const UserSettingsApiService = {
       });
     },
 
-    /** How much data the Pods moved in the last 24 hours, and the disk they take (lib/provider-usage.mts). */
+    /** How much data went in and out in the last 24 hours and 30 days, and the room the Pods take (lib/provider-usage.mts). */
     async providerUsage(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
@@ -1694,10 +1693,13 @@ export const UserSettingsApiService = {
           this.logger.warn(`[Dashboard] ${what} not read: ${(error as Error)?.message}`);
           return null;
         };
-      const [accounts, traffic, storage] = await Promise.all([
+      const [accounts, traffic, storage, federation] = await Promise.all([
         this.findCurrentAccounts(ctx),
         readTraffic().catch(orNull('Bandwidth')),
-        readStorage().catch(orNull('Storage'))
+        readStorage().catch(orNull('Storage')),
+        readFederationTraffic({ baseUrl: this.settings.mrfAdminBaseUrl, token: this.settings.mrfAdminToken }).catch(
+          orNull('Federation traffic')
+        )
       ]);
       const names = new Map<string, string>();
       for (const account of accounts) {
@@ -1705,7 +1707,7 @@ export const UserSettingsApiService = {
         const name = podNameOf(pod);
         if (pod && name) names.set(name, pod);
       }
-      return describeUsage(names, traffic, storage);
+      return describeUsage(names, traffic, storage, federation);
     },
 
     async providerListPods(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -1759,7 +1761,9 @@ export const UserSettingsApiService = {
       try {
         await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
       } catch (error) {
-        this.logger.warn(`[Dashboard] A second ATProto sign-out of a disabled Pod failed: ${(error as Error)?.message}`);
+        this.logger.warn(
+          `[Dashboard] A second ATProto sign-out of a disabled Pod failed: ${(error as Error)?.message}`
+        );
       }
       this.recordAuditEvent(webId, 'disable_pod', { targetWebId: target });
       return { webId: target, disabled: true };
@@ -9892,10 +9896,14 @@ export const UserSettingsApiService = {
       return {
         // null when it couldn't be read, so the page offers neither Enable nor Disable on a guess.
         disabled: details.disabled ? details.disabled.has(webId) : null,
-        canDisable: cannotDisable({ webId, group: account.group }, {
-          self,
-          isProvider: id => this.isProviderActor(id)
-        }) === null,
+        canDisable:
+          cannotDisable(
+            { webId, group: account.group },
+            {
+              self,
+              isProvider: id => this.isProviderActor(id)
+            }
+          ) === null,
         group: Boolean(account.group),
         lastActiveAt: details.lastActive?.get(webId) ?? null,
         openIncidents: details.incidents.get(webId) ?? 0

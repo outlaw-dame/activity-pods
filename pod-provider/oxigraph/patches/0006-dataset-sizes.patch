@@ -1,0 +1,79 @@
+diff --git a/src/datasets.rs b/src/datasets.rs
+index 444c6ac..07cb4b8 100644
+--- a/src/datasets.rs
++++ b/src/datasets.rs
+@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
+ use std::fs;
+ use std::io;
+ use std::ops::Deref;
+-use std::path::PathBuf;
++use std::os::unix::fs::MetadataExt;
++use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -143,6 +144,14 @@ impl Datasets {
+         Ok(names)
+     }
+ 
++    /// The room each dataset takes on the disk, in bytes. Reads only the file system: no store is opened.
++    pub fn sizes(&self) -> io::Result<Vec<(String, u64)>> {
++        self.list()?
++            .into_iter()
++            .map(|name| folder_size(&self.path(&name)).map(|size| (name, size)))
++            .collect()
++    }
++
+     pub fn open_count(&self) -> usize {
+         self.lock().open.len()
+     }
+@@ -373,6 +382,26 @@ impl Datasets {
+     }
+ }
+ 
++/// Files that RocksDB, or the deletion of the dataset, removes meanwhile count for nothing.
++fn folder_size(dir: &Path) -> io::Result<u64> {
++    let entries = match fs::read_dir(dir) {
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
++        entries => entries?,
++    };
++    let mut bytes = 0;
++    for entry in entries {
++        let entry = entry?;
++        match entry.metadata() {
++            Ok(metadata) if metadata.is_dir() => bytes += folder_size(&entry.path())?,
++            // 512-byte blocks whatever the file system: RocksDB allocates its logs ahead of their length
++            Ok(metadata) => bytes += metadata.blocks() * 512,
++            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++            Err(e) => return Err(e),
++        }
++    }
++    Ok(bytes)
++}
++
+ fn mark_busy(state: &mut State, name: &str) -> Arc<Signal> {
+     let signal = Arc::new(Signal::default());
+     state.busy.insert(name.to_owned(), Arc::clone(&signal));
+diff --git a/src/http.rs b/src/http.rs
+index ecdc729..a7979ec 100644
+--- a/src/http.rs
++++ b/src/http.rs
+@@ -9,6 +9,7 @@ use oxigraph::io::{RdfFormat, RdfParser, RdfSerializer};
+ use oxigraph::model::{GraphName, NamedNode};
+ use oxigraph::store::{SerializerError, Store};
+ use serde_json::{Value, json};
++use std::collections::HashMap;
+ use std::fmt;
+ use std::io::{self, Read, Write};
+ use std::sync::Arc;
+@@ -73,6 +74,10 @@ fn route(app: &Arc<App>, request: &mut Request<Body>) -> Result<Response<Body>,
+             StatusCode::OK,
+             json!({ "datasets": app.datasets.list().map_err(internal_server_error)?.into_iter().map(dataset_json).collect::<Vec<_>>() }),
+         ),
++        (["$", "sizes"], "GET") => json_response(
++            StatusCode::OK,
++            json!({ "sizes": app.datasets.sizes().map_err(internal_server_error)?.into_iter().collect::<HashMap<_, _>>() }),
++        ),
+         (["$", "datasets"], "POST") => create_dataset(app, request),
+         (["$", "datasets", name], "GET") => {
+             if app.datasets.exists(name) {

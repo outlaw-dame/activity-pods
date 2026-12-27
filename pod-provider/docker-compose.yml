@@ -92,7 +92,7 @@ services:
   # The Pods' store: our Oxigraph build (pod-provider/oxigraph), which staging runs since Dec 14 2026.
   # Pinned by the digest the "Oxigraph image" workflow published from master.
   oxigraph:
-    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:a9c9201976e53ae58b7096113666d570a55ad8baf2b74e232f47f55be029032c
+    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:2d84bd1537f7045ec1b7b78ecf89a69bd2c53c2bfdbe553b952f018a0970a47d
     container_name: oxigraph
     volumes:
       - ./data/oxigraph:/data:z

@@ -8,9 +8,16 @@ const http: typeof import('node:http') = require('node:http');
 const net: typeof import('node:net') = require('node:net');
 const os: typeof import('node:os') = require('node:os');
 const path: typeof import('node:path') = require('node:path');
-const { createTrafficMeter, podNameInPath, readTraffic, trafficKey } = require('../utils/pod-traffic.mts');
+const {
+  createTrafficMeter,
+  podNameInPath,
+  readTraffic,
+  trafficDayKey,
+  trafficKey
+} = require('../utils/pod-traffic.mts');
 const { measureStorage, podNameOf, readStorage, saveStorageReading } = require('../utils/pod-storage.mts');
 const { describeUsage } = require('../lib/provider-usage.mts');
+const { readDatabaseSizes, readFederationTraffic, readStoredMedia } = require('../utils/usage-sources.mts');
 const { measuresHere } = require('../services/pod-storage.service.mts');
 const { UserSettingsApiService } = require('../services/dashboard/user-settings-api.service.mts');
 
@@ -22,12 +29,24 @@ const NOW = Date.parse('2026-12-27T14:30:00Z');
 function fakeRedis() {
   const hashes = new Map<string, Map<string, string>>();
   const strings = new Map<string, string>();
-  const state = { down: false };
+  const state = { down: false, daysFail: false };
   const hash = (key: string) => hashes.get(key) ?? hashes.set(key, new Map()).get(key)!;
   const client = {
     get: async (key: string) => strings.get(key) ?? null,
     hgetall: async (key: string) => Object.fromEntries(hashes.get(key) ?? []),
     hmget: async (key: string, ...fields: string[]) => fields.map(field => hashes.get(key)?.get(field) ?? null),
+    // The one script: a day's total from its hours (utils/pod-traffic.mts).
+    eval: async (_script: string, count: number, ...args: (string | number)[]) => {
+      if (state.daysFail) throw new Error('Connection is closed.');
+      const [day, first, ...hours] = args.slice(0, count) as string[];
+      const sum = (keys: string[], field: string) =>
+        keys.reduce((total, key) => total + Number(hashes.get(key)?.get(field) ?? 0), 0);
+      const both = (keys: string[]) => sum(keys, ':sent') + sum(keys, ':received');
+      if (both(hours) < both([day as string])) return 0;
+      for (const field of [':sent', ':received']) hash(day as string).set(field, String(sum(hours, field)));
+      if (!strings.has(first as string)) strings.set(first as string, String(args[count + 1]));
+      return 1;
+    },
     multi() {
       const steps: (() => void)[] = [];
       const multi = {
@@ -141,16 +160,79 @@ describe('the traffic meter', () => {
     expect(Number(hourNow().alice)).toBeGreaterThan(50_000);
   });
 
+  test('stops in time when Redis never answers', async () => {
+    let connects = 0;
+    const never = () => {
+      connects += 1;
+      return new Promise<never>(() => {});
+    };
+    const stuck = createTrafficMeter({ baseUrl: 'http://pods.example', redis: never, stopMs: 50 });
+    const listener = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) =>
+      stuck.track(req, res);
+    server.prependListener('request', listener);
+    await send('/alice');
+    server.off('request', listener);
+    // A stop signal can come twice.
+    const started = Date.now();
+    await expect(Promise.all([stuck.stop(), stuck.stop()])).resolves.toEqual([false, false]);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(connects).toBe(1);
+    await expect(meter.stop()).resolves.toBe(true);
+  });
+
   test('reads the last 24 hours, and none before measuring began', async () => {
     const traffic = await readTraffic({ redis: redis.connect, now: () => now });
     expect(traffic.hours).toHaveLength(24);
     expect(traffic.hours.slice(0, 22).every((hour: unknown) => hour === null)).toBe(true);
     expect(traffic.hours[23].at).toBe('2026-12-27T15:00:00.000Z');
     expect(traffic.averagePerHour).toBe(traffic.total);
+    // The day's total is what its three measured hours hold.
+    expect(traffic.days).toHaveLength(30);
+    expect(traffic.days.slice(0, 29).every((day: unknown) => day === null)).toBe(true);
+    expect(traffic.days[29].at).toBe('2026-12-27T00:00:00.000Z');
+    const hours = [NOW - HOUR, NOW, NOW + HOUR].map(at => redis.hashes.get(trafficKey(at)));
+    const sum = (field: string) => hours.reduce((total, hour) => total + Number(hour?.get(field) ?? 0), 0);
+    expect(traffic.days[29].sent).toBe(sum(':sent'));
+    expect(traffic.days[29].received).toBe(sum(':received'));
     const alice = traffic.pods.get('alice');
     expect(alice[22]).toBeGreaterThan(50_000);
     expect(alice[23]).toBeGreaterThan(50_000);
     await expect(readTraffic({ redis: fakeRedis().connect })).resolves.toBeNull();
+  });
+
+  test('adds up a day again when that failed, without a new request', async () => {
+    const day = trafficDayKey(NOW);
+    now = NOW + HOUR;
+    const before = Number(redis.hashes.get(day)?.get(':sent'));
+    redis.state.daysFail = true;
+    await send('/alice/photo');
+    await meter.flush();
+    expect(Number(redis.hashes.get(day)?.get(':sent'))).toBe(before);
+    redis.state.daysFail = false;
+    await meter.flush();
+    expect(Number(redis.hashes.get(day)?.get(':sent'))).toBeGreaterThan(before + 50_000);
+  });
+
+  test('has no days from before their totals were kept', async () => {
+    const hourly = fakeRedis();
+    const client = await hourly.connect();
+    await client.multi().set('apods:traffic-since', '2026-12-01T00:00:00Z').exec();
+    const { days } = await readTraffic({ redis: hourly.connect, now: () => NOW });
+    expect(days.every((day: unknown) => day === null)).toBe(true);
+  });
+
+  test('keeps a day after its hours are gone, and shows a measured day without requests as zero', async () => {
+    const day = trafficDayKey(NOW);
+    const before = redis.hashes.get(day)?.get(':sent');
+    redis.hashes.delete(trafficKey(NOW));
+    now = NOW + HOUR;
+    await send('/alice');
+    await meter.flush();
+    expect(redis.hashes.get(day)?.get(':sent')).toBe(before);
+    const { days } = await readTraffic({ redis: redis.connect, now: () => NOW + 2 * DAY });
+    expect(days[27].sent).toBe(Number(before));
+    expect(days[28]).toEqual({ at: '2026-12-28T00:00:00.000Z', sent: 0, received: 0 });
+    now = NOW;
   });
 });
 
@@ -218,7 +300,7 @@ describe('storage', () => {
     const { connect } = fakeRedis();
     const save = (at: number, used: number, pods: [string, number][]) =>
       saveStorageReading(
-        { used, total: 1000, repositories: true, pods: new Map(pods) },
+        { files: used, used, total: 1000, repositories: true, pods: new Map(pods), database: null, media: null },
         { redis: connect, now: () => at }
       );
     await expect(readStorage({ redis: connect, now: () => NOW })).resolves.toBeNull();
@@ -243,6 +325,102 @@ describe('storage', () => {
   });
 });
 
+test('adds up the uploads, the datasets and the media, and keeps the parts', async () => {
+  const { connect, hashes } = fakeRedis();
+  // A reading from before the parts were kept was about the disk alone.
+  hashes.set('apods:storage:2026-12-26', new Map(Object.entries({ ':used': '70', ':total': '1000', ':at': 'x' })));
+  await expect(readStorage({ redis: connect, now: () => NOW })).resolves.toMatchObject({
+    bytes: 70,
+    sources: { files: 70, database: null, media: null }
+  });
+  const reading = { files: 100, used: 400, total: 1000, repositories: true, pods: new Map([['alice', 90]]) };
+  const database = new Map([
+    ['alice', 20],
+    ['settings', 5]
+  ]);
+  await saveStorageReading({ ...reading, database, media: 300 }, { redis: connect, now: () => NOW });
+  const storage = await readStorage({ redis: connect, now: () => NOW });
+  expect(storage).toMatchObject({ bytes: 425, used: 400, sources: { files: 100, database: 25, media: 300 } });
+  expect(storage.days.slice(28).map((day: { bytes: number }) => day.bytes)).toEqual([70, 425]);
+  expect(storage.pods.get('alice')).toBe(110);
+  const usage = await describeUsage(new Map([['alice', 'https://pods.example/alice']]), null, storage);
+  expect(usage.storage.pods[0].bytes).toBe(110);
+  expect(usage.storage.other).toBe(315);
+});
+
+describe('the other servers', () => {
+  const answering = (status: number, body: unknown) => {
+    const calls: { url: string; authorization: string | undefined }[] = [];
+    const fetchImpl = async (url: string, init: { headers: Record<string, string> }) => {
+      calls.push({ url, authorization: init.headers.authorization });
+      return { ok: status < 300, status, json: async () => body };
+    };
+    return { calls, fetchImpl };
+  };
+  const store = { url: 'http://store:3030/', user: 'admin', password: 'secret' };
+  const media = { MEDIA_PIPELINE_INGRESS_URL: 'http://media:8090/internal/media/ingest', MEDIA_PIPELINE_TOKEN: 't' };
+  const federation = { baseUrl: 'http://sidecar:8080', token: 't' };
+
+  test('are asked with their own credentials', async () => {
+    const sizes = answering(200, { sizes: { alice: 5, bad: 'x' } });
+    expect([...(await readDatabaseSizes(store, sizes.fetchImpl))]).toEqual([['alice', 5]]);
+    expect(sizes.calls).toEqual([
+      { url: 'http://store:3030/$/sizes', authorization: `Basic ${Buffer.from('admin:secret').toString('base64')}` }
+    ]);
+    const stored = answering(200, { usage: { bytes: 9, objects: 1 } });
+    await expect(readStoredMedia(media, stored.fetchImpl)).resolves.toBe(9);
+    expect(stored.calls).toEqual([{ url: 'http://media:8090/internal/storage-usage', authorization: 'Bearer t' }]);
+  });
+
+  test('that are not set up, or too old to tell, are not counted', async () => {
+    const old = answering(404, null).fetchImpl;
+    await expect(readDatabaseSizes(store, old)).resolves.toBeNull();
+    await expect(readStoredMedia(media, old)).resolves.toBeNull();
+    await expect(readFederationTraffic({ ...federation, fetchImpl: old })).resolves.toBeNull();
+    const none = answering(200, {});
+    await expect(readStoredMedia({}, none.fetchImpl)).resolves.toBeNull();
+    await expect(readFederationTraffic({ ...federation, token: '', fetchImpl: none.fetchImpl })).resolves.toBeNull();
+    expect(none.calls).toEqual([]);
+  });
+
+  test('that fail are an error, so that they are asked again', async () => {
+    const failure = async (reading: Promise<unknown>) =>
+      reading.then(
+        () => null,
+        (error: Error) => error.message
+      );
+    expect(await failure(readDatabaseSizes(store, answering(500, null).fetchImpl))).toBe('/$/sizes answered 500');
+    expect(await failure(readStoredMedia(media, answering(200, { usage: null }).fetchImpl))).toBe(
+      'the media service has no reading yet'
+    );
+    const report = { traffic: { hours: [{ at: 'x', sent: -1, received: 0 }], days: [] } };
+    expect(await failure(readFederationTraffic({ ...federation, fetchImpl: answering(200, report).fetchImpl }))).toBe(
+      'unexpected traffic report'
+    );
+  });
+});
+
+test('adds the federation server to the totals and the charts, and keeps the parts apart', async () => {
+  const period = (sent: number) => ({ at: new Date(NOW - 2 * HOUR).toISOString(), sent, received: 0 });
+  const traffic = {
+    hours: [null, null, period(10)],
+    total: 10,
+    averagePerHour: 10,
+    days: [null, period(40)],
+    pods: new Map()
+  };
+  const federation = { hours: [null, period(200), period(400)], days: [period(1000), period(600)] };
+  const { bandwidth } = await describeUsage(new Map(), traffic, null, federation, NOW);
+  expect(bandwidth.hours).toEqual([null, period(200), period(410)]);
+  expect(bandwidth.days).toEqual([period(1000), period(640)]);
+  expect(bandwidth.total).toBe(610);
+  expect(bandwidth.averagePerHour).toBe(310);
+  expect(bandwidth.sources).toEqual({ pods: { day: 10, month: 40 }, federation: { day: 600, month: 1600 } });
+  const alone = await describeUsage(new Map(), traffic, null, null, NOW);
+  expect(alone.bandwidth.total).toBe(10);
+  expect(alone.bandwidth.sources.federation).toBeNull();
+});
+
 test('shows the five largest current Pods, and counts the rest as everything else', async () => {
   const names = ['a', 'b', 'c', 'd', 'e', 'f'];
   const accounts = new Map(names.map(name => [name, `https://pods.example/${name}`]));
@@ -252,7 +430,8 @@ test('shows the five largest current Pods, and counts the rest as everything els
   ]);
   const usage = await describeUsage(accounts, null, {
     measuredAt: 'now',
-    used: 2000,
+    bytes: 2000,
+    used: 1500,
     total: 5000,
     days: [],
     pods: sizes,
@@ -271,6 +450,7 @@ test('leaves out names in the traffic that are not Pods, and Pods that moved not
       hours: [null, hour],
       total: 90,
       averagePerHour: 90,
+      days: [null, { ...hour, at: 'day' }],
       pods: new Map([
         ['alice', [0, 30]],
         ['login', [0, 60]]
@@ -281,6 +461,7 @@ test('leaves out names in the traffic that are not Pods, and Pods that moved not
   expect(usage.bandwidth.pods).toEqual([
     { webId: 'https://pods.example/alice', name: 'alice', bytes: 30, history: [null, 30] }
   ]);
+  expect(usage.bandwidth.days).toEqual([null, { at: 'day', sent: 1, received: 1 }]);
 });
 
 test('names a Pod by its address', () => {

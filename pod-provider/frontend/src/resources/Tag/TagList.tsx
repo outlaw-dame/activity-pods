@@ -21,7 +21,7 @@ const TagList = () => {
           </Avatar>
         )}
         rowSx={(record, index) => ({
-          backgroundColor: 'white',
+          backgroundColor: 'background.paper',
           p: 1,
           pl: 2,
           mb: 1,

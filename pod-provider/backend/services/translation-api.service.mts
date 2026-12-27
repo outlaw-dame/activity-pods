@@ -5,12 +5,19 @@
  *  - GET  /api/translation            whether translation is on, which service does it, and the limits of a request
  *  - GET  /api/translation/languages  the languages it translates from and to
  *  - POST /api/translation            { texts, target, source?, format? } -> { translations: [{ text, source }], ... }
+ *  - PUT  /api/translation/own        { service, key?, url? }: the account's own service, used instead of the provider's
+ *  - DELETE /api/translation/own      back to the provider's
+ *
+ * An account's own key is encrypted in Postgres (utils/translation-own.mts), is never answered, and is only for that
+ * account. When their service fails the provider's does not step in: the texts would go somewhere they did not choose.
  *
  * The service's key stays here, and its server never sees who asked: only the texts and the languages are sent. An app
  * should say which service translated (`service` is in every answer), and must clean translated HTML as it cleans the
  * original. Translations are kept in memory for a day, so a post many people open is sent once; nothing is stored.
  */
+import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { resolveAtprotoSyncKeys } from '../lib/atproto-sync-secret.mts';
 import {
   MAX_CHARACTERS,
   MAX_TEXTS,
@@ -26,8 +33,22 @@ import type {
   TranslatedText,
   TranslationClient,
   TranslationFormat,
+  TranslationServiceId,
   TranslationSettings
 } from '../utils/translation.mts';
+import {
+  OwnTranslationStore,
+  fetchPublic,
+  isFreeDeepl,
+  openOwnTranslation,
+  ownTranslationError,
+  ownTranslationKey,
+  ownTranslationSettings,
+  readOwnTranslation,
+  sealOwnTranslation
+} from '../utils/translation-own.mts';
+import type { OwnTranslation, OwnTranslationRow } from '../utils/translation-own.mts';
+import type { PoolLike } from '../utils/notifications-store.mts';
 import { takeCharacters } from '../utils/translation-usage.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import type { InvitationRedis } from '../utils/provider-invitations.mts';
@@ -38,6 +59,8 @@ const { MoleculerError } = moleculer.Errors;
 const DAY_MS = 86_400_000;
 /** Kept translations: at most this many characters (source and translation), the least recently used leave first. */
 const MAX_KEPT_CHARACTERS = 5_000_000;
+/** Accounts whose own service is kept ready in memory; the others are read again when they translate. */
+const MAX_OWN_ENGINES = 500;
 
 interface ApiContext {
   params: Record<string, unknown>;
@@ -53,31 +76,51 @@ interface Kept {
   characters: number;
   until: number;
 }
+/** One service in use: the provider's, or an account's own. */
+interface Engine {
+  /** Null is the provider's. An account's translations are kept for that account only. */
+  own: { account: string; row: OwnTranslationRow; details: OwnTranslation } | null;
+  settings: TranslationSettings;
+  client: TranslationClient;
+  offered: { languages: ServiceLanguage[]; until: number } | null;
+}
+interface OwnTranslations {
+  store: Pick<OwnTranslationStore, 'get' | 'set' | 'remove'>;
+  key: Buffer;
+  close?: () => Promise<void>;
+}
 interface TranslationApiThis {
-  settings: { routePath: string; baseUrl: string };
+  settings: { routePath: string; baseUrl: string; pgUrl: string; ownKeys: boolean };
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
-  translation: TranslationSettings | null;
-  client: TranslationClient | null;
+  /** The provider's service; null when it has none. */
+  provider: Engine | null;
+  /** Null when accounts can't set their own. */
+  ownTranslations: OwnTranslations | null;
+  ownEngines: Map<string, Engine>;
   /** Set by tests; the shared connection otherwise. */
   usageRedis?: () => Promise<InvitationRedis>;
   kept: Map<string, Kept>;
   keptCharacters: number;
-  offered: { languages: ServiceLanguage[]; until: number } | null;
   requireAccount: (ctx: ApiContext) => Promise<string>;
-  requireClient: () => { settings: TranslationSettings; client: TranslationClient };
-  languages: () => Promise<ServiceLanguage[]>;
+  requireOwnTranslations: () => OwnTranslations;
+  /** Tests replace it. */
+  createClient: typeof createTranslationClient;
+  ownRow: (account: string) => Promise<OwnTranslationRow | null>;
+  ownEngine: (account: string, row: OwnTranslationRow, details: OwnTranslation) => Engine;
+  engineFor: (account: string) => Promise<Engine>;
+  statusFor: (account: string) => Promise<Record<string, unknown>>;
+  languages: (engine: Engine) => Promise<ServiceLanguage[]>;
   recall: (key: string) => TranslatedText | null;
   keep: (key: string, original: string, translated: TranslatedText) => void;
-  fail: (error: unknown) => never;
+  fail: (error: unknown, engine: Engine) => never;
 }
 
 const invalid = (message: string) => new MoleculerError(message, 400, 'INVALID_INPUT');
 const unsupported = (message: string) => new MoleculerError(message, 422, 'TRANSLATION_LANGUAGE_UNSUPPORTED');
-const serviceInfo = (settings: TranslationSettings) => ({
-  id: settings.service,
-  ...TRANSLATION_SERVICES[settings.service]
-});
+const serviceInfo = (service: TranslationServiceId) => ({ id: service, ...TRANSLATION_SERVICES[service] });
+const keyLost = () =>
+  new MoleculerError('Your translation key can no longer be read, please enter it again', 422, 'TRANSLATION_KEY_LOST');
 
 function readTexts(value: unknown): string[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_TEXTS) {
@@ -95,19 +138,43 @@ export const TranslationApiService = {
   dependencies: ['api'],
   settings: {
     routePath: '/api/translation',
-    baseUrl: (process.env.SEMAPPS_HOME_URL || '').replace(/\/+$/u, '')
+    baseUrl: (process.env.SEMAPPS_HOME_URL || '').replace(/\/+$/u, ''),
+    pgUrl: process.env.NOTIFICATIONS_PG_URL || process.env.DATABASE_URL || '',
+    ownKeys: (process.env.TRANSLATION_OWN_KEYS || '').trim().toLowerCase() !== 'false'
   },
   created(this: TranslationApiThis) {
     this.kept = new Map();
     this.keptCharacters = 0;
-    this.offered = null;
+    this.ownTranslations = null;
+    this.ownEngines = new Map();
+    this.createClient = createTranslationClient;
     const { settings, problem } = readTranslationSettings();
-    this.translation = settings;
-    this.client = settings && createTranslationClient(settings);
+    this.provider = settings && { own: null, settings, client: createTranslationClient(settings), offered: null };
     if (problem) this.logger.error(`[Translation] Off: ${problem}`);
     if (settings) this.logger.info(`[Translation] On, with ${TRANSLATION_SERVICES[settings.service].name}`);
   },
   async started(this: TranslationApiThis) {
+    if (this.settings.ownKeys && this.settings.pgUrl) {
+      const { Pool } = createRequire(import.meta.url)('pg') as {
+        Pool: new (config: object) => PoolLike & { on: (event: string, listener: (error: Error) => void) => void };
+      };
+      const pool = new Pool({
+        connectionString: this.settings.pgUrl,
+        max: 2,
+        connectionTimeoutMillis: 5000,
+        idleTimeoutMillis: 30_000,
+        query_timeout: 10_000,
+        allowExitOnIdle: true
+      });
+      pool.on('error', error => this.logger.error(`[Translation] Postgres: ${error.message}`));
+      this.ownTranslations = {
+        store: new OwnTranslationStore(pool),
+        key: ownTranslationKey(resolveAtprotoSyncKeys().current),
+        close: async () => pool.end?.()
+      };
+    } else {
+      this.logger.info('[Translation] Accounts cannot add their own key (TRANSLATION_OWN_KEYS, NOTIFICATIONS_PG_URL)');
+    }
     await this.broker.call('api.addRoute', {
       route: {
         name: 'translation-api',
@@ -126,28 +193,79 @@ export const TranslationApiService = {
         aliases: {
           'GET /': 'translation-api.status',
           'GET /languages': 'translation-api.languages',
-          'POST /': 'translation-api.translate'
+          'POST /': 'translation-api.translate',
+          'PUT /own': 'translation-api.setOwn',
+          'DELETE /own': 'translation-api.removeOwn'
         }
       },
       toBottom: false
     });
   },
+  async stopped(this: TranslationApiThis) {
+    await this.ownTranslations?.close?.().catch(() => undefined);
+  },
   actions: {
     async status(this: TranslationApiThis, ctx: ApiContext) {
-      await this.requireAccount(ctx);
-      return {
-        available: Boolean(this.translation),
-        service: this.translation && serviceInfo(this.translation),
-        limits: { texts: MAX_TEXTS, characters: MAX_CHARACTERS }
-      };
+      return this.statusFor(await this.requireAccount(ctx));
+    },
+
+    /** Checked with the service before it is kept, so a mistyped key is told at once. */
+    async setOwn(this: TranslationApiThis, ctx: ApiContext) {
+      const account = await this.requireAccount(ctx);
+      const { store, key } = this.requireOwnTranslations();
+      const details = readOwnTranslation(ctx.params);
+      await enforceUserRateLimit(ctx, 'translation_own_key', account, this.logger);
+
+      const row = { service: details.service, sealed: sealOwnTranslation(key, account, details) };
+      const engine = this.ownEngine(account, row, details);
+      const offered = await this.languages(engine);
+      if (details.service === 'libretranslate') {
+        // Its list of languages is open to anyone: only a translation tells whether it takes the key.
+        const from = offered.find(language => language.targets?.some(target => target !== language.code));
+        const target = from?.targets?.find(each => each !== from.code);
+        if (!from || !target) throw ownTranslationError(null, details.service);
+        try {
+          await engine.client.translate({ texts: ['OK'], source: from.code, target, format: 'text' });
+        } catch (error) {
+          return this.fail(error, engine);
+        }
+      }
+      try {
+        await store.set(account, row);
+      } catch (error) {
+        this.logger.error(`[Translation] An account's own service was not saved: ${(error as Error)?.message}`);
+        throw new MoleculerError('Your key could not be saved, please try again', 503, 'TRANSLATION_UNAVAILABLE');
+      }
+      return this.statusFor(account);
+    },
+
+    async removeOwn(this: TranslationApiThis, ctx: ApiContext) {
+      const account = await this.requireAccount(ctx);
+      const { store } = this.requireOwnTranslations();
+      try {
+        await store.remove(account);
+      } catch (error) {
+        this.logger.error(`[Translation] An account's own service was not removed: ${(error as Error)?.message}`);
+        throw new MoleculerError('Your key could not be removed, please try again', 503, 'TRANSLATION_UNAVAILABLE');
+      }
+      this.ownEngines.delete(account);
+      return this.statusFor(account);
+    },
+
+    /** Called when an account is deleted (services/management.mts); not on the API. */
+    forgetAccount: {
+      visibility: 'public',
+      async handler(this: TranslationApiThis, ctx: { params: { webId: string } }) {
+        this.ownEngines.delete(ctx.params.webId);
+        await this.ownTranslations?.store.remove(ctx.params.webId);
+      }
     },
 
     async languages(this: TranslationApiThis, ctx: ApiContext) {
-      await this.requireAccount(ctx);
-      const { settings } = this.requireClient();
-      const offered = await this.languages();
+      const engine = await this.engineFor(await this.requireAccount(ctx));
+      const offered = await this.languages(engine);
       return {
-        service: serviceInfo(settings),
+        service: serviceInfo(engine.settings.service),
         languages: offered.map(({ code, name, source, target }) => ({
           tag: canonicalTag(code) ?? code,
           name,
@@ -159,7 +277,6 @@ export const TranslationApiService = {
 
     async translate(this: TranslationApiThis, ctx: ApiContext) {
       const account = await this.requireAccount(ctx);
-      const { settings, client } = this.requireClient();
 
       const texts = readTexts(ctx.params.texts);
       const format = (ctx.params.format ?? 'text') as TranslationFormat;
@@ -169,7 +286,9 @@ export const TranslationApiService = {
       if (named !== null && !canonicalTag(named)) throw invalid('source must be a language tag, or left out');
       await enforceUserRateLimit(ctx, 'translation', account, this.logger);
 
-      const offered = await this.languages();
+      const engine = await this.engineFor(account);
+      const { settings, client, own } = engine;
+      const offered = await this.languages(engine);
       const target = matchLanguage(ctx.params.target, offered.filter(l => l.target).map(l => l.code));
       if (!target) throw unsupported('This language is not one the translation service translates to');
       // A post's stated language can be one the service does not know by that name: then it detects the language.
@@ -181,24 +300,28 @@ export const TranslationApiService = {
 
       // Nothing to translate in an empty text, or in one already in the asked language.
       const asIs = (text: string) => !text.trim() || source === target;
-      const keyOf = (text: string) => hashIdentifier(JSON.stringify([source, target, format, text]));
+      // What came from someone's own key is theirs, and a new key or service starts afresh.
+      const scope = own && [own.account, own.row.sealed];
+      const keyOf = (text: string) => hashIdentifier(JSON.stringify([scope, source, target, format, text]));
       const results = texts.map(text =>
         asIs(text) ? { text, source: canonicalTag(source) } : this.recall(keyOf(text))
       );
       const missing = [...new Set(texts.filter((_text, index) => !results[index]))];
 
       if (missing.length > 0) {
-        const giveBack = await takeCharacters(
-          account,
-          missing.reduce((sum, text) => sum + text.length, 0),
-          { ...settings, redis: this.usageRedis ?? providerInvitationRedis }
-        );
+        const giveBack = own
+          ? null
+          : await takeCharacters(
+              account,
+              missing.reduce((sum, text) => sum + text.length, 0),
+              { ...settings, redis: this.usageRedis ?? providerInvitationRedis }
+            );
         let fresh: TranslatedText[];
         try {
           fresh = await client.translate({ texts: missing, source, target, format });
         } catch (error) {
-          if (!translationError(error).data.billed) await giveBack();
-          return this.fail(error);
+          if (!translationError(error).data.billed) await giveBack?.();
+          return this.fail(error, engine);
         }
         const byText = new Map(missing.map((text, index) => [text, fresh[index] as TranslatedText]));
         for (const [text, translated] of byText) this.keep(keyOf(text), text, translated);
@@ -207,7 +330,7 @@ export const TranslationApiService = {
         });
       }
 
-      return { service: serviceInfo(settings), target: canonicalTag(target) ?? target, translations: results };
+      return { service: serviceInfo(settings.service), target: canonicalTag(target) ?? target, translations: results };
     }
   },
   methods: {
@@ -232,23 +355,77 @@ export const TranslationApiService = {
       }
       return account;
     },
-    requireClient(this: TranslationApiThis) {
-      if (!this.translation || !this.client) {
+    requireOwnTranslations(this: TranslationApiThis) {
+      if (!this.ownTranslations) {
+        throw new MoleculerError('This provider does not take personal translation keys', 409, 'TRANSLATION_OWN_OFF');
+      }
+      return this.ownTranslations;
+    },
+    async ownRow(this: TranslationApiThis, account: string) {
+      if (!this.ownTranslations) return null;
+      try {
+        return await this.ownTranslations.store.get(account);
+      } catch (error) {
+        // Not the provider's service instead: this account may have chosen another for its texts.
+        this.logger.error(`[Translation] Personal keys can't be read: ${(error as Error)?.message}`);
+        throw new MoleculerError('Translation is not available right now', 503, 'TRANSLATION_UNAVAILABLE');
+      }
+    },
+    ownEngine(this: TranslationApiThis, account: string, row: OwnTranslationRow, details: OwnTranslation) {
+      const settings = ownTranslationSettings(details, this.provider?.settings.timeoutMs);
+      const client = this.createClient(settings, details.url === null ? {} : { fetchImpl: fetchPublic });
+      return { own: { account, row, details }, settings, client, offered: null };
+    },
+    /** The account's own service when it has one, else the provider's. */
+    async engineFor(this: TranslationApiThis, account: string) {
+      const row = await this.ownRow(account);
+      if (!row) {
+        this.ownEngines.delete(account);
+        if (this.provider) return this.provider;
         throw new MoleculerError('Translation is not set up on this provider', 503, 'TRANSLATION_OFF');
       }
-      return { settings: this.translation, client: this.client };
+      // Read each time, so a key replaced or removed through another process of the backend counts here at once.
+      const ready = this.ownEngines.get(account);
+      if (ready?.own?.row.sealed === row.sealed) return ready;
+      const details = openOwnTranslation(this.requireOwnTranslations().key, account, row.sealed);
+      if (!details) throw keyLost();
+      const engine = this.ownEngine(account, row, details);
+      this.ownEngines.delete(account);
+      this.ownEngines.set(account, engine);
+      if (this.ownEngines.size > MAX_OWN_ENGINES) this.ownEngines.delete(this.ownEngines.keys().next().value as string);
+      return engine;
     },
-    async languages(this: TranslationApiThis) {
-      if (this.offered && this.offered.until > Date.now()) return this.offered.languages;
-      const { client } = this.requireClient();
+    async statusFor(this: TranslationApiThis, account: string) {
+      const row = await this.ownRow(account);
+      const details = row && openOwnTranslation(this.requireOwnTranslations().key, account, row.sealed);
+      const inUse = row ? row.service : (this.provider?.settings.service ?? null);
+      return {
+        available: Boolean(inUse),
+        service: inUse && serviceInfo(inUse),
+        providerService: this.provider && serviceInfo(this.provider.settings.service),
+        // `readable` is false when the key has to be entered again; the key itself is never answered.
+        own: row && {
+          service: serviceInfo(row.service),
+          url: details?.url ?? null,
+          free: Boolean(details && isFreeDeepl(details)),
+          readable: Boolean(details)
+        },
+        ownServices: this.ownTranslations
+          ? (Object.keys(TRANSLATION_SERVICES) as TranslationServiceId[]).map(serviceInfo)
+          : [],
+        limits: { texts: MAX_TEXTS, characters: MAX_CHARACTERS }
+      };
+    },
+    async languages(this: TranslationApiThis, engine: Engine) {
+      if (engine.offered && engine.offered.until > Date.now()) return engine.offered.languages;
       try {
-        const languages = await client.languages();
-        this.offered = { languages, until: Date.now() + DAY_MS };
+        const languages = await engine.client.languages();
+        engine.offered = { languages, until: Date.now() + DAY_MS };
         return languages;
       } catch (error) {
         // Languages are only ever added: a list from yesterday is better than no translation.
-        if (this.offered) return this.offered.languages;
-        return this.fail(error);
+        if (engine.offered) return engine.offered.languages;
+        return this.fail(error, engine);
       }
     },
     recall(this: TranslationApiThis, key: string) {
@@ -276,8 +453,8 @@ export const TranslationApiService = {
       }
     },
     /** Logs what went wrong, never the texts, and answers the app. */
-    fail(this: TranslationApiThis, error: unknown): never {
-      const answer = translationError(error);
+    fail(this: TranslationApiThis, error: unknown, { own, settings }: Engine): never {
+      const answer = own ? ownTranslationError(error, settings.service) : translationError(error);
       this.logger.warn(`[Translation] ${answer.type}: ${(error as Error)?.message}`);
       throw answer;
     }

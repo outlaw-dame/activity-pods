@@ -35,6 +35,7 @@
  *   moderation_list_write  600 / user / hour   (create, change or delete a moderation list, add or remove members)
  *   moderation_list_read   300 / user / hour   (read a moderation list elsewhere, when not cached)
  *   translation            600 / user / hour   (translate texts; characters have their own daily limits)
+ *   translation_own_key     20 / user / hour   (set an own translation key, tried with its service)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -109,7 +110,8 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   moderation_list_write: { windowSec: 3_600, max: 600 }, // 600 list changes / user / hour
   moderation_list_read: { windowSec: 3_600, max: 300 }, // 300 lists elsewhere read / user / hour
   // Translation (services/translation-api.service.mts); how much is translated is limited in characters a day.
-  translation: { windowSec: 3_600, max: 600 } // 600 translation requests / user / hour
+  translation: { windowSec: 3_600, max: 600 }, // 600 translation requests / user / hour
+  translation_own_key: { windowSec: 3_600, max: 20 } // 20 tries of an own translation key / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

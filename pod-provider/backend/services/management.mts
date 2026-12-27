@@ -211,6 +211,17 @@ export const ManagementService = {
             );
         }
 
+        // Their own translation key, if they set one.
+        if (this.broker.registry.hasService('translation-api')) {
+          await ctx
+            .call('translation-api.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(
+                `[management] translation key not cleared for a deleted account: ${(error as Error)?.message}`
+              )
+            );
+        }
+
         // Delete uploads.
         const uploadsPath = path.join('./uploads/', username);
         await fs.promises.rm(uploadsPath, { recursive: true, force: true });

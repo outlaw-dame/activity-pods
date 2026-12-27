@@ -10,6 +10,7 @@ import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
 import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
 import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
+import { installOidcAppApproval, redirectHost } from '../../utils/oidc-app-approval.mts';
 
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
 interface WebErrorsUsed {
@@ -68,7 +69,9 @@ interface OidcProvider {
 /** The parts of the service the actions, the methods and the lifecycle handlers use. */
 interface SolidOidcServiceThis {
   settings: { baseUrl: string; frontendUrl: string; redisUrl: string; cookieSecret: string };
-  broker: { call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T> };
+  broker: {
+    call: <T = unknown>(action: string, params?: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+  };
   dpopRedis: Redis | null;
   oidc: OidcProvider | null;
   verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
@@ -146,6 +149,14 @@ export const SolidOidcService = {
     installOidcCredentialFence(config, {
       interactionPolicy,
       call: (action, params) => this.broker.call(action, params)
+    });
+
+    // A remembered sign-in reaches an app silently only once the person approved that app on their Pod. Any other
+    // app gets the login page, which names it, and needs the person's click.
+    installOidcAppApproval(config, {
+      Check: interactionPolicy.Check,
+      isApproved: (podOwner, appUri) =>
+        this.broker.call('app-registrations.isRegistered', { appUri, podOwner }, { timeout: 5000, retries: 0 })
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -353,6 +364,9 @@ export const SolidOidcService = {
         const login = new URL('login', this.settings.frontendUrl);
         login.searchParams.set('interaction_id', interaction.uid);
         login.searchParams.set('client_id', interaction.params.client_id as string);
+        // The site the sign-in goes to, for the login page to name.
+        const appHost = redirectHost(interaction.params.redirect_uri) ?? redirectHost(interaction.params.client_id);
+        if (appHost) login.searchParams.set('app_host', appHost);
         login.searchParams.set('redirect', interaction.returnTo);
         if (interaction.params.is_signup === 'true' && req.$params.enrolled !== '1') {
           login.searchParams.set('signup', 'true');

@@ -306,6 +306,8 @@ export default {
       authorize_upgrade: 'The app has been updated and now requires the following additional authorizations',
       app_uploads:
         'An app that can use your data can also upload photos and videos to your Pod. It can see and change only the files and collections it added, and loses access to them when you remove the app.',
+      app_sign_in: 'An app at %{host} is asking you to sign in. Continue only if you meant to use it.',
+      app_sign_in_unnamed: 'An app is asking you to sign in. Continue only if you meant to use it.',
       invite_text_logged_out:
         "A personal data space is in some way similar to an email account; It's decentralized, so you can choose where your personal data is stored. Instead of creating a new account for every new app, you can login to compatible apps using your data space account. Apps then store your data in your data space.",
       invite_text_logged_in:

@@ -698,8 +698,10 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
     promote?: CallHandler;
     actor?: object;
     addRights?: (params: any, anonRead: Set<string>) => unknown;
+    /** What webacl.resource.hasRights says yes to: "<webId> <right> <resourceUri>". */
+    rights?: string[];
   }
-  const makePod = ({ promote = () => ({ queued: true }), actor = {}, addRights }: PodOptions = {}) => {
+  const makePod = ({ promote = () => ({ queued: true }), actor = {}, addRights, rights = [] }: PodOptions = {}) => {
     const anonRead = new Set<string>();
     const calls: Call[] = [];
     const handlers: Record<string, CallHandler> = {
@@ -712,6 +714,10 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
         ? params => addRights(params, anonRead)
         : ({ resourceUri }) => anonRead.add(resourceUri),
       'webacl.resource.removeRights': ({ resourceUri }) => anonRead.delete(resourceUri),
+      'webacl.resource.hasRights': ({ resourceUri, rights: asked, webId }) =>
+        Object.fromEntries(
+          Object.keys(asked).map(right => [right, rights.includes(`${webId} ${right} ${resourceUri}`)])
+        ),
       'ldp.resource.get': ({ resourceUri }) => {
         if (resourceUri === ALICE) return actor;
         throw Object.assign(new Error('not found'), { code: 404 });
@@ -775,6 +781,72 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
       await handler(ctx);
     }
     expect([...pod.anonRead]).toEqual([]);
+  });
+
+  describe('an application writing the actor', () => {
+    const APP = 'https://memory.example/activitypods/app';
+    const resource = {
+      id: ALICE,
+      type: 'Person',
+      icon: { type: 'Image', url: AVATAR },
+      image: { type: 'Image', url: BANNER }
+    };
+    const write = async (
+      rights: string[],
+      { fail = false, patch = false, params = {} as Record<string, any> } = {}
+    ) => {
+      const pod = makePod({ rights, actor: resource });
+      const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+      let publicAtWrite: string[] = [];
+      const handler = mw.localAction(
+        async () => {
+          publicAtWrite = [...pod.anonRead];
+          if (fail) throw new Error('403');
+          return {};
+        },
+        { name: patch ? 'ldp.resource.patch' : 'ldp.resource.put' }
+      );
+      const { ctx } = pod.ctxFor(
+        patch ? { resourceUri: ALICE, ...params } : { resource, contentType: 'application/ld+json', ...params },
+        { webId: APP }
+      );
+      const outcome = await handler(ctx).then(
+        () => 'written',
+        () => 'refused'
+      );
+      return { outcome, publicAtWrite, publicAfter: [...pod.anonRead] };
+    };
+    const MAY_WRITE = `${APP} write ${ALICE}`;
+    const MAY_READ_AVATAR = `${APP} read ${AVATAR}`;
+
+    test('allowed to: the pictures it can read are public before the write, and no other file', async () => {
+      expect(await write([MAY_WRITE, MAY_READ_AVATAR])).toEqual({
+        outcome: 'written',
+        publicAtWrite: [AVATAR],
+        publicAfter: [AVATAR]
+      });
+      expect((await write([MAY_WRITE, MAY_READ_AVATAR], { patch: true })).publicAfter).toEqual([AVATAR]);
+    });
+
+    test('not allowed to: nothing is ever public, whatever it can read', async () => {
+      expect(await write([MAY_READ_AVATAR], { fail: true })).toEqual({
+        outcome: 'refused',
+        publicAtWrite: [],
+        publicAfter: []
+      });
+    });
+
+    test('a write that fails takes the grant back', async () => {
+      expect((await write([MAY_WRITE, MAY_READ_AVATAR], { fail: true })).publicAfter).toEqual([]);
+    });
+
+    test('writing something else in the pod publishes nothing', async () => {
+      const note = `${ALICE}/data/note1`;
+      const { publicAfter } = await write([`${APP} write ${note}`, MAY_READ_AVATAR], {
+        params: { resource: { id: note, type: 'Note', image: { url: AVATAR } } }
+      });
+      expect(publicAfter).toEqual([]);
+    });
   });
 
   test('a failed actor PUT takes the grant back', async () => {

@@ -27,8 +27,9 @@
  * (avatar) and `image` (banner) point at are made public whenever the owner
  * writes them onto their actor: an outbox Update of the actor (whatever its
  * addressing), and an LDP PUT or PATCH of the actor resource by the actor
- * itself (the pod frontend sets the avatar that way). Only files in the
- * owner's own pod are touched.
+ * itself (the pod frontend sets the avatar that way) or by an application the
+ * owner lets change their actor (apods:UpdateWebId). An application publishes
+ * only files it may read itself. Only files in the owner's own pod are touched.
  *
  * Rollback when posting fails only takes back public read nobody else relies
  * on: grants are reference-counted across posts in flight, and once any post
@@ -583,18 +584,53 @@ export const MediaAudienceMiddleware = ({
     return urls.length === 0 ? new Set<string>() : resolveOwnFiles(ctx, actorUri, urls);
   };
 
+  /** An account's own resource: one path segment under this provider's address. */
+  const isAccountUri = (uri: unknown) => {
+    if (typeof uri !== 'string' || !baseUrl) return false;
+    const base = `${baseUrl.replace(/\/+$/, '')}/`;
+    return uri.startsWith(base) && /^[^/?#]+$/.test(uri.slice(base.length));
+  };
+
   /**
-   * LDP PUT/PATCH of an actor resource by that actor: the avatar and banner it
-   * references become public. A PUT's JSON-LD is read before the write, so
-   * the files are public by the time anyone sees the new profile (and taken
-   * back if the write fails); a PATCH, or a PUT with a non-JSON body, is read
-   * back after the write.
+   * The profile files a write of the actor by `writer` makes public. The owner's own write publishes all of them.
+   * Anyone else, an application in practice, must be allowed to write the actor, and publishes only the files they
+   * can read: otherwise pointing the avatar at a private file would open it to everyone.
+   */
+  const publishableProfileFiles = async (ctx: AudienceContext, actorUri: string, actor: unknown, writer: string) => {
+    const files = await profileFiles(ctx, actorUri, actor);
+    if (writer === actorUri || files.size === 0) return files;
+    const mayWrite = (await ctx.call('webacl.resource.hasRights', {
+      resourceUri: actorUri,
+      rights: { write: true },
+      webId: writer
+    })) as { write?: unknown } | null | undefined;
+    if (mayWrite?.write !== true) return new Set<string>();
+    const readable = new Set<string>();
+    for (const resourceUri of files) {
+      const mayRead = (await ctx.call('webacl.resource.hasRights', {
+        resourceUri,
+        rights: { read: true },
+        webId: writer
+      })) as { read?: unknown } | null | undefined;
+      if (mayRead?.read === true) readable.add(resourceUri);
+    }
+    return readable;
+  };
+
+  /**
+   * LDP PUT/PATCH of an actor resource by that actor, or by an application it
+   * allowed to: the avatar and banner it references become public. A PUT's
+   * JSON-LD is read before the write, so the files are public by the time
+   * anyone sees the new profile (and taken back if the write fails); a PATCH,
+   * or a PUT with a non-JSON body, is read back after the write.
    */
   const profileWriteHandler = (next: ActionHandler, action: { name: string }) => async (ctx: AudienceContext) => {
     const isPut = action.name === 'ldp.resource.put';
     const writer = ctx.params?.webId || ctx.meta?.webId;
     const resourceUri = isPut ? idOf(ctx.params?.resource) : ctx.params?.resourceUri;
-    if (typeof writer !== 'string' || writer !== resourceUri || !isLocalUri(resourceUri)) return next(ctx);
+    if (typeof writer !== 'string' || !isLocalUri(resourceUri)) return next(ctx);
+    if (writer !== resourceUri && (writer === 'system' || writer === 'anon' || !isAccountUri(resourceUri)))
+      return next(ctx);
     const actorUri = resourceUri as string;
 
     const logger = ctx.service?.logger || console;
@@ -602,7 +638,7 @@ export const MediaAudienceMiddleware = ({
     let held: Hold[] = [];
     try {
       if (isPut && !ctx.params.body) {
-        held = await holdPublic(ctx, await profileFiles(ctx, actorUri, ctx.params.resource), logger);
+        held = await holdPublic(ctx, await publishableProfileFiles(ctx, actorUri, ctx.params.resource, writer), logger);
       }
     } catch (error) {
       logger.warn(`[MediaAudience] Could not resolve profile media: ${(error as Error).message}`);
@@ -624,7 +660,7 @@ export const MediaAudienceMiddleware = ({
           accept: 'application/ld+json',
           webId: 'system'
         });
-        const after = await holdPublic(ctx, await profileFiles(ctx, actorUri, actor), logger);
+        const after = await holdPublic(ctx, await publishableProfileFiles(ctx, actorUri, actor, writer), logger);
         await releasePublic(ctx, after, true, logger);
         held = held.concat(after);
       }

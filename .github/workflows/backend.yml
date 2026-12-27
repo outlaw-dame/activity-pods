@@ -260,13 +260,18 @@ jobs:
           # Separate logical database on the same disposable Redis; the tests remove only their own prefixes.
           APDM_TEST_REDIS_URL: redis://127.0.0.1:6398/15
           APDM_TEST_REDIS_REQUIRED: 'true'
+          # The Solid-OIDC sign-in and renewal run on the Pod's own Redis adapter, which has limits the memory one
+          # doesn't; each run removes only its own keys.
+          OIDC_TEST_REDIS_URL: redis://127.0.0.1:6398/14
+          OIDC_TEST_REDIS_REQUIRED: 'true'
         run: |
           npm exec --yes \
             --package=jest@29.7.0 \
             --package=esbuild@0.25.4 \
             --package=esbuild-jest@0.5.0 \
             -- \
-            jest --testEnvironment=node pod-provider/backend/tests/indexed-redis-cacher.test.ts
+            jest --testEnvironment=node pod-provider/backend/tests/indexed-redis-cacher.test.ts \
+              pod-provider/backend/tests/oidc-app-approval.test.ts
 
       - name: Verify real provider OAuth/DPoP on Redis 8.2
         env:

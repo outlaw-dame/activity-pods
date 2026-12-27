@@ -65,6 +65,10 @@ export PROVIDER_ACTORS="alice,https://example.org/bob"
 
 A provider can disable a Pod, and enable it again, on Settings > Pods (`POST /api/dashboard/provider/pods/disable` and `/enable`, with `{ "webId": "..." }`). While a Pod is disabled its owner can't sign in, and apps can't act for them over ActivityPub, Solid or ATProto. Nothing is deleted: the profile and posts stay up and other servers can still deliver to it. A provider's own Pod and groups can't be disabled, and with `PROVIDER_ACTORS=*` nobody's can, because everyone is a provider. See `backend/middlewares/pod-access.mts`.
 
+#### Bandwidth and storage
+
+The provider's Overview shows what the server really measured (`GET /api/dashboard/provider/usage`). Bandwidth is every byte this server sent and received over HTTP in the last 24 hours, counted per Pod by address (`backend/utils/pod-traffic.mts`). Storage is the disk that holds the Pods' uploads and ATProto repositories, read every six hours (`backend/utils/pod-storage.mts`). Not included: the triplestore's own disk, media on the CDN, and the federation server's traffic. Both are on by default; `PROVIDER_TRAFFIC_USAGE=false` and `PROVIDER_STORAGE_USAGE=false` turn them off, and in distributed mode `POD_STORAGE_NODE_ID` names the node that holds the files.
+
 ### Launch the frontend
 
 ```bash

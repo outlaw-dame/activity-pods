@@ -4,7 +4,10 @@
 // Reclaim only keys Redis proves absent, in a bounded atomic sweep at quota;
 // never trim a live token. Fail closed on oversized legacy indexes.
 const MAX_GRANT_TOKENS = 512;
-const MAX_GRANT_TTL_SECONDS = 86400;
+// The longest a token tracked under its grant may live, and how long a revocation marker blocks new ones. It must
+// cover the longest such token: a refresh token, two weeks (ttl.RefreshToken in config/oidc.js). At one day, every
+// two-week refresh token was refused here, which oidc-provider answered with a bare 500.
+const MAX_GRANT_TTL_SECONDS = 14 * 86400;
 const REVOKE_BATCH = 128;
 const MAX_REVOKE_BATCHES = 1024;
 

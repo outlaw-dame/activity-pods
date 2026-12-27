@@ -19,6 +19,7 @@ import PageHeader from '../../layout/PageHeader';
 import SurfaceCard from '../../layout/SurfaceCard';
 import { colors } from '../../config/tokens';
 import SettingsItem from './SettingsItem';
+import UsageCards from './UsageCards';
 import { dashboardApi } from './dashboardApi';
 import { federationSummary, healthSummary } from '../../utils/providerStatus';
 import type { ProviderStatus, StatusRow } from '../../utils/providerStatus';
@@ -243,6 +244,8 @@ const SettingsProviderDashboardPage = () => {
             to="/settings/provider/moderation"
           />
         </Box>
+
+        <UsageCards />
 
         <Typography variant="h2" sx={{ mt: 2, px: 2, color: colors.dark75 }}>
           {translate('app.dashboard.system_configuration')}

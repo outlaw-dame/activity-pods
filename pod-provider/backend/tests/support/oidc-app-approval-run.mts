@@ -49,6 +49,29 @@ config.clients = [APPROVED, OTHER].map(clientId => ({
   response_types: ['code']
 }));
 
+// With OIDC_RUN_REDIS_URL, tokens and grants go to the Pod's own Redis adapter (config/oidc-adapter.js), as on the
+// server, under a prefix of this run's own; otherwise to oidc-provider's memory adapter. The Redis adapter has limits
+// the memory one doesn't (a grant's tokens may live at most MAX_GRANT_TTL_SECONDS), which only this catches.
+const redisUrl = process.env.OIDC_RUN_REDIS_URL;
+const redisPrefix = `oidc-run-${crypto.randomUUID()}:`;
+interface RedisClient {
+  quit(): Promise<unknown>;
+  scan(...args: unknown[]): Promise<[string, string[]]>;
+  del(...keys: string[]): Promise<unknown>;
+}
+type RedisCtor = new (url: string, options?: Record<string, unknown>) => RedisClient;
+let redisClient: RedisClient | undefined;
+if (redisUrl) {
+  const Redis = require('ioredis') as RedisCtor;
+  const RedisAdapter = require(path.join(backend, 'config', 'oidc-adapter.js')) as new (
+    name: string,
+    client: RedisClient
+  ) => unknown;
+  const client = new Redis(redisUrl, { keyPrefix: redisPrefix, maxRetriesPerRequest: 1 });
+  redisClient = client;
+  config.adapter = (name: string) => new RedisAdapter(name, client);
+}
+
 // The account's app registrations, and whether reading them fails.
 const registered = new Set([APPROVED]);
 let registryDown = false;
@@ -84,6 +107,21 @@ installOidcAppApproval(config, {
   fencedAt: async (_podOwner: string, appUri: string) => removedAt.get(appUri)
 });
 const provider = new Provider(issuer, config);
+
+// Makes the next save of a refresh token fail once, as a refused or interrupted store write would.
+let failNextRefreshTokenSave = false;
+{
+  const RefreshToken = (provider as unknown as { RefreshToken: { prototype: { save(...args: unknown[]): unknown } } })
+    .RefreshToken;
+  const save = RefreshToken.prototype.save;
+  RefreshToken.prototype.save = async function (this: unknown, ...args: unknown[]) {
+    if (failNextRefreshTokenSave) {
+      failNextRefreshTokenSave = false;
+      throw new Error('store write failed');
+    }
+    return save.apply(this, args);
+  };
+}
 const callback = provider.callback();
 const service = {
   oidc: provider,
@@ -359,6 +397,15 @@ try {
   const after = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
   out.newSignInRenews = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
 
+  // A replacement token that can't be saved leaves the app's token working, so its retry renews. Before
+  // (scripts/patch-oidc-provider-rotate-order.js): the old token was already marked used, the retry looked like
+  // reuse, and the whole sign-in was revoked.
+  await ageRefreshToken(after.refreshToken ?? '', 0.11);
+  failNextRefreshTokenSave = true;
+  const failedSave = await refresh(APPROVED, after.refreshToken ?? '', key);
+  out.failedReplacement = { status: failedSave.status, error: failedSave.error };
+  out.retryAfterFailedReplacement = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
+
   // When the registrations cannot be read, the person is asked, even for the approved app.
   registryDown = true;
   out.registryDown = (await browser.authorize(APPROVED, {}, { click: false })).prompted;
@@ -369,4 +416,17 @@ try {
 } finally {
   server.closeAllConnections();
   server.close();
+  if (redisUrl && redisClient) {
+    // Remove only this run's keys.
+    const Redis = require('ioredis') as RedisCtor;
+    const plain = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
+    let cursor = '0';
+    do {
+      const [next, keys] = await plain.scan(cursor, 'MATCH', `${redisPrefix}*`, 'COUNT', 500);
+      if (keys.length > 0) await plain.del(...keys);
+      cursor = next;
+    } while (cursor !== '0');
+    await plain.quit();
+    await redisClient.quit();
+  }
 }

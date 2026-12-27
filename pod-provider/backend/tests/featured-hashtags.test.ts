@@ -70,14 +70,16 @@ describe('featured hashtags of the owner', () => {
         { tag: 'film', name: 'film' }
       ]
     });
-    expect(h.published).toEqual([{ webId: WEB_ID }]);
+    expect(h.published).toEqual([{ webId: WEB_ID, unchanged: false }]);
 
     await h.save(['StreetPhoto', 'film']);
-    expect(h.published).toHaveLength(1);
+    expect(h.published[1]).toEqual({ webId: WEB_ID, unchanged: true });
 
     await h.save([]);
     expect((await h.list()).data.hashtags).toEqual([]);
-    expect(h.published).toHaveLength(2);
+    expect(h.published[2]).toEqual({ webId: WEB_ID, unchanged: false });
+    await h.save([]);
+    expect(h.published).toHaveLength(3);
   });
 
   test('refuses more than ten, something that is no list and a name that is no hashtag', async () => {
@@ -148,9 +150,9 @@ describe('the featuredTags collection', () => {
   });
 
   const actor = { id: WEB_ID, outbox: `${WEB_ID}/outbox`, followers: `${WEB_ID}/followers` };
-  const publish = async (stored: object) => {
+  const publish = async (stored: object, unchanged = false) => {
     const { ctx, calls } = context(
-      { webId: WEB_ID },
+      { webId: WEB_ID, unchanged },
       { 'auth.account.findByWebId': { webId: WEB_ID, username: 'alice' }, 'activitypub.actor.get': stored }
     );
     await featuredTags.actions.publish.handler.call(service, ctx);
@@ -175,6 +177,14 @@ describe('the featuredTags collection', () => {
     expect(again.update).toBeDefined();
     const moved = await publish({ ...actor, featuredTags: 'https://old.example/tags' });
     expect(moved.patch?.triplesToRemove[0].object.value).toBe('https://old.example/tags');
+  });
+
+  test('an unchanged list is announced only when the actor lacks the collection', async () => {
+    const missed = await publish(actor, true);
+    expect(missed.patch?.triplesToAdd).toHaveLength(1);
+    expect(missed.update).toBeDefined();
+    const fine = await publish({ ...actor, featuredTags: COLLECTION }, true);
+    expect(fine).toEqual({ patch: undefined, update: undefined });
   });
 
   test('has its JSON-LD term, so storing a profile keeps it', () => {

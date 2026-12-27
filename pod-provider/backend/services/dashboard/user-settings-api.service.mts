@@ -4211,11 +4211,12 @@ export const UserSettingsApiService = {
       const hashtags = this.normalizeFeaturedHashtags(input.hashtags);
 
       const changed = await this.withFeaturedHashtagsLock(webId, () => this.setFeaturedHashtags(ctx, webId, hashtags));
-      if (changed) {
+      // Saved again as it was, it is announced only if that failed before.
+      if (changed || hashtags.length > 0) {
         try {
-          await ctx.call('activitypub-featured-tags.publish', { webId });
+          await ctx.call('activitypub-featured-tags.publish', { webId, unchanged: !changed });
         } catch (error) {
-          // The list is saved and readable; other servers see it with the next change of the profile.
+          // The list is saved and readable; saving it again puts it on the profile.
           this.logger.warn(
             '[UserSettings] Could not announce the featured hashtags: %s',
             String((error as ErrorFields | null)?.message || error).slice(0, 200)

@@ -99,10 +99,10 @@ export const ActivityPubFeaturedTagsService = {
       };
     },
 
-    /** Called after the owner's list changed. */
+    /** Called after the owner saved the list. When it is `unchanged`, only an actor that lacks the collection is announced. */
     publish: {
       visibility: 'public',
-      params: { webId: 'string' },
+      params: { webId: 'string', unchanged: { type: 'boolean', optional: true } },
       async handler(this: FeaturedTagsServiceThis, ctx: FeaturedTagsContext) {
         const webId = String(ctx.params.webId);
         const account = await ctx.call<Account | null>('auth.account.findByWebId', { webId });
@@ -120,7 +120,9 @@ export const ActivityPubFeaturedTagsService = {
           .flat()
           .map(idOf)
           .filter((uri): uri is string => Boolean(uri));
-        if (current.length !== 1 || current[0] !== collection) {
+        const listed = current.length === 1 && current[0] === collection;
+        if (listed && ctx.params.unchanged) return;
+        if (!listed) {
           const triple = (uri: string) =>
             rdf.quad(rdf.namedNode(webId), rdf.namedNode(FEATURED_TAGS_PREDICATE), rdf.namedNode(uri));
           const stale = current.filter(uri => uri !== collection);

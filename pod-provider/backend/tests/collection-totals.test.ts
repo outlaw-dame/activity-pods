@@ -1,6 +1,6 @@
 'use strict';
 
-const { OutboxPostCountMiddleware, countPostsQuery, outboxOwner } = require('../middlewares/outbox-post-count.mts');
+const { CollectionTotalsMiddleware, countPostsQuery, outboxOwner } = require('../middlewares/collection-totals.mts');
 
 const BASE = 'https://pods.example/';
 const ALICE = 'https://pods.example/alice';
@@ -18,13 +18,13 @@ async function read({
   uri = OUTBOX,
   params = {},
   meta = {},
-  result = { id: uri, type: 'OrderedCollection', first: `${uri}?afterEq=x` } as unknown,
+  result = { id: uri, type: 'OrderedCollection', 'semapps:itemsPerPage': 10, first: `${uri}?afterEq=x` } as unknown,
   answer = (): unknown => [{ total: { value: '3' } }],
   enabled = true
 } = {}) {
   const queries: Query[] = [];
   const warnings: string[] = [];
-  const middleware = OutboxPostCountMiddleware({
+  const middleware = CollectionTotalsMiddleware({
     baseUrl: BASE,
     enabled,
     logger: { warn: (message: string) => warnings.push(message) }
@@ -44,7 +44,7 @@ async function read({
 describe('the outbox says how many posts the account has', () => {
   test('totalItems is added, counted in the account’s own Pod', async () => {
     const { served, queries } = await read();
-    expect(served).toEqual({ id: OUTBOX, type: 'OrderedCollection', first: `${OUTBOX}?afterEq=x`, totalItems: 3 });
+    expect(served).toMatchObject({ id: OUTBOX, first: `${OUTBOX}?afterEq=x`, totalItems: 3 });
     expect(queries).toHaveLength(1);
     expect(queries[0]).toMatchObject({ dataset: 'alice', webId: 'system' });
   });
@@ -94,7 +94,8 @@ describe('the outbox says how many posts the account has', () => {
         throw new Error('triplestore down');
       }
     });
-    expect(failing.served).toEqual({ id: OUTBOX, type: 'OrderedCollection', first: `${OUTBOX}?afterEq=x` });
+    expect(failing.served).toMatchObject({ id: OUTBOX, first: `${OUTBOX}?afterEq=x` });
+    expect(failing.served).not.toHaveProperty('totalItems');
     expect(failing.warnings).toHaveLength(1);
     for (const answer of [() => [], () => null, () => [{ total: { value: 'many' } }]]) {
       expect((await read({ answer })).served).not.toHaveProperty('totalItems');
@@ -102,7 +103,7 @@ describe('the outbox says how many posts the account has', () => {
   });
 
   test('a read that is refused stays refused', async () => {
-    const handler = OutboxPostCountMiddleware({ baseUrl: BASE }).localAction(
+    const handler = CollectionTotalsMiddleware({ baseUrl: BASE }).localAction(
       async () => {
         throw new Error('Forbidden');
       },
@@ -111,6 +112,28 @@ describe('the outbox says how many posts the account has', () => {
     await expect(handler({ params: { resourceUri: OUTBOX }, meta: {}, call: async () => [] })).rejects.toThrow(
       'Forbidden'
     );
+  });
+});
+
+describe('a collection served whole says how many items it lists', () => {
+  const FOLLOWERS = `${ALICE}/followers`;
+  const total = async (result: Record<string, unknown>, params = {}) =>
+    ((await read({ uri: FOLLOWERS, result: { id: FOLLOWERS, type: 'Collection', ...result }, params })).served as any)
+      .totalItems;
+
+  test('as many as the reader was given: a list, one alone (compacted to a value), or none', async () => {
+    expect(await total({ items: ['https://x.example/1', 'https://x.example/2'] })).toBe(2);
+    expect(await total({ items: 'https://x.example/1' })).toBe(1);
+    expect(await total({ type: ['OrderedCollection'], orderedItems: [{ id: 'https://x.example/1' }] })).toBe(1);
+    expect(await total({})).toBe(0);
+  });
+
+  test('never a guess for one served in pages, a page, or something else', async () => {
+    expect(await total({ 'semapps:itemsPerPage': 10 })).toBeUndefined();
+    expect(await total({ first: `${FOLLOWERS}?page=1` })).toBeUndefined();
+    expect(await total({ type: 'CollectionPage', items: ['https://x.example/1'] })).toBeUndefined();
+    expect(await total({ items: ['https://x.example/1'] }, { afterEq: 'https://x.example/1' })).toBeUndefined();
+    expect(await total({ type: 'Note' })).toBeUndefined();
   });
 });
 

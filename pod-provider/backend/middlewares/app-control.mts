@@ -188,6 +188,57 @@ const assertRemoteTarget = async (url: URL, assertSafeTarget: SafeTargetCheck) =
   }
 };
 
+/**
+ * ActivityStreams activity and actor types. An app never writes them through the proxy: a signed activity
+ * sent there would skip the outbox, its posting permission and its type checks. The outbox checks them on its own.
+ */
+const ACTIVITY_AND_ACTOR_TYPES = new Set<unknown>([
+  ...Object.values(FULL_ACTIVITY_TYPES),
+  ...Object.values(FULL_ACTOR_TYPES)
+]);
+const ACTOR_TYPES = new Set<unknown>(Object.values(FULL_ACTOR_TYPES));
+const includesActivityOrActor = (types: unknown[]) => types.some(t => ACTIVITY_AND_ACTOR_TYPES.has(t));
+const includesActor = (types: unknown[]) => types.some(t => ACTOR_TYPES.has(t));
+
+/**
+ * LDP container types. A PATCH may change a container's membership (ldp:contains), which the app framework's
+ * pod-containers attach and detach do on remote containers; the remote server's own rules decide if the owner may.
+ */
+const LDP_CONTAINER_TYPES = [
+  'http://www.w3.org/ns/ldp#Container',
+  'http://www.w3.org/ns/ldp#BasicContainer',
+  'ldp:Container',
+  'ldp:BasicContainer'
+];
+
+/** The HTTP methods the proxy sends. node-fetch upper-cases a method itself, so the checks compare upper case. */
+const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const normalizeProxyMethod = (method: unknown): string => {
+  const normalized = method === undefined || method === null || method === '' ? 'GET' : String(method).toUpperCase();
+  if (!PROXY_METHODS.has(normalized)) {
+    throw new E.ForbiddenError(`The proxy does not send ${String(method)} requests`);
+  }
+  return normalized;
+};
+
+/** The types a JSON-LD document declares, at the top and in its @graph. */
+const declaredTypes = (doc: unknown): unknown[] => {
+  if (!doc || typeof doc !== 'object') return [];
+  const record = doc as JsonRecord;
+  const graph = Array.isArray(record['@graph']) ? (record['@graph'] as JsonRecord[]) : [];
+  return [record, ...graph].flatMap(node => arrayOf(node?.type ?? node?.['@type']));
+};
+
+/** A request body's JSON, or undefined when it is not JSON (Turtle, a file). */
+const jsonBody = (body: unknown): unknown => {
+  if (typeof body !== 'string') return undefined;
+  try {
+    return JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+};
+
 // TODO use cache to improve performances
 const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner: unknown, accessMode: string) => {
   const dataAuthorizations = (await ctx.call('data-authorizations.getForApp', { appUri, podOwner })) as JsonRecord[];
@@ -209,6 +260,10 @@ const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner
 
   return (await ctx.call('jsonld.parser.expandTypes', { types })) as unknown[];
 };
+
+/** The types an app may write: its grants' types and the default ones, but never an activity or an actor. */
+const getWritableTypes = async (ctx: AppControlContext, appUri: unknown, podOwner: unknown) =>
+  (await getAllowedTypes(ctx, appUri, podOwner, 'acl:Write')).filter(t => !ACTIVITY_AND_ACTOR_TYPES.has(t));
 
 export const AppControlMiddleware = ({
   baseUrl,
@@ -241,6 +296,9 @@ export const AppControlMiddleware = ({
           throw new E.ForbiddenError(`Only registered applications may fetch the proxy endpoint`);
         }
 
+        const method = normalizeProxyMethod(ctx.params.method);
+        ctx.params.method = method;
+
         const provider = new URL(baseUrl);
         const target = parseProxyTarget(url);
         const appOrigin = new URL(appUri).origin;
@@ -265,41 +323,60 @@ export const AppControlMiddleware = ({
         ctx.params.id = target.href;
 
         // Ensure the application has the right to modify this resource
-        if (ctx.params.method === 'PUT' || ctx.params.method === 'DELETE') {
+        if (method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
           let resourceTypes: string[] = [];
           try {
             // Fetch the resource to have its type
             const resource = (await ctx.call('ldp.remote.get', { resourceUri: target.href, webId: podOwner })) as JsonRecord;
             resourceTypes = (await ctx.call('jsonld.parser.expandTypes', {
-              types: resource.type || resource['@type'],
+              // PATCH also reaches graph documents such as ACLs, whose types are in @graph.
+              types: method === 'PATCH' ? declaredTypes(resource) : resource.type || resource['@type'],
               context: resource['@context']
             })) as string[];
           } catch (e) {
             // If we can't GET the resource, we won't authorize the call to the proxy
-            throw new E.ForbiddenError(`No ${ctx.params.method} call is allowed on the URL ${target.href}`);
+            throw new E.ForbiddenError(`No ${method} call is allowed on the URL ${target.href}`);
           }
 
-          const allowedTypes = await getAllowedTypes(ctx, appUri, podOwner, 'acl:Write');
+          const allowedTypes = [
+            ...(await getWritableTypes(ctx, appUri, podOwner)),
+            ...(method === 'PATCH' ? LDP_CONTAINER_TYPES : [])
+          ];
 
-          if (!resourceTypes.some(t => allowedTypes.includes(t))) {
+          if (includesActivityOrActor(resourceTypes) || !resourceTypes.some(t => allowedTypes.includes(t))) {
             throw new E.ForbiddenError(
               `The type of the resource being modified (${resourceTypes.join(', ')}) doesn't match any authorized types`
             );
           }
+
+          // A replacement body may not turn the resource into an activity or an actor either.
+          if (method === 'PUT') {
+            const replacementTypes = (await ctx.call('jsonld.parser.expandTypes', {
+              types: declaredTypes(jsonBody(ctx.params.body)),
+              context: (jsonBody(ctx.params.body) as JsonRecord | undefined)?.['@context']
+            })) as string[];
+            if (includesActivityOrActor(replacementTypes)) {
+              throw new E.ForbiddenError('Activities and actors are never written through the proxy');
+            }
+          }
         }
 
-        // Ensure the application has the right to create this resource
-        if (ctx.params.method === 'POST') {
-          const resource = JSON.parse(ctx.params.body!) as JsonRecord;
+        // Ensure the application has the right to create this resource. An activity is never sent this way:
+        // it goes through the outbox, which needs apods:PostOutbox and checks what the activity does.
+        if (method === 'POST') {
+          const resource = jsonBody(ctx.params.body) as JsonRecord | undefined;
+          if (!resource || typeof resource !== 'object') {
+            throw new E.ForbiddenError('The proxy only posts JSON-LD resources');
+          }
 
           const resourceTypes = (await ctx.call('jsonld.parser.expandTypes', {
-            types: resource.type || resource['@type'],
+            types: declaredTypes(resource),
             context: resource['@context']
           })) as string[];
 
-          const allowedTypes = await getAllowedTypes(ctx, appUri, podOwner, 'acl:Write');
+          const allowedTypes = await getWritableTypes(ctx, appUri, podOwner);
 
-          if (!resourceTypes.some(t => allowedTypes.includes(t))) {
+          if (includesActivityOrActor(resourceTypes) || !resourceTypes.some(t => allowedTypes.includes(t))) {
             throw new E.ForbiddenError(
               `Some of the resources' types being posted (${resourceTypes.join(', ')}) are not authorized`
             );
@@ -314,7 +391,7 @@ export const AppControlMiddleware = ({
         ctx.meta.webId = appUri;
 
         // Check if the application has the right to read this type of data
-        if (result && ctx.params.method === 'GET') {
+        if (result && method === 'GET') {
           const allowedTypes = await getAllowedTypes(ctx, appUri, podOwner, 'acl:Read');
 
           // TODO If the resource is a LDP container, ensure that all contained resources types are allowed
@@ -346,7 +423,8 @@ export const AppControlMiddleware = ({
           return next(ctx);
         }
 
-        const appUri = ctx.meta.webId!;
+        const appUri = assertAppCaller(ctx.meta.webId);
+        assertTokenIsForPod(ctx, podOwner);
 
         // Ensure the webId is a registered application
         if (!(await ctx.call('app-registrations.isRegistered', { appUri, podOwner }))) {
@@ -361,17 +439,29 @@ export const AppControlMiddleware = ({
           throw new E.ForbiddenError(`The application has no permission to post to the outbox (apods:PostOutbox)`);
         }
 
+        // Moving the account to another actor is account management: the owner does it, never an app.
+        if (hasType(activity, 'Move')) {
+          throw new E.ForbiddenError('Applications may not move the account (Move)');
+        }
+
         if (hasType(activity, 'Create') || hasType(activity, 'Update') || hasType(activity, 'Delete')) {
-          const allowedTypes = await getAllowedTypes(ctx, appUri, podOwner, 'acl:Write');
+          const allowedTypes = await getWritableTypes(ctx, appUri, podOwner);
           let resourceTypes: string[];
+          let resourceUri: string | undefined;
+
+          // An object given inline may not declare itself an activity or an actor (Create, or an Update's new version).
+          const inlineTypes =
+            activity.object && typeof activity.object === 'object'
+              ? ((await ctx.call('jsonld.parser.expandTypes', {
+                  types: arrayOf(activity.object.type || activity.object['@type']),
+                  context: activity['@context']
+                })) as string[])
+              : [];
 
           if (hasType(activity, 'Create')) {
-            resourceTypes = (await ctx.call('jsonld.parser.expandTypes', {
-              types: activity.object!.type || activity.object!['@type'],
-              context: activity['@context']
-            })) as string[];
+            resourceTypes = inlineTypes;
           } else {
-            const resourceUri = getObjectUri(activity.object);
+            resourceUri = getObjectUri(activity.object);
             try {
               const resource = (await ctx.call('ldp.resource.get', {
                 resourceUri,
@@ -388,7 +478,21 @@ export const AppControlMiddleware = ({
             }
           }
 
-          if (!resourceTypes.some(t => allowedTypes.includes(t))) {
+          if (includesActor(resourceTypes) || includesActor(inlineTypes)) {
+            // The owner's own profile, with apods:UpdateWebId, may be updated; no actor is ever created or deleted.
+            const ownProfileUpdate =
+              hasType(activity, 'Update') &&
+              resourceUri === podOwner &&
+              specialRights.includes('apods:UpdateWebId') &&
+              !includesActivityOrActor(inlineTypes.filter(t => !ACTOR_TYPES.has(t)));
+            if (!ownProfileUpdate) {
+              throw new E.ForbiddenError('Applications may not create, delete or change an actor this way');
+            }
+          } else if (
+            includesActivityOrActor(resourceTypes) ||
+            includesActivityOrActor(inlineTypes) ||
+            !resourceTypes.some(t => allowedTypes.includes(t))
+          ) {
             throw new E.ForbiddenError(`The type of the resource doesn't match any authorized types`);
           }
         }

@@ -209,6 +209,18 @@ const AppAtprotoRecordsApiService = {
       async handler(this: ServiceThis, ctx: ApiContext) {
         const account = await this.resolveWriter(ctx);
         const url = validateOwnFile(ctx.params.url, account);
+        // The file is read with the server's own access, so an app must be able to read it itself: an upload of the
+        // owner's or of another app is closed to it, though it is on the same Pod.
+        const caller = String(ctx.meta.webId || '').trim();
+        if (caller !== account) {
+          const rights = await ctx.call<{ read?: unknown } | null>('webacl.resource.hasRights', {
+            resourceUri: url,
+            rights: { read: true },
+            webId: caller
+          });
+          if (rights?.read !== true)
+            throw new MoleculerError('The application may not read this file', 403, 'Forbidden');
+        }
         if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');
         const response = await fetch(new URL('/api/internal/atproto/media', this.settings.upstream), {
           method: 'POST',

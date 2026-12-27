@@ -19,6 +19,8 @@ interface CtxOptions {
   impersonatedUser?: string;
   registered?: boolean;
   rights?: string[];
+  /** Whether the app may read the file it names. */
+  readable?: boolean;
   params?: Record<string, unknown>;
 }
 
@@ -61,11 +63,13 @@ const ctxFor = ({
   impersonatedUser,
   registered = true,
   rights = ['apods:PostOutbox'],
+  readable = true,
   params = {}
 }: CtxOptions) => ({
   params,
   meta: { webId, impersonatedUser } as CtxMeta,
-  call: jest.fn(async action => {
+  call: jest.fn(async (action: string, asked?: Record<string, unknown>) => {
+    if (action === 'webacl.resource.hasRights') return { read: readable && asked?.webId === webId };
     if (action === 'app-registrations.isRegistered') return registered;
     if (action === 'access-authorizations.getSpecialRights') return rights;
     return undefined;
@@ -341,6 +345,8 @@ describe('media for a Bluesky post', () => {
     }
     for (const url of [undefined, '', 'data/file']) await expect(ask(url)).rejects.toMatchObject({ code: 400 });
     await expect(ask(file, { rights: [] })).rejects.toMatchObject({ code: 403 });
+    // On the right Pod, but the owner's own or another app's: this app may not read it.
+    await expect(ask(file, { readable: false })).rejects.toMatchObject({ code: 403 });
     expect(global.fetch).not.toHaveBeenCalled();
     expect(validateOwnFile(`${file}?x=1#y`, ALICE)).toBe(file);
   });

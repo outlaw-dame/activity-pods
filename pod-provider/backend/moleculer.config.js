@@ -55,6 +55,7 @@ const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-col
 const { CollectionReadAccessMiddleware } = require('./middlewares/collection-read-access.mts');
 const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
 const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
+const { OutboxPostCountMiddleware } = require('./middlewares/outbox-post-count.mts');
 const { PostEditHistoryMiddleware } = require('./middlewares/post-edit-history.mts');
 const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
@@ -167,6 +168,8 @@ function createPodCellMiddlewares() {
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     // WebAclMiddleware leaves collections to the triplestore, which checks no rights. Keep it before AppControl.
     CollectionReadAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // How many posts an account has, on its outbox. Before AppControl too, which decides whom an app reads it as.
+    OutboxPostCountMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.OUTBOX_POST_COUNT }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
     // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
     // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.

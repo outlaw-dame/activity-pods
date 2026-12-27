@@ -145,6 +145,14 @@ describe('native Solid-OIDC → SAI consent → Group reservation over HTTP', ()
     });
     broker.createService({
       name: 'solid-oidc',
+      // The real ID-token check against an app's removal, over a store that holds none.
+      created() {
+        this.dpopRedis = { get: async () => null };
+      },
+      methods: {
+        appSignInFencedAt: solidOidc.methods.appSignInFencedAt,
+        idTokenPredatesRemoval: solidOidc.methods.idTokenPredatesRemoval
+      },
       actions: {
         authenticate: solidOidc.actions.authenticate,
         authorize: solidOidc.actions.authorize

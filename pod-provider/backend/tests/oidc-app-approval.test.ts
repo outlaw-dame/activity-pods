@@ -10,7 +10,14 @@ process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 process.env.SEMAPPS_COOKIE_SECRET ||= 'test-only-oidc-app-approval-secret';
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { appNeedsApproval, redirectHost, refreshNeedsApproval } = require('../utils/oidc-app-approval.mts');
+const {
+  appNeedsApproval,
+  appSignInFenceKey,
+  predatesRemoval,
+  redirectHost,
+  refreshNeedsApproval
+} = require('../utils/oidc-app-approval.mts');
+const { SolidOidcService } = require('../services/solid/solid-oidc.mts');
 
 jest.setTimeout(60000);
 
@@ -49,6 +56,7 @@ test('only approved apps sign in silently; any other app needs the person to con
     // Removed, then registered again: the old sign-ins renew no more; a new one does.
     renewedAfterRemoval: 'invalid_grant',
     renewedAfterReapproval: 'invalid_grant',
+    oldCodeAfterReapproval: 400,
     newSignInRenews: 200,
     registryDown: true,
     askedFor: [
@@ -141,6 +149,81 @@ describe('refreshNeedsApproval', () => {
       })
     ).toBe(true);
     expect(await refreshNeedsApproval(refreshCtx, undefined, { clientId: APP }, async () => true)).toBe(true);
+  });
+});
+
+describe("an app's removal", () => {
+  const WEBID = 'https://pods.example.org/alice';
+  const APP = 'https://app.example/app';
+  const removed = Date.parse('2026-12-27T05:00:00Z');
+
+  test('predatesRemoval compares whole seconds against the removal, and fails closed', () => {
+    expect(predatesRemoval(removed / 1000 - 1, removed)).toBe(true);
+    expect(predatesRemoval(removed / 1000, removed)).toBe(true);
+    expect(predatesRemoval(removed / 1000 + 1, removed)).toBe(false);
+    expect(predatesRemoval(undefined, removed)).toBe(true);
+    expect(predatesRemoval(undefined, undefined)).toBe(false);
+  });
+
+  test('a code from before the removal is not exchanged, even once the app is registered again', async () => {
+    const ctx = (iat: number) => ({
+      oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP }, entities: { Grant: { iat } } }
+    });
+    const notYet = async () => false; // codes are exchanged before the first registration
+    expect(
+      await refreshNeedsApproval(ctx(removed / 1000 - 5), WEBID, { clientId: APP }, notYet, async () => removed)
+    ).toBe(true);
+    expect(
+      await refreshNeedsApproval(ctx(removed / 1000 + 5), WEBID, { clientId: APP }, notYet, async () => removed)
+    ).toBe(false);
+    expect(await refreshNeedsApproval(ctx(0), WEBID, { clientId: APP }, notYet, async () => undefined)).toBe(false);
+  });
+
+  // The Solid-OIDC service's own store, a stand-in Redis.
+  function service() {
+    const store = new Map<string, { value: string; ex: number }>();
+    const redis = {
+      get: async (key: string) => store.get(key)?.value ?? null,
+      set: async (key: string, value: string, mode: string, ex: number) => {
+        expect(mode).toBe('EX');
+        store.set(key, { value, ex });
+        return 'OK';
+      }
+    };
+    const self: Record<string, unknown> = { dpopRedis: redis };
+    for (const [name, method] of Object.entries(SolidOidcService.methods)) {
+      self[name] = (method as (...args: unknown[]) => unknown).bind(self);
+    }
+    const fence = (params: { podOwner: string; appUri: string }) =>
+      SolidOidcService.actions.fenceAppSignIns.handler.call(self, { params });
+    type Methods = {
+      appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
+      idTokenPredatesRemoval: (payload: { webid?: string; azp?: string; iat?: number }) => Promise<boolean>;
+    };
+    return { self: self as unknown as Methods & { dpopRedis: unknown }, store, fence };
+  }
+
+  test("is recorded, and the app's earlier ID tokens work no more", async () => {
+    const { self, store, fence } = service();
+    const before = { webid: WEBID, azp: APP, iat: Math.floor(Date.now() / 1000) - 60 };
+    expect(await self.idTokenPredatesRemoval(before)).toBe(false);
+    await fence({ podOwner: WEBID, appUri: APP });
+    const kept = store.get(appSignInFenceKey(WEBID, APP));
+    expect(kept?.ex).toBe(31536000 + 86400);
+    expect(await self.appSignInFencedAt(WEBID, APP)).toBe(Number(kept?.value));
+    expect(await self.idTokenPredatesRemoval(before)).toBe(true);
+    // A sign-in after the removal, and other apps, are unaffected.
+    expect(await self.idTokenPredatesRemoval({ ...before, iat: Math.floor(Date.now() / 1000) + 2 })).toBe(false);
+    expect(await self.idTokenPredatesRemoval({ ...before, azp: 'https://other.example/app' })).toBe(false);
+  });
+
+  test('fails closed when the store is unreadable or holds garbage', async () => {
+    const { self, store } = service();
+    store.set(appSignInFenceKey(WEBID, APP), { value: 'not a time', ex: 1 });
+    await expect(self.appSignInFencedAt(WEBID, APP)).rejects.toThrow();
+    expect(await self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).toBe(true);
+    self.dpopRedis = null;
+    expect(await self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).toBe(true);
   });
 });
 

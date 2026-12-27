@@ -118,7 +118,20 @@ interface RenewedToken {
 }
 type FindAccount = (ctx: TokenContext, sub: string, token?: RenewedToken) => Promise<unknown>;
 
-/** Whether this token request renews a sign-in for an app that is not (or no longer) approved. Fails closed. */
+/**
+ * Whether something issued at `issuedAt` (seconds: a grant's or an ID token's iat) dates from before the app was last
+ * removed from the account (`removedAt`, milliseconds). Never removed: no. An unknown time: yes.
+ */
+export function predatesRemoval(issuedAt: unknown, removedAt: number | undefined): boolean {
+  if (removedAt === undefined) return false;
+  return !(typeof issuedAt === 'number' && Number.isFinite(issuedAt) && issuedAt * 1000 > removedAt);
+}
+
+/**
+ * Whether the token endpoint refuses this request. A renewal needs the app still approved; a renewal or a code
+ * exchange of a sign-in made before the app was last removed is refused, so a code or a refresh token from then
+ * works no more once the app is registered again. Fails closed.
+ */
 export async function refreshNeedsApproval(
   ctx: TokenContext,
   sub: unknown,
@@ -126,18 +139,18 @@ export async function refreshNeedsApproval(
   isApproved: AppApproved,
   fencedAt?: AppSignInFence
 ): Promise<boolean> {
-  if (ctx?.oidc?.params?.grant_type !== 'refresh_token') return false;
+  const grantType = ctx?.oidc?.params?.grant_type;
+  const renewal = grantType === 'refresh_token';
+  if (!renewal && grantType !== 'authorization_code') return false;
   const clientId = token?.clientId ?? ctx.oidc?.client?.clientId;
-  if (typeof sub !== 'string' || !sub || typeof clientId !== 'string' || !clientId) return true;
+  if (typeof sub !== 'string' || !sub || typeof clientId !== 'string' || !clientId) return renewal;
   try {
-    if ((await isApproved(sub, clientId)) !== true) return true;
+    // A code exchange comes before the app registers, the first time; only a renewal needs the registration.
+    if (renewal && (await isApproved(sub, clientId)) !== true) return true;
     if (!fencedAt) return false;
-    const removedAt = await fencedAt(sub, clientId);
-    if (removedAt === undefined) return false;
-    // A sign-in before the app was last removed renews no more, or one whose time is unknown. Not the token's
-    // authTime: a remembered browser session keeps the time of the person's first sign-in, long before the removal.
-    const grantedAt = ctx.oidc?.entities?.Grant?.iat;
-    return !(typeof grantedAt === 'number' && Number.isFinite(grantedAt) && grantedAt * 1000 > removedAt);
+    // Dated by the sign-in's grant, not the token's authTime: a remembered browser session keeps the time of the
+    // person's first sign-in, long before the removal.
+    return predatesRemoval(ctx.oidc?.entities?.Grant?.iat, await fencedAt(sub, clientId));
   } catch {
     return true;
   }

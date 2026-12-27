@@ -14,6 +14,7 @@ import {
   APP_SIGNIN_FENCE_SECONDS,
   appSignInFenceKey,
   installOidcAppApproval,
+  predatesRemoval,
   redirectHost
 } from '../../utils/oidc-app-approval.mts';
 
@@ -32,6 +33,7 @@ type OidcConfiguration = Record<string, unknown> & {
 interface TokenPayload {
   webid?: string;
   azp?: string;
+  iat?: number;
 }
 /** The account a login is completed for, as the gateway's authentication sets it. */
 interface LoginUser {
@@ -80,6 +82,8 @@ interface SolidOidcServiceThis {
   dpopRedis: Redis | null;
   oidc: OidcProvider | null;
   verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
+  appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
+  idTokenPredatesRemoval: (payload: TokenPayload) => Promise<boolean>;
   browserInteraction: (req: OidcRequest, res: ServerResponse, submit: boolean) => Promise<void>;
 }
 
@@ -147,7 +151,9 @@ export const SolidOidcService = {
     // Check both account-claims issuance and the existing-grant path against
     // the current native SAI registration, never against a cached grant.
     installPaperOidcAdmission(config, {
-      broker: this.broker, issuer: this.settings.baseUrl, AccessDenied: errors.AccessDenied
+      broker: this.broker,
+      issuer: this.settings.baseUrl,
+      AccessDenied: errors.AccessDenied
     });
 
     // A password reset or change, or removing the passkey used, ends the owner's OIDC sign-ins too.
@@ -162,15 +168,8 @@ export const SolidOidcService = {
       Check: interactionPolicy.Check,
       isApproved: (podOwner, appUri) =>
         this.broker.call('app-registrations.isRegistered', { appUri, podOwner }, { timeout: 5000, retries: 0 }),
-      // When the app was last removed from the account (fenceAppSignIns); a renewal of an older sign-in is refused.
-      fencedAt: async (podOwner, appUri) => {
-        if (!this.dpopRedis) throw new Error('OIDC store unavailable');
-        const stored = await this.dpopRedis.get(appSignInFenceKey(podOwner, appUri));
-        if (stored === null) return undefined;
-        const removedAt = Number(stored);
-        if (!Number.isSafeInteger(removedAt) || removedAt <= 0) throw new Error('Invalid app sign-in fence');
-        return removedAt;
-      }
+      // When the app was last removed from the account (fenceAppSignIns); an older sign-in renews no more.
+      fencedAt: (podOwner, appUri) => this.appSignInFencedAt(podOwner, appUri)
     });
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
@@ -263,7 +262,10 @@ export const SolidOidcService = {
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
           }
-          if (!await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) {
+          if (
+            !(await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) ||
+            (await this.idTokenPredatesRemoval(payload))
+          ) {
             ctx.meta.webId = 'anon';
             throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
           }
@@ -297,7 +299,10 @@ export const SolidOidcService = {
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
           }
-          if (!await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) {
+          if (
+            !(await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) ||
+            (await this.idTokenPredatesRemoval(payload))
+          ) {
             ctx.meta.webId = 'anon';
             throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
           }
@@ -323,7 +328,12 @@ export const SolidOidcService = {
       async handler(this: SolidOidcServiceThis, ctx: { params: { podOwner: string; appUri: string } }) {
         if (!this.dpopRedis) throw new Error('OIDC store unavailable');
         const { podOwner, appUri } = ctx.params;
-        await this.dpopRedis.set(appSignInFenceKey(podOwner, appUri), String(Date.now()), 'EX', APP_SIGNIN_FENCE_SECONDS);
+        await this.dpopRedis.set(
+          appSignInFenceKey(podOwner, appUri),
+          String(Date.now()),
+          'EX',
+          APP_SIGNIN_FENCE_SECONDS
+        );
         return true;
       }
     },
@@ -334,21 +344,53 @@ export const SolidOidcService = {
       } else {
         throw new Error('OIDC server not loaded');
       }
-    },
+    }
   },
   methods: {
+    /** When the app was last removed from the account (fenceAppSignIns), in milliseconds; undefined if never. */
+    async appSignInFencedAt(this: SolidOidcServiceThis, podOwner: string, appUri: string) {
+      if (!this.dpopRedis) throw new Error('OIDC store unavailable');
+      const stored = await this.dpopRedis.get(appSignInFenceKey(podOwner, appUri));
+      if (stored === null) return undefined;
+      const removedAt = Number(stored);
+      if (!Number.isSafeInteger(removedAt) || removedAt <= 0) throw new Error('Invalid app sign-in fence');
+      return removedAt;
+    },
+    /**
+     * An ID token an app got before it was last removed from the account works no more, even once the app is
+     * registered again: it is the app's bearer credential and lives a year. Fails closed.
+     */
+    async idTokenPredatesRemoval(this: SolidOidcServiceThis, payload: TokenPayload) {
+      const { webid, azp, iat } = payload;
+      if (typeof webid !== 'string' || typeof azp !== 'string' || webid === azp) return false;
+      try {
+        return predatesRemoval(iat, await this.appSignInFencedAt(webid, azp));
+      } catch {
+        return true;
+      }
+    },
     async verifyDpopRequest(this: SolidOidcServiceThis, req: OidcRequest, token: string, payload: TokenPayload) {
-      if (!req || typeof req !== 'object' || typeof req.method !== 'string' ||
-          !req.headers || typeof req.headers.dpop !== 'string' ||
-          !this.dpopRedis) throw new Error('DPoP request proof is required');
+      if (
+        !req ||
+        typeof req !== 'object' ||
+        typeof req.method !== 'string' ||
+        !req.headers ||
+        typeof req.headers.dpop !== 'string' ||
+        !this.dpopRedis
+      )
+        throw new Error('DPoP request proof is required');
 
       // A proxy must supply a relative request target. Never let an
       // attacker-supplied absolute or scheme-relative URL choose the DPoP
       // audience through req.originalUrl.
       const requestPath = req.originalUrl || req.url;
-      if (typeof requestPath !== 'string' ||
-          requestPath.length > 4096 || !requestPath.startsWith('/') ||
-          requestPath.startsWith('//') || requestPath.includes('\\')) {
+      if (
+        typeof requestPath !== 'string' ||
+        requestPath.length > 4096 ||
+        !requestPath.startsWith('/') ||
+        requestPath.startsWith('//') ||
+        requestPath.includes('\\')
+      ) {
         throw new Error('Invalid DPoP request target');
       }
       const base = new URL(this.settings.baseUrl);
@@ -359,23 +401,29 @@ export const SolidOidcService = {
       const target = targetUrl.toString();
       // The same request may go through both middleware functions.
       // Don't treat its second authorization check as a replay.
-      const fingerprint = crypto.createHash('sha256')
-        .update(token).update('\0')
-        .update(req.headers.dpop).update('\0')
-        .update(req.method).update('\0')
-        .update(target).digest('hex');
+      const fingerprint = crypto
+        .createHash('sha256')
+        .update(token)
+        .update('\0')
+        .update(req.headers.dpop)
+        .update('\0')
+        .update(req.method)
+        .update('\0')
+        .update(target)
+        .digest('hex');
       if (validatedRequests.get(req) === fingerprint) return;
 
       await verifySolidDpop({
-        proof: req.headers.dpop, idToken: token, verifiedToken: payload,
-        method: req.method, targetUrl: target,
+        proof: req.headers.dpop,
+        idToken: token,
+        verifiedToken: payload,
+        method: req.method,
+        targetUrl: target,
         expectedIssuer: this.settings.baseUrl,
         reserveReplay: async (key: string, ttl: number) => {
           // Share the OIDC provider's Redis connection and use an atomic
           // SET NX so every Moleculer replica sees the same replay ledger.
-          const result = await (this.dpopRedis as Redis).set(
-            'atproto:dpop:replay:' + key, '1', 'EX', ttl, 'NX'
-          );
+          const result = await (this.dpopRedis as Redis).set('atproto:dpop:replay:' + key, '1', 'EX', ttl, 'NX');
           return result === 'OK';
         }
       });
@@ -401,15 +449,24 @@ export const SolidOidcService = {
         login.searchParams.set('redirect', interaction.returnTo);
         if (interaction.params.is_signup === 'true' && req.$params.enrolled !== '1') {
           login.searchParams.set('signup', 'true');
-          if (process.env.NODE_ENV === 'test' && process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE === 'confirmed' &&
-              interaction.params.client_id === localSignupApp.appUri) login.searchParams.set('verified_signup', '1');
+          if (
+            process.env.NODE_ENV === 'test' &&
+            process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE === 'confirmed' &&
+            interaction.params.client_id === localSignupApp.appUri
+          )
+            login.searchParams.set('verified_signup', '1');
         }
         res.writeHead(303, { Location: login.href });
       } else {
         const { user, webId } = req.$ctx.meta;
-        if (!user?.webId || user.webId !== webId || user.azp || req.headers.signature ||
-            req.$params.interactionId !== interaction.uid ||
-            !await paperAppAccess(this.broker, webId, interaction.params.client_id, this.settings.baseUrl)) {
+        if (
+          !user?.webId ||
+          user.webId !== webId ||
+          user.azp ||
+          req.headers.signature ||
+          req.$params.interactionId !== interaction.uid ||
+          !(await paperAppAccess(this.broker, webId, interaction.params.client_id, this.settings.baseUrl))
+        ) {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
         // A session from before a password reset or change starts no OIDC sign-in, even while a reset is running.
@@ -421,18 +478,27 @@ export const SolidOidcService = {
         // Serialize concurrent submissions across replicas. If the write has
         // an unknown outcome, the browser can start a new authorization.
         const ttl = interaction.exp - Math.floor(Date.now() / 1000);
-        if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 10800 ||
-            await (this.dpopRedis as Redis).set('login-completion:' + interaction.uid, '1', 'EX', ttl, 'NX') !== 'OK') {
+        if (
+          !Number.isSafeInteger(ttl) ||
+          ttl < 1 ||
+          ttl > 10800 ||
+          (await (this.dpopRedis as Redis).set('login-completion:' + interaction.uid, '1', 'EX', ttl, 'NX')) !== 'OK'
+        ) {
           throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
         }
-        const returnTo = await (this.oidc as OidcProvider).interactionResult(req, res, {
-          // ts: when the person really signed in. Without it the provider uses the time returnTo is opened, so one
-          // kept back until after a reset would count as a new sign-in. amr: the passkey used, if one was.
-          login: { accountId: webId, remember: true, ts: signedInAt, amr: amrForPasskey(user.cid) },
-          // The same click consents to what the app asked for, offline_access (a refresh token) included, when it
-          // sent prompt=consent; loadExistingGrant grants only what the request kept.
-          consent: {}
-        }, { mergeWithLastSubmission: false });
+        const returnTo = await (this.oidc as OidcProvider).interactionResult(
+          req,
+          res,
+          {
+            // ts: when the person really signed in. Without it the provider uses the time returnTo is opened, so one
+            // kept back until after a reset would count as a new sign-in. amr: the passkey used, if one was.
+            login: { accountId: webId, remember: true, ts: signedInAt, amr: amrForPasskey(user.cid) },
+            // The same click consents to what the app asked for, offline_access (a refresh token) included, when it
+            // sent prompt=consent; loadExistingGrant grants only what the request kept.
+            consent: {}
+          },
+          { mergeWithLastSubmission: false }
+        );
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ returnTo }));
         return;

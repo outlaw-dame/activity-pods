@@ -301,11 +301,14 @@ try {
 
   // Removing the app ends its renewals, and registering it again does not bring them back. A new sign-in renews.
   const before = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
+  // A code from before the removal, not yet exchanged.
+  const pendingCode = await browser.authorize(APPROVED, { prompt: 'consent' });
   removeApp(APPROVED);
   out.renewedAfterRemoval = (await refresh(APPROVED, before.refreshToken ?? '', key)).error;
   await new Promise(resolve => setTimeout(resolve, 1100));
   registered.add(APPROVED);
   out.renewedAfterReapproval = (await refresh(APPROVED, before.refreshToken ?? '', key)).error;
+  out.oldCodeAfterReapproval = (await redeem(pendingCode, key)).status;
   const after = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
   out.newSignInRenews = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
 

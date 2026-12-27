@@ -86,7 +86,12 @@ export default {
       health: { ok: 'Tout fonctionne', attention: 'À vérifier', starting: 'Démarrage' },
       part: { storage: 'Comptes et publications', cache: 'Connexion et activité', federation: 'Serveur de fédération' },
       part_state: { ok: 'Fonctionne', down: 'Ne répond pas', starting: 'Démarrage' },
-      federation_state: { on: 'Active', partial: 'Partiellement active', off: 'Inactive', starting: 'Démarrage' },
+      federation_state: {
+        on: 'Connectée',
+        partial: 'Partiellement connectée',
+        off: 'Non connectée',
+        starting: 'Démarrage'
+      },
       network: { activitypub: 'ActivityPub', atproto: 'ATProto' },
       network_state: { running: 'Actif', stopped: 'Inactif', off: 'Désactivé' },
       deliveries_in_progress: 'Envois en cours',

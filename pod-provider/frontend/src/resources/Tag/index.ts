@@ -24,6 +24,12 @@ export default {
     },
     es: {
       name: 'Etiqueta |||| Etiquetas'
+    },
+    pt: {
+      name: 'Etiqueta |||| Etiquetas'
+    },
+    ja: {
+      name: 'タグ |||| タグ'
     }
   }
 };

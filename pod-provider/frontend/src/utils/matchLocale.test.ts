@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import { matchLocale } from './matchLocale';
 
-const available = [{ locale: 'en' }, { locale: 'fr' }, { locale: 'es' }];
+const available = [{ locale: 'en' }, { locale: 'fr' }, { locale: 'es' }, { locale: 'pt' }, { locale: 'ja' }];
 
 describe('matchLocale', () => {
   it('takes the same language, whatever its case', () => {
@@ -11,6 +11,8 @@ describe('matchLocale', () => {
 
   it('takes the base language of a regional tag', () => {
     expect(matchLocale('es-MX', available)).toBe('es');
+    expect(matchLocale('pt-BR', available)).toBe('pt');
+    expect(matchLocale('ja-JP', available)).toBe('ja');
     expect(matchLocale('fr_CA', available)).toBe('fr');
   });
 

@@ -42,6 +42,28 @@ export default {
         icon: 'Avatar',
         'dc:created': 'Fecha de registro'
       }
+    },
+    pt: {
+      name: 'Pessoa |||| Pessoas',
+      fields: {
+        id: 'Nome de usuário',
+        preferredUsername: 'Nome de usuário',
+        name: 'Nome',
+        summary: 'Sobre você',
+        icon: 'Avatar',
+        'dc:created': 'Data de cadastro'
+      }
+    },
+    ja: {
+      name: 'ユーザー |||| ユーザー',
+      fields: {
+        id: 'ユーザーID',
+        preferredUsername: 'ユーザーID',
+        name: '名前',
+        summary: '自己紹介',
+        icon: 'アバター',
+        'dc:created': 'アカウント作成日'
+      }
     }
   }
 };

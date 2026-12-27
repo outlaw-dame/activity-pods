@@ -20,14 +20,17 @@ const { MailNotificationsService } = require('../services/mail-notifications.mts
 const { plcNoticeMail } = require('../services/atproto-plc-identity.service.mts');
 const mappings = require('../config/mappings.js');
 
-const LANGUAGES = ['en', 'fr', 'es'];
+const LANGUAGES = ['en', 'fr', 'es', 'pt', 'ja'];
 const AT = Date.parse('2026-12-27T15:04:05.000Z');
 
 const { parseTemplate } = MailNotificationsService.methods;
 const service = { parseTemplate };
 
 beforeAll(() =>
-  MailNotificationsService.started.call({ settings: MailNotificationsService.settings, logger: { info: () => undefined } })
+  MailNotificationsService.started.call({
+    settings: MailNotificationsService.settings,
+    logger: { info: () => undefined }
+  })
 );
 const render = (template: unknown, params: unknown, locale: unknown) =>
   parseTemplate.call(service, template, params, locale);
@@ -58,6 +61,8 @@ describe('mailDate', () => {
     expect(mailDate(AT, 'en')).toBe('Sun, 27 Dec 2026 15:04:05 GMT');
     expect(mailDate(AT, 'fr')).toMatch(/27 décembre 2026.*15:04 UTC$/);
     expect(mailDate(AT, 'es')).toMatch(/27 de diciembre de 2026.*15:04 UTC$/);
+    expect(mailDate(AT, 'pt')).toMatch(/27 de dezembro de 2026.*15:04 UTC$/);
+    expect(mailDate(AT, 'ja')).toMatch(/2026年12月27日.*15:04 UTC$/);
   });
 });
 
@@ -151,10 +156,13 @@ describe('account mails', () => {
 });
 
 describe('contact mails', () => {
-  it.each(Object.entries(mappings) as [string, Record<string, unknown>][])('%s speaks every language', (_name, mapping) => {
-    const params = { activity: {}, emitter: { id: 'https://pod/a' }, emitterProfile: { 'vcard:given-name': 'Ana' } };
-    const titles = LANGUAGES.map(locale => render(mapping, params, locale).title);
-    expect(new Set(titles).size).toBe(LANGUAGES.length);
-    expect(render(mapping, params, 'es').actions[0].caption).toBe('Ver');
-  });
+  it.each(Object.entries(mappings) as [string, Record<string, unknown>][])(
+    '%s speaks every language',
+    (_name, mapping) => {
+      const params = { activity: {}, emitter: { id: 'https://pod/a' }, emitterProfile: { 'vcard:given-name': 'Ana' } };
+      const titles = LANGUAGES.map(locale => render(mapping, params, locale).title);
+      expect(new Set(titles).size).toBe(LANGUAGES.length);
+      expect(render(mapping, params, 'es').actions[0].caption).toBe('Ver');
+    }
+  );
 });

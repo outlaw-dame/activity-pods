@@ -44,6 +44,22 @@ export default {
         'vcard:hasAddress': 'Dirección',
         'vcard:note': 'Indicaciones'
       }
+    },
+    pt: {
+      name: 'Endereço |||| Endereços',
+      fields: {
+        'vcard:given-name': 'Nome do lugar',
+        'vcard:hasAddress': 'Endereço',
+        'vcard:note': 'Observações'
+      }
+    },
+    ja: {
+      name: '住所 |||| 住所',
+      fields: {
+        'vcard:given-name': '場所の名前',
+        'vcard:hasAddress': '住所',
+        'vcard:note': 'コメント'
+      }
     }
   }
 };

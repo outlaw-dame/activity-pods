@@ -9,6 +9,12 @@ import enAppMessages from './messages/en';
 import esAppMessages from './messages/es';
 import esAuthMessages from './messages/es.auth';
 import esRaMessages from './messages/es.react-admin';
+import ptAppMessages from './messages/pt';
+import ptAuthMessages from './messages/pt.auth';
+import ptRaMessages from './messages/pt.react-admin';
+import jaAppMessages from './messages/ja';
+import jaAuthMessages from './messages/ja.auth';
+import jaRaMessages from './messages/ja.react-admin';
 import * as resources from '../resources';
 
 const messages: Record<string, TranslationMessages> = {
@@ -26,13 +32,25 @@ const messages: Record<string, TranslationMessages> = {
     ...esRaMessages,
     ...esAuthMessages,
     ...esAppMessages
+  },
+  pt: {
+    ...ptRaMessages,
+    ...ptAuthMessages,
+    ...ptAppMessages
+  },
+  ja: {
+    ...jaRaMessages,
+    ...jaAuthMessages,
+    ...jaAppMessages
   }
 };
 
 export const locales = [
   { locale: 'en', name: 'English' },
   { locale: 'fr', name: 'Français' },
-  { locale: 'es', name: 'Español' }
+  { locale: 'es', name: 'Español' },
+  { locale: 'pt', name: 'Português' },
+  { locale: 'ja', name: '日本語' }
 ];
 
 // Filter locales based on the Pod provider settings

@@ -2,6 +2,8 @@ import { describe, expect, it } from '@jest/globals';
 import en from './en';
 import es from './es';
 import fr from './fr';
+import ja from './ja';
+import pt from './pt';
 
 interface Messages {
   [key: string]: string | Messages;
@@ -20,7 +22,9 @@ const english = flatten(en as unknown as Messages);
 
 describe.each([
   ['es', flatten(es as unknown as Messages)],
-  ['fr', flatten(fr as unknown as Messages)]
+  ['fr', flatten(fr as unknown as Messages)],
+  ['ja', flatten(ja as unknown as Messages)],
+  ['pt', flatten(pt as unknown as Messages)]
 ])('%s messages', (_locale, messages) => {
   it('have a text for every English one', () => {
     expect(Object.keys(english).filter(key => !messages[key])).toEqual([]);

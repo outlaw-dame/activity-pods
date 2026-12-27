@@ -512,7 +512,8 @@ export const ActivityPubSharedInboxService = {
           await ctx.call(
             'activitypub.inbox.post',
             { collectionUri: inbox, ...activity },
-            { meta: { webId: senderUri, skipSignatureValidation: true } }
+            // The dataset is named here: reading the recipients leaves that of the last one read in ctx.meta.
+            { meta: { dataset: getDatasetFromUri(inbox), webId: senderUri, skipSignatureValidation: true } }
           );
           return { targetInbox: inbox, status: 202 };
         } catch (err) {

@@ -88,12 +88,15 @@ export interface StorageReading {
 export async function measureStorage({
   uploadsDir,
   repositoriesDir,
-  statfs = dir => fs.promises.statfs(dir)
+  statfs = dir => fs.promises.statfs(dir),
+  deviceOf = async dir => (await fs.promises.stat(dir)).dev
 }: {
   uploadsDir: string;
   /** null when this process holds no ATProto repositories. */
   repositoriesDir: string | null;
   statfs?: (dir: string) => Promise<{ bsize: number; blocks: number; bfree: number; bavail: number }>;
+  /** Which filesystem a folder is on. */
+  deviceOf?: (dir: string) => Promise<number>;
 }): Promise<StorageReading> {
   const pods = new Map<string, number>();
   const add = (pod: string, bytes: number) => pods.set(pod, (pods.get(pod) ?? 0) + bytes);
@@ -120,10 +123,22 @@ export async function measureStorage({
       if (pod) add(pod, await folderSize(dir));
     }
   }
-  const disk = await statfs(uploads);
-  // As df counts it: the part kept back for the system is neither used nor available.
-  const used = (disk.blocks - disk.bfree) * disk.bsize;
-  return { used, total: used + disk.bavail * disk.bsize, repositories: repositoriesDir !== null, pods };
+  // The repositories may be on a disk of their own. One that holds both counts once.
+  const disks = new Map([[await deviceOf(uploads), uploads]]);
+  if (repositoriesDir) {
+    const device = await deviceOf(repositoriesDir);
+    if (!disks.has(device)) disks.set(device, repositoriesDir);
+  }
+  let used = 0;
+  let total = 0;
+  for (const dir of disks.values()) {
+    const disk = await statfs(dir);
+    // As df counts it: the part kept back for the system is neither used nor available.
+    const taken = (disk.blocks - disk.bfree) * disk.bsize;
+    used += taken;
+    total += taken + disk.bavail * disk.bsize;
+  }
+  return { used, total, repositories: repositoriesDir !== null, pods };
 }
 
 /** Keeps a reading as its day's; a later one the same day replaces it. */

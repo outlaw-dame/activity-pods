@@ -1,12 +1,13 @@
 /** The Overview's Bandwidth and Storage cards: what is counted, for which Pod, and what is kept. */
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
-import fs from 'node:fs';
-import http from 'node:http';
-import net from 'node:net';
-import os from 'node:os';
-import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import type { Server } from 'node:http';
+const fs: typeof import('node:fs') = require('node:fs');
+const http: typeof import('node:http') = require('node:http');
+const net: typeof import('node:net') = require('node:net');
+const os: typeof import('node:os') = require('node:os');
+const path: typeof import('node:path') = require('node:path');
 const { createTrafficMeter, podNameInPath, readTraffic, trafficKey } = require('../utils/pod-traffic.mts');
 const { measureStorage, podNameOf, readStorage, saveStorageReading } = require('../utils/pod-storage.mts');
 const { describeUsage } = require('../lib/provider-usage.mts');
@@ -57,7 +58,7 @@ describe('the traffic meter', () => {
   let now = NOW;
   const meter = createTrafficMeter({ baseUrl: 'http://pods.example', redis: redis.connect, now: () => now });
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
-  let server: http.Server;
+  let server: Server;
   let closed = 0;
 
   beforeAll(async () => {
@@ -184,10 +185,11 @@ describe('storage', () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  const measure = (repositoriesDir: string | null) =>
+  const measure = (repositoriesDir: string | null, deviceOf = async (_dir: string) => 1) =>
     measureStorage({
       uploadsDir: path.join(root, 'uploads'),
       repositoriesDir,
+      deviceOf,
       statfs: async () => ({ bsize: 10, blocks: 10_000, bfree: 9_000, bavail: 8_500 })
     });
 
@@ -196,6 +198,9 @@ describe('storage', () => {
     const info = fs.statSync(path.join(root, 'repos/0a/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/pod.json')).size;
     expect(Object.fromEntries(reading.pods)).toEqual({ alice: 1500 + info, bob: 300 });
     expect(reading).toMatchObject({ used: 10_000, total: 95_000, repositories: true });
+    // On a disk of their own, that disk counts too.
+    const twoDisks = await measure(path.join(root, 'repos'), async dir => (dir.endsWith('repos') ? 2 : 1));
+    expect(twoDisks).toMatchObject({ used: 20_000, total: 190_000 });
     // Held by other processes: the reading says so.
     const uploads = await measure(null);
     expect(uploads.repositories).toBe(false);

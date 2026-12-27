@@ -5,14 +5,13 @@ const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-se
 
 const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const ALICE = 'https://pod.example/alice';
-const NOTE = {
+const BARE = {
   '@context': 'https://www.w3.org/ns/activitystreams',
   type: 'Note',
   attributedTo: ALICE,
-  content: 'Hello',
-  to: [PUBLIC],
-  cc: [`${ALICE}/followers`]
+  content: 'Hello'
 };
+const NOTE = { ...BARE, to: [PUBLIC], cc: [`${ALICE}/followers`] };
 
 interface ObjectModule {
   actions: { wrap: { handler(ctx: { params: { activity: unknown } }): Promise<any> } };
@@ -35,9 +34,9 @@ describe('an object posted without its Create', () => {
   });
 
   test('gets no audience it did not have', async () => {
-    const { to, cc, ...bare } = NOTE;
-    expect((await wrap(bare)).object).toEqual(bare);
-    expect((await wrap({ ...bare, to })).object).toEqual({ ...bare, to });
+    expect((await wrap(BARE)).object).toStrictEqual(BARE);
+    const toOnly = { ...BARE, to: [PUBLIC] };
+    expect((await wrap(toOnly)).object).toStrictEqual(toOnly);
   });
 
   test('a Create passes unchanged, and the switch gives back what SemApps does', async () => {

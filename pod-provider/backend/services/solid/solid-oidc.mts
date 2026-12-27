@@ -21,6 +21,7 @@ import {
 /** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
 interface WebErrorsUsed {
   UnAuthorizedError: new (type: string) => Error;
+  ServiceUnavailableError: new (type: string) => Error;
   ERR_INVALID_TOKEN: string;
   ERR_NO_TOKEN: string;
 }
@@ -262,10 +263,14 @@ export const SolidOidcService = {
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
           }
-          if (
-            !(await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) ||
-            (await this.idTokenPredatesRemoval(payload))
-          ) {
+          let removedSince: boolean;
+          try {
+            removedSince = await this.idTokenPredatesRemoval(payload);
+          } catch {
+            ctx.meta.webId = 'anon';
+            throw new E.ServiceUnavailableError('SIGN_IN_CHECK_UNAVAILABLE');
+          }
+          if (!(await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) || removedSince) {
             ctx.meta.webId = 'anon';
             throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
           }
@@ -299,10 +304,14 @@ export const SolidOidcService = {
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
           }
-          if (
-            !(await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) ||
-            (await this.idTokenPredatesRemoval(payload))
-          ) {
+          let removedSince: boolean;
+          try {
+            removedSince = await this.idTokenPredatesRemoval(payload);
+          } catch {
+            ctx.meta.webId = 'anon';
+            throw new E.ServiceUnavailableError('SIGN_IN_CHECK_UNAVAILABLE');
+          }
+          if (!(await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) || removedSince) {
             ctx.meta.webId = 'anon';
             throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
           }
@@ -358,16 +367,13 @@ export const SolidOidcService = {
     },
     /**
      * An ID token an app got before it was last removed from the account works no more, even once the app is
-     * registered again: it is the app's bearer credential and lives a year. Fails closed.
+     * registered again: it is the app's bearer credential and lives a year. Throws when the removal time can't be
+     * read, and the request is refused with a 503 for the app to retry, not a 401 that would end its sign-in.
      */
     async idTokenPredatesRemoval(this: SolidOidcServiceThis, payload: TokenPayload) {
       const { webid, azp, iat } = payload;
       if (typeof webid !== 'string' || typeof azp !== 'string' || webid === azp) return false;
-      try {
-        return predatesRemoval(iat, await this.appSignInFencedAt(webid, azp));
-      } catch {
-        return true;
-      }
+      return predatesRemoval(iat, await this.appSignInFencedAt(webid, azp));
     },
     async verifyDpopRequest(this: SolidOidcServiceThis, req: OidcRequest, token: string, payload: TokenPayload) {
       if (

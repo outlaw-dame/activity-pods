@@ -172,6 +172,10 @@ module.exports = (settings, privateJwk) => ({
   // A public client (an app, with no secret) gets a refresh token only from a code exchange that sent a DPoP
   // proof, so the refresh token is bound to the app's key and oidc-provider refuses a renewal without that key: an
   // unbound one would work for anyone who copied it. A client that authenticates with a secret is as before.
+  // Each renewal token is used once (ATProto OAuth's rule for public clients). oidc-provider's default replaces a
+  // key-bound one only after 70% of its life, so one used early would expire unreplaced. Using a spent one again revokes
+  // the whole sign-in, so an app must not renew twice at once. After a year the last token is final, as by default.
+  rotateRefreshToken: ctx => ctx.oidc.entities.RefreshToken.totalLifetime() < 365.25 * 24 * 60 * 60,
   async issueRefreshToken(ctx, client, code) {
     if (!client.grantTypeAllowed('refresh_token') || !code.scopes.has('offline_access')) return false;
     return client.clientAuthMethod !== 'none' || Boolean(ctx.oidc.entities?.AccessToken?.jkt);
@@ -199,7 +203,10 @@ module.exports = (settings, privateJwk) => ({
     // 3 hours, just in case the user take long to login or authorize. Community Solid Server uses one hour (3600s)
     // If interaction expires on authorization, an error notification will be shown. If the user tries to install again the app, it will work.
     Interaction: 10800,
-    RefreshToken: 86400,
+    // Two weeks, and every renewal replaces it with a new one (rotateRefreshToken), as ATProto OAuth asks of public
+    // clients: an app away up to two weeks can still renew, and a stolen token works once at most. A sign-in's renewals
+    // still end with its grant, after a year. Kept equal to REFRESH_TOKEN_SECONDS in utils/oidc-app-approval.mts.
+    RefreshToken: 1209600,
     // Keep session open for one year, like the ID token. On Community Solid Server, it is 14 days (1209600s)
     Session: 31536000
   },

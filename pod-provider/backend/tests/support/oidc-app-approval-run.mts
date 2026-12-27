@@ -236,6 +236,15 @@ async function refresh(
   return { status: response.status, error: body.error, refreshToken: body.refresh_token };
 }
 
+/** How long a refresh token was saved for, in seconds. */
+async function refreshTokenLifetime(refreshToken: string): Promise<number> {
+  const models = provider as unknown as {
+    RefreshToken: { find(id: string): Promise<{ exp: number; iat: number } | undefined> };
+  };
+  const token = await models.RefreshToken.find(refreshToken);
+  return token ? token.exp - token.iat : 0;
+}
+
 /** How long the grant behind a refresh token was saved for, in seconds. */
 async function grantLifetime(refreshToken: string): Promise<number> {
   // types/oidc-provider.d.ts declares only what the backend uses; these two models are read only here.
@@ -289,18 +298,32 @@ try {
   const offline = await redeem(consented, key);
   out.consent = { prompted: consented.prompted, refreshToken: Boolean(offline.refreshToken) };
   out.offlineGrantSeconds = await grantLifetime(offline.refreshToken ?? '');
+  out.refreshTokenSeconds = await refreshTokenLifetime(offline.refreshToken ?? '');
   const renewed = await refresh(APPROVED, offline.refreshToken ?? '', key);
   out.renewed = renewed.status;
-  // A key-bound refresh token is replaced only near the end of its life, so the same one may come back.
-  const current = renewed.refreshToken ?? offline.refreshToken ?? '';
-  out.renewedAgain = (await refresh(APPROVED, current, key)).status;
-  // The refresh token is bound to the key: without it, or with another, nothing.
+  // Every renewal replaces the token, with a fresh lifetime, even one used right away.
+  out.renewedReplaces = Boolean(renewed.refreshToken) && renewed.refreshToken !== offline.refreshToken;
+  out.renewedTokenSeconds = await refreshTokenLifetime(renewed.refreshToken ?? '');
+  const again = await refresh(APPROVED, renewed.refreshToken ?? '', key);
+  out.renewedAgain = again.status;
+  const current = again.refreshToken ?? '';
+  // The refresh token is bound to the key: without it, or with another, nothing; and the token still works after.
   out.renewedWithoutKey = (await refresh(APPROVED, current)).error;
   out.renewedWithOtherKey = (await refresh(APPROVED, current, await dpopKey())).error;
   // Another app, even an approved one, can't use it.
   registered.add(OTHER);
   out.renewedByOtherApp = (await refresh(OTHER, current, key)).error;
   registered.delete(OTHER);
+  // While the registrations can't be read, the renewal is refused as one to retry, and works once they can.
+  registryDown = true;
+  const outage = await refresh(APPROVED, current, key);
+  registryDown = false;
+  out.renewedDuringOutage = { status: outage.status, error: outage.error };
+  const resumed = await refresh(APPROVED, current, key);
+  out.renewedAfterOutage = resumed.status;
+  // A spent token used again ends the whole sign-in: the newest token stops working too.
+  out.spentTokenReused = (await refresh(APPROVED, current, key)).error;
+  out.newestAfterReuse = (await refresh(APPROVED, resumed.refreshToken ?? '', key)).error;
 
   // Removing the app ends its renewals, and registering it again does not bring them back. A new sign-in renews.
   const before = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);

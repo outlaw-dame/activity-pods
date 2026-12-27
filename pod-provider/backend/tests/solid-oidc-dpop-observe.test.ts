@@ -1,5 +1,12 @@
 // Before DPoP is enforced, the Pod logs whether each app's requests carry a valid proof, once an hour for each app and
 // outcome, so enforcing can wait until every app that signs in sends one (services/solid/solid-oidc.mts observeDpop).
+// The instance config normally injected by ActivityPods; only observeDpop runs here.
+jest.mock('../config/config', () => ({
+  BASE_URL: 'https://provider.example',
+  FRONTEND_URL: 'https://provider.example',
+  REDIS_OIDC_PROVIDER_URL: 'redis://127.0.0.1:6379',
+  COOKIE_SECRET: 'test-only-solid-oidc-cookie-signing-key'
+}));
 const { SolidOidcService } = require('../services/solid/solid-oidc.mts');
 
 const APP = 'https://memory.example/app';

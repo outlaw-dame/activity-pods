@@ -2,6 +2,7 @@ import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
 import { grantableScope } from '../../utils/oauth-permissions.mts';
+import { redirectUriMatches } from '../../utils/oauth-redirect-uri.mts';
 
 /** The parameters of the actions. */
 interface ParParams {
@@ -102,7 +103,7 @@ export const OauthParService = {
           clientId: body.client_id
         });
 
-        if (!metadata.redirect_uris.includes(body.redirect_uri)) {
+        if (!metadata.redirect_uris.some(registered => redirectUriMatches(registered, body.redirect_uri))) {
           throw new MoleculerError('redirect_uri is not registered', 400, 'INVALID_REDIRECT_URI');
         }
 

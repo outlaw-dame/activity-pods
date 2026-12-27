@@ -8,6 +8,7 @@ import {
   parseIntWithBounds,
   assertHttpsUrl
 } from '../../utils/oauth-security.mts';
+import { assertRedirectUris, RedirectUriError } from '../../utils/oauth-redirect-uri.mts';
 
 /** A client metadata document, as fetched from the client. */
 type ClientMetadata = Record<string, unknown>;
@@ -155,11 +156,20 @@ export const OauthClientMetadataService = {
         throw new MoleculerError('redirect_uris must not be empty', 400, 'INVALID_CLIENT_METADATA');
       }
 
-      for (const redirectUri of redirectUris) {
-        assertHttpsUrl(redirectUri, {
-          allowLocalhostHttp: this.settings.allowLocalhostHttp,
-          field: 'redirect_uri'
+      const applicationType = metadata.application_type === undefined ? 'web' : metadata.application_type;
+      if (applicationType !== 'web' && applicationType !== 'native') {
+        throw new MoleculerError('application_type must be web or native', 400, 'INVALID_CLIENT_METADATA');
+      }
+      // Phone and desktop apps may use their own URI scheme or a loopback address (RFC 8252).
+      try {
+        assertRedirectUris(redirectUris, applicationType, clientId, {
+          allowLocalhostHttp: this.settings.allowLocalhostHttp
         });
+      } catch (error) {
+        if (error instanceof RedirectUriError) {
+          throw new MoleculerError(error.message, 400, 'INVALID_REDIRECT_URI');
+        }
+        throw error;
       }
 
       if (metadata.dpop_bound_access_tokens !== true) {
@@ -170,6 +180,11 @@ export const OauthClientMetadataService = {
         ? String(metadata.token_endpoint_auth_method)
         : 'none';
 
+      // Native apps can't keep a secret, so they are public clients (RFC 8252 §8.4).
+      if (applicationType === 'native' && authMethod !== 'none') {
+        throw new MoleculerError('Native clients must use token_endpoint_auth_method none', 400, 'INVALID_CLIENT_METADATA');
+      }
+
       if (authMethod === 'private_key_jwt' && !metadata.jwks && !metadata.jwks_uri) {
         throw new MoleculerError('private_key_jwt clients must publish jwks or jwks_uri', 400, 'INVALID_CLIENT_METADATA');
       }
@@ -179,6 +194,7 @@ export const OauthClientMetadataService = {
         client_id: clientId,
         grant_types: grantTypes,
         response_types: responseTypes,
+        application_type: applicationType,
         redirect_uris: redirectUris,
         scope,
         token_endpoint_auth_method: authMethod

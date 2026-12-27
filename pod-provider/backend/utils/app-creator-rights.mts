@@ -18,9 +18,12 @@
  * join these.
  */
 import { createHash } from 'node:crypto';
-import urlJoin from 'url-join';
 
 const HTTP_URL = /^https?:\/\//i;
+
+// No url-join here: the dependency-free node tests load this module with no node_modules.
+const join = (base: string, ...parts: string[]) =>
+  [base.replace(/\/+$/, ''), ...parts.map(p => p.replace(/^\/+|\/+$/g, ''))].join('/');
 
 /** True for a caller that may be an app: an http(s) URI, not 'system' or 'anon'. */
 export function isAgentUri(webId: unknown): webId is string {
@@ -46,7 +49,7 @@ export function podOwnerOfUri(baseUrl: string, uri: unknown): string | null {
   if (basePath && !target.pathname.startsWith(`${basePath}/`)) return null;
   const [username] = target.pathname.slice(basePath.length).split('/').filter(Boolean);
   if (!username) return null;
-  return urlJoin(baseUrl, username);
+  return join(baseUrl, username);
 }
 
 /** True when the caller is the Pod owner, or one of the owner's own URIs. */
@@ -61,7 +64,7 @@ export function isPodOwner(webId: string, podOwner: string) {
 export function appCreatorGroupUri(podOwner: string, appUri: string): string {
   const { base, username } = splitPodOwner(podOwner);
   const appKey = createHash('sha256').update(appUri).digest('hex').slice(0, 32);
-  return urlJoin(base, '_groups', '_apps', username, appKey);
+  return join(base, '_groups', '_apps', username, appKey);
 }
 
 /**

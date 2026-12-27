@@ -75,6 +75,8 @@ interface OidcProvider {
   ) => Promise<string>;
 }
 /** The parts of the service the actions, the methods and the lifecycle handlers use. */
+type DpopHook = 'authenticate' | 'authorize';
+
 interface SolidOidcServiceThis {
   settings: { baseUrl: string; frontendUrl: string; redisUrl: string; cookieSecret: string };
   broker: {
@@ -83,7 +85,7 @@ interface SolidOidcServiceThis {
   dpopRedis: Redis | null;
   oidc: OidcProvider | null;
   verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
-  observeDpop: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
+  observeDpop: (req: OidcRequest, token: string, payload: TokenPayload, hook: DpopHook) => Promise<void>;
   logger?: { info: (...args: unknown[]) => void };
   appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
   idTokenPredatesRemoval: (payload: TokenPayload) => Promise<boolean>;
@@ -266,7 +268,7 @@ export const SolidOidcService = {
             }
           } else {
             // Not enforced yet: note whether the app sent a valid proof, so enforcing can wait until every app does.
-            await this.observeDpop(req, token, payload);
+            await this.observeDpop(req, token, payload, 'authenticate');
           }
           let removedSince: boolean;
           try {
@@ -308,6 +310,9 @@ export const SolidOidcService = {
               ctx.meta.webId = 'anon';
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
+          } else {
+            // Authorization-only routes (app registration, resource authorizations) never pass through authenticate.
+            await this.observeDpop(req, token, payload, 'authorize');
           }
           let removedSince: boolean;
           try {
@@ -382,15 +387,24 @@ export const SolidOidcService = {
     },
     /**
      * While DPoP is not enforced (APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED), logs whether an app's request carried a valid
-     * proof: "[solid-oidc] DPoP proof (not enforced) app=<client id> outcome=valid|missing|invalid". It checks at most
-     * one request a minute for each app and logs each outcome once an hour, so enforcing can wait until every app that
-     * signs in sends one. It never refuses a request, and never logs a token or a proof.
+     * proof: "[solid-oidc] DPoP proof (not enforced) app=<client id> hook=authenticate|authorize
+     * outcome=valid|missing|invalid". Both hooks enforcement runs in are observed, since some routes (app registration,
+     * resource authorizations) only pass through authorize. It checks at most one request a minute for each app and hook,
+     * and logs each outcome once an hour, so enforcing can wait until every app that signs in sends one everywhere. It
+     * never refuses a request, and never logs a token or a proof.
      */
-    async observeDpop(this: SolidOidcServiceThis, req: OidcRequest, token: string, payload: TokenPayload) {
+    async observeDpop(
+      this: SolidOidcServiceThis,
+      req: OidcRequest,
+      token: string,
+      payload: TokenPayload,
+      hook: DpopHook
+    ) {
       try {
         const app = typeof payload.azp === 'string' ? payload.azp.slice(0, 512) : 'unknown';
         const appKey = crypto.createHash('sha256').update(app).digest('hex');
-        if ((await this.dpopRedis?.set(`solid-oidc:dpop-sample:${appKey}`, '1', 'EX', 60, 'NX')) !== 'OK') return;
+        const sampleKey = `solid-oidc:dpop-sample:${appKey}:${hook}`;
+        if ((await this.dpopRedis?.set(sampleKey, '1', 'EX', 60, 'NX')) !== 'OK') return;
         let outcome = 'valid';
         if (typeof req?.headers?.dpop !== 'string') outcome = 'missing';
         else {
@@ -400,9 +414,11 @@ export const SolidOidcService = {
             outcome = 'invalid';
           }
         }
-        const key = `solid-oidc:dpop-observed:${appKey}:${outcome}`;
+        const key = `solid-oidc:dpop-observed:${appKey}:${hook}:${outcome}`;
         if ((await this.dpopRedis?.set(key, '1', 'EX', 3600, 'NX')) !== 'OK') return;
-        this.logger?.info(`[solid-oidc] DPoP proof (not enforced) app=${JSON.stringify(app)} outcome=${outcome}`);
+        this.logger?.info(
+          `[solid-oidc] DPoP proof (not enforced) app=${JSON.stringify(app)} hook=${hook} outcome=${outcome}`
+        );
       } catch {
         // Observing must never fail the request.
       }

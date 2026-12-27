@@ -28,8 +28,8 @@ function service({ verify }: { verify: () => Promise<void> }) {
     logger: { info: (line: string) => logged.push(line) },
     verifyDpopRequest: verify
   };
-  const observe = (headers: Record<string, string>) =>
-    SolidOidcService.methods.observeDpop.call(self, { method: 'GET', headers }, 'token', payload);
+  const observe = (headers: Record<string, string>, hook: 'authenticate' | 'authorize' = 'authenticate') =>
+    SolidOidcService.methods.observeDpop.call(self, { method: 'GET', headers }, 'token', payload, hook);
   // The next minute: the per-app sample window has passed, the hourly log window has not.
   const nextMinute = () => {
     for (const key of [...store]) if (key.startsWith('solid-oidc:dpop-sample:')) store.delete(key);
@@ -52,8 +52,8 @@ test('checks one request a minute per app and logs each outcome once an hour, wi
   nextMinute();
   await observe({});
   expect(logged).toEqual([
-    `[solid-oidc] DPoP proof (not enforced) app="${APP}" outcome=valid`,
-    `[solid-oidc] DPoP proof (not enforced) app="${APP}" outcome=missing`
+    `[solid-oidc] DPoP proof (not enforced) app="${APP}" hook=authenticate outcome=valid`,
+    `[solid-oidc] DPoP proof (not enforced) app="${APP}" hook=authenticate outcome=missing`
   ]);
   expect(logged.join(' ')).not.toMatch(/token|proof"/u);
 });
@@ -65,7 +65,7 @@ test('a proof that does not verify is logged as invalid, and never refuses the r
     }
   });
   await expect(observe({ dpop: 'proof' })).resolves.toBeUndefined();
-  expect(logged).toEqual([`[solid-oidc] DPoP proof (not enforced) app="${APP}" outcome=invalid`]);
+  expect(logged).toEqual([`[solid-oidc] DPoP proof (not enforced) app="${APP}" hook=authenticate outcome=invalid`]);
 });
 
 test('an unreachable store does not fail the request', async () => {
@@ -77,4 +77,14 @@ test('an unreachable store does not fail the request', async () => {
   };
   await expect(observe({ dpop: 'proof' })).resolves.toBeUndefined();
   expect(logged).toEqual([]);
+});
+
+test('authorization-only routes are sampled and logged on their own', async () => {
+  const { logged, observe } = service({ verify: async () => undefined });
+  await observe({ dpop: 'proof' }, 'authenticate');
+  await observe({}, 'authorize');
+  expect(logged).toEqual([
+    `[solid-oidc] DPoP proof (not enforced) app="${APP}" hook=authenticate outcome=valid`,
+    `[solid-oidc] DPoP proof (not enforced) app="${APP}" hook=authorize outcome=missing`
+  ]);
 });

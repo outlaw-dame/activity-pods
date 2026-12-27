@@ -57,6 +57,11 @@ const FILES = {
     fixture: 'activitypub-collection-get.js.txt',
     pkg: '@semapps/activitypub',
     dist: 'services/activitypub/subservices/collection/actions/get.js'
+  },
+  object: {
+    fixture: 'activitypub-object.js.txt',
+    pkg: '@semapps/activitypub',
+    dist: 'services/activitypub/subservices/object.js'
   }
 };
 
@@ -76,14 +81,15 @@ function scripts() {
     remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation'),
     rfc9421: require('../../scripts/patch-semapps-rfc9421-signatures'),
     embedAnsweredFollow: require('../../scripts/patch-semapps-activitypub-embed-answered-follow'),
-    collectionUnreadable: require('../../scripts/patch-semapps-activitypub-collection-unreadable-remote-items')
+    collectionUnreadable: require('../../scripts/patch-semapps-activitypub-collection-unreadable-remote-items'),
+    keepObjectAudience: require('../../scripts/patch-semapps-activitypub-keep-object-audience')
   };
   /* eslint-enable global-require */
 }
 
 // Postinstall order (package.json): local-delivery, phase9, ..., inbox-side-effects, sync-create-reuse,
 // combined-local-write, ..., inbound-combined-write, remote-federation, embed-answered-follow,
-// collection-unreadable-remote-items. `until` stops after the named step.
+// collection-unreadable-remote-items, keep-object-audience. `until` stops after the named step.
 const STEPS = [
   ['localDelivery', 'outbox', s => s.localDelivery.patchOutboxSource],
   ['phase9', 'outbox', s => s.phase9.patchPhase9OutboxSource],
@@ -101,7 +107,8 @@ const STEPS = [
   ['remoteFederation:keys', 'keys', s => s.remoteFederation.patchKeys],
   ['remoteFederation:remoteGetNetwork', 'remoteGetNetwork', s => s.remoteFederation.patchRemoteGetNetwork],
   ['embedAnsweredFollow', 'outbox', s => s.embedAnsweredFollow.patchOutbox],
-  ['collectionUnreadable', 'collectionGet', s => s.collectionUnreadable.patchGet]
+  ['collectionUnreadable', 'collectionGet', s => s.collectionUnreadable.patchGet],
+  ['keepObjectAudience', 'object', s => s.keepObjectAudience.patchObject]
 ];
 
 function patchedChain({ until } = {}) {

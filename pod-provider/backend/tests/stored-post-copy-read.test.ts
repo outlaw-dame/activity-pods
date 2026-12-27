@@ -60,6 +60,15 @@ describe('the copy of a post kept in its Create', () => {
     expect(nested.object.object.type).toBe('Tombstone');
   });
 
+  test('and in the activity read alone, where SemApps gives the copy its id', async () => {
+    const alone = (post: string) => ({ ...create(post, SECRET), object: { id: post, type: 'Note', content: SECRET } });
+    expect((await read([alone(GONE)])).served.object).toEqual({ id: GONE, type: 'Tombstone', formerType: 'Note' });
+    expect((await read([alone(LIVE)])).served.object).toEqual({ id: LIVE, type: 'Note', content: SECRET });
+    const link = await read([{ ...create(GONE), object: { id: GONE } }]);
+    expect(link.served.object).toEqual({ id: GONE });
+    expect(link.queries).toHaveLength(0);
+  });
+
   test('when the Pod cannot say, only the address is given', async () => {
     const failing = await read([create(GONE, SECRET)], { store: () => Promise.reject(new Error('store down')) });
     expect(failing.served.object).toBe(GONE);

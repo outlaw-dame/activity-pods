@@ -320,7 +320,7 @@ export default {
       read_outbox: 'Read my outbox',
       post_outbox: 'Post in my outbox',
       post_outbox_help:
-        'The app can post, reply, edit and delete its posts as me. Until it asks for the follow and like permissions below, this also lets it follow, like and boost for me.',
+        'The app can post, reply, edit and delete its posts as me. Following, liking and boosting need their own permissions below.',
       follow: 'Follow and unfollow people for me',
       follow_help: 'The app can also accept or decline follow requests for me.',
       interact: 'Like, boost and react to posts for me',

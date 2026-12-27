@@ -136,13 +136,27 @@ describe('follows, likes and boosts', () => {
     await refused({ type: ['Follow', 'Like'], object: bob }, ['apods:Follow']);
   });
 
-  test('apps approved before these rights keep them through posting permission, for now', async () => {
-    expect(rules.POST_OUTBOX_COVERS_FOLLOWS_AND_INTERACTIONS).toBe(true);
-    await allowed(follow, ['apods:PostOutbox']);
-    await allowed(like, ['apods:PostOutbox']);
-    await allowed(announce, ['apods:PostOutbox']);
-    await allowed({ type: 'Undo', object: owner + '/outbox/like' }, ['apods:PostOutbox']);
-    await allowed({ type: 'Undo', object: { type: 'Follow', actor: owner, object: bob } }, ['apods:PostOutbox']);
+  test('posting permission no longer covers them', async () => {
+    expect(rules.POST_OUTBOX_COVERS_FOLLOWS_AND_INTERACTIONS).toBe(false);
+    await refused(follow, ['apods:PostOutbox']);
+    await refused(like, ['apods:PostOutbox']);
+    await refused(announce, ['apods:PostOutbox']);
+    await refused({ type: 'Undo', object: owner + '/outbox/like' }, ['apods:PostOutbox']);
+    await refused({ type: 'Undo', object: { type: 'Follow', actor: owner, object: bob } }, ['apods:PostOutbox']);
+    await refused({ type: 'Accept', object: owner + '/inbox/follow' }, ['apods:PostOutbox']);
+  });
+
+  test('the refusal names the right the app should ask its owner for', async () => {
+    expect(rules.rightToAskFor('follow')).toBe('apods:Follow');
+    expect(rules.rightToAskFor('interact')).toBe('apods:Interact');
+    expect(rules.rightToAskFor('block')).toBe('apods:WriteBlocks');
+    expect(rules.rightToAskFor('report')).toBe('apods:WriteModeration');
+    expect(rules.rightToAskFor('post')).toBe('apods:PostOutbox');
+    expect(rules.rightToAskFor('move')).toBeUndefined();
+    const followed = post(follow, ['apods:PostOutbox']);
+    await expect(followed.promise).rejects.toMatchObject({ code: 403, data: { missingRight: 'apods:Follow' } });
+    const boosted = post(announce, ['apods:PostOutbox', 'apods:Follow']);
+    await expect(boosted.promise).rejects.toMatchObject({ code: 403, data: { missingRight: 'apods:Interact' } });
   });
 
   test('nothing covers them without a right', async () => {

@@ -15,6 +15,8 @@ const grantable = new Set([
 ]);
 
 const consumable = new Set(['AuthorizationCode', 'RefreshToken', 'DeviceCode', 'BackchannelAuthenticationRequest']);
+// The grant types an app's Client ID Document may register; other values are dropped.
+const CLIENT_DOCUMENT_GRANT_TYPES = new Set(['authorization_code', 'refresh_token']);
 
 function grantKeyFor(id) {
   return `grant:${id}`;
@@ -140,9 +142,18 @@ class RedisAdapter {
               json.redirect_uris.some(uri => typeof uri !== 'string' || uri.length > 2048)) {
             throw new Error('Client ID Document redirect_uris must be a bounded nonempty list');
           }
+          // Keep the grant types the app registers, limited to the two this provider issues to apps: without
+          // them oidc-provider falls back to authorization_code alone and never issues a refresh token, so an app
+          // that registered refresh_token could not renew its sign-in.
+          // Anything else (missing, malformed, or without authorization_code) counts as authorization_code alone,
+          // as before.
+          const listed = Array.isArray(json.grant_types) && json.grant_types.length <= 8 &&
+            json.grant_types.every(type => typeof type === 'string') ? json.grant_types : [];
+          const grantTypes = listed.includes('authorization_code') ? listed : ['authorization_code'];
           json = {
             client_id: json.client_id,
-            redirect_uris: json.redirect_uris
+            redirect_uris: json.redirect_uris,
+            grant_types: [...new Set(grantTypes.filter(type => CLIENT_DOCUMENT_GRANT_TYPES.has(type)))]
           };
         }
 

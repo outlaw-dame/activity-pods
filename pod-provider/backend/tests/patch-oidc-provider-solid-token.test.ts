@@ -160,11 +160,16 @@ describe('oidc-provider DPoP-bound Solid-OIDC ID token patch', () => {
 
     test('with enforcement off, a client without DPoP still gets an (unbound) ID token', () => {
       const run = issue(root, 'nodpop');
-      for (const response of [run.authorizationCode, run.refresh]) {
-        expect(response.status).toBe(200);
-        expect(claims(response.body.id_token).cnf).toBeUndefined();
-        expect(claims(response.body.id_token).aud).toBe(run.clientId);
-      }
+      expect(run.authorizationCode.status).toBe(200);
+      expect(claims(run.authorizationCode.body.id_token).cnf).toBeUndefined();
+      expect(claims(run.authorizationCode.body.id_token).aud).toBe(run.clientId);
+      // A public client gets no refresh token without DPoP (config/oidc.js issueRefreshToken), so nothing to renew.
+      expect(run.authorizationCode.body.refresh_token).toBeUndefined();
+      expect(run.refresh).toBeNull();
+      // An unbound refresh token issued before that rule still renews into an unbound ID token.
+      const legacy = issue(root, { unboundRefresh: true, steps: [{ grant: 'code' }, { grant: 'refresh' }] });
+      expect(legacy.refresh.status).toBe(200);
+      expect(claims(legacy.refresh.body.id_token).cnf).toBeUndefined();
     });
 
     test('with enforcement on, a webid ID token is refused without a DPoP proof', () => {
@@ -212,6 +217,7 @@ describe('oidc-provider DPoP-bound Solid-OIDC ID token patch', () => {
       // A public client's refresh token from a code exchange without DPoP (enforcement off at the time) is
       // unbound, so oidc-provider rotates it on every use.
       const run = issue(root, {
+        unboundRefresh: true,
         steps: [
           { grant: 'code', dpop: false, enforce: false },
           { grant: 'refresh', dpop: false, enforce: true },
@@ -228,6 +234,7 @@ describe('oidc-provider DPoP-bound Solid-OIDC ID token patch', () => {
 
     test('with enforcement on, a public client cannot bind a webid ID token to a new key with an unbound refresh token', () => {
       const run = issue(root, {
+        unboundRefresh: true,
         steps: [
           { grant: 'code', dpop: false, enforce: false },
           { grant: 'refresh', dpop: true, enforce: true },

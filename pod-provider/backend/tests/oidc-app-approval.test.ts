@@ -10,7 +10,14 @@ process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 process.env.SEMAPPS_COOKIE_SECRET ||= 'test-only-oidc-app-approval-secret';
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { appNeedsApproval, redirectHost } = require('../utils/oidc-app-approval.mts');
+const {
+  appNeedsApproval,
+  appSignInFenceKey,
+  predatesRemoval,
+  redirectHost,
+  refreshNeedsApproval
+} = require('../utils/oidc-app-approval.mts');
+const { SolidOidcService } = require('../services/solid/solid-oidc.mts');
 
 jest.setTimeout(60000);
 
@@ -34,6 +41,23 @@ test('only approved apps sign in silently; any other app needs the person to con
     otherAgain: true,
     otherApproved: false,
     otherRemoved: 'login_required',
+    // Renewals. Before: grant_types and offline_access were dropped and the grant lived 30 seconds, so no app could
+    // renew a sign-in; prompt=consent was refused outright.
+    plainRefreshToken: false,
+    // A refresh token only for a code exchange with a DPoP proof, and bound to that key.
+    consentNoDpopRefreshToken: false,
+    consent: { prompted: true, refreshToken: true },
+    offlineGrantSeconds: 31536000,
+    renewed: 200,
+    renewedAgain: 200,
+    renewedWithoutKey: 'invalid_grant',
+    renewedWithOtherKey: 'invalid_grant',
+    renewedByOtherApp: 'invalid_grant',
+    // Removed, then registered again: the old sign-ins renew no more; a new one does.
+    renewedAfterRemoval: 'invalid_grant',
+    renewedAfterReapproval: 'invalid_grant',
+    oldCodeAfterReapproval: 400,
+    newSignInRenews: 200,
     registryDown: true,
     askedFor: [
       'https://pod.example/alice https://other.example/app',
@@ -84,6 +108,123 @@ describe('appNeedsApproval', () => {
     expect(await appNeedsApproval(ctx({ session: { accountId: WEBID } }), yes)).toBe(true);
     expect(await appNeedsApproval(ctx({ session: { accountId: WEBID }, client: { clientId: 7 } }), yes)).toBe(true);
     expect(yes).not.toHaveBeenCalled();
+  });
+});
+
+describe('refreshNeedsApproval', () => {
+  const WEBID = 'https://pods.example.org/alice';
+  const APP = 'https://app.example/app';
+  const refreshCtx = { oidc: { params: { grant_type: 'refresh_token' }, client: { clientId: APP } } };
+
+  test('only renewals are checked', async () => {
+    const no = jest.fn(async () => false);
+    const codeCtx = { oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP } } };
+    expect(await refreshNeedsApproval(codeCtx, WEBID, { clientId: APP }, no)).toBe(false);
+    expect(no).not.toHaveBeenCalled();
+  });
+
+  test('a sign-in made before the app was last removed renews no more', async () => {
+    const yes = async () => true;
+    const at = (iat: unknown) => ({ oidc: { ...refreshCtx.oidc, entities: { Grant: { iat } } } });
+    const removed = Date.parse('2026-12-27T05:00:00Z');
+    const fence = async () => removed;
+    expect(await refreshNeedsApproval(at(removed / 1000 - 60), WEBID, { clientId: APP }, yes, fence)).toBe(true);
+    expect(await refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, fence)).toBe(false);
+    // No grant time: refused. Never removed: renews.
+    expect(await refreshNeedsApproval(at(undefined), WEBID, { clientId: APP }, yes, fence)).toBe(true);
+    expect(await refreshNeedsApproval(at(0), WEBID, { clientId: APP }, yes, async () => undefined)).toBe(false);
+    // The fence can't be read: refused.
+    const down = async () => {
+      throw new Error('down');
+    };
+    expect(await refreshNeedsApproval(at(removed / 1000 + 60), WEBID, { clientId: APP }, yes, down)).toBe(true);
+  });
+
+  test('a renewal needs the app still approved, and fails closed', async () => {
+    expect(await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => true)).toBe(false);
+    expect(await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => false)).toBe(true);
+    expect(
+      await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => {
+        throw new Error('down');
+      })
+    ).toBe(true);
+    expect(await refreshNeedsApproval(refreshCtx, undefined, { clientId: APP }, async () => true)).toBe(true);
+  });
+});
+
+describe("an app's removal", () => {
+  const WEBID = 'https://pods.example.org/alice';
+  const APP = 'https://app.example/app';
+  const removed = Date.parse('2026-12-27T05:00:00Z');
+
+  test('predatesRemoval compares whole seconds against the removal, and fails closed', () => {
+    expect(predatesRemoval(removed / 1000 - 1, removed)).toBe(true);
+    expect(predatesRemoval(removed / 1000, removed)).toBe(true);
+    expect(predatesRemoval(removed / 1000 + 1, removed)).toBe(false);
+    expect(predatesRemoval(undefined, removed)).toBe(true);
+    expect(predatesRemoval(undefined, undefined)).toBe(false);
+  });
+
+  test('a code from before the removal is not exchanged, even once the app is registered again', async () => {
+    const ctx = (iat: number) => ({
+      oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP }, entities: { Grant: { iat } } }
+    });
+    const notYet = async () => false; // codes are exchanged before the first registration
+    expect(
+      await refreshNeedsApproval(ctx(removed / 1000 - 5), WEBID, { clientId: APP }, notYet, async () => removed)
+    ).toBe(true);
+    expect(
+      await refreshNeedsApproval(ctx(removed / 1000 + 5), WEBID, { clientId: APP }, notYet, async () => removed)
+    ).toBe(false);
+    expect(await refreshNeedsApproval(ctx(0), WEBID, { clientId: APP }, notYet, async () => undefined)).toBe(false);
+  });
+
+  // The Solid-OIDC service's own store, a stand-in Redis.
+  function service() {
+    const store = new Map<string, { value: string; ex: number }>();
+    const redis = {
+      get: async (key: string) => store.get(key)?.value ?? null,
+      set: async (key: string, value: string, mode: string, ex: number) => {
+        expect(mode).toBe('EX');
+        store.set(key, { value, ex });
+        return 'OK';
+      }
+    };
+    const self: Record<string, unknown> = { dpopRedis: redis };
+    for (const [name, method] of Object.entries(SolidOidcService.methods)) {
+      self[name] = (method as (...args: unknown[]) => unknown).bind(self);
+    }
+    const fence = (params: { podOwner: string; appUri: string }) =>
+      SolidOidcService.actions.fenceAppSignIns.handler.call(self, { params });
+    interface Methods {
+      dpopRedis: unknown;
+      appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
+      idTokenPredatesRemoval: (payload: { webid?: string; azp?: string; iat?: number }) => Promise<boolean>;
+    }
+    return { self: self as unknown as Methods, store, fence };
+  }
+
+  test("is recorded, and the app's earlier ID tokens work no more", async () => {
+    const { self, store, fence } = service();
+    const before = { webid: WEBID, azp: APP, iat: Math.floor(Date.now() / 1000) - 60 };
+    expect(await self.idTokenPredatesRemoval(before)).toBe(false);
+    await fence({ podOwner: WEBID, appUri: APP });
+    const kept = store.get(appSignInFenceKey(WEBID, APP));
+    expect(kept?.ex).toBe(31536000 + 86400);
+    expect(await self.appSignInFencedAt(WEBID, APP)).toBe(Number(kept?.value));
+    expect(await self.idTokenPredatesRemoval(before)).toBe(true);
+    // A sign-in after the removal, and other apps, are unaffected.
+    expect(await self.idTokenPredatesRemoval({ ...before, iat: Math.floor(Date.now() / 1000) + 2 })).toBe(false);
+    expect(await self.idTokenPredatesRemoval({ ...before, azp: 'https://other.example/app' })).toBe(false);
+  });
+
+  test('fails closed when the store is unreadable or holds garbage', async () => {
+    const { self, store } = service();
+    store.set(appSignInFenceKey(WEBID, APP), { value: 'not a time', ex: 1 });
+    await expect(self.appSignInFencedAt(WEBID, APP)).rejects.toThrow();
+    expect(await self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).toBe(true);
+    self.dpopRedis = null;
+    expect(await self.idTokenPredatesRemoval({ webid: WEBID, azp: APP, iat: 1 })).toBe(true);
   });
 });
 

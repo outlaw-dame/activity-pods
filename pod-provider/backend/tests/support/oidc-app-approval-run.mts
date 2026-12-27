@@ -13,7 +13,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import Provider, { interactionPolicy } from 'oidc-provider';
-import { decodeJwt, exportJWK, generateKeyPair } from 'jose';
+import { SignJWT, decodeJwt, exportJWK, generateKeyPair } from 'jose';
+import type { JWK, KeyLike } from 'jose';
 import { SolidOidcService } from '../../services/solid/solid-oidc.mts';
 import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 import { installOidcAppApproval } from '../../utils/oidc-app-approval.mts';
@@ -71,9 +72,16 @@ installOidcCredentialFence(config, {
   interactionPolicy,
   call: broker.call as unknown as Parameters<typeof installOidcCredentialFence>[1]['call']
 });
+// When each app was last removed (solid-oidc.fenceAppSignIns), in milliseconds.
+const removedAt = new Map<string, number>();
+const removeApp = (appUri: string) => {
+  registered.delete(appUri);
+  removedAt.set(appUri, Date.now());
+};
 installOidcAppApproval(config, {
   Check: interactionPolicy.Check,
-  isApproved: (podOwner: string, appUri: string) => broker.call('app-registrations.isRegistered', { appUri, podOwner })
+  isApproved: (podOwner: string, appUri: string) => broker.call('app-registrations.isRegistered', { appUri, podOwner }),
+  fencedAt: async (_podOwner: string, appUri: string) => removedAt.get(appUri)
 });
 const provider = new Provider(issuer, config);
 const callback = provider.callback();
@@ -172,11 +180,32 @@ class Browser {
   }
 }
 
-async function redeem({ code, verifier, clientId }: Authorized): Promise<{ status: number; webid?: unknown }> {
+/** An app's DPoP key (RFC 9449), and a proof for one token request. */
+interface DpopKey {
+  privateKey: KeyLike;
+  jwk: JWK;
+}
+async function dpopKey(): Promise<DpopKey> {
+  const { privateKey, publicKey } = await generateKeyPair('ES256');
+  return { privateKey, jwk: await exportJWK(publicKey) };
+}
+async function dpopHeader(key: DpopKey | undefined): Promise<Record<string, string>> {
+  if (!key) return {};
+  const proof = await new SignJWT({ htm: 'POST', htu: `${issuer}/token`, jti: crypto.randomUUID() })
+    .setProtectedHeader({ alg: 'ES256', typ: 'dpop+jwt', jwk: key.jwk })
+    .setIssuedAt()
+    .sign(key.privateKey);
+  return { DPoP: proof };
+}
+
+async function redeem(
+  { code, verifier, clientId }: Authorized,
+  key?: DpopKey
+): Promise<{ status: number; webid?: unknown; refreshToken?: string }> {
   if (!code || !verifier || !clientId) throw new Error('no code to redeem');
   const response = await fetch(`${issuer}/token`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', ...(await dpopHeader(key)) },
     body: new URLSearchParams({
       client_id: clientId,
       grant_type: 'authorization_code',
@@ -185,8 +214,38 @@ async function redeem({ code, verifier, clientId }: Authorized): Promise<{ statu
       code_verifier: verifier
     })
   });
-  const body = (await response.json()) as { id_token?: string };
-  return { status: response.status, webid: body.id_token ? decodeJwt(body.id_token).webid : undefined };
+  const body = (await response.json()) as { id_token?: string; refresh_token?: string };
+  return {
+    status: response.status,
+    webid: body.id_token ? decodeJwt(body.id_token).webid : undefined,
+    refreshToken: body.refresh_token
+  };
+}
+
+async function refresh(
+  clientId: string,
+  refreshToken: string,
+  key?: DpopKey
+): Promise<{ status: number; error?: string; refreshToken?: string }> {
+  const response = await fetch(`${issuer}/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', ...(await dpopHeader(key)) },
+    body: new URLSearchParams({ client_id: clientId, grant_type: 'refresh_token', refresh_token: refreshToken })
+  });
+  const body = (await response.json()) as { error?: string; refresh_token?: string };
+  return { status: response.status, error: body.error, refreshToken: body.refresh_token };
+}
+
+/** How long the grant behind a refresh token was saved for, in seconds. */
+async function grantLifetime(refreshToken: string): Promise<number> {
+  // types/oidc-provider.d.ts declares only what the backend uses; these two models are read only here.
+  const models = provider as unknown as {
+    RefreshToken: { find(id: string): Promise<{ grantId: string } | undefined> };
+    Grant: { find(id: string): Promise<{ exp: number; iat: number } | undefined> };
+  };
+  const token = await models.RefreshToken.find(refreshToken);
+  const grant = token && (await models.Grant.find(token.grantId));
+  return grant ? grant.exp - grant.iat : 0;
 }
 
 try {
@@ -212,8 +271,49 @@ try {
   // Approving it, then removing it.
   registered.add(OTHER);
   out.otherApproved = (await browser.authorize(OTHER)).prompted;
-  registered.delete(OTHER);
+  removeApp(OTHER);
   out.otherRemoved = (await browser.authorize(OTHER, { prompt: 'none' })).error;
+
+  // Renewals. The app's own DPoP key; a refresh token is issued only to a code exchange that proves it.
+  const key = await dpopKey();
+  // Without prompt=consent, offline_access is dropped: no refresh token.
+  const plain = await redeem(await browser.authorize(APPROVED), key);
+  out.plainRefreshToken = Boolean(plain.refreshToken);
+  // Without a DPoP proof, no refresh token either: it would work for anyone who copied it.
+  out.consentNoDpopRefreshToken = Boolean(
+    (await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }))).refreshToken
+  );
+  // With both, the login page asks (the click is the consent), and the app gets a refresh token whose grant
+  // outlives the 30 seconds that broke every renewal.
+  const consented = await browser.authorize(APPROVED, { prompt: 'consent' });
+  const offline = await redeem(consented, key);
+  out.consent = { prompted: consented.prompted, refreshToken: Boolean(offline.refreshToken) };
+  out.offlineGrantSeconds = await grantLifetime(offline.refreshToken ?? '');
+  const renewed = await refresh(APPROVED, offline.refreshToken ?? '', key);
+  out.renewed = renewed.status;
+  // A key-bound refresh token is replaced only near the end of its life, so the same one may come back.
+  const current = renewed.refreshToken ?? offline.refreshToken ?? '';
+  out.renewedAgain = (await refresh(APPROVED, current, key)).status;
+  // The refresh token is bound to the key: without it, or with another, nothing.
+  out.renewedWithoutKey = (await refresh(APPROVED, current)).error;
+  out.renewedWithOtherKey = (await refresh(APPROVED, current, await dpopKey())).error;
+  // Another app, even an approved one, can't use it.
+  registered.add(OTHER);
+  out.renewedByOtherApp = (await refresh(OTHER, current, key)).error;
+  registered.delete(OTHER);
+
+  // Removing the app ends its renewals, and registering it again does not bring them back. A new sign-in renews.
+  const before = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
+  // A code from before the removal, not yet exchanged.
+  const pendingCode = await browser.authorize(APPROVED, { prompt: 'consent' });
+  removeApp(APPROVED);
+  out.renewedAfterRemoval = (await refresh(APPROVED, before.refreshToken ?? '', key)).error;
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  registered.add(APPROVED);
+  out.renewedAfterReapproval = (await refresh(APPROVED, before.refreshToken ?? '', key)).error;
+  out.oldCodeAfterReapproval = (await redeem(pendingCode, key)).status;
+  const after = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
+  out.newSignInRenews = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
 
   // When the registrations cannot be read, the person is asked, even for the approved app.
   registryDown = true;

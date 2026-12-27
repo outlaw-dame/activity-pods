@@ -11,7 +11,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import Provider, { interactionPolicy } from 'oidc-provider';
-import { decodeJwt, exportJWK, generateKeyPair } from 'jose';
+import { SignJWT, decodeJwt, exportJWK, generateKeyPair } from 'jose';
 import { SolidOidcService } from '../../services/solid/solid-oidc.mts';
 import { installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 
@@ -120,10 +120,19 @@ class Browser {
   }
 }
 
+// The app's DPoP key: config/oidc.js issues a public client's refresh token only to a code exchange with a proof.
+const dpop = await generateKeyPair('ES256');
+const dpopJwk = await exportJWK(dpop.publicKey);
+const dpopProof = () =>
+  new SignJWT({ htm: 'POST', htu: `${issuer}/token`, jti: crypto.randomUUID() })
+    .setProtectedHeader({ alg: 'ES256', typ: 'dpop+jwt', jwk: dpopJwk })
+    .setIssuedAt()
+    .sign(dpop.privateKey);
+
 async function token(params) {
   const response = await fetch(`${issuer}/token`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', dpop: await dpopProof() },
     body: new URLSearchParams({ client_id: CLIENT_ID, ...params })
   });
   const body = await response.json();

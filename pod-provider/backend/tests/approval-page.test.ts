@@ -48,6 +48,18 @@ test('signed in: Accept is the main button and Reject the outlined one, both pos
   expect(html).not.toContain('/oauth/session/login');
 });
 
+test('the page loads nothing but the app logo and cannot be framed', () => {
+  const { OauthApiService } = require('../services/oauth/oauth-api.service.mts');
+  const ctx = { meta: {} as { $responseHeaders?: Record<string, string> } };
+  OauthApiService.methods.setHtmlResponse(ctx);
+  const csp = ctx.meta.$responseHeaders!['Content-Security-Policy']!;
+  expect(csp).toContain("default-src 'none'");
+  expect(csp).toContain("frame-ancestors 'none'");
+  expect(csp).toContain('img-src https:');
+  expect(csp).not.toContain('script-src');
+  expect(csp).not.toContain('form-action');
+});
+
 test('signed out: only the sign-in, with the name the app gave', () => {
   const html = renderApprovalPage({ ...base, loginHint: 'alice.pods.example', session: { signedIn: false } });
   expect(html).toContain('<form method="post" action="/oauth/session/login">');

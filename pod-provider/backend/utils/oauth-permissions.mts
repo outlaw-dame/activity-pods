@@ -45,7 +45,8 @@ const RECORD_NAMES: Readonly<Record<string, string>> = {
 
 /**
  * What an app may do with one kind of record people know, said as the Pod's approval screen says it for Solid-OIDC
- * apps (frontend config/messages/en.ts, app.authorization), when it may both create and delete it.
+ * apps (frontend config/messages/en.ts, app.authorization), when it may both create and delete it. When it may also
+ * update it, RECORD_UPDATES says so too.
  */
 const RECORD_DOINGS: Readonly<Record<string, string>> = {
   'app.bsky.feed.post': 'Post, reply and delete posts as me',
@@ -53,6 +54,9 @@ const RECORD_DOINGS: Readonly<Record<string, string>> = {
   'app.bsky.feed.repost': 'Boost and unboost posts for me',
   'app.bsky.graph.follow': 'Follow and unfollow people for me',
   'app.bsky.graph.block': 'Block and unblock accounts for me'
+};
+const RECORD_UPDATES: Readonly<Record<string, string>> = {
+  'app.bsky.feed.post': 'Post, reply, edit and delete posts as me'
 };
 const MEDIA_NAMES: Readonly<Record<string, string>> = {
   '*/*': 'files of any type',
@@ -88,7 +92,13 @@ function describe(scope: string): string[] {
         ? collections.filter(name => Object.hasOwn(RECORD_DOINGS, name))
         : [];
     const others = collections.filter(name => !known.includes(name));
-    const lines = known.map(name => RECORD_DOINGS[name]!);
+    const updates = actions.includes('update');
+    const lines: string[] = [];
+    for (const name of known) {
+      if (!updates) lines.push(RECORD_DOINGS[name]!);
+      else if (Object.hasOwn(RECORD_UPDATES, name)) lines.push(RECORD_UPDATES[name]!);
+      else lines.push(RECORD_DOINGS[name]!, `Update ${RECORD_NAMES[name]} for me`);
+    }
     if (others.length) {
       const what = list(
         others.map(name => (Object.hasOwn(RECORD_NAMES, name) ? RECORD_NAMES[name]! : `${name} records`))

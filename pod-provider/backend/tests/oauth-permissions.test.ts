@@ -96,11 +96,20 @@ describe('the approval page', () => {
     ).toEqual([
       'See my account name and that I signed in',
       'Follow and unfollow people for me',
+      'Update follows for me',
       'Like and unlike posts for me',
       'Boost and unboost posts for me',
-      'Post, reply and delete posts as me',
+      'Post, reply, edit and delete posts as me',
       'Create, update and delete com.example.note records for me'
     ]);
+    // Editing is named whenever the app may update, and left out only when it may not.
+    expect(describePermissions('atproto repo:app.bsky.feed.post?action=create&action=delete')[1]).toBe(
+      'Post, reply and delete posts as me'
+    );
+    expect(describePermissions('atproto repo:app.bsky.feed.post')[1]).toBe('Post, reply, edit and delete posts as me');
+    expect(describePermissions('atproto repo:app.bsky.feed.post?action=create&action=update')[1]).toBe(
+      'Create and update posts for me'
+    );
     // Without both create and delete, the actions are named as they are.
     expect(describePermissions('atproto repo:app.bsky.graph.follow?action=create')[1]).toBe('Create follows for me');
   });

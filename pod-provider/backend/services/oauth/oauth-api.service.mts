@@ -940,7 +940,12 @@ export const OauthApiService = {
     setHtmlResponse(this: OauthApiServiceThis, ctx: OauthApiContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
-        'Content-Type': 'text/html; charset=utf-8'
+        'Content-Type': 'text/html; charset=utf-8',
+        // The approval page runs no script, loads only the app's https logo, and is never shown inside another site.
+        // No form-action: browsers apply it to the redirect to the app after the decision.
+        'Content-Security-Policy':
+          "default-src 'none'; style-src 'unsafe-inline'; img-src https:; frame-ancestors 'none'; base-uri 'none'",
+        'X-Frame-Options': 'DENY'
       };
     },
 

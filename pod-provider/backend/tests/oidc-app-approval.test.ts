@@ -10,7 +10,7 @@ process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 process.env.SEMAPPS_COOKIE_SECRET ||= 'test-only-oidc-app-approval-secret';
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { appNeedsApproval, redirectHost } = require('../utils/oidc-app-approval.mts');
+const { appNeedsApproval, redirectHost, refreshNeedsApproval } = require('../utils/oidc-app-approval.mts');
 
 jest.setTimeout(60000);
 
@@ -34,6 +34,13 @@ test('only approved apps sign in silently; any other app needs the person to con
     otherAgain: true,
     otherApproved: false,
     otherRemoved: 'login_required',
+    // Renewals. Before: grant_types and offline_access were dropped and the grant lived 30 seconds, so no app could
+    // renew a sign-in; prompt=consent was refused outright.
+    plainRefreshToken: false,
+    consent: { prompted: true, refreshToken: true },
+    offlineGrantSeconds: 31536000,
+    renewed: 200,
+    renewedAfterRemoval: 'invalid_grant',
     registryDown: true,
     askedFor: [
       'https://pod.example/alice https://other.example/app',
@@ -84,6 +91,30 @@ describe('appNeedsApproval', () => {
     expect(await appNeedsApproval(ctx({ session: { accountId: WEBID } }), yes)).toBe(true);
     expect(await appNeedsApproval(ctx({ session: { accountId: WEBID }, client: { clientId: 7 } }), yes)).toBe(true);
     expect(yes).not.toHaveBeenCalled();
+  });
+});
+
+describe('refreshNeedsApproval', () => {
+  const WEBID = 'https://pods.example.org/alice';
+  const APP = 'https://app.example/app';
+  const refreshCtx = { oidc: { params: { grant_type: 'refresh_token' }, client: { clientId: APP } } };
+
+  test('only renewals are checked', async () => {
+    const no = jest.fn(async () => false);
+    const codeCtx = { oidc: { params: { grant_type: 'authorization_code' }, client: { clientId: APP } } };
+    expect(await refreshNeedsApproval(codeCtx, WEBID, { clientId: APP }, no)).toBe(false);
+    expect(no).not.toHaveBeenCalled();
+  });
+
+  test('a renewal needs the app still approved, and fails closed', async () => {
+    expect(await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => true)).toBe(false);
+    expect(await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => false)).toBe(true);
+    expect(
+      await refreshNeedsApproval(refreshCtx, WEBID, { clientId: APP }, async () => {
+        throw new Error('down');
+      })
+    ).toBe(true);
+    expect(await refreshNeedsApproval(refreshCtx, undefined, { clientId: APP }, async () => true)).toBe(true);
   });
 });
 

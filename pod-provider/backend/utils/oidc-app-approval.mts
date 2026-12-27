@@ -10,6 +10,9 @@
  * login_required, as the spec has it.
  *
  * The check fails closed: when the registration cannot be read, the person is asked.
+ *
+ * Renewals follow the same rule: a refresh token works only while the app is still a registered app of the
+ * account, so removing an app ends its renewals even though its grant lives as long as its refresh tokens.
  */
 
 type InteractionPolicy = typeof import('oidc-provider').interactionPolicy;
@@ -62,7 +65,9 @@ export function installOidcAppApproval(
     | { policy?: { get: (name: string) => { checks: LoginChecks } | undefined } }
     | undefined;
   const login = interactions?.policy?.get('login');
-  if (!login || typeof isApproved !== 'function') throw new TypeError('Invalid OIDC app approval integration');
+  if (!login || typeof isApproved !== 'function' || typeof config.findAccount !== 'function') {
+    throw new TypeError('Invalid OIDC app approval integration');
+  }
   login.checks.add(
     new Check(
       APP_NOT_APPROVED,
@@ -72,6 +77,35 @@ export function installOidcAppApproval(
         (await appNeedsApproval(ctx, isApproved)) ? Check.REQUEST_PROMPT : Check.NO_NEED_TO_PROMPT
     )
   );
+
+  // No account for a renewal of an app that is no longer approved: oidc-provider answers invalid_grant.
+  const findAccount = config.findAccount as FindAccount;
+  config.findAccount = (async (ctx, sub, token) => {
+    if (await refreshNeedsApproval(ctx, sub, token, isApproved)) return undefined;
+    return findAccount(ctx, sub, token);
+  }) satisfies FindAccount;
+}
+
+interface TokenContext {
+  oidc?: { params?: { grant_type?: unknown }; client?: { clientId?: unknown } };
+}
+type FindAccount = (ctx: TokenContext, sub: string, token?: { clientId?: unknown }) => Promise<unknown>;
+
+/** Whether this token request renews a sign-in for an app that is not (or no longer) approved. Fails closed. */
+export async function refreshNeedsApproval(
+  ctx: TokenContext,
+  sub: unknown,
+  token: { clientId?: unknown } | undefined,
+  isApproved: AppApproved
+): Promise<boolean> {
+  if (ctx?.oidc?.params?.grant_type !== 'refresh_token') return false;
+  const clientId = token?.clientId ?? ctx.oidc?.client?.clientId;
+  if (typeof sub !== 'string' || !sub || typeof clientId !== 'string' || !clientId) return true;
+  try {
+    return (await isApproved(sub, clientId)) !== true;
+  } catch {
+    return true;
+  }
 }
 
 /** The host the code goes to, for the login page to name; undefined when the redirect is not an http(s) URL. */

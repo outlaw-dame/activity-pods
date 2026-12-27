@@ -172,7 +172,11 @@ class Browser {
   }
 }
 
-async function redeem({ code, verifier, clientId }: Authorized): Promise<{ status: number; webid?: unknown }> {
+async function redeem({
+  code,
+  verifier,
+  clientId
+}: Authorized): Promise<{ status: number; webid?: unknown; refreshToken?: string }> {
   if (!code || !verifier || !clientId) throw new Error('no code to redeem');
   const response = await fetch(`${issuer}/token`, {
     method: 'POST',
@@ -185,8 +189,34 @@ async function redeem({ code, verifier, clientId }: Authorized): Promise<{ statu
       code_verifier: verifier
     })
   });
-  const body = (await response.json()) as { id_token?: string };
-  return { status: response.status, webid: body.id_token ? decodeJwt(body.id_token).webid : undefined };
+  const body = (await response.json()) as { id_token?: string; refresh_token?: string };
+  return {
+    status: response.status,
+    webid: body.id_token ? decodeJwt(body.id_token).webid : undefined,
+    refreshToken: body.refresh_token
+  };
+}
+
+async function refresh(clientId: string, refreshToken: string): Promise<{ status: number; error?: string }> {
+  const response = await fetch(`${issuer}/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: clientId, grant_type: 'refresh_token', refresh_token: refreshToken })
+  });
+  const body = (await response.json()) as { error?: string };
+  return { status: response.status, error: body.error };
+}
+
+/** How long the grant behind a refresh token was saved for, in seconds. */
+async function grantLifetime(refreshToken: string): Promise<number> {
+  // types/oidc-provider.d.ts declares only what the backend uses; these two models are read only here.
+  const models = provider as unknown as {
+    RefreshToken: { find(id: string): Promise<{ grantId: string } | undefined> };
+    Grant: { find(id: string): Promise<{ exp: number; iat: number } | undefined> };
+  };
+  const token = await models.RefreshToken.find(refreshToken);
+  const grant = token && (await models.Grant.find(token.grantId));
+  return grant ? grant.exp - grant.iat : 0;
 }
 
 try {
@@ -214,6 +244,23 @@ try {
   out.otherApproved = (await browser.authorize(OTHER)).prompted;
   registered.delete(OTHER);
   out.otherRemoved = (await browser.authorize(OTHER, { prompt: 'none' })).error;
+
+  // Renewals. Without prompt=consent, offline_access is dropped: no refresh token, a grant for the code exchange only.
+  const plain = await redeem(await browser.authorize(APPROVED));
+  out.plainRefreshToken = Boolean(plain.refreshToken);
+  // With it, the login page asks (the click is the consent), and the app gets a refresh token whose grant outlives
+  // the 30 seconds that broke every renewal.
+  const consented = await browser.authorize(APPROVED, { prompt: 'consent' });
+  const offline = await redeem(consented);
+  out.consent = { prompted: consented.prompted, refreshToken: Boolean(offline.refreshToken) };
+  out.offlineGrantSeconds = await grantLifetime(offline.refreshToken ?? '');
+  const renewed = await refresh(APPROVED, offline.refreshToken ?? '');
+  out.renewed = renewed.status;
+  // Removing the app ends its renewals; approving it again lets a new sign-in renew.
+  const second = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }));
+  registered.delete(APPROVED);
+  out.renewedAfterRemoval = (await refresh(APPROVED, second.refreshToken ?? '')).error;
+  registered.add(APPROVED);
 
   // When the registrations cannot be read, the person is asked, even for the approved app.
   registryDown = true;

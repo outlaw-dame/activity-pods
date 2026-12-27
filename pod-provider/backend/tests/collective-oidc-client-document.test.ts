@@ -60,6 +60,20 @@ describe('remote HTTPS Solid-OIDC Client ID document hardening', () => {
     expect(fetch.mock.calls[0][1].headers.Accept).toBe('application/ld+json');
   });
 
+  test("keeps the app's grant types, limited to the code and refresh grants", async () => {
+    // Before: grant_types was dropped, so the client fell back to authorization_code and never got a refresh token.
+    const withGrants = (grant_types: unknown) => makeResponse({ ...document(), grant_types });
+    fetch.mockResolvedValueOnce(withGrants(['authorization_code', 'refresh_token']));
+    expect((await adapter().find(URI)).grant_types).toEqual(['authorization_code', 'refresh_token']);
+    fetch.mockResolvedValueOnce(withGrants(['authorization_code', 'refresh_token', 'client_credentials', 'implicit']));
+    expect((await adapter().find(URI)).grant_types).toEqual(['authorization_code', 'refresh_token']);
+    // Anything without the code grant, or malformed, counts as the code grant alone, as before.
+    for (const odd of [undefined, ['refresh_token'], 'refresh_token', [7], []]) {
+      fetch.mockResolvedValueOnce(withGrants(odd));
+      expect((await adapter().find(URI)).grant_types).toEqual(['authorization_code']);
+    }
+  });
+
   test('malformed JSON-LD and missing official context are denied without partial client fallback', async () => {
     fetch.mockResolvedValueOnce({
       status: 200,

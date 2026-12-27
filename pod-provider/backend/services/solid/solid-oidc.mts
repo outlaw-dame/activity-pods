@@ -356,7 +356,9 @@ export const SolidOidcService = {
     },
     async browserInteraction(this: SolidOidcServiceThis, req: OidcRequest, res: ServerResponse, submit: boolean) {
       const interaction = await (this.oidc as OidcProvider).interactionDetails(req, res);
-      if (interaction.prompt?.name !== 'login' || interaction.result) {
+      // The login page also answers prompt=consent: the person's own "Continue" there is the consent.
+      const promptName = interaction.prompt?.name;
+      if ((promptName !== 'login' && promptName !== 'consent') || interaction.result) {
         throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
       }
       res.setHeader('Cache-Control', 'no-store');
@@ -397,7 +399,10 @@ export const SolidOidcService = {
         const returnTo = await (this.oidc as OidcProvider).interactionResult(req, res, {
           // ts: when the person really signed in. Without it the provider uses the time returnTo is opened, so one
           // kept back until after a reset would count as a new sign-in. amr: the passkey used, if one was.
-          login: { accountId: webId, remember: true, ts: signedInAt, amr: amrForPasskey(user.cid) }
+          login: { accountId: webId, remember: true, ts: signedInAt, amr: amrForPasskey(user.cid) },
+          // The same click consents to what the app asked for, offline_access (a refresh token) included, when it
+          // sent prompt=consent; loadExistingGrant grants only what the request kept.
+          consent: {}
         }, { mergeWithLastSubmission: false });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ returnTo }));

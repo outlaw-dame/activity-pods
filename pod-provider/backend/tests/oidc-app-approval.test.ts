@@ -15,7 +15,7 @@ const { appNeedsApproval, redirectHost } = require('../utils/oidc-app-approval.m
 jest.setTimeout(60000);
 
 test('only approved apps sign in silently; any other app needs the person to continue', () => {
-  const script = path.join(__dirname, 'support', 'oidc-app-approval-run.mjs');
+  const script = path.join(__dirname, 'support', 'oidc-app-approval-run.mts');
   const result = spawnSync(process.execPath, [script], {
     env: { ...process.env },
     encoding: 'utf8',

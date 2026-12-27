@@ -1,13 +1,14 @@
 // Signs in to apps through a real oidc-provider with a remembered browser session, for
 // tests/oidc-app-approval.test.ts. A separate Node process because oidc-provider is ES-module-only.
 //
-//   node oidc-app-approval-run.mjs
+//   node oidc-app-approval-run.mts
 //
 // Uses config/oidc.js with the built-in memory adapter, the credential fence and the app approval check the
 // Solid-OIDC service installs, and solid-oidc.mts' own browserInteraction for the login prompt; the browser below
 // stands in for the login page and its "Continue as" button. Prints one JSON line with the outcome of each step.
 import crypto from 'node:crypto';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -19,76 +20,107 @@ import { installOidcAppApproval } from '../../utils/oidc-app-approval.mts';
 
 const require = createRequire(import.meta.url);
 const backend = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const baseConfig = require(path.join(backend, 'config', 'oidc.js'));
+const baseConfig = require(path.join(backend, 'config', 'oidc.js')) as (
+  settings: Record<string, string>,
+  privateJwk: unknown
+) => Record<string, unknown>;
 
 const WEB_ID = 'https://pod.example/alice';
 const APPROVED = 'https://paper.example/app';
 const OTHER = 'https://other.example/app';
-const redirectOf = clientId => new URL('/callback', clientId).href;
+const redirectOf = (clientId: string): string => new URL('/callback', clientId).href;
 
 const { privateKey } = await generateKeyPair('ES256', { extractable: true });
 const privateJwk = { ...(await exportJWK(privateKey)), alg: 'ES256', use: 'sig', kid: 'test' };
 const server = http.createServer();
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const issuer = `http://127.0.0.1:${server.address().port}`;
+await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+const issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
 const config = baseConfig(
   { baseUrl: issuer, frontendUrl: 'https://pod.example', cookieSecret: crypto.randomBytes(32).toString('hex') },
   privateJwk
 );
 config.clients = [APPROVED, OTHER].map(clientId => ({
-  client_id: clientId, token_endpoint_auth_method: 'none', redirect_uris: [redirectOf(clientId)],
-  grant_types: ['authorization_code', 'refresh_token'], response_types: ['code']
+  client_id: clientId,
+  token_endpoint_auth_method: 'none',
+  redirect_uris: [redirectOf(clientId)],
+  grant_types: ['authorization_code', 'refresh_token'],
+  response_types: ['code']
 }));
 
 // The account's app registrations, and whether reading them fails.
 const registered = new Set([APPROVED]);
 let registryDown = false;
-const asked = [];
+interface Params {
+  podOwner?: string;
+  appUri?: string;
+}
+const asked: Params[] = [];
 const broker = {
-  call: async (action, params) => {
+  call: async (action: string, params: Params): Promise<unknown> => {
     if (action === 'app-registrations.isRegistered') {
       asked.push(params);
       if (registryDown) throw new Error('registry unavailable');
-      return params.podOwner === WEB_ID && registered.has(params.appUri);
+      return params.podOwner === WEB_ID && registered.has(params.appUri ?? '');
     }
     // The credential fence's reads: no reset, no passkey.
     return [];
   }
 };
-installOidcCredentialFence(config, { interactionPolicy, call: broker.call });
+installOidcCredentialFence(config, {
+  interactionPolicy,
+  call: broker.call as unknown as Parameters<typeof installOidcCredentialFence>[1]['call']
+});
 installOidcAppApproval(config, {
   Check: interactionPolicy.Check,
-  isApproved: (podOwner, appUri) => broker.call('app-registrations.isRegistered', { appUri, podOwner })
+  isApproved: (podOwner: string, appUri: string) => broker.call('app-registrations.isRegistered', { appUri, podOwner })
 });
 const provider = new Provider(issuer, config);
 const callback = provider.callback();
 const service = {
-  oidc: provider, broker, dpopRedis: { set: async () => 'OK' },
+  oidc: provider,
+  broker,
+  dpopRedis: { set: async () => 'OK' },
   settings: { baseUrl: issuer, frontendUrl: 'https://pod.example' }
 };
-server.on('request', (req, res) => {
+type Req = http.IncomingMessage & { url: string; $params?: Record<string, string>; $ctx?: unknown };
+const browserInteraction = SolidOidcService.methods.browserInteraction as unknown as (
+  this: unknown,
+  req: Req,
+  res: http.ServerResponse,
+  submit: boolean
+) => Promise<void>;
+server.on('request', (req: Req, res: http.ServerResponse) => {
   if (!req.url.startsWith('/.oidc/login-completed')) return callback(req, res);
   const { searchParams } = new URL(req.url, issuer);
   req.$params = Object.fromEntries(searchParams);
   req.$ctx = { meta: { webId: WEB_ID, user: { webId: WEB_ID, iat: Math.floor(Date.now() / 1000) } } };
-  SolidOidcService.methods.browserInteraction.call(service, req, res, req.method === 'POST').catch(error => {
+  browserInteraction.call(service, req, res, req.method === 'POST').catch((error: { code?: number }) => {
     res.statusCode = error.code || 500;
     res.end(String(error));
   });
 });
 
 /** One browser's cookies. */
+interface Authorized {
+  prompted: boolean;
+  appHost?: string | null;
+  code: string | null;
+  error?: string | null;
+  verifier?: string;
+  clientId?: string;
+  refused?: number;
+}
 class Browser {
-  cookies = new Map();
-  async get(url, method = 'GET') {
+  cookies = new Map<string, string>();
+  async get(url: string, method = 'GET'): Promise<Response> {
     const response = await fetch(url, {
       method,
       redirect: 'manual',
       headers: { cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; ') }
     });
     for (const line of response.headers.getSetCookie()) {
-      const [name, value] = line.split(';')[0].split(/=(.*)/s);
+      const [name = '', value] = (line.split(';')[0] ?? '').split(/=(.*)/s);
       if (value) this.cookies.set(name, value);
       else this.cookies.delete(name);
     }
@@ -98,16 +130,20 @@ class Browser {
    * Follows an authorization request to the app. `prompted` when it went to the login page, with the `appHost` that
    * page was given; `click` false stops there, as when the person does not continue.
    */
-  async authorize(clientId, extra = {}, { click = true } = {}) {
+  async authorize(clientId: string, extra: Record<string, string> = {}, { click = true } = {}): Promise<Authorized> {
     const redirectUri = redirectOf(clientId);
     const verifier = crypto.randomBytes(32).toString('base64url');
     let url = `${issuer}/auth?${new URLSearchParams({
-      client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: 'openid offline_access webid',
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid offline_access webid',
       code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
-      code_challenge_method: 'S256', ...extra
+      code_challenge_method: 'S256',
+      ...extra
     })}`;
     let prompted = false;
-    let appHost;
+    let appHost: string | null | undefined;
     for (let hop = 0; hop < 8; hop += 1) {
       const response = await this.get(url);
       const location = response.headers.get('location');
@@ -122,32 +158,39 @@ class Browser {
         const page = new URL(url).searchParams;
         appHost = page.get('app_host');
         if (!click) return { prompted, appHost, code: null };
-        const login = await this.get(`${issuer}/.oidc/login-completed?${new URLSearchParams({
-          interactionId: page.get('interaction_id')
-        })}`, 'POST');
-        if (login.status !== 200) return { prompted, appHost, refused: login.status };
-        url = (await login.json()).returnTo;
+        const login = await this.get(
+          `${issuer}/.oidc/login-completed?${new URLSearchParams({
+            interactionId: page.get('interaction_id') ?? ''
+          })}`,
+          'POST'
+        );
+        if (login.status !== 200) return { prompted, appHost, code: null, refused: login.status };
+        url = ((await login.json()) as { returnTo: string }).returnTo;
       }
     }
     throw new Error('too many redirects');
   }
 }
 
-async function redeem({ code, verifier, clientId }) {
+async function redeem({ code, verifier, clientId }: Authorized): Promise<{ status: number; webid?: unknown }> {
+  if (!code || !verifier || !clientId) throw new Error('no code to redeem');
   const response = await fetch(`${issuer}/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
-      client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: redirectOf(clientId),
+      client_id: clientId,
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectOf(clientId),
       code_verifier: verifier
     })
   });
-  const body = await response.json();
+  const body = (await response.json()) as { id_token?: string };
   return { status: response.status, webid: body.id_token ? decodeJwt(body.id_token).webid : undefined };
 }
 
 try {
-  const out = {};
+  const out: Record<string, unknown> = {};
   const browser = new Browser();
   // First sign-in: no session yet, so the person signs in on the login page.
   const first = await browser.authorize(APPROVED);

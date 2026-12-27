@@ -23,9 +23,10 @@ export function grantableScope(requested: readonly string[]): { scope: string; r
   const scopes = [...new Set(requested)];
   if (!scopes.includes('atproto')) return { scope: '', refusal: 'scope must include atproto' };
   if (scopes.length > MAX_SCOPES) return { scope: '', refusal: `at most ${MAX_SCOPES} scopes can be requested` };
-  // A permission set must be looked up when the app asks, or the request fails; this server can't look them up yet.
+  // Permission sets are replaced by their permissions before this (utils/oauth-permission-sets.mts); one left here
+  // was never looked up, so it is refused rather than dropped.
   if (scopes.some(scope => scope === 'include' || /^include[:?]/u.test(scope))) {
-    return { scope: '', refusal: 'permission sets (include:) are not supported; request the permissions one by one' };
+    return { scope: '', refusal: 'permission sets (include:) must be resolved before they are granted' };
   }
   return { scope: scopes.filter(isAtprotoOauthScope).join(' ') };
 }

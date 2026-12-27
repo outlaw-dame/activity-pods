@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "${CI:-}" == true && "${PAPEL_OXIGRAPH_RECOVERY:-}" == confirmed ]] || { echo 'Disposable CI only' >&2; exit 1; }
-image=ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:a9c9201976e53ae58b7096113666d570a55ad8baf2b74e232f47f55be029032c
+image=ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:2d84bd1537f7045ec1b7b78ecf89a69bd2c53c2bfdbe553b952f018a0970a47d
 root="$(mktemp -d)"
 src="ox-recovery-src-$(basename "$root")"
 dst="ox-recovery-dst-$(basename "$root")"

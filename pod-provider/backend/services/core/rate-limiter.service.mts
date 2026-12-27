@@ -34,6 +34,7 @@
  *   starter_pack_view      600 / user / hour   (read a starter pack elsewhere from its origin)
  *   moderation_list_write  600 / user / hour   (create, change or delete a moderation list, add or remove members)
  *   moderation_list_read   300 / user / hour   (read a moderation list elsewhere, when not cached)
+ *   translation            600 / user / hour   (translate texts; characters have their own daily limits)
  *   captions_make           40 / user / hour   (have captions made for a video or sound)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
@@ -108,6 +109,8 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Bluesky form (several changes within a few seconds are one publish); reads fetch lists elsewhere (cache misses).
   moderation_list_write: { windowSec: 3_600, max: 600 }, // 600 list changes / user / hour
   moderation_list_read: { windowSec: 3_600, max: 300 }, // 300 lists elsewhere read / user / hour
+  // Translation (services/translation-api.service.mts); how much is translated is limited in characters a day.
+  translation: { windowSec: 3_600, max: 600 }, // 600 translation requests / user / hour
   // Captions (services/app-captions-api.service.mts): each request runs a speech model.
   captions_make: { windowSec: 3_600, max: 40 } // 40 files / user / hour
 };

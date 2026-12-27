@@ -77,6 +77,17 @@ export async function folderSize(dir: string): Promise<number> {
   return bytes;
 }
 
+/** A folder with its links resolved, or, while it doesn't exist yet, the nearest folder above it: the same disk. */
+async function existing(dir: string): Promise<string> {
+  try {
+    return await fs.promises.realpath(dir);
+  } catch (error) {
+    const parent = path.dirname(dir);
+    if (!isMissing(error) || parent === dir) throw error;
+    return existing(parent);
+  }
+}
+
 export interface StorageReading {
   used: number;
   total: number;
@@ -100,10 +111,8 @@ export async function measureStorage({
 }): Promise<StorageReading> {
   const pods = new Map<string, number>();
   const add = (pod: string, bytes: number) => pods.set(pod, (pods.get(pod) ?? 0) + bytes);
-  // The uploads folder itself may be a link to the volume (utils/persistent-uploads.mts).
-  const uploads = await fs.promises.realpath(uploadsDir);
-  for (const entry of await entries(uploads)) {
-    if (entry.isDirectory()) add(entry.name, await folderSize(path.join(uploads, entry.name)));
+  for (const entry of await entries(uploadsDir)) {
+    if (entry.isDirectory()) add(entry.name, await folderSize(path.join(uploadsDir, entry.name)));
   }
   for (const shard of repositoriesDir ? await entries(repositoriesDir) : []) {
     if (!shard.isDirectory() || !VSHARD.test(shard.name)) continue;
@@ -124,6 +133,8 @@ export async function measureStorage({
     }
   }
   // The repositories may be on a disk of their own. One that holds both counts once.
+  // The uploads folder may be a link to the volume (utils/persistent-uploads.mts).
+  const uploads = await existing(uploadsDir);
   const disks = new Map([[await deviceOf(uploads), uploads]]);
   if (repositoriesDir) {
     const device = await deviceOf(repositoriesDir);

@@ -207,6 +207,13 @@ describe('storage', () => {
     expect(Object.fromEntries(uploads.pods)).toEqual({ alice: 1000, bob: 300 });
   });
 
+  test('measures the disk before anything was uploaded', async () => {
+    fs.rmSync(path.join(root, 'uploads'));
+    const reading = await measure(path.join(root, 'repos'));
+    expect([...reading.pods.keys()]).toEqual(['alice']);
+    expect(reading).toMatchObject({ used: 10_000, total: 95_000 });
+  });
+
   test('keeps one reading a day, the latest, and says which days have none', async () => {
     const { connect } = fakeRedis();
     const save = (at: number, used: number, pods: [string, number][]) =>

@@ -40,6 +40,7 @@ function settingsHarness({ publishFails = false, unread = 0 } = {}) {
         stored = { '@id': params.resourceUri, category: params.resource.category, value: params.resource.value };
         return true;
       }
+      if (action === 'identitybindings.getByCanonicalAccountId') return { canonicalAccountId: WEB_ID };
       if (action === 'activitypub-featured-tags.publish') {
         if (publishFails) throw new Error('down');
         published.push(params);
@@ -61,6 +62,7 @@ describe('featured hashtags of the owner', () => {
     const h = settingsHarness();
     await h.save(['#StreetPhoto', 'film', 'streetphoto']);
     expect((await h.list()).data).toEqual({
+      canonicalAccountId: WEB_ID,
       version: 'v1',
       max: 10,
       hashtags: [

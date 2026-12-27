@@ -4198,13 +4198,15 @@ export const UserSettingsApiService = {
     /** The hashtags the owner shows on their profile, in the owner's order. Scopes as for followed hashtags. */
     async listFeaturedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const { hashtags } = await this.getFeaturedHashtagsPreference(ctx, webId);
-      return { data: { version: FEATURED_HASHTAGS_VERSION, max: FEATURED_HASHTAGS_MAX, hashtags } };
+      return { data: { canonicalAccountId, version: FEATURED_HASHTAGS_VERSION, max: FEATURED_HASHTAGS_MAX, hashtags } };
     },
 
     /** Replaces that list (`hashtags`: the names in order, at most 10) and tells the followers' servers. */
     async updateFeaturedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const hashtags = this.normalizeFeaturedHashtags(input.hashtags);
 
@@ -4220,7 +4222,7 @@ export const UserSettingsApiService = {
           );
         }
       }
-      return { data: { version: FEATURED_HASHTAGS_VERSION, max: FEATURED_HASHTAGS_MAX, hashtags } };
+      return { data: { canonicalAccountId, version: FEATURED_HASHTAGS_VERSION, max: FEATURED_HASHTAGS_MAX, hashtags } };
     },
 
     /** The same list for the public collection (activitypub-featured-tags); no route leads here. */

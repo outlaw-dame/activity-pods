@@ -2,7 +2,11 @@ import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
 import { grantableScope } from '../../utils/oauth-permissions.mts';
+import { PermissionSetError, PermissionSetResolver } from '../../utils/oauth-permission-sets.mts';
 import { redirectUriMatches } from '../../utils/oauth-redirect-uri.mts';
+
+/** One resolver per process, so each permission set is looked up at most once an hour. */
+const permissionSets = new PermissionSetResolver();
 
 /** The parameters of the actions. */
 interface ParParams {
@@ -113,7 +117,18 @@ export const OauthParService = {
           throw new MoleculerError('requested scope exceeds client metadata scope', 400, 'INVALID_SCOPE');
         }
 
-        const { scope, refusal } = grantableScope(scopeSet);
+        // A permission set (include:) is looked up now and stored as the permissions it lists, as Bluesky's server
+        // does, so the approval page and the token show exactly what is granted.
+        let concreteScopes: string[];
+        try {
+          concreteScopes = await permissionSets.expand(scopeSet);
+        } catch (error) {
+          if (error instanceof PermissionSetError) {
+            throw new MoleculerError(`permission set could not be resolved: ${error.message}`, 400, 'INVALID_SCOPE');
+          }
+          throw error;
+        }
+        const { scope, refusal } = grantableScope(concreteScopes);
         if (refusal) throw new MoleculerError(refusal, 400, 'INVALID_SCOPE');
 
         const token = randomToken(24);

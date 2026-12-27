@@ -141,6 +141,26 @@ describe('the traffic meter', () => {
     expect(Number(hourNow().alice)).toBeGreaterThan(50_000);
   });
 
+  test('stops in time when Redis never answers', async () => {
+    let connects = 0;
+    const never = () => {
+      connects += 1;
+      return new Promise<never>(() => {});
+    };
+    const stuck = createTrafficMeter({ baseUrl: 'http://pods.example', redis: never, stopMs: 50 });
+    const listener = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) =>
+      stuck.track(req, res);
+    server.prependListener('request', listener);
+    await send('/alice');
+    server.off('request', listener);
+    // A stop signal can come twice.
+    const started = Date.now();
+    await expect(Promise.all([stuck.stop(), stuck.stop()])).resolves.toEqual([false, false]);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(connects).toBe(1);
+    await expect(meter.stop()).resolves.toBe(true);
+  });
+
   test('reads the last 24 hours, and none before measuring began', async () => {
     const traffic = await readTraffic({ redis: redis.connect, now: () => now });
     expect(traffic.hours).toHaveLength(24);

@@ -139,6 +139,24 @@ describe('default quote policy', () => {
     expect(withDefaultQuotePolicyOnActivity(profile)).toBe(profile);
   });
 
+  test("a client's own context gets the policy's terms, so the policy is not dropped when stored", async () => {
+    const activity = { '@context': AS, ...create([AS_PUBLIC]) };
+    const out = withDefaultQuotePolicyOnActivity(activity);
+    expect(out['@context']).toEqual([AS, expect.objectContaining({ interactionPolicy: expect.anything() })]);
+    const [expanded] = await jsonld.expand(out, { documentLoader });
+    const note = expanded[`${AS}#object`][0];
+    const policy = note['https://gotosocial.org/ns#interactionPolicy'];
+    expect(policy).toBeDefined();
+    expect(policy[0]['https://gotosocial.org/ns#canQuote'][0]['https://gotosocial.org/ns#automaticApproval'][0]['@id']).toBe(AS_PUBLIC);
+    // Without the added terms the same document loses the policy.
+    const [bare] = await jsonld.expand({ ...out, '@context': AS }, { documentLoader });
+    expect(bare[`${AS}#object`][0]['https://gotosocial.org/ns#interactionPolicy']).toBeUndefined();
+  });
+
+  test('an activity with no context of its own is left to the provider context', () => {
+    expect('@context' in withDefaultQuotePolicyOnActivity(create([AS_PUBLIC]))).toBe(false);
+  });
+
   test('a stored policy is read back as stated', () => {
     expect(statedQuotePolicy({ interactionPolicy: { canQuote: { automaticApproval: [] } } })).toEqual({ automaticApproval: [] });
     expect(statedQuotePolicy({ type: 'Note' })).toBeNull();

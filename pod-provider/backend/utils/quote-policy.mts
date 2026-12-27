@@ -11,7 +11,7 @@
  *
  * A policy the post already states, in any spelling, is kept as it is.
  */
-import { GTS } from './quote-jsonld-terms.mts';
+import { GTS, quoteJsonldTerms } from './quote-jsonld-terms.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -35,7 +35,9 @@ const idOf = (value: unknown): string | null => {
 
 /** Off switch: POD_DEFAULT_QUOTE_POLICY=false leaves posts without a stated policy as they are. */
 export const isDefaultQuotePolicyEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
-  String(env.POD_DEFAULT_QUOTE_POLICY ?? '').trim().toLowerCase() !== 'false';
+  String(env.POD_DEFAULT_QUOTE_POLICY ?? '')
+    .trim()
+    .toLowerCase() !== 'false';
 
 const isQuotable = (object: unknown): object is JsonRecord =>
   isObject(object) && listOf(object.type ?? object['@type']).some(type => QUOTABLE_TYPES.has(String(type)));
@@ -71,7 +73,8 @@ export function defaultCanQuote(object: JsonRecord, activity: JsonRecord): JsonR
 export function withDefaultQuotePolicy(object: JsonRecord, activity: JsonRecord, kept: unknown = null): JsonRecord {
   if (statedQuotePolicy(object) !== null) return object;
   const policyKey = firstKey(object, POLICY_KEYS);
-  const existing = policyKey && isObject(listOf(object[policyKey])[0]) ? (listOf(object[policyKey])[0] as JsonRecord) : {};
+  const existing =
+    policyKey && isObject(listOf(object[policyKey])[0]) ? (listOf(object[policyKey])[0] as JsonRecord) : {};
   const result: JsonRecord = { ...object };
   if (policyKey && policyKey !== 'interactionPolicy') delete result[policyKey];
   result.interactionPolicy = { ...existing, canQuote: kept ?? defaultCanQuote(object, activity) };
@@ -88,9 +91,38 @@ export function quotablePostOf(activity: unknown): { kind: 'Create' | 'Update'; 
 }
 
 /** A Create or Update of a post, with its post's quote policy; the same activity when nothing changes. */
+/** The terms the default policy uses, for a context that a client supplied itself. */
+export const QUOTE_POLICY_CONTEXT = Object.freeze({
+  gts: quoteJsonldTerms.gts,
+  interactionPolicy: quoteJsonldTerms.interactionPolicy,
+  canQuote: quoteJsonldTerms.canQuote,
+  automaticApproval: quoteJsonldTerms.automaticApproval,
+  manualApproval: quoteJsonldTerms.manualApproval
+});
+
+/**
+ * A context that defines the policy's terms. The provider's own context (used when the activity gives
+ * none) defines them already; a context the client supplied, such as the ActivityStreams one alone, may
+ * not, and terms it doesn't define are dropped when the post is stored.
+ */
+export function withQuotePolicyContext(context: unknown): unknown {
+  if (context === undefined || context === null) return context;
+  const list = Array.isArray(context) ? context : [context];
+  if (list.some(entry => entry === QUOTE_POLICY_CONTEXT)) return context;
+  return [...list, QUOTE_POLICY_CONTEXT];
+}
+
 export function withDefaultQuotePolicyOnActivity(activity: unknown, kept: unknown = null): unknown {
   const post = quotablePostOf(activity);
   if (!post) return activity;
   const updated = withDefaultQuotePolicy(post.object, activity as JsonRecord, kept);
-  return updated === post.object ? activity : { ...(activity as JsonRecord), object: updated };
+  if (updated === post.object) return activity;
+  const record = activity as JsonRecord;
+  const object =
+    updated && typeof updated === 'object' && '@context' in (updated as JsonRecord)
+      ? { ...(updated as JsonRecord), '@context': withQuotePolicyContext((updated as JsonRecord)['@context']) }
+      : updated;
+  return '@context' in record
+    ? { ...record, '@context': withQuotePolicyContext(record['@context']), object }
+    : { ...record, object };
 }

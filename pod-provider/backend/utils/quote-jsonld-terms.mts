@@ -9,7 +9,8 @@
  *
  *   quote, quoteUrl, quoteUri, _misskey_quote   the post a post quotes (FEP-044f, Misskey, Fedibird); a quote
  *                                               made in a Pod app reached other servers as a plain post
- *   quoteAuthorization                          the stamp that approves a quote (FEP-044f)
+ *   quoteAuthorization, QuoteRequest,           the request to quote and the stamp that approves it (FEP-044f)
+ *   QuoteAuthorization
  *   interactionPolicy, canQuote, canLike,       who may quote, like or boost a post (GoToSocial's vocabulary,
  *   canAnnounce, automaticApproval,             FEP-044f). Mastodon 4.5 lets its users quote a post only when
  *   manualApproval                              its policy says so.
@@ -24,6 +25,8 @@ export const quoteJsonldTerms = Object.freeze({
   gts: GTS,
   quote: Object.freeze({ '@id': `${FEP044F}quote`, '@type': '@id' }),
   quoteAuthorization: Object.freeze({ '@id': `${FEP044F}quoteAuthorization`, '@type': '@id' }),
+  QuoteRequest: `${FEP044F}QuoteRequest`,
+  QuoteAuthorization: `${FEP044F}QuoteAuthorization`,
   quoteUrl: 'https://www.w3.org/ns/activitystreams#quoteUrl',
   quoteUri: 'http://fedibird.com/ns#quoteUri',
   _misskey_quote: 'https://misskey-hub.net/ns#_misskey_quote',

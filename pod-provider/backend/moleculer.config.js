@@ -31,6 +31,7 @@ const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
 const { MlsOutboxMiddleware } = require('./middlewares/mls-outbox.mts');
 const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
+const { QuotePolicyMiddleware } = require('./middlewares/quote-policy.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
 const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
 const { FeaturePolicyMiddleware } = require('./middlewares/feature-policy.mts');
@@ -209,6 +210,8 @@ function createPodCellMiddlewares() {
     ContentWarningMiddleware(),
     PollsMiddleware(),
     QuotePostsMiddleware(),
+    // Posts made in a Pod say who may quote them, as Mastodon 4.5 needs. Off: POD_DEFAULT_QUOTE_POLICY=false.
+    QuotePolicyMiddleware(),
     ReplyPoliciesMiddleware(),
     // End-to-end encrypted DMs (MLS in ActivityPub): checks what a device posts. Off switch: MLS_OUTBOX_CHECK=false.
     MlsOutboxMiddleware(),

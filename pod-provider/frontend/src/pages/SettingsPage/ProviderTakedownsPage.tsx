@@ -23,11 +23,15 @@ import StrikeSummary from './StrikeSummary';
 import TakedownDialog from './TakedownDialog';
 import type { ProviderStrike } from '../../utils/moderationStrikes';
 
-type Filter = 'appealed' | 'all';
+type Filter = 'appealed' | 'hidden' | 'all';
 type Decision = { strike: ProviderStrike; uphold: boolean };
 
-/** The most the server returns at once. */
-const LIMIT = 200;
+/** Hidden spaces have a list of their own: each can be shown again, however many takedowns came after it. */
+const QUERIES: Record<Filter, Record<string, string>> = {
+  appealed: { limit: '200', status: 'appealed' },
+  hidden: { limit: '200', status: 'active', kind: 'space' },
+  all: { limit: '200' }
+};
 
 const ProviderTakedownsPage: React.FC = () => {
   const translate = useTranslate();
@@ -42,7 +46,7 @@ const ProviderTakedownsPage: React.FC = () => {
 
   const { data, isLoading, error } = useQuery<{ strikes?: ProviderStrike[] }, Error>(
     ['providerStrikes', filter],
-    () => dashboardApi.listModerationStrikes({ limit: LIMIT, ...(filter === 'appealed' ? { status: filter } : {}) }),
+    () => dashboardApi.listModerationStrikes(QUERIES[filter]),
     { retry: false }
   );
   const refresh = () => queryClient.invalidateQueries('providerStrikes');
@@ -82,6 +86,7 @@ const ProviderTakedownsPage: React.FC = () => {
       <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 2 }}>
         <Tabs value={filter} onChange={(_event, next: Filter) => setFilter(next)} sx={{ flex: 1, minWidth: 240 }}>
           <Tab value="appealed" label={translate('app.takedown.tab_appeals')} />
+          <Tab value="hidden" label={translate('app.takedown.tab_hidden')} />
           <Tab value="all" label={translate('app.takedown.tab_all')} />
         </Tabs>
         <Button variant="outlined" color="error" onClick={() => setTakingDown('post')}>

@@ -141,8 +141,10 @@ export default {
     },
     takedown: {
       tab_appeals: 'Appeals to answer',
+      tab_hidden: 'Hidden spaces',
       tab_all: 'All takedowns',
       none_appealed: 'No appeals are waiting for an answer.',
+      none_hidden: 'No space is hidden.',
       none_all: 'Nothing has been taken down yet.',
       reason_type: 'Rule broken',
       reason: 'Explanation (optional)',

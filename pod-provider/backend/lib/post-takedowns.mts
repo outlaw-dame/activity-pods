@@ -583,8 +583,10 @@ export async function listStrikes(svc: TakedownService, ctx: Ctx) {
   const query = (ctx.meta.$query || {}) as Json;
   const limit = Math.max(1, Math.min(200, Number.parseInt(String(query.limit ?? 50), 10) || 50));
   const status = query.status === 'appealed' ? 'appealed' : query.status === 'active' ? 'active' : null;
+  const kind = query.kind === 'space' || query.kind === 'post' ? query.kind : null;
   const list = [...(await strikes(svc))]
     .reverse()
+    .filter(s => !kind || s.kind === kind)
     .filter(s =>
       status === 'appealed'
         ? Boolean(s.appeal && !s.appeal.decision)

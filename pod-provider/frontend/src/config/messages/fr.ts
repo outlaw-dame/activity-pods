@@ -141,8 +141,10 @@ export default {
     },
     takedown: {
       tab_appeals: 'Recours à traiter',
+      tab_hidden: 'Espaces masqués',
       tab_all: 'Tous les retraits',
       none_appealed: "Aucun recours n'attend de réponse.",
+      none_hidden: "Aucun espace n'est masqué.",
       none_all: "Rien n'a encore été retiré.",
       reason_type: 'Règle enfreinte',
       reason: 'Explication (facultatif)',

@@ -317,8 +317,8 @@ export const dashboardApi = {
   setSpaceTakedown: (data: { space: string; hidden: boolean; reasonType?: string; reason?: string }) =>
     req('provider/moderation/space-takedowns', { method: 'POST', body: JSON.stringify({ data }) }),
 
-  listModerationStrikes: ({ limit, status }: { limit: number; status?: 'appealed' | 'active' }) =>
-    req(`provider/moderation/strikes?limit=${limit}${status ? `&status=${status}` : ''}`),
+  listModerationStrikes: (query: Record<string, string>) =>
+    req(`provider/moderation/strikes?${new URLSearchParams(query).toString()}`),
 
   decideModerationAppeal: (id: string, data: { uphold: boolean; note?: string }) =>
     req(`provider/moderation/strikes/${encodeURIComponent(id)}/appeal-decision`, {

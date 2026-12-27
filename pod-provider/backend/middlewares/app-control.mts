@@ -12,6 +12,7 @@ import {
   answerUses,
   missingUse,
   outboxUses,
+  rightToAskFor,
   undoUses,
   type RightUse
 } from '../lib/app-outbox-rights.mts';
@@ -531,7 +532,12 @@ export const AppControlMiddleware = ({
         }
         const missing = missingUse(uses, specialRights);
         if (missing) {
-          throw new E.ForbiddenError(`The application has no permission to ${USE_DESCRIPTION[missing]}`);
+          // missingRight tells the app which right to ask its owner for (an upgrade of its access needs).
+          const missingRight = rightToAskFor(missing);
+          throw new E.ForbiddenError(
+            `The application has no permission to ${USE_DESCRIPTION[missing]}`,
+            missingRight ? { missingRight } : undefined
+          );
         }
 
         if (outboxUse.has('post')) {

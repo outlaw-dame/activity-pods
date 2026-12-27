@@ -326,7 +326,7 @@ export default {
       read_outbox: "Lire ma boîte d'envoi",
       post_outbox: "Poster dans ma boîte d'envoi",
       post_outbox_help:
-        "L'application peut publier, répondre, modifier et supprimer ses publications en mon nom. Tant qu'elle ne demande pas les permissions de suivi et de mentions J'aime ci-dessous, cela lui permet aussi de suivre, d'aimer et de partager pour moi.",
+        "L'application peut publier, répondre, modifier et supprimer ses publications en mon nom. Suivre, aimer et partager demandent leurs propres permissions ci-dessous.",
       follow: 'Suivre et ne plus suivre des personnes pour moi',
       follow_help: "L'application peut aussi accepter ou refuser des demandes d'abonnement pour moi.",
       interact: 'Aimer, partager et réagir aux publications pour moi',

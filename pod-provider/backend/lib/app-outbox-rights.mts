@@ -31,11 +31,13 @@ export const WRITE_BLOCKS = 'apods:WriteBlocks';
 export const WRITE_MODERATION = 'apods:WriteModeration';
 
 /**
- * Apps approved before apods:Follow and apods:Interact existed hold only apods:PostOutbox for these. Until they ask
- * for the new rights (Memory does in its next access needs), PostOutbox still covers follows, likes and boosts, so
- * no approved app loses them. Set to false once the apps in use ask for apods:Follow and apods:Interact.
+ * Apps approved before apods:Follow and apods:Interact existed held only apods:PostOutbox for these, which covered
+ * them until the apps in use asked for the new rights (Memory does since its access needs of Dec 27). Posting
+ * permission no longer covers follows, likes and boosts. An app approved before then gets a 403 naming the right it
+ * lacks (missingRight), and its owner is asked again when the app next opens the Pod's approval page, since its access
+ * needs changed. Kept as an escape hatch: true restores the old coverage.
  */
-export const POST_OUTBOX_COVERS_FOLLOWS_AND_INTERACTIONS = true;
+export const POST_OUTBOX_COVERS_FOLLOWS_AND_INTERACTIONS = false;
 
 export type OutboxUse = 'post' | 'follow' | 'interact' | 'block' | 'report' | 'move' | 'undo' | 'answer' | 'other';
 
@@ -119,6 +121,18 @@ export function rightsForUse(use: RightUse): readonly string[] {
       return [WRITE_MODERATION];
     case 'move':
       return [];
+  }
+}
+
+/** The right an app should ask for to make this use, for a refusal to name; undefined when no right allows it. */
+export function rightToAskFor(use: RightUse): string | undefined {
+  switch (use) {
+    case 'follow':
+      return FOLLOW;
+    case 'interact':
+      return INTERACT;
+    default:
+      return rightsForUse(use)[0];
   }
 }
 

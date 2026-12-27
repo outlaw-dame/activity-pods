@@ -185,7 +185,7 @@ describe('storage', () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  const measure = (repositoriesDir: string | null, deviceOf = async (_dir: string) => 1) =>
+  const measure = (repositoriesDir: string | null, deviceOf: (dir: string) => Promise<number> = async () => 1) =>
     measureStorage({
       uploadsDir: path.join(root, 'uploads'),
       repositoriesDir,

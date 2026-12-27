@@ -18,6 +18,10 @@
  *                    own apods: namespace; the federation sidecar reads it
  *                    to set `presentation: "gif"` on Bluesky video embeds.
  *
+ *   subtitleLanguage A video's or sound's captions, one entry for each
+ *                    language: identifier, automaticallyGenerated and the
+ *                    WebVTT file as a Link. Spelled as PeerTube does
+ *
  * The same toot: prefix also carries the actor's discoverable and indexable
  * flags (the Discoverable setting on the public profile), and featured, the
  * collection of the actor's pinned posts.
@@ -55,6 +59,12 @@ export const mediaTerms = {
     digestMultibase: { '@id': `${SEC}digestMultibase`, '@type': `${SEC}multibase` },
     // A plain string ("gif"); no @type, so it is stored as xsd:string.
     presentation: { '@id': PRESENTATION },
+    subtitleLanguage: { '@id': 'http://schema.org/subtitleLanguage' },
+    identifier: { '@id': 'http://schema.org/identifier' },
+    automaticallyGenerated: {
+      '@id': 'https://joinpeertube.org/ns#automaticallyGenerated',
+      '@type': 'http://www.w3.org/2001/XMLSchema#boolean'
+    },
     // Types the pod writes that the ActivityStreams context does not define. Undefined, a `type` value becomes
     // `_:Hashtag` through the context's "@vocab": "_:", which the LDP layer sent to the store as the IRI
     // <_:Hashtag>: Fuseki stored it, Oxigraph refuses the whole write. Spelled as Mastodon's context spells them.

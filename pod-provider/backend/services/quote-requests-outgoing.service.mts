@@ -162,7 +162,8 @@ export const QuoteRequestsOutgoingService = {
         const outbox = (await ctx.call<ApDocument | null>('activitypub.actor.get', { actorUri: recipientUri }).catch(() => null))
           ?.outbox;
         if (typeof outbox !== 'string') return;
-        const { '@context': _context, ...stored } = post;
+        const stored = { ...post };
+        delete stored['@context'];
         await ctx.call(
           'activitypub.outbox.post',
           {

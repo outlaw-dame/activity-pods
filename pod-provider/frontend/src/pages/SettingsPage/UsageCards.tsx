@@ -265,7 +265,7 @@ const UsageCards = () => {
               })
             : undefined
         }
-        scope={t('storage_scope')}
+        scope={t(storage && !storage.repositories ? 'storage_scope_uploads' : 'storage_scope')}
       >
         {storage && (
           <>

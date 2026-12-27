@@ -101,6 +101,8 @@ export default {
           "This server only: media from the CDN and the federation server's own traffic aren't included.",
         storage_detail: '%{percent} used, measured %{ago}.',
         storage_scope: "Uploads and ATProto repositories. Posts are in the database, which isn't included.",
+        storage_scope_uploads:
+          "Uploads only. ATProto repositories are on other servers and posts are in the database, which aren't included.",
         everything_else: 'Everything else',
         not_measured: 'Nothing measured yet. The first numbers appear a few minutes after the server starts.',
         no_pods: 'No Pod has used any yet.',

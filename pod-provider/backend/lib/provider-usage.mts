@@ -14,7 +14,7 @@ export interface ProviderUsage {
   /** null when nothing was measured yet, or it couldn't be read. */
   bandwidth: { hours: (TrafficHour | null)[]; total: number; averagePerHour: number; pods: PodUsage[] } | null;
   storage:
-    | (Pick<Storage, 'measuredAt' | 'used' | 'total' | 'days'> & {
+    | (Pick<Storage, 'measuredAt' | 'used' | 'total' | 'repositories' | 'days'> & {
         pods: PodUsage[];
         /** What the disk holds that belongs to no current Pod. */
         other: number;
@@ -59,7 +59,7 @@ export async function describeUsage(
 
   let disk: ProviderUsage['storage'] = null;
   if (storage) {
-    const { measuredAt, used, total, days, pods } = storage;
+    const { measuredAt, used, total, repositories, days, pods } = storage;
     const leaders = top(pods);
     const history = await storage.history(leaders.map(([name]) => name));
     let ofPods = 0;
@@ -68,6 +68,7 @@ export async function describeUsage(
       measuredAt,
       used,
       total,
+      repositories,
       days,
       pods: leaders.map(entry => describe(entry, history.get(entry[0]) as (number | null)[])),
       other: Math.max(0, used - ofPods)

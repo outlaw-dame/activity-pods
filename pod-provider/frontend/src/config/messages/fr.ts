@@ -106,6 +106,8 @@ export default {
         storage_detail: '%{percent} utilisés, mesuré %{ago}.',
         storage_scope:
           "Fichiers envoyés et dépôts ATProto. Les publications sont dans la base de données, qui n'y est pas.",
+        storage_scope_uploads:
+          "Fichiers envoyés uniquement. Les dépôts ATProto, sur d'autres serveurs, et les publications, dans la base de données, n'y sont pas.",
         everything_else: 'Tout le reste',
         not_measured:
           'Rien de mesuré pour le moment. Les premiers chiffres arrivent peu après le démarrage du serveur.',

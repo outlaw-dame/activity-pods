@@ -80,6 +80,8 @@ export async function folderSize(dir: string): Promise<number> {
 export interface StorageReading {
   used: number;
   total: number;
+  /** Whether the ATProto repositories are in it; they aren't when other processes hold them. */
+  repositories: boolean;
   pods: Map<string, number>;
 }
 
@@ -121,17 +123,18 @@ export async function measureStorage({
   const disk = await statfs(uploads);
   // As df counts it: the part kept back for the system is neither used nor available.
   const used = (disk.blocks - disk.bfree) * disk.bsize;
-  return { used, total: used + disk.bavail * disk.bsize, pods };
+  return { used, total: used + disk.bavail * disk.bsize, repositories: repositoriesDir !== null, pods };
 }
 
 /** Keeps a reading as its day's; a later one the same day replaces it. */
 export async function saveStorageReading(
-  { used, total, pods }: StorageReading,
+  { used, total, repositories, pods }: StorageReading,
   { redis = sharedRedis, now = () => Date.now() }: { redis?: Connect; now?: () => number } = {}
 ): Promise<void> {
   const at = now();
   const key = storageKey(at);
   const fields = [':used', String(used), ':total', String(total), ':at', new Date(at).toISOString()];
+  fields.push(':repositories', String(repositories));
   for (const [pod, bytes] of pods) fields.push(pod, String(bytes));
   const multi = (await redis()).multi();
   multi.del(key);
@@ -146,6 +149,7 @@ export interface Storage {
   measuredAt: string;
   used: number;
   total: number;
+  repositories: boolean;
   /** Oldest first, one per day; null for a day without a reading. */
   days: ({ at: string; used: number; total: number } | null)[];
   pods: Map<string, number>;
@@ -181,6 +185,7 @@ export async function readStorage({
     measuredAt: hash[':at'],
     used: Number(hash[':used']),
     total: Number(hash[':total']),
+    repositories: hash[':repositories'] === 'true',
     days,
     pods,
     async history(names) {

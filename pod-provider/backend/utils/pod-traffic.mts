@@ -53,6 +53,15 @@ export function podNameInPath(url: string | undefined): string | null {
   return USERNAME.test(segment) ? segment : null;
 }
 
+/** The bytes a request takes on its connection: its head and declared body, or no limit for a body of unknown size. */
+export function requestSize(req: IncomingMessage): number {
+  if (req.headers['transfer-encoding']) return Infinity;
+  // "GET /alice HTTP/1.1", then "Name: value" for each header and an empty line, each ended by two bytes.
+  let head = (req.method || '').length + (req.url || '').length + 14;
+  for (const part of req.rawHeaders) head += part.length + 2;
+  return head + (Number(req.headers['content-length']) || 0);
+}
+
 export interface TrafficMeter {
   track: (req: IncomingMessage, res: ServerResponse) => void;
   flush: () => Promise<void>;
@@ -119,14 +128,19 @@ export function createTrafficMeter({
       const host = hostOf(req.headers.host);
       const ours = host === baseHost || host.endsWith(`.${baseHost}`);
       const pod = host === baseHost ? podNameInPath(req.url) : null;
+      // Before Node's own handler, which starts writing the next pipelined answer on this connection.
+      let written: number | null = null;
+      res.prependOnceListener('finish', () => {
+        written = socket.bytesWritten;
+      });
       res.once('close', () => {
         const before = counted.get(socket) ?? { read: 0, written: 0 };
-        const read = socket.bytesRead;
-        const written = socket.bytesWritten;
-        counted.set(socket, { read, written });
-        if (!ours) return;
-        const received = Math.max(0, read - before.read);
+        written ??= socket.bytesWritten;
+        // What is left over is the start of the next request, already on its way.
+        const received = Math.min(Math.max(0, socket.bytesRead - before.read), requestSize(req));
         const sent = Math.max(0, written - before.written);
+        counted.set(socket, { read: before.read + received, written: before.written + sent });
+        if (!ours) return;
         const key = trafficKey(now());
         add(key, ':sent', sent);
         add(key, ':received', received);

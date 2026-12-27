@@ -3,7 +3,8 @@
  * soon after the start, then every six hours. A failed reading is logged and tried again at the next turn.
  *
  * In distributed mode only the process that holds the files can measure them: POD_STORAGE_NODE_ID names it, and
- * without it nothing is measured. PROVIDER_STORAGE_USAGE=false turns it off.
+ * without it nothing is measured. ATProto repositories held by dedicated shard processes are on other disks: the
+ * reading then says that they aren't in it, and so does the card. PROVIDER_STORAGE_USAGE=false turns it off.
  */
 import path from 'node:path';
 import { measureStorage, saveStorageReading } from '../utils/pod-storage.mts';

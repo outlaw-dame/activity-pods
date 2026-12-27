@@ -3,6 +3,7 @@ process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= '';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -111,6 +112,23 @@ describe('the traffic meter', () => {
     expect(Number(hour[':received'])).toBeGreaterThan(20_000);
   });
 
+  test('tells pipelined requests on one connection apart', async () => {
+    now = NOW - HOUR;
+    const expected = closed + 2;
+    const body = 'z'.repeat(20_000);
+    const head = 'HTTP/1.1\r\nHost: pods.example\r\n';
+    const socket = net.connect((server.address() as AddressInfo).port, '127.0.0.1');
+    socket.resume();
+    socket.write(`GET /alice ${head}\r\nPOST /bob ${head}Content-Length: ${body.length}\r\n\r\n${body}`);
+    while (closed < expected) await new Promise(resolve => setImmediate(resolve));
+    socket.destroy();
+    await meter.flush();
+    expect(Number(hourNow().alice)).toBeLessThan(1_000);
+    expect(Number(hourNow().bob)).toBeGreaterThan(20_100);
+    expect(Number(hourNow().bob)).toBeLessThan(21_000);
+    now = NOW;
+  });
+
   test('keeps the counts while Redis is down', async () => {
     now = NOW + HOUR;
     redis.state.down = true;
@@ -177,14 +195,20 @@ describe('storage', () => {
     const reading = await measure(path.join(root, 'repos'));
     const info = fs.statSync(path.join(root, 'repos/0a/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/pod.json')).size;
     expect(Object.fromEntries(reading.pods)).toEqual({ alice: 1500 + info, bob: 300 });
-    expect(reading).toMatchObject({ used: 10_000, total: 95_000 });
-    expect(Object.fromEntries((await measure(null)).pods)).toEqual({ alice: 1000, bob: 300 });
+    expect(reading).toMatchObject({ used: 10_000, total: 95_000, repositories: true });
+    // Held by other processes: the reading says so.
+    const uploads = await measure(null);
+    expect(uploads.repositories).toBe(false);
+    expect(Object.fromEntries(uploads.pods)).toEqual({ alice: 1000, bob: 300 });
   });
 
   test('keeps one reading a day, the latest, and says which days have none', async () => {
     const { connect } = fakeRedis();
     const save = (at: number, used: number, pods: [string, number][]) =>
-      saveStorageReading({ used, total: 1000, pods: new Map(pods) }, { redis: connect, now: () => at });
+      saveStorageReading(
+        { used, total: 1000, repositories: true, pods: new Map(pods) },
+        { redis: connect, now: () => at }
+      );
     await expect(readStorage({ redis: connect, now: () => NOW })).resolves.toBeNull();
     await save(NOW - 2 * DAY, 100, [['alice', 40]]);
     await save(NOW - HOUR, 150, [
@@ -193,7 +217,12 @@ describe('storage', () => {
     ]);
     await save(NOW, 200, [['alice', 60]]);
     const storage = await readStorage({ redis: connect, now: () => NOW });
-    expect(storage).toMatchObject({ used: 200, total: 1000, measuredAt: new Date(NOW).toISOString() });
+    expect(storage).toMatchObject({
+      used: 200,
+      total: 1000,
+      repositories: true,
+      measuredAt: new Date(NOW).toISOString()
+    });
     expect(storage.days.slice(27).map((day: { used: number } | null) => day?.used ?? null)).toEqual([100, null, 200]);
     expect([...storage.pods]).toEqual([['alice', 60]]);
     expect((await storage.history(['alice', 'bob'])).get('alice').slice(27)).toEqual([40, null, 60]);

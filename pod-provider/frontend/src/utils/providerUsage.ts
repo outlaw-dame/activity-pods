@@ -19,6 +19,8 @@ export interface ProviderUsage {
     measuredAt: string;
     used: number;
     total: number;
+    /** Whether the ATProto repositories are in the numbers. */
+    repositories: boolean;
     days: ({ at: string; used: number; total: number } | null)[];
     pods: PodUsage[];
     other: number;

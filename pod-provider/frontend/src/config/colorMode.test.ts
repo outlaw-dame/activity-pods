@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { getContrastRatio } from '@mui/material/styles';
 import { palettes } from './tokens';
+import type { Mode } from './tokens';
 
 /** A color with transparency, over the page's surface. */
 const over = (color: string, surface: string) => {
@@ -10,23 +11,28 @@ const over = (color: string, surface: string) => {
   return `rgb(${mixed.join(', ')})`;
 };
 
-describe.each(['light', 'dark'] as const)('the %s colors', mode => {
-  const palette = palettes[mode];
-  test.each([
-    'dark',
-    'dark75',
-    'muted',
-    'text',
-    'successText',
-    'dangerText',
-    'chartPurpleText',
-    'chartBlueText'
-  ] as const)('%s reads well on every background', name => {
-    for (const background of [palette.page, palette.surface, palette.card]) {
-      expect(getContrastRatio(over(palette[name], background), over(background, background))).toBeGreaterThanOrEqual(
-        4.5
-      );
-    }
+const MODES: Mode[] = ['light', 'dark'];
+const TEXT = [
+  'dark',
+  'dark75',
+  'muted',
+  'text',
+  'successText',
+  'dangerText',
+  'chartPurpleText',
+  'chartBlueText'
+] as const;
+
+describe('the colors', () => {
+  test.each(MODES)('of text read well on every background in %s mode', (mode: Mode) => {
+    const palette = palettes[mode];
+    const faint = TEXT.flatMap(name =>
+      [palette.page, palette.surface, palette.card]
+        .map(background => getContrastRatio(over(palette[name], background), over(background, background)))
+        .filter(ratio => ratio < 4.5)
+        .map(ratio => `${name}: ${ratio}`)
+    );
+    expect(faint).toEqual([]);
   });
 });
 

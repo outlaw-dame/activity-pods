@@ -17,6 +17,7 @@ const {
 } = require('../utils/pod-traffic.mts');
 const { measureStorage, podNameOf, readStorage, saveStorageReading } = require('../utils/pod-storage.mts');
 const { describeUsage } = require('../lib/provider-usage.mts');
+const { readDatabaseSizes, readFederationTraffic, readStoredMedia } = require('../utils/usage-sources.mts');
 const { measuresHere } = require('../services/pod-storage.service.mts');
 const { UserSettingsApiService } = require('../services/dashboard/user-settings-api.service.mts');
 
@@ -300,7 +301,7 @@ describe('storage', () => {
     const { connect } = fakeRedis();
     const save = (at: number, used: number, pods: [string, number][]) =>
       saveStorageReading(
-        { used, total: 1000, repositories: true, pods: new Map(pods) },
+        { files: used, used, total: 1000, repositories: true, pods: new Map(pods), database: null, media: null },
         { redis: connect, now: () => at }
       );
     await expect(readStorage({ redis: connect, now: () => NOW })).resolves.toBeNull();
@@ -325,6 +326,102 @@ describe('storage', () => {
   });
 });
 
+test('adds up the uploads, the datasets and the media, and keeps the parts', async () => {
+  const { connect, hashes } = fakeRedis();
+  // A reading from before the parts were kept was about the disk alone.
+  hashes.set('apods:storage:2026-12-26', new Map(Object.entries({ ':used': '70', ':total': '1000', ':at': 'x' })));
+  await expect(readStorage({ redis: connect, now: () => NOW })).resolves.toMatchObject({
+    bytes: 70,
+    sources: { files: 70, database: null, media: null }
+  });
+  const reading = { files: 100, used: 400, total: 1000, repositories: true, pods: new Map([['alice', 90]]) };
+  const database = new Map([
+    ['alice', 20],
+    ['settings', 5]
+  ]);
+  await saveStorageReading({ ...reading, database, media: 300 }, { redis: connect, now: () => NOW });
+  const storage = await readStorage({ redis: connect, now: () => NOW });
+  expect(storage).toMatchObject({ bytes: 425, used: 400, sources: { files: 100, database: 25, media: 300 } });
+  expect(storage.days.slice(28).map((day: { bytes: number }) => day.bytes)).toEqual([70, 425]);
+  expect(storage.pods.get('alice')).toBe(110);
+  const usage = await describeUsage(new Map([['alice', 'https://pods.example/alice']]), null, storage);
+  expect(usage.storage.pods[0].bytes).toBe(110);
+  expect(usage.storage.other).toBe(315);
+});
+
+describe('the other servers', () => {
+  const answering = (status: number, body: unknown) => {
+    const calls: { url: string; authorization: string | undefined }[] = [];
+    const fetchImpl = async (url: string, init: { headers: Record<string, string> }) => {
+      calls.push({ url, authorization: init.headers.authorization });
+      return { ok: status < 300, status, json: async () => body };
+    };
+    return { calls, fetchImpl };
+  };
+  const store = { url: 'http://store:3030/', user: 'admin', password: 'secret' };
+  const media = { MEDIA_PIPELINE_INGRESS_URL: 'http://media:8090/internal/media/ingest', MEDIA_PIPELINE_TOKEN: 't' };
+  const federation = { baseUrl: 'http://sidecar:8080', token: 't' };
+
+  test('are asked with their own credentials', async () => {
+    const sizes = answering(200, { sizes: { alice: 5, bad: 'x' } });
+    expect([...(await readDatabaseSizes(store, sizes.fetchImpl))]).toEqual([['alice', 5]]);
+    expect(sizes.calls).toEqual([
+      { url: 'http://store:3030/$/sizes', authorization: `Basic ${Buffer.from('admin:secret').toString('base64')}` }
+    ]);
+    const stored = answering(200, { usage: { bytes: 9, objects: 1 } });
+    await expect(readStoredMedia(media, stored.fetchImpl)).resolves.toBe(9);
+    expect(stored.calls).toEqual([{ url: 'http://media:8090/internal/storage-usage', authorization: 'Bearer t' }]);
+  });
+
+  test('that are not set up, or too old to tell, are not counted', async () => {
+    const old = answering(404, null).fetchImpl;
+    await expect(readDatabaseSizes(store, old)).resolves.toBeNull();
+    await expect(readStoredMedia(media, old)).resolves.toBeNull();
+    await expect(readFederationTraffic({ ...federation, fetchImpl: old })).resolves.toBeNull();
+    const none = answering(200, {});
+    await expect(readStoredMedia({}, none.fetchImpl)).resolves.toBeNull();
+    await expect(readFederationTraffic({ ...federation, token: '', fetchImpl: none.fetchImpl })).resolves.toBeNull();
+    expect(none.calls).toEqual([]);
+  });
+
+  test('that fail are an error, so that they are asked again', async () => {
+    const failure = async (reading: Promise<unknown>) =>
+      reading.then(
+        () => null,
+        (error: Error) => error.message
+      );
+    expect(await failure(readDatabaseSizes(store, answering(500, null).fetchImpl))).toBe('/$/sizes answered 500');
+    expect(await failure(readStoredMedia(media, answering(200, { usage: null }).fetchImpl))).toBe(
+      'the media service has no reading yet'
+    );
+    const report = { traffic: { hours: [{ at: 'x', sent: -1, received: 0 }], days: [] } };
+    expect(await failure(readFederationTraffic({ ...federation, fetchImpl: answering(200, report).fetchImpl }))).toBe(
+      'unexpected traffic report'
+    );
+  });
+});
+
+test('adds the federation server to the totals and the charts, and keeps the parts apart', async () => {
+  const period = (sent: number) => ({ at: new Date(NOW - 2 * HOUR).toISOString(), sent, received: 0 });
+  const traffic = {
+    hours: [null, null, period(10)],
+    total: 10,
+    averagePerHour: 10,
+    days: [null, period(40)],
+    pods: new Map()
+  };
+  const federation = { hours: [null, period(200), period(400)], days: [period(1000), period(600)] };
+  const { bandwidth } = await describeUsage(new Map(), traffic, null, federation, NOW);
+  expect(bandwidth.hours).toEqual([null, period(200), period(410)]);
+  expect(bandwidth.days).toEqual([period(1000), period(640)]);
+  expect(bandwidth.total).toBe(610);
+  expect(bandwidth.averagePerHour).toBe(310);
+  expect(bandwidth.sources).toEqual({ pods: { day: 10, month: 40 }, federation: { day: 600, month: 1600 } });
+  const alone = await describeUsage(new Map(), traffic, null, null, NOW);
+  expect(alone.bandwidth.total).toBe(10);
+  expect(alone.bandwidth.sources.federation).toBeNull();
+});
+
 test('shows the five largest current Pods, and counts the rest as everything else', async () => {
   const names = ['a', 'b', 'c', 'd', 'e', 'f'];
   const accounts = new Map(names.map(name => [name, `https://pods.example/${name}`]));
@@ -334,7 +431,8 @@ test('shows the five largest current Pods, and counts the rest as everything els
   ]);
   const usage = await describeUsage(accounts, null, {
     measuredAt: 'now',
-    used: 2000,
+    bytes: 2000,
+    used: 1500,
     total: 5000,
     days: [],
     pods: sizes,

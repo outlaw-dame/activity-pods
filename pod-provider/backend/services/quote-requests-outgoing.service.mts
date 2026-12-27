@@ -46,15 +46,16 @@ interface QuoteRequestsThis {
 const isObject = (value: unknown): value is JsonRecord =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
-const typesOf = (value: unknown): string[] =>
-  isObject(value) ? listOf(value.type ?? value['@type']).map(String) : [];
+const typesOf = (value: unknown): string[] => (isObject(value) ? listOf(value.type ?? value['@type']).map(String) : []);
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const QUOTE_AUTHORIZATION_KEYS = ['quoteAuthorization', 'https://w3id.org/fep/044f#quoteAuthorization'];
 const POST_TYPES = new Set(['Note', 'Article', 'Page', 'Question']);
 
 export const isQuoteRequestsEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
-  String(env.POD_QUOTE_REQUESTS ?? '').trim().toLowerCase() !== 'false';
+  String(env.POD_QUOTE_REQUESTS ?? '')
+    .trim()
+    .toLowerCase() !== 'false';
 
 function sameOrigin(uri: string, base: string): boolean {
   try {
@@ -65,7 +66,10 @@ function sameOrigin(uri: string, base: string): boolean {
 }
 
 /** The quote post a Create carries, with the one remote post it quotes, or null. */
-export function remoteQuoteOf(activity: unknown, baseUrl: string): { post: JsonRecord; postUri: string; quotedUri: string } | null {
+export function remoteQuoteOf(
+  activity: unknown,
+  baseUrl: string
+): { post: JsonRecord; postUri: string; quotedUri: string } | null {
   if (!typesOf(activity).includes('Create')) return null;
   const post = (activity as JsonRecord).object;
   if (!isObject(post) || !typesOf(post).some(type => POST_TYPES.has(type))) return null;
@@ -91,7 +95,10 @@ export const QuoteRequestsOutgoingService = {
     /** A quote of another server's post leaves the outbox: ask its author for approval. */
     remoteQuote: {
       async match(this: QuoteRequestsThis, activity: ApDocument | null | undefined) {
-        return { match: this.settings.enabled && remoteQuoteOf(activity, this.settings.baseUrl) !== null, dereferencedActivity: activity };
+        return {
+          match: this.settings.enabled && remoteQuoteOf(activity, this.settings.baseUrl) !== null,
+          dereferencedActivity: activity
+        };
       },
 
       async onEmit(this: QuoteRequestsThis, ctx: QuoteRequestsContext, activity: ApDocument, actorUri: string) {
@@ -107,11 +114,15 @@ export const QuoteRequestsOutgoingService = {
           );
           author = authorsOf(quoted)[0] ?? null;
         } catch (error) {
-          this.logger.warn('[quote-requests] could not read the quoted post; not asking', { ...context, error: errorMessage(error) });
+          this.logger.warn('[quote-requests] could not read the quoted post; not asking', {
+            ...context,
+            error: errorMessage(error)
+          });
           return;
         }
         if (!author || author === actorUri) return;
-        const outbox = (await ctx.call<ApDocument | null>('activitypub.actor.get', { actorUri }).catch(() => null))?.outbox;
+        const outbox = (await ctx.call<ApDocument | null>('activitypub.actor.get', { actorUri }).catch(() => null))
+          ?.outbox;
         if (typeof outbox !== 'string') return;
         await ctx.call(
           'activitypub.outbox.post',
@@ -133,7 +144,10 @@ export const QuoteRequestsOutgoingService = {
     /** The quoted post's author approved: put the stamp on the quote post and tell its audience. */
     quoteApproved: {
       async match(this: QuoteRequestsThis, activity: ApDocument | null | undefined) {
-        const accepted = this.settings.enabled && typesOf(activity).includes('Accept') && Boolean(iriOf((activity as JsonRecord)?.result));
+        const accepted =
+          this.settings.enabled &&
+          typesOf(activity).includes('Accept') &&
+          Boolean(iriOf((activity as JsonRecord)?.result));
         return { match: accepted, dereferencedActivity: activity };
       },
 
@@ -155,12 +169,27 @@ export const QuoteRequestsOutgoingService = {
         if (!postUri || !sameOrigin(stampUri, approver)) return;
 
         const post = await ctx
-          .call<ApDocument>('ldp.resource.get', { resourceUri: postUri, accept: MIME_TYPES.JSON, webId: recipientUri }, { meta })
+          .call<ApDocument>(
+            'ldp.resource.get',
+            { resourceUri: postUri, accept: MIME_TYPES.JSON, webId: recipientUri },
+            { meta }
+          )
           .catch(() => null);
         if (!post || iriOf(post.attributedTo) !== recipientUri) return;
         if (valueOf(post, QUOTE_AUTHORIZATION_KEYS) !== undefined) return; // already stamped
-        const outbox = (await ctx.call<ApDocument | null>('activitypub.actor.get', { actorUri: recipientUri }).catch(() => null))
-          ?.outbox;
+        // The approval is for the post the request named: if the quote was edited to another post (or
+        // dropped) since, the stamp would authorize something else, so a late approval is ignored.
+        const requested = iriOf(request.object);
+        if (!requested || !quotedIrisOf(post).includes(requested)) {
+          this.logger.info('[quote-requests] approval for a quote the post no longer makes; ignored', {
+            quotePost: postUri,
+            requested
+          });
+          return;
+        }
+        const outbox = (
+          await ctx.call<ApDocument | null>('activitypub.actor.get', { actorUri: recipientUri }).catch(() => null)
+        )?.outbox;
         if (typeof outbox !== 'string') return;
         const stored = { ...post };
         delete stored['@context'];

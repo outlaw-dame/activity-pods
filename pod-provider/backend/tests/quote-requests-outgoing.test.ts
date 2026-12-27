@@ -128,6 +128,20 @@ describe('the approval', () => {
     }
   });
 
+  test('is ignored when the post was edited to quote another post, or no post, while the request waited', async () => {
+    for (const edited of [
+      { ...quotePost(), quote: 'https://elsewhere.example/notes/9', quoteUrl: 'https://elsewhere.example/notes/9', _misskey_quote: undefined },
+      { type: 'Note', id: POST, attributedTo: ALICE, content: 'no quote now', to: quotePost().to }
+    ]) {
+      const ctx = makeCtx({
+        ...answers,
+        'ldp.resource.get': (params: Params) => (params.resourceUri === POST ? edited : stored[params.resourceUri])
+      });
+      await service.activities.quoteApproved.onReceive.call(self, ctx, accept(), ALICE);
+      expect(ctx.posted()).toHaveLength(0);
+    }
+  });
+
   test('is ignored when the post is already stamped', async () => {
     const ctx = makeCtx({
       ...answers,

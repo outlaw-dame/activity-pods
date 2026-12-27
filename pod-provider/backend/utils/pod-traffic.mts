@@ -10,7 +10,7 @@
  * Not seen here: open WebSockets, media the CDN serves, and what the federation server sends and receives itself.
  *
  * Counts are added up in memory and written to Redis every 30 seconds, one hash per hour that is kept a little over a
- * day. A crash loses those seconds at most, and so does a shutdown while Redis doesn't answer: the last write gets half a
+ * day. Each write also adds up the hours of the day (UTC) again and keeps that total for 30 days. A crash loses those seconds at most, and so does a shutdown while Redis doesn't answer: the last write gets half a
  * second (stop). Without Redis the card says it can't be read, and nothing else depends on it.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -19,9 +19,16 @@ import { providerInvitationRedis } from './provider-invitations.mts';
 
 export const TRAFFIC_KEY_PREFIX = 'apods:traffic:';
 export const TRAFFIC_SINCE_KEY = 'apods:traffic-since';
+export const TRAFFIC_DAY_KEY_PREFIX = 'apods:traffic-day:';
+/** The first day with a total: hours were counted before days were kept. */
+export const TRAFFIC_FIRST_DAY_KEY = 'apods:traffic-first-day';
 export const TRAFFIC_HOURS = 24;
+export const TRAFFIC_DAYS = 30;
 const HOUR_MS = 3_600_000;
-const KEEP_SECONDS = 26 * 3600;
+const DAY_MS = 24 * HOUR_MS;
+/** Longer than a day plus the hours kept in memory, so that a late write still finds every hour of its day. */
+const KEEP_SECONDS = 30 * 3600;
+const KEEP_DAY_SECONDS = (TRAFFIC_DAYS + 1) * 24 * 3600;
 const FLUSH_MS = 30_000;
 /** How long a shutdown waits for the last write. The process manager kills the server 1.6 s after asking it to stop. */
 const STOP_MS = 500;
@@ -41,12 +48,43 @@ export interface TrafficRedis {
   multi: () => TrafficMulti;
   get: (key: string) => Promise<string | null>;
   hgetall: (key: string) => Promise<Record<string, string>>;
+  hmget: (key: string, ...fields: string[]) => Promise<(string | null)[]>;
+  eval: (script: string, keyCount: number, ...args: (string | number)[]) => Promise<unknown>;
 }
 type Connect = () => Promise<TrafficRedis>;
 const sharedRedis: Connect = async () => (await providerInvitationRedis()) as unknown as TrafficRedis;
 
 /** The Redis key of the hour `at` falls in. */
 export const trafficKey = (at: number): string => `${TRAFFIC_KEY_PREFIX}${new Date(at).toISOString().slice(0, 13)}`;
+
+/** The Redis key of the day (UTC) `at` falls in. */
+export const trafficDayKey = (at: number): string =>
+  `${TRAFFIC_DAY_KEY_PREFIX}${new Date(at).toISOString().slice(0, 10)}`;
+
+/**
+ * Adds up a day's hours and keeps the sum as its total, as one step: several servers may do so at the same time. A total
+ * never goes down, since a very late write can find hours of its day already gone.
+ */
+const KEEP_DAY = `
+local sent, received = 0, 0
+for i = 3, #KEYS do
+  local hour = redis.call('HMGET', KEYS[i], ':sent', ':received')
+  sent = sent + (tonumber(hour[1] or 0) or 0)
+  received = received + (tonumber(hour[2] or 0) or 0)
+end
+local kept = redis.call('HMGET', KEYS[1], ':sent', ':received')
+if sent + received < (tonumber(kept[1] or 0) or 0) + (tonumber(kept[2] or 0) or 0) then return 0 end
+redis.call('HSET', KEYS[1], ':sent', string.format('%.0f', sent), ':received', string.format('%.0f', received))
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[2], ARGV[2], 'NX')
+return 1`;
+
+async function keepDay(client: TrafficRedis, day: string): Promise<void> {
+  const start = Date.parse(`${day}T00:00:00Z`);
+  const hours = Array.from({ length: 24 }, (_, hour) => trafficKey(start + hour * HOUR_MS));
+  const keys = [trafficDayKey(start), TRAFFIC_FIRST_DAY_KEY, ...hours];
+  await client.eval(KEEP_DAY, keys.length, ...keys, KEEP_DAY_SECONDS, day);
+}
 
 const hostOf = (host: string | undefined): string => (host || '').toLowerCase().replace(/:\d+$/, '');
 
@@ -92,6 +130,8 @@ export function createTrafficMeter({
   let pending = new Map<string, Map<string, number>>();
   let timer: NodeJS.Timeout | null = null;
   let writing: Promise<void> = Promise.resolve();
+  /** Days whose hours changed since their total was kept. */
+  const unkept = new Set<string>();
 
   const add = (key: string, field: string, bytes: number, into = pending) => {
     let hour = into.get(key);
@@ -105,11 +145,13 @@ export function createTrafficMeter({
   };
 
   const write = async () => {
-    if (pending.size === 0) return;
+    if (pending.size === 0 && unkept.size === 0) return;
     const batch = pending;
     pending = new Map();
+    let client: TrafficRedis;
     try {
-      const multi = (await redis()).multi();
+      client = await redis();
+      const multi = client.multi();
       multi.set(TRAFFIC_SINCE_KEY, new Date(now()).toISOString(), 'NX');
       for (const [key, fields] of batch) {
         for (const [field, bytes] of fields) multi.hincrby(key, field, bytes);
@@ -119,7 +161,23 @@ export function createTrafficMeter({
     } catch {
       // Kept for the next write.
       for (const [key, fields] of batch) for (const [field, bytes] of fields) add(key, field, bytes);
+      return;
     }
+    for (const key of batch.keys()) unkept.add(key.slice(TRAFFIC_KEY_PREFIX.length, -3));
+    try {
+      for (const day of unkept) {
+        await keepDay(client, day);
+        unkept.delete(day);
+      }
+    } catch {
+      // The hours are saved; the day is added up again soon, also when no request comes.
+      flushLater();
+    }
+  };
+  const flushLater = () => {
+    if (timer) return;
+    timer = setTimeout(() => void flush(), flushMs);
+    timer.unref();
   };
   const flush = (): Promise<void> => {
     if (timer) clearTimeout(timer);
@@ -163,10 +221,7 @@ export function createTrafficMeter({
         add(key, ':sent', sent);
         add(key, ':received', received);
         if (pod && res.statusCode < 400) add(key, pod, sent + received);
-        if (!timer) {
-          timer = setTimeout(() => void flush(), flushMs);
-          timer.unref();
-        }
+        flushLater();
       });
     }
   };
@@ -178,6 +233,12 @@ export interface TrafficHour {
   sent: number;
   received: number;
 }
+export interface TrafficDay {
+  /** The start of the day (UTC). */
+  at: string;
+  sent: number;
+  received: number;
+}
 export interface Traffic {
   /** Oldest first, one per hour; null for an hour before anything was measured. */
   hours: (TrafficHour | null)[];
@@ -185,9 +246,11 @@ export interface Traffic {
   averagePerHour: number;
   /** Bytes per hour of each Pod, oldest first. */
   pods: Map<string, number[]>;
+  /** The last 30 days, today included, oldest first; null for a day before totals were kept. */
+  days: (TrafficDay | null)[];
 }
 
-/** The last 24 hours, the current one included; null when nothing was measured yet. Redis errors are thrown. */
+/** The last 24 hours and 30 days, the current ones included; null when nothing was measured yet. Redis errors are thrown. */
 export async function readTraffic({
   redis = sharedRedis,
   now = () => Date.now()
@@ -199,6 +262,16 @@ export async function readTraffic({
   const first = Math.floor(at / HOUR_MS) * HOUR_MS - (TRAFFIC_HOURS - 1) * HOUR_MS;
   const starts = Array.from({ length: TRAFFIC_HOURS }, (_, index) => first + index * HOUR_MS);
   const hashes = await Promise.all(starts.map(start => client.hgetall(trafficKey(start))));
+  const today = Math.floor(at / DAY_MS) * DAY_MS;
+  const firstDay = Date.parse((await client.get(TRAFFIC_FIRST_DAY_KEY)) ?? '');
+  const days = await Promise.all(
+    Array.from({ length: TRAFFIC_DAYS }, async (_, index): Promise<TrafficDay | null> => {
+      const start = today - (TRAFFIC_DAYS - 1 - index) * DAY_MS;
+      if (!(start >= firstDay)) return null;
+      const [sent, received] = await client.hmget(trafficDayKey(start), ':sent', ':received');
+      return { at: new Date(start).toISOString(), sent: Number(sent) || 0, received: Number(received) || 0 };
+    })
+  );
 
   const pods = new Map<string, number[]>();
   let total = 0;
@@ -218,5 +291,5 @@ export async function readTraffic({
   });
   // Over the time measured, and at least one hour, so the first minutes don't read as a full hour's rate.
   const measuredHours = Math.max(1, (at - Math.max(since, first)) / HOUR_MS);
-  return { hours, total, averagePerHour: Math.round(total / measuredHours), pods };
+  return { hours, total, averagePerHour: Math.round(total / measuredHours), pods, days };
 }

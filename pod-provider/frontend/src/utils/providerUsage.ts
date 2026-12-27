@@ -8,24 +8,44 @@ export interface PodUsage {
   bytes: number;
   history: History;
 }
+export interface UsageOfSource {
+  day: number;
+  month: number;
+}
 export interface ProviderUsage {
   bandwidth: {
     hours: ({ at: string; sent: number; received: number } | null)[];
     total: number;
     averagePerHour: number;
     pods: PodUsage[];
+    /** The last 30 days (UTC); a server from before they were kept leaves them out. */
+    days?: ({ at: string; sent: number; received: number } | null)[];
+    /** The parts of the totals above; null for a server that couldn't tell. */
+    sources?: { pods: UsageOfSource; federation: UsageOfSource | null };
   } | null;
   storage: {
     measuredAt: string;
+    /** Everything measured, and its parts; null for a part that wasn't. */
+    bytes: number;
+    sources: { files: number; database: number | null; media: number | null };
+    /** The disk of the uploads and repositories. */
     used: number;
     total: number;
     /** Whether the ATProto repositories are in the numbers. */
     repositories: boolean;
-    days: ({ at: string; used: number; total: number } | null)[];
+    days: ({ at: string; bytes: number } | null)[];
     pods: PodUsage[];
     other: number;
   } | null;
 }
+
+/** What the measured days add up to, and the first of them; `since` is null when there is none. */
+export const sumOfDays = (
+  days: ({ at: string; sent: number; received: number } | null)[]
+): { bytes: number; since: string | null } => ({
+  bytes: days.reduce((total, day) => total + (day ? day.sent + day.received : 0), 0),
+  since: days.find(day => day !== null)?.at ?? null
+});
 
 const UNITS = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte', 'petabyte'];
 

@@ -1,12 +1,12 @@
 /**
- * How much room the Pods take on this server's disk, for the provider's Storage card.
+ * How much room the Pods take, for the provider's Storage card.
  *
  * A Pod's files are its uploads (<uploads>/<username>/...) and its ATProto repository (<repositories>/<vshard>/<did>/,
  * whose pod.json names the Pod). services/pod-storage.service.mts measures them now and then and keeps one reading per
  * day in Redis for a month, so opening the page never walks the disk.
  *
- * Not measured here: posts and profiles, which are in the triplestore on its own disk, and the processed copies of
- * media, which are on the CDN's storage.
+ * A reading also holds the size of the Pods' datasets in the triplestore and of the media on the CDN's storage, when
+ * those servers can tell (usage-sources.mts).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -88,12 +88,21 @@ async function existing(dir: string): Promise<string> {
   }
 }
 
-export interface StorageReading {
+export interface DiskReading {
+  /** The uploads and repositories. */
+  files: number;
+  /** Everything on the disk they are on. */
   used: number;
   total: number;
   /** Whether the ATProto repositories are in it; they aren't when other processes hold them. */
   repositories: boolean;
   pods: Map<string, number>;
+}
+export interface StorageReading extends DiskReading {
+  /** The triplestore's datasets, and those of the Pods by name; null when not measured. */
+  database: Map<string, number> | null;
+  /** null when not measured. */
+  media: number | null;
 }
 
 export async function measureStorage({
@@ -108,9 +117,13 @@ export async function measureStorage({
   statfs?: (dir: string) => Promise<{ bsize: number; blocks: number; bfree: number; bavail: number }>;
   /** Which filesystem a folder is on. */
   deviceOf?: (dir: string) => Promise<number>;
-}): Promise<StorageReading> {
+}): Promise<DiskReading> {
   const pods = new Map<string, number>();
-  const add = (pod: string, bytes: number) => pods.set(pod, (pods.get(pod) ?? 0) + bytes);
+  let files = 0;
+  const add = (pod: string | null, bytes: number) => {
+    files += bytes;
+    if (pod) pods.set(pod, (pods.get(pod) ?? 0) + bytes);
+  };
   for (const entry of await entries(uploadsDir)) {
     if (entry.isDirectory()) add(entry.name, await folderSize(path.join(uploadsDir, entry.name)));
   }
@@ -127,9 +140,9 @@ export async function measureStorage({
         };
         pod = podNameOf(info.canonicalAccountId);
       } catch {
-        // Being created or deleted: it still counts in what the disk holds.
+        // Being created or deleted: it still counts in all files.
       }
-      if (pod) add(pod, await folderSize(dir));
+      add(pod, await folderSize(dir));
     }
   }
   // The repositories may be on a disk of their own. One that holds both counts once.
@@ -149,19 +162,32 @@ export async function measureStorage({
     used += taken;
     total += taken + disk.bavail * disk.bsize;
   }
-  return { used, total, repositories: repositoriesDir !== null, pods };
+  return { files, used, total, repositories: repositoriesDir !== null, pods };
 }
 
 /** Keeps a reading as its day's; a later one the same day replaces it. */
 export async function saveStorageReading(
-  { used, total, repositories, pods }: StorageReading,
+  { files, used, total, repositories, database, media, pods }: StorageReading,
   { redis = sharedRedis, now = () => Date.now() }: { redis?: Connect; now?: () => number } = {}
 ): Promise<void> {
   const at = now();
   const key = storageKey(at);
   const fields = [':used', String(used), ':total', String(total), ':at', new Date(at).toISOString()];
-  fields.push(':repositories', String(repositories));
-  for (const [pod, bytes] of pods) fields.push(pod, String(bytes));
+  fields.push(':repositories', String(repositories), ':files', String(files));
+  let bytes = files + (media ?? 0);
+  const perPod = new Map(pods);
+  if (database) {
+    let sum = 0;
+    for (const [pod, size] of database) {
+      sum += size;
+      perPod.set(pod, (perPod.get(pod) ?? 0) + size);
+    }
+    bytes += sum;
+    fields.push(':database', String(sum));
+  }
+  if (media !== null) fields.push(':media', String(media));
+  fields.push(':bytes', String(bytes));
+  for (const [pod, size] of perPod) fields.push(pod, String(size));
   const multi = (await redis()).multi();
   multi.del(key);
   for (let start = 0; start < fields.length; start += FIELDS_PER_WRITE * 2) {
@@ -173,11 +199,15 @@ export async function saveStorageReading(
 
 export interface Storage {
   measuredAt: string;
+  /** The disk of the uploads and repositories: what is on it, and how much fits. */
   used: number;
   total: number;
   repositories: boolean;
+  /** Everything measured, and its parts; null for a part that wasn't. */
+  bytes: number;
+  sources: { files: number; database: number | null; media: number | null };
   /** Oldest first, one per day; null for a day without a reading. */
-  days: ({ at: string; used: number; total: number } | null)[];
+  days: ({ at: string; used: number; total: number; bytes: number } | null)[];
   pods: Map<string, number>;
   /** The days of some Pods, as `days`. */
   history: (names: string[]) => Promise<Map<string, (number | null)[]>>;
@@ -193,8 +223,15 @@ export async function readStorage({
   const starts = Array.from({ length: STORAGE_DAYS }, (_, index) => today - (STORAGE_DAYS - 1 - index) * DAY_MS);
   const days = await Promise.all(
     starts.map(async start => {
-      const [used, total] = await client.hmget(storageKey(start), ':used', ':total');
-      return used && total ? { at: new Date(start).toISOString(), used: Number(used), total: Number(total) } : null;
+      const [used, total, bytes] = await client.hmget(storageKey(start), ':used', ':total', ':bytes');
+      if (!used || !total) return null;
+      // Before the parts were kept, a reading was about the disk alone.
+      return {
+        at: new Date(start).toISOString(),
+        used: Number(used),
+        total: Number(total),
+        bytes: Number(bytes ?? used)
+      };
     })
   );
   // Just after midnight the latest reading is yesterday's.
@@ -212,6 +249,12 @@ export async function readStorage({
     used: Number(hash[':used']),
     total: Number(hash[':total']),
     repositories: hash[':repositories'] === 'true',
+    bytes: Number(hash[':bytes'] ?? hash[':used']),
+    sources: {
+      files: Number(hash[':files'] ?? hash[':used']),
+      database: hash[':database'] ? Number(hash[':database']) : null,
+      media: hash[':media'] ? Number(hash[':media']) : null
+    },
     days,
     pods,
     async history(names) {

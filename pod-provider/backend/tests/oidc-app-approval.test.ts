@@ -196,11 +196,12 @@ describe("an app's removal", () => {
     }
     const fence = (params: { podOwner: string; appUri: string }) =>
       SolidOidcService.actions.fenceAppSignIns.handler.call(self, { params });
-    type Methods = {
+    interface Methods {
+      dpopRedis: unknown;
       appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
       idTokenPredatesRemoval: (payload: { webid?: string; azp?: string; iat?: number }) => Promise<boolean>;
-    };
-    return { self: self as unknown as Methods & { dpopRedis: unknown }, store, fence };
+    }
+    return { self: self as unknown as Methods, store, fence };
   }
 
   test("is recorded, and the app's earlier ID tokens work no more", async () => {

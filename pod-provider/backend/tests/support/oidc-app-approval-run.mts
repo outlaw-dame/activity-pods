@@ -181,7 +181,10 @@ class Browser {
 }
 
 /** An app's DPoP key (RFC 9449), and a proof for one token request. */
-type DpopKey = { privateKey: KeyLike; jwk: JWK };
+interface DpopKey {
+  privateKey: KeyLike;
+  jwk: JWK;
+}
 async function dpopKey(): Promise<DpopKey> {
   const { privateKey, publicKey } = await generateKeyPair('ES256');
   return { privateKey, jwk: await exportJWK(publicKey) };

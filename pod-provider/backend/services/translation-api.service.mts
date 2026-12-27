@@ -87,7 +87,6 @@ interface Engine {
 interface OwnTranslations {
   store: Pick<OwnTranslationStore, 'get' | 'set' | 'remove'>;
   key: Buffer;
-  close?: () => Promise<void>;
 }
 interface TranslationApiThis {
   settings: { routePath: string; baseUrl: string; pgUrl: string; ownKeys: boolean };
@@ -97,6 +96,9 @@ interface TranslationApiThis {
   provider: Engine | null;
   /** Null when accounts can't set their own. */
   ownTranslations: OwnTranslations | null;
+  /** Also there while own keys are turned off, so that a deleted account leaves none behind. */
+  ownStore: OwnTranslationStore | null;
+  closeStore: (() => Promise<void>) | null;
   ownEngines: Map<string, Engine>;
   /** Set by tests; the shared connection otherwise. */
   usageRedis?: () => Promise<InvitationRedis>;
@@ -146,6 +148,8 @@ export const TranslationApiService = {
     this.kept = new Map();
     this.keptCharacters = 0;
     this.ownTranslations = null;
+    this.ownStore = null;
+    this.closeStore = null;
     this.ownEngines = new Map();
     this.createClient = createTranslationClient;
     const { settings, problem } = readTranslationSettings();
@@ -154,7 +158,7 @@ export const TranslationApiService = {
     if (settings) this.logger.info(`[Translation] On, with ${TRANSLATION_SERVICES[settings.service].name}`);
   },
   async started(this: TranslationApiThis) {
-    if (this.settings.ownKeys && this.settings.pgUrl) {
+    if (this.settings.pgUrl) {
       const { Pool } = createRequire(import.meta.url)('pg') as {
         Pool: new (config: object) => PoolLike & { on: (event: string, listener: (error: Error) => void) => void };
       };
@@ -167,11 +171,11 @@ export const TranslationApiService = {
         allowExitOnIdle: true
       });
       pool.on('error', error => this.logger.error(`[Translation] Postgres: ${error.message}`));
-      this.ownTranslations = {
-        store: new OwnTranslationStore(pool),
-        key: ownTranslationKey(resolveAtprotoSyncKeys().current),
-        close: async () => pool.end?.()
-      };
+      this.ownStore = new OwnTranslationStore(pool);
+      this.closeStore = async () => pool.end?.();
+    }
+    if (this.settings.ownKeys && this.ownStore) {
+      this.ownTranslations = { store: this.ownStore, key: ownTranslationKey(resolveAtprotoSyncKeys().current) };
     } else {
       this.logger.info('[Translation] Accounts cannot add their own key (TRANSLATION_OWN_KEYS, NOTIFICATIONS_PG_URL)');
     }
@@ -202,7 +206,7 @@ export const TranslationApiService = {
     });
   },
   async stopped(this: TranslationApiThis) {
-    await this.ownTranslations?.close?.().catch(() => undefined);
+    await this.closeStore?.().catch(() => undefined);
   },
   actions: {
     async status(this: TranslationApiThis, ctx: ApiContext) {
@@ -257,7 +261,7 @@ export const TranslationApiService = {
       visibility: 'public',
       async handler(this: TranslationApiThis, ctx: { params: { webId: string } }) {
         this.ownEngines.delete(ctx.params.webId);
-        await this.ownTranslations?.store.remove(ctx.params.webId);
+        await this.ownStore?.remove(ctx.params.webId);
       }
     },
 

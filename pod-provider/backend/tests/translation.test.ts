@@ -544,6 +544,22 @@ describe('the API', () => {
       expect(rows.size).toBe(0);
     });
 
+    test('a deleted account leaves no key behind, also while own keys are turned off', async () => {
+      const { self } = setUp();
+      Object.assign(self, {
+        ownTranslations: null,
+        ownStore: null,
+        settings: { ...self.settings, pgUrl: 'postgres://db.example/pods', ownKeys: false },
+        broker: { call: jest.fn(async () => undefined) }
+      });
+      await (TranslationApiService as any).started.call(self);
+      expect(self.ownTranslations).toBeNull();
+      const remove = jest.spyOn(self.ownStore, 'remove').mockResolvedValue(undefined);
+      await (TranslationApiService as any).actions.forgetAccount.handler.call(self, { params: BOB });
+      expect(remove).toHaveBeenCalledWith(BOB.webId);
+      await self.closeStore();
+    });
+
     test.each([
       [{ service: 'constructor', key: 'x' }],
       [{ service: 'deepl' }],

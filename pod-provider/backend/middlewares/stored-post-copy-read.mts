@@ -5,10 +5,10 @@ import { foldedObjectId } from './inbox-object-link.mts';
  * What others read of the copy of a post that a Create or Update keeps.
  *
  * SemApps stores an activity with the post it carried folded in: a copy without an id, whose `current` is the post.
- * Read over HTTP (an outbox page, the activity itself), that copy had two faults:
+ * Read over HTTP, that copy had two faults:
  *  - it stayed after the post was deleted, so a deleted post could still be read there in full. Now it reads as the
- *    Tombstone the post is;
- *  - it had no id, so a server reading an outbox could not tell which posts it lists. Now it has the post's.
+ *    Tombstone the post is, in an outbox page and in the activity itself (where SemApps turns `current` into `id`);
+ *  - it had no id in an outbox page, so a server could not tell which posts the outbox lists. Now it has the post's.
  *
  * Only reads through the LDP API change, for posts of Pods on this provider; what is stored, and what the Pod's own
  * services read, does not. When the Pod can't say whether a post still exists, only its address is given. Copies are
@@ -40,6 +40,18 @@ export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.POD_STORED_POST_COPY_READ !== 'false';
 }
 
+/** The post a record's embedded object is a copy of: named by `current`, or by `id` in a Create or Update read alone. */
+function copiedPost(record: JsonRecord): string | null {
+  const { object } = record;
+  const folded = foldedObjectId(object);
+  if (folded) return folded;
+  const types = Array.isArray(record.type) ? record.type : [record.type];
+  if (!types.some(type => type === 'Create' || type === 'Update')) return null;
+  if (!isRecord(object) || typeof object.id !== 'string') return null;
+  // Just a link: it shows nothing of the post.
+  return Object.keys(object).length > 1 ? object.id : null;
+}
+
 /** The posts whose copies a document holds. */
 export function copiedPosts(value: unknown, found = new Set<string>(), depth = 0): Set<string> {
   if (depth > MAX_DEPTH || !value || typeof value !== 'object' || Buffer.isBuffer(value)) return found;
@@ -48,7 +60,7 @@ export function copiedPosts(value: unknown, found = new Set<string>(), depth = 0
     return found;
   }
   const record = value as JsonRecord;
-  const post = foldedObjectId(record.object);
+  const post = copiedPost(record);
   if (post) found.add(post);
   for (const child of Object.values(record)) copiedPosts(child, found, depth + 1);
   return found;
@@ -60,7 +72,7 @@ export function presentCopies<T>(value: T, posts: Map<string, 'live' | 'gone' | 
   if (Array.isArray(value)) return value.map(item => presentCopies(item, posts, depth + 1)) as T;
   const output: JsonRecord = {};
   for (const [key, child] of Object.entries(value as JsonRecord)) {
-    const post = key === 'object' ? foldedObjectId(child) : null;
+    const post = key === 'object' ? copiedPost(value as JsonRecord) : null;
     const state = post ? posts.get(post) : undefined;
     if (!post || !state) output[key] = presentCopies(child, posts, depth + 1);
     else if (state === 'unknown') output[key] = post;
@@ -116,8 +128,7 @@ export const StoredPostCopyReadMiddleware = ({
       const states = await statesOf(ctx, copiedPosts(result), baseUrl, logger);
       return states.size ? presentCopies(result, states) : result;
     }
-    if (typeof result !== 'string' || !result.trimStart().startsWith('{') || !result.includes('current"'))
-      return result;
+    if (typeof result !== 'string' || !result.trimStart().startsWith('{') || !result.includes('object"')) return result;
     let parsed: unknown;
     try {
       parsed = JSON.parse(result);

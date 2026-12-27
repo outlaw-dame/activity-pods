@@ -8,9 +8,16 @@ const { GroupsService } = require('../services/groups.mts');
 const { AuthService } = require('../services/core/auth.mts');
 const { podCreationDates } = require('../lib/pod-created-at.mts');
 
-type Query = { dataset: string; query: string; webId: string };
-type Row = { username: string; createdAt?: string };
-type Answer = { data: Row[]; total: number; pods: { total: number; newThisWeek: number; newThisMonth: number } };
+interface Query {
+  dataset: string;
+  query: string;
+  webId: string;
+}
+interface Answer {
+  data: { username: string; createdAt?: string }[];
+  total: number;
+  pods: { total: number; newThisWeek: number; newThisMonth: number };
+}
 
 const DAY = 24 * 60 * 60 * 1000;
 const daysAgo = (days: number) => new Date(Date.now() - days * DAY).toISOString();
@@ -168,7 +175,11 @@ describe('podCreationDates', () => {
 
 describe('a new account stores its creation date', () => {
   /** Runs `action` until auth.account.create, and answers what it was given. */
-  async function accountCreatedBy(action: Function, service: object, params: object) {
+  async function accountCreatedBy(
+    action: { call(service: object, ctx: object): Promise<unknown> },
+    service: object,
+    params: object
+  ) {
     const stop = new Error('stop after auth.account.create');
     let created: { createdAt: string } | undefined;
     const ctx = {

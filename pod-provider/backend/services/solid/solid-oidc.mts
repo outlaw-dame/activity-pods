@@ -83,6 +83,8 @@ interface SolidOidcServiceThis {
   dpopRedis: Redis | null;
   oidc: OidcProvider | null;
   verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
+  observeDpop: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
+  logger?: { info: (...args: unknown[]) => void };
   appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
   idTokenPredatesRemoval: (payload: TokenPayload) => Promise<boolean>;
   browserInteraction: (req: OidcRequest, res: ServerResponse, submit: boolean) => Promise<void>;
@@ -262,6 +264,9 @@ export const SolidOidcService = {
               ctx.meta.webId = 'anon';
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
+          } else {
+            // Not enforced yet: note whether the app sent a valid proof, so enforcing can wait until every app does.
+            await this.observeDpop(req, token, payload);
           }
           let removedSince: boolean;
           try {
@@ -374,6 +379,33 @@ export const SolidOidcService = {
       const { webid, azp, iat } = payload;
       if (typeof webid !== 'string' || typeof azp !== 'string' || webid === azp) return false;
       return predatesRemoval(iat, await this.appSignInFencedAt(webid, azp));
+    },
+    /**
+     * While DPoP is not enforced (APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED), logs whether an app's request carried a valid
+     * proof: "[solid-oidc] DPoP proof (not enforced) app=<client id> outcome=valid|missing|invalid". It checks at most
+     * one request a minute for each app and logs each outcome once an hour, so enforcing can wait until every app that
+     * signs in sends one. It never refuses a request, and never logs a token or a proof.
+     */
+    async observeDpop(this: SolidOidcServiceThis, req: OidcRequest, token: string, payload: TokenPayload) {
+      try {
+        const app = typeof payload.azp === 'string' ? payload.azp.slice(0, 512) : 'unknown';
+        const appKey = crypto.createHash('sha256').update(app).digest('hex');
+        if ((await this.dpopRedis?.set(`solid-oidc:dpop-sample:${appKey}`, '1', 'EX', 60, 'NX')) !== 'OK') return;
+        let outcome = 'valid';
+        if (typeof req?.headers?.dpop !== 'string') outcome = 'missing';
+        else {
+          try {
+            await this.verifyDpopRequest(req, token, payload);
+          } catch {
+            outcome = 'invalid';
+          }
+        }
+        const key = `solid-oidc:dpop-observed:${appKey}:${outcome}`;
+        if ((await this.dpopRedis?.set(key, '1', 'EX', 3600, 'NX')) !== 'OK') return;
+        this.logger?.info(`[solid-oidc] DPoP proof (not enforced) app=${JSON.stringify(app)} outcome=${outcome}`);
+      } catch {
+        // Observing must never fail the request.
+      }
     },
     async verifyDpopRequest(this: SolidOidcServiceThis, req: OidcRequest, token: string, payload: TokenPayload) {
       if (

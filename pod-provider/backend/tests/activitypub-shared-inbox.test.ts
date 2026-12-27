@@ -494,6 +494,22 @@ describe('POST /inbox', () => {
     ).rejects.toMatchObject({ code: 400 });
   });
 
+  test('each copy is written in the dataset of its own Pod, whichever Pod was read last', async () => {
+    const { receive, ctx } = makeService({ followers: [`${ORIGIN}/alice`, `${ORIGIN}/bob`] });
+    const datasets: Record<string, unknown> = {};
+    const answer = ctx.call;
+    // As Moleculer does: a call starts from the caller's meta, and its meta is merged back when it ends.
+    ctx.call = jest.fn(async (action, params, opts) => {
+      const meta = { ...ctx.meta, ...opts?.meta };
+      if (action === 'activitypub.inbox.post') datasets[params.collectionUri] = meta.dataset;
+      const result = await answer(action, params, opts);
+      Object.assign(ctx.meta, meta);
+      return result;
+    });
+    await receive(followersPost);
+    expect(datasets).toEqual({ [`${ORIGIN}/alice/inbox`]: 'alice', [`${ORIGIN}/bob/inbox`]: 'bob' });
+  });
+
   test('one failing Pod does not stop the others; all failing asks the sender to retry', async () => {
     const some = makeService({ followers: [`${ORIGIN}/alice`, `${ORIGIN}/bob`], failInbox: `${ORIGIN}/bob/inbox` });
     await expect(some.receive(followersPost)).resolves.toMatchObject({ recipients: 2, failed: 1 });

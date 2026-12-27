@@ -1,5 +1,6 @@
 import React, { useEffect, useCallback, useState } from 'react';
-import { Link, useTranslate, useNotify } from 'react-admin';
+import { useTranslate, useNotify } from 'react-admin';
+import { Link } from 'react-router-dom';
 import { Box, Button, Typography } from '@mui/material';
 import WarningIcon from '@mui/icons-material/Warning';
 import SimpleBox from '../../layout/SimpleBox';
@@ -77,20 +78,12 @@ const RegistrationScreen = ({ application, accessApp, isTrustedApp }: Registrati
         </>
       )}
       <Box display="flex" justifyContent="end">
-        <Button
-          variant="contained"
-          color="secondary"
-          onClick={onRegister}
-          disabled={!loaded || isRegistering}
-          sx={{ ml: 10 }}
-        >
+        <Button variant="contained" onClick={onRegister} disabled={!loaded || isRegistering} sx={{ ml: 10 }}>
           {translate('app.action.accept')}
         </Button>
-        <Link to="/apps">
-          <Button variant="contained" color="error" sx={{ ml: 1 }}>
-            {translate('app.action.reject')}
-          </Button>
-        </Link>
+        <Button component={Link} to="/apps" variant="outlined" sx={{ ml: 1 }}>
+          {translate('app.action.reject')}
+        </Button>
       </Box>
     </SimpleBox>
   );

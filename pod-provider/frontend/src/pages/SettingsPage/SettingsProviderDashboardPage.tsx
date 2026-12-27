@@ -41,7 +41,8 @@ const linkSx = {
 
 /** The provider's counts, as GET provider/stats answers them. */
 interface ProviderStats {
-  pods?: { total?: number; newThisWeek?: number };
+  /** activeThisMonth is null when the server could not read when the Pods were last used. */
+  pods?: { total?: number; newThisWeek?: number; activeThisMonth?: number | null };
   announcements?: number;
   activeInvitations?: number;
 }
@@ -126,7 +127,13 @@ const SettingsProviderDashboardPage = () => {
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
         {hasError && <Alert severity="warning">{translate('app.dashboard.load_error')}</Alert>}
 
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(3, 1fr)' }, gap: 1 }}>
+        <Box
+          sx={{
+            display: 'grid',
+            gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', lg: 'repeat(4, 1fr)' },
+            gap: 1
+          }}
+        >
           <StatCard
             label="app.dashboard.total_pods"
             query={statsQuery}
@@ -134,6 +141,16 @@ const SettingsProviderDashboardPage = () => {
             delta={stats?.pods?.newThisWeek}
             to="/settings/provider/pods"
           />
+          <StatCard
+            label="app.dashboard.active_pods"
+            query={statsQuery}
+            value={stats?.pods?.activeThisMonth}
+            to="/settings/provider/pods"
+          >
+            <Typography sx={{ fontSize: 13, lineHeight: 1.3, color: colors.muted }}>
+              {translate('app.dashboard.active_pods_help')}
+            </Typography>
+          </StatCard>
           <StatCard
             label="app.dashboard.active_invites"
             query={statsQuery}

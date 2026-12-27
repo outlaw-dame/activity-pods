@@ -1600,12 +1600,19 @@ export const UserSettingsApiService = {
       let totalPods = 0;
       let newThisWeek = 0;
       let newThisMonth = 0;
+      // Used in the last 30 days (utils/pod-activity.mts); null when that can't be read, so it isn't shown as 0.
+      let activeThisMonth: number | null = null;
 
       try {
         const accounts = await this.findCurrentAccounts(ctx);
         totalPods = accounts.length;
 
-        for (const created of await this.podCreationDates(ctx, accounts)) {
+        const [dates, lastActive] = await Promise.all([
+          this.podCreationDates(ctx, accounts),
+          this.readLastActivityOrNull(accounts.map(a => a.webId || a['@id']).filter((id): id is string => Boolean(id)))
+        ]);
+        if (lastActive) activeThisMonth = [...lastActive.values()].filter(at => at >= oneMonthAgo).length;
+        for (const created of dates) {
           if (created) {
             if (created >= oneWeekAgo) newThisWeek++;
             if (created >= oneMonthAgo) newThisMonth++;
@@ -1628,7 +1635,7 @@ export const UserSettingsApiService = {
       }
 
       return {
-        pods: { total: totalPods, newThisWeek, newThisMonth },
+        pods: { total: totalPods, newThisWeek, newThisMonth, activeThisMonth },
         announcements: this._announcements.length,
         activeInvitations: this._invitations.filter(
           i => !i.revoked && (!i.expiresAt || i.expiresAt > now.toISOString())
@@ -9663,14 +9670,12 @@ export const UserSettingsApiService = {
 
     /** What the Pods page shows besides the accounts. A part that can't be read is null, and the page says so. */
     async readPodDetails(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, webIds: string[]) {
-      const orNull = <T,>(what: string, reading: Promise<T>): Promise<T | null> =>
-        reading.catch((error: unknown) => {
-          this.logger.warn(`[Dashboard] ${what} not read for the Pods page: ${(error as Error)?.message}`);
-          return null;
-        });
       const [disabled, lastActive, incidents] = await Promise.all([
-        orNull('Disabled Pods', listDisabledPods((action, params) => ctx.call(action, params))),
-        orNull('Last activity', readLastActivity(webIds)),
+        listDisabledPods((action, params) => ctx.call(action, params)).catch((error: unknown) => {
+          this.logger.warn(`[Dashboard] Disabled Pods not read for the Pods page: ${(error as Error)?.message}`);
+          return null;
+        }),
+        this.readLastActivityOrNull(webIds),
         countOpenIncidents(this._moderationCases, webIds, async did => {
           const projection = await ctx.call<{ webId?: string } | null>('internal-identity-projection.getByDid', {
             atprotoDid: did
@@ -9679,6 +9684,16 @@ export const UserSettingsApiService = {
         })
       ]);
       return { disabled: disabled && new Set(disabled.map(pod => pod.webId)), lastActive, incidents };
+    },
+
+    /** When each of these Pods was last used, or null when that can't be read. */
+    async readLastActivityOrNull(this: UserSettingsApiServiceThis, webIds: string[]) {
+      try {
+        return await readLastActivity(webIds);
+      } catch (error) {
+        this.logger.warn(`[Dashboard] Last activity of the Pods not read: ${(error as Error)?.message}`);
+        return null;
+      }
     },
 
     describePod(

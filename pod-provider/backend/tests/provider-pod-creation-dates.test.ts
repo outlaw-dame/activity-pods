@@ -16,7 +16,7 @@ interface Query {
 interface Answer {
   data: { username: string; createdAt?: string }[];
   total: number;
-  pods: { total: number; newThisWeek: number; newThisMonth: number };
+  pods: { total: number; newThisWeek: number; newThisMonth: number; activeThisMonth: number | null };
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -49,6 +49,7 @@ function dashboard(accounts: object[], inPods: Record<string, string | Error> = 
     requireProvider: jest.fn(),
     // Read elsewhere, and tested in provider-pods.test.ts.
     readPodDetails: jest.fn().mockResolvedValue({ disabled: new Set(), lastActive: new Map(), incidents: new Map() }),
+    readLastActivityOrNull: jest.fn().mockResolvedValue(new Map()),
     providerActors: new Set(['https://pods.example/provider']),
     mrfProxyRaw: jest.fn().mockResolvedValue(null),
     _announcements: [],
@@ -120,7 +121,7 @@ test('a deleted account is neither listed, counted nor looked up', async () => {
   const { run, queries } = dashboard([pod('alice', { createdAt: daysAgo(1) }), deleted], { gone: daysAgo(3) });
   const { data, total } = await run('providerListPods');
   expect([data.map(p => p.username), total]).toEqual([['alice'], 1]);
-  expect((await run('providerStats')).pods).toEqual({ total: 1, newThisWeek: 1, newThisMonth: 1 });
+  expect((await run('providerStats')).pods).toMatchObject({ total: 1, newThisWeek: 1, newThisMonth: 1 });
   expect(queries).toEqual([]);
 });
 
@@ -136,7 +137,24 @@ test('GET /provider/stats counts new Pods from stored and Pod dates', async () =
     [pod('alice', { createdAt: daysAgo(1) }), pod('bob'), pod('carol'), pod('dave'), pod('unknown')],
     { bob: daysAgo(2), carol: daysAgo(20), dave: daysAgo(90) }
   );
-  expect((await run('providerStats')).pods).toEqual({ total: 5, newThisWeek: 2, newThisMonth: 3 });
+  expect((await run('providerStats')).pods).toMatchObject({ total: 5, newThisWeek: 2, newThisMonth: 3 });
+});
+
+test('GET /provider/stats counts the Pods used in the last 30 days, and says when that is unknown', async () => {
+  const deleted = pod('gone', { deletedAt: daysAgo(2) });
+  const { run, service } = dashboard([pod('alice'), pod('bob'), pod('never'), deleted]);
+  const read = service.readLastActivityOrNull;
+  read.mockResolvedValue(
+    new Map([
+      ['https://pods.example/alice', daysAgo(1)],
+      ['https://pods.example/bob', daysAgo(31)]
+    ])
+  );
+  expect((await run('providerStats')).pods).toMatchObject({ total: 3, activeThisMonth: 1 });
+  expect(read).toHaveBeenCalledWith(['alice', 'bob', 'never'].map(name => `https://pods.example/${name}`));
+
+  read.mockResolvedValue(null);
+  expect((await run('providerStats')).pods).toMatchObject({ total: 3, activeThisMonth: null });
 });
 
 describe('podCreationDates', () => {

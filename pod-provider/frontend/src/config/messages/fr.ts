@@ -78,6 +78,8 @@ export default {
       system_configuration: 'Configuration du système',
       total_pods: 'Total des Pods',
       new_this_week: 'Nouveaux cette semaine',
+      active_pods: 'Pods actifs',
+      active_pods_help: 'Utilisés ces 30 derniers jours',
       active_invites: 'Invitations actives',
       announcements: 'Annonces',
       open_incidents: 'Incidents ouverts',

@@ -298,14 +298,14 @@ describe('spaces an account governs', () => {
       hiddenAt: expect.any(String)
     });
     // Credentials, member writes and member changes are refused.
-    await expect(writer.spaceSyncState({ did: DID, space })).rejects.toMatchObject({ type: 'SpaceTakendown' });
+    await expect(writer.spaceSyncState({ did: DID, space })).rejects.toMatchObject({ type: 'RepoTakendown' });
     await expect(
       writer.spaceRecordWriter({ did: DID, space, repo: MEMBER, repoRev: TID.nextStr(), data: DIGEST })
-    ).rejects.toMatchObject({ type: 'SpaceTakendown' });
+    ).rejects.toMatchObject({ type: 'RepoTakendown' });
     await expect(
       writer.spacePutMembers({ did: DID, space, members: [{ did: OTHER, read: true, write: false }] })
     ).rejects.toMatchObject({
-      type: 'SpaceTakendown'
+      type: 'RepoTakendown'
     });
     await expect(writer.spaceSetHidden({ did: DID, space, hidden: 'yes' as unknown as boolean })).rejects.toMatchObject(
       { code: 400 }

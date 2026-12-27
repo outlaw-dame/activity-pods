@@ -52,6 +52,9 @@ module.exports = {
   // Make a post's replies, context and context history collections on first use, with links to
   // them in the post from the start (on by default; SEMAPPS_LAZY_POST_COLLECTIONS=false makes them up front).
   LAZY_POST_COLLECTIONS: process.env.SEMAPPS_LAZY_POST_COLLECTIONS !== 'false',
+  // An outbox says how many posts its account has, which Mastodon and apps show on the profile (on by default;
+  // SEMAPPS_OUTBOX_POST_COUNT=false serves it without a total).
+  OUTBOX_POST_COUNT: process.env.SEMAPPS_OUTBOX_POST_COUNT !== 'false',
   // An edited post keeps its publish time, gets `updated` set to the edit time, and keeps its earlier
   // versions in the post itself (on by default; SEMAPPS_POST_EDIT_HISTORY=false stores puts as sent).
   POST_EDIT_HISTORY: process.env.SEMAPPS_POST_EDIT_HISTORY !== 'false',

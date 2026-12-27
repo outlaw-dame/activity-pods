@@ -10,7 +10,7 @@ const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 const WEB_ID = 'https://pod.example/alice';
 const COLLECTION = 'https://pod.example/api/featured-tags/alice';
 
-type Entry = { '@id': string; category: unknown; value: unknown };
+interface Entry { '@id': string; category: unknown; value: unknown }
 
 function settingsHarness({ publishFails = false, unread = 0 } = {}) {
   let stored: Entry | null = null;

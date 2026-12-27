@@ -6,6 +6,8 @@ import { optimizeApiRouteOrder, prioritizeExplicitAliases } from '../utils/api-r
 import type { ApiGateway } from '../utils/api-route-ordering.mts';
 import { applyContentIsolationHeaders, createAppShellProxy } from '../utils/app-shell.mts';
 import type { AppShellProxy } from '../utils/app-shell.mts';
+import { createTrafficMeter } from '../utils/pod-traffic.mts';
+import type { TrafficMeter } from '../utils/pod-traffic.mts';
 import { WebSocketMixin } from '../mixins/websocket.mts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -50,6 +52,7 @@ const isSafeMethod = (method: unknown): boolean => method === 'GET' || method ==
 interface ApiServiceThis extends ApiGateway {
   logger?: { info: (message: string) => void; warn: (message: string) => void };
   appShellProxy?: AppShellProxy | null;
+  trafficMeter?: TrafficMeter | null;
   markSignedRequest: (ctx: ApiContext) => void;
 }
 
@@ -95,6 +98,12 @@ export const ApiService = {
       logger: this.logger
     });
     if (this.appShellProxy) this.logger?.info('[AppShell] Serving the web app from this address');
+    // How much data goes in and out, for the provider's Bandwidth card. PROVIDER_TRAFFIC_USAGE=false turns it off.
+    this.trafficMeter =
+      process.env.PROVIDER_TRAFFIC_USAGE === 'false' ? null : createTrafficMeter({ baseUrl: CONFIG.BASE_URL });
+  },
+  async stopped(this: ApiServiceThis) {
+    await this.trafficMeter?.flush();
   },
   actions: {
     favicon(ctx: ApiContext) {
@@ -168,6 +177,7 @@ export const ApiService = {
     httpHandler(this: ApiServiceThis, req: IncomingMessage, res: ServerResponse, next?: unknown) {
       // A WebSocket upgrade (mixins/websocket.mts) also comes through here; it is never a page or a file.
       if (!req.headers.upgrade) {
+        this.trafficMeter?.track(req, res);
         if (this.appShellProxy?.(req, res)) return undefined;
         applyContentIsolationHeaders(req, res);
       }

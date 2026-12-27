@@ -50,6 +50,9 @@ import { podCreationDates } from '../../lib/pod-created-at.mts';
 import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
 import { readLastActivity } from '../../utils/pod-activity.mts';
+import { describeUsage } from '../../lib/provider-usage.mts';
+import { readTraffic } from '../../utils/pod-traffic.mts';
+import { podNameOf, readStorage } from '../../utils/pod-storage.mts';
 import {
   ADULT_CONTENT_WEB_ONLY,
   DEFAULT_LABEL_SETTINGS,
@@ -1253,6 +1256,7 @@ export const UserSettingsApiService = {
           // Provider-only platform management routes
           'GET /provider/stats': 'user-settings-api.providerStats',
           'GET /provider/status': 'user-settings-api.providerStatus',
+          'GET /provider/usage': 'user-settings-api.providerUsage',
           'GET /provider/pods': 'user-settings-api.providerListPods',
           'POST /provider/pods/disable': 'user-settings-api.providerDisablePod',
           'POST /provider/pods/enable': 'user-settings-api.providerEnablePod',
@@ -1677,6 +1681,31 @@ export const UserSettingsApiService = {
         // 503 while it starts or stops, with a body that says which.
         federation: async signal => (await fetch(`${this.settings.mrfAdminBaseUrl}/ready`, { signal })).json()
       });
+    },
+
+    /** How much data the Pods moved in the last 24 hours, and the disk they take (lib/provider-usage.mts). */
+    async providerUsage(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = this.requireWebId(ctx);
+      this.requireProvider(webId);
+      // One card failing never hides the other.
+      const orNull =
+        (what: string) =>
+        (error: unknown): null => {
+          this.logger.warn(`[Dashboard] ${what} not read: ${(error as Error)?.message}`);
+          return null;
+        };
+      const [accounts, traffic, storage] = await Promise.all([
+        this.findCurrentAccounts(ctx),
+        readTraffic().catch(orNull('Bandwidth')),
+        readStorage().catch(orNull('Storage'))
+      ]);
+      const names = new Map<string, string>();
+      for (const account of accounts) {
+        const pod = account.webId || account['@id'];
+        const name = podNameOf(pod);
+        if (pod && name) names.set(name, pod);
+      }
+      return describeUsage(names, traffic, storage);
     },
 
     async providerListPods(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {

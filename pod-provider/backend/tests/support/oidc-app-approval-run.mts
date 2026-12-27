@@ -49,6 +49,29 @@ config.clients = [APPROVED, OTHER].map(clientId => ({
   response_types: ['code']
 }));
 
+// With OIDC_RUN_REDIS_URL, tokens and grants go to the Pod's own Redis adapter (config/oidc-adapter.js), as on the
+// server, under a prefix of this run's own; otherwise to oidc-provider's memory adapter. The Redis adapter has limits
+// the memory one doesn't (a grant's tokens may live at most MAX_GRANT_TTL_SECONDS), which only this catches.
+const redisUrl = process.env.OIDC_RUN_REDIS_URL;
+const redisPrefix = `oidc-run-${crypto.randomUUID()}:`;
+interface RedisClient {
+  quit(): Promise<unknown>;
+  scan(...args: unknown[]): Promise<[string, string[]]>;
+  del(...keys: string[]): Promise<unknown>;
+}
+type RedisCtor = new (url: string, options?: Record<string, unknown>) => RedisClient;
+let redisClient: RedisClient | undefined;
+if (redisUrl) {
+  const Redis = require('ioredis') as RedisCtor;
+  const RedisAdapter = require(path.join(backend, 'config', 'oidc-adapter.js')) as new (
+    name: string,
+    client: RedisClient
+  ) => unknown;
+  const client = new Redis(redisUrl, { keyPrefix: redisPrefix, maxRetriesPerRequest: 1 });
+  redisClient = client;
+  config.adapter = (name: string) => new RedisAdapter(name, client);
+}
+
 // The account's app registrations, and whether reading them fails.
 const registered = new Set([APPROVED]);
 let registryDown = false;
@@ -369,4 +392,17 @@ try {
 } finally {
   server.closeAllConnections();
   server.close();
+  if (redisUrl && redisClient) {
+    // Remove only this run's keys.
+    const Redis = require('ioredis') as RedisCtor;
+    const plain = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
+    let cursor = '0';
+    do {
+      const [next, keys] = await plain.scan(cursor, 'MATCH', `${redisPrefix}*`, 'COUNT', 500);
+      if (keys.length > 0) await plain.del(...keys);
+      cursor = next;
+    } while (cursor !== '0');
+    await plain.quit();
+    await redisClient.quit();
+  }
 }

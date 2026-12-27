@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTranslate } from 'react-admin';
 import { useNavigate } from 'react-router-dom';
 import {
   Alert,
@@ -26,7 +27,10 @@ import {
   TextField,
   Typography
 } from '@mui/material';
+import { postOfReport } from '../../utils/moderationStrikes';
 import { dashboardApi } from './dashboardApi';
+import TakedownDialog from './TakedownDialog';
+import type { ReportedPost } from './TakedownDialog';
 import {
   caseAuthorityLabel,
   caseForwardingControl,
@@ -222,6 +226,7 @@ const describeForwardingRetryOutcome = (
 
 export const ProviderCrossProtocolModerationPage: React.FC = () => {
   const navigate = useNavigate();
+  const translate = useTranslate();
   const [tab, setTab] = useState(0);
 
   const [targetWebId, setTargetWebId] = useState('');
@@ -241,6 +246,8 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
   const [pdqLookupLoading, setPdqLookupLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [reportedPost, setReportedPost] = useState<ReportedPost | null>(null);
+  const [takedownOpen, setTakedownOpen] = useState(false);
   const [retryingCases, setRetryingCases] = useState<Record<string, boolean>>({});
   const [dismissingCases, setDismissingCases] = useState<Record<string, boolean>>({});
 
@@ -647,6 +654,13 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
         </Button>
       </Stack>
 
+      <TakedownDialog
+        kind={takedownOpen ? 'post' : null}
+        report={reportedPost}
+        onClose={() => setTakedownOpen(false)}
+        onDone={loadAll}
+      />
+
       <Divider sx={{ mb: 2 }} />
 
       {error && (
@@ -821,6 +835,7 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                       const forwardingNotes = caseForwardingNotes(entry);
                       const forwardingControl = caseForwardingControl(entry);
                       const retryingCase = Boolean(retryingCases[entry.id]);
+                      const post = entry.status === 'open' ? postOfReport(entry) : null;
                       return (
                         <TableRow key={entry.id} hover>
                           <TableCell>
@@ -927,6 +942,18 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                               {forwardingControl && (
                                 <Button size="small" disabled={retryingCase} onClick={() => retryCaseForwarding(entry)}>
                                   {retryingCase ? 'Working…' : forwardingControl.label}
+                                </Button>
+                              )}
+                              {post && (
+                                <Button
+                                  size="small"
+                                  color="error"
+                                  onClick={() => {
+                                    setReportedPost({ target: post, caseId: entry.id, reasonType: entry.reasonType });
+                                    setTakedownOpen(true);
+                                  }}
+                                >
+                                  {translate('app.takedown.post.action')}
                                 </Button>
                               )}
                               {entry.status !== 'resolved' && (

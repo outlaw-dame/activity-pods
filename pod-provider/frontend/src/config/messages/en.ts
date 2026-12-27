@@ -76,6 +76,7 @@ export default {
       federation_control: 'Federation Control',
       global_incidents: 'Global Incidents',
       audit: 'Audit & Compliance',
+      takedowns: 'Takedowns',
       system_configuration: 'System Configuration',
       total_pods: 'Total Pods',
       new_this_week: 'New this week',
@@ -137,6 +138,87 @@ export default {
       page_profile: 'Profile',
       new_request: 'New Request',
       send_message: 'Send Message'
+    },
+    takedown: {
+      tab_appeals: 'Appeals to answer',
+      tab_all: 'All takedowns',
+      none_appealed: 'No appeals are waiting for an answer.',
+      none_all: 'Nothing has been taken down yet.',
+      reason_type: 'Rule broken',
+      reason: 'Explanation (optional)',
+      reason_help: 'The author sees this.',
+      incomplete:
+        "The post is gone from every Pod here, but the federation server didn't take part. Take it down again so it can't come back.",
+      post: {
+        action: 'Take down a post',
+        title: 'Take down this post?',
+        help: "The post is removed for everyone on this server, and a post from here is deleted on other servers too. This can't be undone. An author on this server is told and can appeal within 20 days.",
+        address: 'Address of the post',
+        address_help:
+          'An at:// address, a bsky.app link, or the ActivityPub id of a post. For a post on another server, it is safer to start from its report.',
+        confirm: 'Take down',
+        done: 'The post was taken down.',
+        invalid: "That isn't the address of a post.",
+        web_page:
+          "That's the address of a web page, not of the post itself. Start from the post's report, or paste its ActivityPub id."
+      },
+      space: {
+        action: 'Hide a space',
+        title: 'Hide this space?',
+        help: 'Its members can no longer read it until you show it again. Its owner is told and can appeal within 20 days.',
+        address: 'Address of the space',
+        address_help: 'It starts with at:space/',
+        confirm: 'Hide',
+        done: 'The space is hidden.',
+        invalid: "That isn't the address of a space.",
+        show: 'Show the space again',
+        shown: 'The space is visible again.'
+      },
+      uphold: 'Accept the appeal',
+      reject: 'Reject the appeal',
+      uphold_title: 'Accept this appeal?',
+      reject_title: 'Reject this appeal?',
+      uphold_post_help:
+        "The strike is lifted and the author is told. The post can't be restored. You can't change this answer later.",
+      uphold_space_help:
+        "The strike is lifted, the space is visible again and its owner is told. You can't change this answer later.",
+      reject_help: "The takedown stays and the author is told. You can't change this answer later.",
+      note: 'Message to the author (optional)',
+      appeal_upheld: 'The appeal was accepted.',
+      appeal_rejected: 'The appeal was rejected.'
+    },
+    strike: {
+      title: 'Removed posts and appeals',
+      description: "What this server's moderators removed, and your appeals",
+      help: "Posts of yours that this server's moderators removed, and spaces they hid. You can appeal each one once, within 20 days.",
+      none: 'Nothing of yours has been removed.',
+      elsewhere: 'An account on another server',
+      kind: { post: 'Post removed', space: 'Space hidden' },
+      state: { active: 'In effect', appealed: 'Appeal waiting', kept: 'Appeal rejected', lifted: 'Lifted' },
+      author: { post: 'Author', space: 'Owner' },
+      said: 'What it said',
+      address: 'Address',
+      why: 'Why',
+      reason: {
+        spam: 'Spam',
+        harassment: 'Harassment',
+        abuse: 'Abuse',
+        impersonation: 'Impersonation',
+        copyright: 'Copyright',
+        illegal: 'Illegal content',
+        safety: 'Safety',
+        other: 'Other'
+      },
+      appeal: 'Appeal',
+      appeal_action: 'Appeal',
+      appeal_until: 'Until %{date}',
+      appeal_help:
+        "Tell the moderators why this should be reviewed. You can appeal only once. A removed post can't be restored, but the strike can be lifted.",
+      appeal_text: 'Your appeal',
+      appeal_send: 'Send appeal',
+      appeal_sent: 'Your appeal was sent.',
+      decision: 'Answer',
+      decided: { upheld: 'Accepted', rejected: 'Rejected' }
     },
     page: {
       contacts: 'My network',

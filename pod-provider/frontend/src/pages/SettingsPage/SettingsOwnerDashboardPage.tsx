@@ -150,6 +150,13 @@ const SettingsOwnerDashboardPage = () => {
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem
+            onClick={() => navigate('/settings/moderation/strikes')}
+            icon={<GavelIcon />}
+            label="app.strike.title"
+            value={translate('app.strike.description')}
+            actionIcon={<ArrowForwardIosIcon />}
+          />
+          <SettingsItem
             onClick={() => navigate('/settings/moderation/rules')}
             icon={<GavelIcon />}
             label="Moderation rules"

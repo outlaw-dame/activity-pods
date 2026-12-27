@@ -53,10 +53,12 @@ import MrfTraceViewerPage from './pages/SettingsPage/MrfTraceViewerPage';
 import ProviderAnnouncementsPage from './pages/SettingsPage/ProviderAnnouncementsPage';
 import ProviderInvitationsPage from './pages/SettingsPage/ProviderInvitationsPage';
 import ProviderPodsPage from './pages/SettingsPage/ProviderPodsPage';
+import ProviderTakedownsPage from './pages/SettingsPage/ProviderTakedownsPage';
 import ProviderAuditLogPage from './pages/SettingsPage/ProviderAuditLogPage';
 import ProviderCrossProtocolModerationPage from './pages/SettingsPage/ProviderCrossProtocolModerationPage';
 import ProviderSpamProtectionPage from './pages/SettingsPage/ProviderSpamProtectionPage';
 import OwnerModerationPage from './pages/SettingsPage/OwnerModerationPage';
+import OwnerStrikesPage from './pages/SettingsPage/OwnerStrikesPage';
 
 /** The part of a resource definition read here: the props of its react-admin Resource. */
 interface ResourceDefinition {
@@ -140,6 +142,7 @@ const App = () => (
             <Route path="import" element={<MastodonImportPage />} />
             <Route path="moderation" element={<ModerationListsPage />} />
             <Route path="moderation/reports" element={<OwnerModerationPage />} />
+            <Route path="moderation/strikes" element={<OwnerStrikesPage />} />
             <Route path="moderation/rules" element={<ModerationPage />} />
             <Route path="apps" element={<AppPermissionsPage />} />
             <Route path="trust-sources" element={<TrustSourcesPage />} />
@@ -152,6 +155,7 @@ const App = () => (
             <Route path="provider/pods" element={<ProviderPodsPage />} />
             <Route path="provider/audit-log" element={<ProviderAuditLogPage />} />
             <Route path="provider/moderation" element={<ProviderCrossProtocolModerationPage />} />
+            <Route path="provider/takedowns" element={<ProviderTakedownsPage />} />
             <Route path="provider/spam" element={<ProviderSpamProtectionPage />} />
           </Route>
           <Route path="/group/:groupId">

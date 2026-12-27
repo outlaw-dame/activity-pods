@@ -67,6 +67,11 @@ export function assertRedirectUris(
       throw new RedirectUriError(`redirect_uri ${redirectUri} must not contain credentials`);
     }
 
+    // As the reference provider: a loopback IP is only for native apps, over http.
+    if (isLoopbackHost(url.hostname) && url.protocol !== 'http:') {
+      throw new RedirectUriError(`Loopback redirect URI ${redirectUri} must use http`);
+    }
+
     if (url.protocol === 'https:') {
       if (isLocalHostname(url.hostname) && !(allowLocalhostHttp && url.hostname === 'localhost')) {
         throw new RedirectUriError(`redirect_uri ${redirectUri} must not use a local hostname`);
@@ -128,7 +133,8 @@ export function redirectUriMatches(registered: string, requested: string): boole
   } catch {
     return false;
   }
-  if (!isLoopbackHost(allowed.hostname) || allowed.port) return false;
+  // RFC 8252 §7.3's any-port rule is for http loopback redirects only.
+  if (allowed.protocol !== 'http:' || !isLoopbackHost(allowed.hostname) || allowed.port) return false;
   return (
     allowed.protocol === asked.protocol &&
     allowed.hostname === asked.hostname &&

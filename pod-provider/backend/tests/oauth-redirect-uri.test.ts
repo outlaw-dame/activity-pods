@@ -29,6 +29,8 @@ describe('redirect URIs a client may register', () => {
   it('lets native apps use loopback IPs but not localhost', () => {
     expect(ok(['http://127.0.0.1/callback', 'http://[::1]:8080/cb'], 'native')).not.toThrow();
     expect(ok(['http://localhost/callback'], 'native')).toThrow(/not localhost/);
+    expect(ok(['https://127.0.0.1/callback'], 'native')).toThrow(/must use http/);
+    expect(ok(['https://127.0.0.1/callback'])).toThrow(/must use http/);
     expect(ok(['https://user:pw@app.example.com/cb'], 'native')).toThrow(/credentials/);
   });
 
@@ -48,6 +50,7 @@ describe('matching a requested redirect_uri', () => {
     expect(redirectUriMatches('http://127.0.0.1:8080/cb', 'http://127.0.0.1:53121/cb')).toBe(false);
     expect(redirectUriMatches('http://127.0.0.1/cb', 'http://127.0.0.1:53121/other')).toBe(false);
     expect(redirectUriMatches('https://app.example.com/cb', 'https://app.example.com/cb?x=1')).toBe(false);
+    expect(redirectUriMatches('https://127.0.0.1/cb', 'https://127.0.0.1:8443/cb')).toBe(false);
   });
 });
 

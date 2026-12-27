@@ -19,7 +19,9 @@ export const MAX_SCOPES = 256;
  * The scope to record for a request: each scope once, without those this server does not understand. The spec has an
  * authorization server ignore those, and the token answer tells the app what it was granted.
  */
-export function grantableScope(requested: readonly string[]): { scope: string; refusal?: undefined } | { scope: ''; refusal: string } {
+export function grantableScope(
+  requested: readonly string[]
+): { scope: string; refusal?: undefined } | { scope: ''; refusal: string } {
   const scopes = [...new Set(requested)];
   if (!scopes.includes('atproto')) return { scope: '', refusal: 'scope must include atproto' };
   if (scopes.length > MAX_SCOPES) return { scope: '', refusal: `at most ${MAX_SCOPES} scopes can be requested` };
@@ -33,12 +35,24 @@ export function grantableScope(requested: readonly string[]): { scope: string; r
 
 /** Names for the records people know; any other is shown by its collection. */
 const RECORD_NAMES: Readonly<Record<string, string>> = {
-  'app.bsky.actor.profile': 'your public profile',
+  'app.bsky.actor.profile': 'my public profile',
   'app.bsky.feed.post': 'posts',
   'app.bsky.feed.like': 'likes',
   'app.bsky.feed.repost': 'reposts',
   'app.bsky.graph.follow': 'follows',
   'app.bsky.graph.block': 'blocks'
+};
+
+/**
+ * What an app may do with one kind of record people know, said as the Pod's approval screen says it for Solid-OIDC
+ * apps (frontend config/messages/en.ts, app.authorization), when it may both create and delete it.
+ */
+const RECORD_DOINGS: Readonly<Record<string, string>> = {
+  'app.bsky.feed.post': 'Post, reply and delete posts as me',
+  'app.bsky.feed.like': 'Like and unlike posts for me',
+  'app.bsky.feed.repost': 'Boost and unboost posts for me',
+  'app.bsky.graph.follow': 'Follow and unfollow people for me',
+  'app.bsky.graph.block': 'Block and unblock accounts for me'
 };
 const MEDIA_NAMES: Readonly<Record<string, string>> = {
   '*/*': 'files of any type',
@@ -55,45 +69,67 @@ function capitalized(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-function describe(scope: string): string | null {
+function describe(scope: string): string[] {
   if (scope === 'transition:generic') {
-    return 'Create, update and delete any public record, upload files of any type, change your Bluesky preferences and mutes, and use Bluesky as you';
+    return [
+      'Create, change and delete any of my public records, upload files of any type, change my Bluesky settings and mutes, and use Bluesky as me'
+    ];
   }
-  if (scope === 'transition:chat.bsky') return 'Read and send your Bluesky chat messages, if it also has the general access';
+  if (scope === 'transition:chat.bsky')
+    return ['Read and send my Bluesky chat messages, if it also has the general access'];
   const repo = RepoPermission.fromString(scope);
   if (repo) {
-    const what = (repo.collection as readonly string[]).includes('*')
-      ? 'any public record'
-      : list(repo.collection.map(name => (Object.hasOwn(RECORD_NAMES, name) ? RECORD_NAMES[name]! : `${name} records`)));
-    return `${capitalized(list(repo.action))} ${what}`;
+    const collections = repo.collection as readonly string[];
+    if (collections.includes('*')) return [`${capitalized(list(repo.action))} any of my public records`];
+    const actions = repo.action as readonly string[];
+    // A kind of record people know, which the app may create and delete: in the words of the Solid-OIDC screen.
+    const known =
+      actions.includes('create') && actions.includes('delete')
+        ? collections.filter(name => Object.hasOwn(RECORD_DOINGS, name))
+        : [];
+    const others = collections.filter(name => !known.includes(name));
+    const lines = known.map(name => RECORD_DOINGS[name]!);
+    if (others.length) {
+      const what = list(
+        others.map(name => (Object.hasOwn(RECORD_NAMES, name) ? RECORD_NAMES[name]! : `${name} records`))
+      );
+      lines.push(`${capitalized(list(repo.action))} ${what} for me`);
+    }
+    return lines;
   }
   const blob = BlobPermission.fromString(scope);
   if (blob) {
-    return `Upload ${list(blob.accept.map(type => (Object.hasOwn(MEDIA_NAMES, type) ? MEDIA_NAMES[type]! : `${type} files`)))}`;
+    return [
+      `Upload ${list(blob.accept.map(type => (Object.hasOwn(MEDIA_NAMES, type) ? MEDIA_NAMES[type]! : `${type} files`)))} for me`
+    ];
   }
   const rpc = RpcPermission.fromString(scope);
   if (rpc) {
     const methods = (rpc.lxm as readonly string[]).includes('*') ? 'any method' : list(rpc.lxm);
-    return `Call ${methods} as you on ${rpc.aud === '*' ? 'any service' : rpc.aud}`;
+    return [`Call ${methods} as me on ${rpc.aud === '*' ? 'any service' : rpc.aud}`];
   }
   const identity = IdentityPermission.fromString(scope);
   if (identity) {
-    return identity.attr === '*'
-      ? 'Change your ATProto identity, including moving your account to another server'
-      : 'Change your handle (this server does not let apps do this)';
+    return [
+      identity.attr === '*'
+        ? 'Change my ATProto identity, including moving my account to another server'
+        : 'Change my handle (this Pod does not let apps do this)'
+    ];
   }
   if (AccountPermission.fromString(scope) || scope === 'transition:email') {
-    return 'Use your account details, such as your email address (this server does not let apps do this)';
+    return ['Use my account details, such as my email address (this Pod does not let apps do this)'];
   }
-  return null;
+  return [];
 }
 
-/** What each permission outside spaces lets the app do. Every sign-in shows the app who the person is. */
+/**
+ * What each permission outside spaces lets the app do, in the first person as the Pod's approval screen for
+ * Solid-OIDC apps says it. Every sign-in shows the app who the person is.
+ */
 export function describePermissions(scope: string): string[] {
-  const lines = ['See your account name and that you signed in'];
+  const lines = ['See my account name and that I signed in'];
   for (const item of new Set(scope.split(/\s+/u).filter(Boolean).slice(0, MAX_SCOPES))) {
-    const line = describe(item);
-    if (line) lines.push(line);
+    for (const line of describe(item)) if (!lines.includes(line)) lines.push(line);
   }
   return lines;
 }

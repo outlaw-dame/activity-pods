@@ -14,7 +14,10 @@ const { TranslationApiService } = require('../services/translation-api.service.m
 const ALICE = 'https://pod.example/alice';
 const APP = 'https://app.example/app';
 
-type Reply = { status?: number; body?: unknown };
+interface Reply {
+  status?: number;
+  body?: unknown;
+}
 /** A fake service: answers in order (the last one again and again) and keeps what it was sent. */
 const answering = (...replies: Reply[]) => {
   const sent: { url: string; init: RequestInit; body: any }[] = [];

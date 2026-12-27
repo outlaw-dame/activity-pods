@@ -8,7 +8,13 @@ const http: typeof import('node:http') = require('node:http');
 const net: typeof import('node:net') = require('node:net');
 const os: typeof import('node:os') = require('node:os');
 const path: typeof import('node:path') = require('node:path');
-const { createTrafficMeter, podNameInPath, readTraffic, trafficKey } = require('../utils/pod-traffic.mts');
+const {
+  createTrafficMeter,
+  podNameInPath,
+  readTraffic,
+  trafficDayKey,
+  trafficKey
+} = require('../utils/pod-traffic.mts');
 const { measureStorage, podNameOf, readStorage, saveStorageReading } = require('../utils/pod-storage.mts');
 const { describeUsage } = require('../lib/provider-usage.mts');
 const { measuresHere } = require('../services/pod-storage.service.mts');
@@ -167,10 +173,32 @@ describe('the traffic meter', () => {
     expect(traffic.hours.slice(0, 22).every((hour: unknown) => hour === null)).toBe(true);
     expect(traffic.hours[23].at).toBe('2026-12-27T15:00:00.000Z');
     expect(traffic.averagePerHour).toBe(traffic.total);
+    // The day's total is what its three measured hours hold.
+    expect(traffic.days).toHaveLength(30);
+    expect(traffic.days.slice(0, 29).every((day: unknown) => day === null)).toBe(true);
+    expect(traffic.days[29].at).toBe('2026-12-27T00:00:00.000Z');
+    const hours = [NOW - HOUR, NOW, NOW + HOUR].map(at => redis.hashes.get(trafficKey(at)));
+    const sum = (field: string) => hours.reduce((total, hour) => total + Number(hour?.get(field) ?? 0), 0);
+    expect(traffic.days[29].sent).toBe(sum(':sent'));
+    expect(traffic.days[29].received).toBe(sum(':received'));
     const alice = traffic.pods.get('alice');
     expect(alice[22]).toBeGreaterThan(50_000);
     expect(alice[23]).toBeGreaterThan(50_000);
     await expect(readTraffic({ redis: fakeRedis().connect })).resolves.toBeNull();
+  });
+
+  test('keeps a day after its hours are gone, and shows a measured day without requests as zero', async () => {
+    const day = trafficDayKey(NOW);
+    const before = redis.hashes.get(day)?.get(':sent');
+    redis.hashes.delete(trafficKey(NOW));
+    now = NOW + HOUR;
+    await send('/alice');
+    await meter.flush();
+    expect(redis.hashes.get(day)?.get(':sent')).toBe(before);
+    const { days } = await readTraffic({ redis: redis.connect, now: () => NOW + 2 * DAY });
+    expect(days[27].sent).toBe(Number(before));
+    expect(days[28]).toEqual({ at: '2026-12-28T00:00:00.000Z', sent: 0, received: 0 });
+    now = NOW;
   });
 });
 
@@ -291,6 +319,7 @@ test('leaves out names in the traffic that are not Pods, and Pods that moved not
       hours: [null, hour],
       total: 90,
       averagePerHour: 90,
+      days: [null, { ...hour, at: 'day' }],
       pods: new Map([
         ['alice', [0, 30]],
         ['login', [0, 60]]
@@ -301,6 +330,7 @@ test('leaves out names in the traffic that are not Pods, and Pods that moved not
   expect(usage.bandwidth.pods).toEqual([
     { webId: 'https://pods.example/alice', name: 'alice', bytes: 30, history: [null, 30] }
   ]);
+  expect(usage.bandwidth.days).toEqual([null, { at: 'day', sent: 1, received: 1 }]);
 });
 
 test('names a Pod by its address', () => {

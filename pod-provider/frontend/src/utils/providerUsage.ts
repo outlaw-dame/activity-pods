@@ -14,6 +14,8 @@ export interface ProviderUsage {
     total: number;
     averagePerHour: number;
     pods: PodUsage[];
+    /** The last 30 days (UTC); a server from before they were kept leaves them out. */
+    days?: ({ at: string; sent: number; received: number } | null)[];
   } | null;
   storage: {
     measuredAt: string;
@@ -26,6 +28,14 @@ export interface ProviderUsage {
     other: number;
   } | null;
 }
+
+/** What the measured days add up to, and the first of them; `since` is null when there is none. */
+export const sumOfDays = (
+  days: ({ at: string; sent: number; received: number } | null)[]
+): { bytes: number; since: string | null } => ({
+  bytes: days.reduce((total, day) => total + (day ? day.sent + day.received : 0), 0),
+  since: days.find(day => day !== null)?.at ?? null
+});
 
 const UNITS = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte', 'petabyte'];
 

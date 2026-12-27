@@ -67,7 +67,7 @@ A provider can disable a Pod, and enable it again, on Settings > Pods (`POST /ap
 
 #### Bandwidth and storage
 
-The provider's Overview shows what the server really measured (`GET /api/dashboard/provider/usage`). Bandwidth is every byte this server sent and received over HTTP in the last 24 hours, counted per Pod by address (`backend/utils/pod-traffic.mts`). Storage is the disk that holds the Pods' uploads and ATProto repositories, read every six hours (`backend/utils/pod-storage.mts`). Not included: the triplestore's own disk, media on the CDN, and the federation server's traffic. Both are on by default; `PROVIDER_TRAFFIC_USAGE=false` and `PROVIDER_STORAGE_USAGE=false` turn them off, and in distributed mode `POD_STORAGE_NODE_ID` names the node that holds the files.
+The provider's Overview shows what the server really measured (`GET /api/dashboard/provider/usage`). Bandwidth is every byte this server sent and received over HTTP in the last 24 hours, counted per Pod by address, and in each of the last 30 days (UTC) in all (`backend/utils/pod-traffic.mts`). Storage is the disk that holds the Pods' uploads and ATProto repositories, read every six hours (`backend/utils/pod-storage.mts`). Not included: the triplestore's own disk, media on the CDN, and the federation server's traffic. Both are on by default; `PROVIDER_TRAFFIC_USAGE=false` and `PROVIDER_STORAGE_USAGE=false` turn them off, and in distributed mode `POD_STORAGE_NODE_ID` names the node that holds the files.
 
 ### Launch the frontend
 

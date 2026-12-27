@@ -1,5 +1,5 @@
 /** What the provider's Bandwidth and Storage cards show: the totals, their history, and the Pods that use the most. */
-import type { Traffic, TrafficHour } from '../utils/pod-traffic.mts';
+import type { Traffic, TrafficDay, TrafficHour } from '../utils/pod-traffic.mts';
 import type { Storage } from '../utils/pod-storage.mts';
 
 const TOP_PODS = 5;
@@ -12,7 +12,14 @@ export interface PodUsage {
 }
 export interface ProviderUsage {
   /** null when nothing was measured yet, or it couldn't be read. */
-  bandwidth: { hours: (TrafficHour | null)[]; total: number; averagePerHour: number; pods: PodUsage[] } | null;
+  bandwidth: {
+    /** `total`, `averagePerHour` and `pods` are about these hours. */
+    hours: (TrafficHour | null)[];
+    total: number;
+    averagePerHour: number;
+    pods: PodUsage[];
+    days: (TrafficDay | null)[];
+  } | null;
   storage:
     | (Pick<Storage, 'measuredAt' | 'used' | 'total' | 'repositories' | 'days'> & {
         pods: PodUsage[];
@@ -42,12 +49,13 @@ export async function describeUsage(
 
   let bandwidth: ProviderUsage['bandwidth'] = null;
   if (traffic) {
-    const { hours, total, averagePerHour, pods } = traffic;
+    const { hours, total, averagePerHour, pods, days } = traffic;
     const sums = [...pods].map(([name, row]): [string, number] => [name, row.reduce((sum, bytes) => sum + bytes, 0)]);
     bandwidth = {
       hours,
       total,
       averagePerHour,
+      days,
       pods: top(sums).map(entry =>
         describe(
           entry,

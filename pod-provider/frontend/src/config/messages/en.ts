@@ -97,6 +97,9 @@ export default {
         average: 'Avg: %{size} an hour',
         of_total: 'of %{size}',
         bandwidth_detail: 'Sent %{sent}, received %{received} in the last 24 hours.',
+        days_total: '%{size} in the last 30 days',
+        since_total: '%{size} since %{date}',
+        top_pods: 'Most in the last 24 hours',
         bandwidth_scope:
           "This server only: media from the CDN and the federation server's own traffic aren't included.",
         storage_detail: '%{percent} used, measured %{ago}.',

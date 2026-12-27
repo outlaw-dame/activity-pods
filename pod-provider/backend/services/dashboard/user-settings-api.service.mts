@@ -1683,7 +1683,7 @@ export const UserSettingsApiService = {
       });
     },
 
-    /** How much data the Pods moved in the last 24 hours, and the disk they take (lib/provider-usage.mts). */
+    /** How much data the Pods moved in the last 24 hours and 30 days, and the disk they take (lib/provider-usage.mts). */
     async providerUsage(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);

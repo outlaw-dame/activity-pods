@@ -6,7 +6,7 @@ import { Alert, Box, Skeleton, Typography } from '@mui/material';
 import SurfaceCard from '../../layout/SurfaceCard';
 import { colors } from '../../config/tokens';
 import { dashboardApi } from './dashboardApi';
-import { chartPaths, formatBytes, formatShare } from '../../utils/providerUsage';
+import { chartPaths, formatBytes, formatShare, sumOfDays } from '../../utils/providerUsage';
 import type { History, PodUsage } from '../../utils/providerUsage';
 import { timeAgo } from '../../utils/timeAgo';
 
@@ -100,13 +100,14 @@ const UsageChart = ({ levels, from, color, ...curve }: UsageChartProps) => {
 };
 
 interface PodRowsProps {
+  title?: string;
   pods: PodUsage[];
   color: ChartColor;
   other?: number;
 }
 
 /** The Pods that use the most, each with its own small curve. */
-const PodRows = ({ pods, color, other }: PodRowsProps) => {
+const PodRows = ({ title, pods, color, other }: PodRowsProps) => {
   const translate = useTranslate();
   const locale = useLocale();
   const row = (key: string, name: string, bytes: number, history?: History) => (
@@ -142,6 +143,11 @@ const PodRows = ({ pods, color, other }: PodRowsProps) => {
         borderTop: `1px solid ${colors.dark10}`
       }}
     >
+      {title && (
+        <Typography component="li" sx={{ fontSize: 13, color: colors.muted }}>
+          {title}
+        </Typography>
+      )}
       {pods.length === 0 && (
         <Typography component="li" sx={{ fontSize: 13, color: colors.muted }}>
           {translate('app.dashboard.usage.no_pods')}
@@ -191,7 +197,7 @@ const UsageCard = ({ title, isLoading, value, aside, detail, scope, children }: 
   );
 };
 
-/** How much data the Pods moved in the last day, and the disk they take, with the Pods that use the most. */
+/** How much data the Pods moved in the last day and month, and the disk they take, with the Pods that use the most. */
 const UsageCards = () => {
   const translate = useTranslate();
   const locale = useLocale();
@@ -208,7 +214,18 @@ const UsageCards = () => {
   const storage = data?.storage;
 
   const moved = (bandwidth?.hours ?? []).map(hour => hour && hour.sent + hour.received);
-  const busiest = Math.max(0, ...moved.map(bytes => bytes ?? 0));
+  // Half and all of the busiest hour or day.
+  const levelsOf = (values: History) => {
+    const most = Math.max(0, ...values.map(bytes => bytes ?? 0));
+    return {
+      max: most,
+      levels: most > 0 ? [1, 0.5].map(at => ({ at, label: size(most * at) })) : []
+    };
+  };
+  const days = bandwidth?.days;
+  const month = days && sumOfDays(days);
+  const date = (at: string) =>
+    new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(at));
   const sum = (part: 'sent' | 'received') =>
     (bandwidth?.hours ?? []).reduce((total, hour) => total + (hour ? hour[part] : 0), 0);
 
@@ -233,21 +250,23 @@ const UsageCards = () => {
       >
         {bandwidth && (
           <>
-            <UsageChart
-              values={moved}
-              max={busiest}
-              color={PURPLE}
-              levels={
-                busiest > 0
-                  ? [
-                      { at: 1, label: size(busiest) },
-                      { at: 0.5, label: size(busiest / 2) }
-                    ]
-                  : []
-              }
-              from={t('hours_ago')}
-            />
-            <PodRows pods={bandwidth.pods} color={PURPLE} />
+            <UsageChart values={moved} color={PURPLE} from={t('hours_ago')} {...levelsOf(moved)} />
+            {days && month?.since && (
+              <>
+                <Typography sx={{ mt: 2, fontSize: 16, fontWeight: 500, color: colors.dark75 }}>
+                  {days[0]
+                    ? t('days_total', { size: size(month.bytes) })
+                    : t('since_total', { size: size(month.bytes), date: date(month.since) })}
+                </Typography>
+                <UsageChart
+                  values={days.map(day => day && day.sent + day.received)}
+                  color={PURPLE}
+                  from={t('days_ago')}
+                  {...levelsOf(days.map(day => day && day.sent + day.received))}
+                />
+              </>
+            )}
+            <PodRows title={t('top_pods')} pods={bandwidth.pods} color={PURPLE} />
           </>
         )}
       </UsageCard>

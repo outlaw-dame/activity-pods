@@ -1,0 +1,75 @@
+/**
+ * Measures how much room the Pods take on this server's disk, for the provider's Storage card (utils/pod-storage.mts):
+ * soon after the start, then every six hours. A failed reading is logged and tried again at the next turn.
+ *
+ * In distributed mode only the process that holds the files can measure them: POD_STORAGE_NODE_ID names it, and
+ * without it nothing is measured. PROVIDER_STORAGE_USAGE=false turns it off.
+ */
+import path from 'node:path';
+import { measureStorage, saveStorageReading } from '../utils/pod-storage.mts';
+import { REPO_SERVICE_NAME } from '../lib/atproto-repo/repo-router.mts';
+
+const FIRST_AFTER_MS = 60_000;
+const EVERY_MS = 6 * 3_600_000;
+
+interface PodStorageServiceThis {
+  timer: NodeJS.Timeout | null;
+  stopping: boolean;
+  broker: { nodeID: string; getLocalService: (name: string) => unknown };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  measure: () => Promise<void>;
+  schedule: (delay: number) => void;
+}
+
+export function measuresHere(nodeID: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.PROVIDER_STORAGE_USAGE?.trim() === 'false') return false;
+  if ((env.SEMAPPS_MOLECULER_MODE || '').trim() !== 'distributed') return true;
+  return env.POD_STORAGE_NODE_ID?.trim() === nodeID;
+}
+
+export const PodStorageService = {
+  name: 'pod-storage',
+
+  created(this: PodStorageServiceThis) {
+    this.timer = null;
+    this.stopping = false;
+  },
+
+  started(this: PodStorageServiceThis) {
+    if (measuresHere(this.broker.nodeID)) this.schedule(FIRST_AFTER_MS);
+    else this.logger.info('[pod-storage] storage use is not measured by this process');
+  },
+
+  stopped(this: PodStorageServiceThis) {
+    this.stopping = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  },
+
+  methods: {
+    schedule(this: PodStorageServiceThis, delay: number) {
+      if (this.stopping) return;
+      this.timer = setTimeout(() => {
+        void this.measure().finally(() => this.schedule(EVERY_MS));
+      }, delay);
+      this.timer.unref();
+    },
+
+    async measure(this: PodStorageServiceThis) {
+      try {
+        const repositories = this.broker.getLocalService(REPO_SERVICE_NAME) as
+          { store?: { dir: string } | null } | undefined;
+        const reading = await measureStorage({
+          uploadsDir: process.env.POD_UPLOADS_DIR?.trim() || path.resolve(process.cwd(), 'uploads'),
+          repositoriesDir: repositories?.store?.dir ?? null
+        });
+        await saveStorageReading(reading);
+      } catch (error) {
+        this.logger.warn(`[pod-storage] storage use not measured: ${(error as Error)?.message}`);
+      }
+    }
+  }
+};
+
+// Moleculer's service loader reads the default export.
+export default PodStorageService;

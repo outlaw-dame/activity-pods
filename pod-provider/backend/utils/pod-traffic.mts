@@ -1,0 +1,190 @@
+/**
+ * How much data this server sends and receives, in all and per Pod, for the provider's Bandwidth card.
+ *
+ * services/api.mts hands every HTTP request to the meter, which reads the bytes that went over its connection (headers
+ * included, both ways) once the answer ends. A request counts for a Pod when its path is under that Pod's address and
+ * it was answered without an error; every other request (sign-in, the web app, /api, a path that doesn't exist)
+ * counts only in the total. Requests that name another host aren't counted: those are this deployment's own servers,
+ * health checks, and the small handle lookups on Pods' own domains.
+ *
+ * Not seen here: open WebSockets, media the CDN serves, and what the federation server sends and receives itself.
+ *
+ * Counts are added up in memory and written to Redis every 30 seconds, one hash per hour that is kept a little over a
+ * day. A crash loses those seconds at most. Without Redis the card says it can't be read, and nothing else depends on it.
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
+import { providerInvitationRedis } from './provider-invitations.mts';
+
+export const TRAFFIC_KEY_PREFIX = 'apods:traffic:';
+export const TRAFFIC_SINCE_KEY = 'apods:traffic-since';
+export const TRAFFIC_HOURS = 24;
+const HOUR_MS = 3_600_000;
+const KEEP_SECONDS = 26 * 3600;
+const FLUSH_MS = 30_000;
+/** Pod names kept per hour between two writes; past it, requests count only in the total. */
+const MAX_PODS = 10_000;
+/** Hours kept in memory while Redis is down. */
+const MAX_PENDING_HOURS = 3;
+const USERNAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
+
+interface TrafficMulti {
+  hincrby: (key: string, field: string, by: number) => TrafficMulti;
+  expire: (key: string, seconds: number) => TrafficMulti;
+  set: (key: string, value: string, mode: 'NX') => TrafficMulti;
+  exec: () => Promise<unknown>;
+}
+export interface TrafficRedis {
+  multi: () => TrafficMulti;
+  get: (key: string) => Promise<string | null>;
+  hgetall: (key: string) => Promise<Record<string, string>>;
+}
+type Connect = () => Promise<TrafficRedis>;
+const sharedRedis: Connect = async () => (await providerInvitationRedis()) as unknown as TrafficRedis;
+
+/** The Redis key of the hour `at` falls in. */
+export const trafficKey = (at: number): string => `${TRAFFIC_KEY_PREFIX}${new Date(at).toISOString().slice(0, 13)}`;
+
+const hostOf = (host: string | undefined): string => (host || '').toLowerCase().replace(/:\d+$/, '');
+
+/** The first segment of the path, when it can be a Pod's name. */
+export function podNameInPath(url: string | undefined): string | null {
+  const segment = (url || '').split(/[?#]/u)[0]?.split('/')[1] ?? '';
+  return USERNAME.test(segment) ? segment : null;
+}
+
+export interface TrafficMeter {
+  track: (req: IncomingMessage, res: ServerResponse) => void;
+  flush: () => Promise<void>;
+}
+
+/** Counts the requests to `baseUrl`'s host and its subdomains (a Pod's handle). */
+export function createTrafficMeter({
+  baseUrl,
+  redis = sharedRedis,
+  now = () => Date.now(),
+  flushMs = FLUSH_MS
+}: {
+  baseUrl: string;
+  redis?: Connect;
+  now?: () => number;
+  flushMs?: number;
+}): TrafficMeter {
+  const baseHost = new URL(baseUrl).hostname.toLowerCase();
+  // What was already counted on each connection: one carries many requests.
+  const counted = new WeakMap<Socket, { read: number; written: number }>();
+  let pending = new Map<string, Map<string, number>>();
+  let timer: NodeJS.Timeout | null = null;
+  let writing: Promise<void> = Promise.resolve();
+
+  const add = (key: string, field: string, bytes: number, into = pending) => {
+    let hour = into.get(key);
+    if (!hour) {
+      if (into.size >= MAX_PENDING_HOURS) into.delete([...into.keys()].sort()[0] as string);
+      hour = new Map();
+      into.set(key, hour);
+    }
+    if (!hour.has(field) && hour.size >= MAX_PODS) return;
+    hour.set(field, (hour.get(field) ?? 0) + bytes);
+  };
+
+  const write = async () => {
+    if (pending.size === 0) return;
+    const batch = pending;
+    pending = new Map();
+    try {
+      const multi = (await redis()).multi();
+      multi.set(TRAFFIC_SINCE_KEY, new Date(now()).toISOString(), 'NX');
+      for (const [key, fields] of batch) {
+        for (const [field, bytes] of fields) multi.hincrby(key, field, bytes);
+        multi.expire(key, KEEP_SECONDS);
+      }
+      await multi.exec();
+    } catch {
+      // Kept for the next write.
+      for (const [key, fields] of batch) for (const [field, bytes] of fields) add(key, field, bytes);
+    }
+  };
+  const flush = (): Promise<void> => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    writing = writing.then(write);
+    return writing;
+  };
+
+  return {
+    flush,
+    track(req, res) {
+      const { socket } = req;
+      const host = hostOf(req.headers.host);
+      const ours = host === baseHost || host.endsWith(`.${baseHost}`);
+      const pod = host === baseHost ? podNameInPath(req.url) : null;
+      res.once('close', () => {
+        const before = counted.get(socket) ?? { read: 0, written: 0 };
+        const read = socket.bytesRead;
+        const written = socket.bytesWritten;
+        counted.set(socket, { read, written });
+        if (!ours) return;
+        const received = Math.max(0, read - before.read);
+        const sent = Math.max(0, written - before.written);
+        const key = trafficKey(now());
+        add(key, ':sent', sent);
+        add(key, ':received', received);
+        if (pod && res.statusCode < 400) add(key, pod, sent + received);
+        if (!timer) {
+          timer = setTimeout(() => void flush(), flushMs);
+          timer.unref();
+        }
+      });
+    }
+  };
+}
+
+export interface TrafficHour {
+  /** The start of the hour. */
+  at: string;
+  sent: number;
+  received: number;
+}
+export interface Traffic {
+  /** Oldest first, one per hour; null for an hour before anything was measured. */
+  hours: (TrafficHour | null)[];
+  total: number;
+  averagePerHour: number;
+  /** Bytes per hour of each Pod, oldest first. */
+  pods: Map<string, number[]>;
+}
+
+/** The last 24 hours, the current one included; null when nothing was measured yet. Redis errors are thrown. */
+export async function readTraffic({
+  redis = sharedRedis,
+  now = () => Date.now()
+}: { redis?: Connect; now?: () => number } = {}): Promise<Traffic | null> {
+  const client = await redis();
+  const since = Date.parse((await client.get(TRAFFIC_SINCE_KEY)) ?? '');
+  if (!Number.isFinite(since)) return null;
+  const at = now();
+  const first = Math.floor(at / HOUR_MS) * HOUR_MS - (TRAFFIC_HOURS - 1) * HOUR_MS;
+  const starts = Array.from({ length: TRAFFIC_HOURS }, (_, index) => first + index * HOUR_MS);
+  const hashes = await Promise.all(starts.map(start => client.hgetall(trafficKey(start))));
+
+  const pods = new Map<string, number[]>();
+  let total = 0;
+  const hours = hashes.map((hash, index): TrafficHour | null => {
+    const start = starts[index] as number;
+    if (start + HOUR_MS <= since) return null;
+    for (const [field, value] of Object.entries(hash)) {
+      if (field.startsWith(':')) continue;
+      const row = pods.get(field) ?? new Array<number>(TRAFFIC_HOURS).fill(0);
+      row[index] = Number(value) || 0;
+      pods.set(field, row);
+    }
+    const sent = Number(hash[':sent']) || 0;
+    const received = Number(hash[':received']) || 0;
+    total += sent + received;
+    return { at: new Date(start).toISOString(), sent, received };
+  });
+  // Over the time measured, and at least one hour, so the first minutes don't read as a full hour's rate.
+  const measuredHours = Math.max(1, (at - Math.max(since, first)) / HOUR_MS);
+  return { hours, total, averagePerHour: Math.round(total / measuredHours), pods };
+}

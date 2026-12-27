@@ -1,5 +1,6 @@
 import urlJoin from 'url-join';
 import type { PostTarget } from '../../utils/moderationStrikes';
+import type { ProviderUsage } from '../../utils/providerUsage';
 
 declare const CONFIG: { BACKEND_URL: string };
 
@@ -274,6 +275,8 @@ export const dashboardApi = {
   getProviderStats: () => req('provider/stats'),
 
   getProviderStatus: () => req('provider/status'),
+
+  getProviderUsage: (): Promise<ProviderUsage> => req('provider/usage'),
 
   listProviderPods: () => req('provider/pods'),
 

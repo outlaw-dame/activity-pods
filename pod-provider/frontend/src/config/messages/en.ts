@@ -91,6 +91,23 @@ export default {
       network: { activitypub: 'ActivityPub', atproto: 'ATProto' },
       network_state: { running: 'Running', stopped: 'Not running', off: 'Off' },
       deliveries_in_progress: 'Deliveries in progress',
+      usage: {
+        bandwidth: 'Bandwidth',
+        storage: 'Storage',
+        average: 'Avg: %{size} an hour',
+        of_total: 'of %{size}',
+        bandwidth_detail: 'Sent %{sent}, received %{received} in the last 24 hours.',
+        bandwidth_scope:
+          "This server only: media from the CDN and the federation server's own traffic aren't included.",
+        storage_detail: '%{percent} used, measured %{ago}.',
+        storage_scope: "Uploads and ATProto repositories. Posts are in the database, which isn't included.",
+        everything_else: 'Everything else',
+        not_measured: 'Nothing measured yet. The first numbers appear a few minutes after the server starts.',
+        no_pods: 'No Pod has used any yet.',
+        hours_ago: '24h ago',
+        days_ago: '30d ago',
+        now: 'Now'
+      },
       active_invites: 'Active Invites',
       announcements: 'Announcements',
       open_incidents: 'Open Incidents',

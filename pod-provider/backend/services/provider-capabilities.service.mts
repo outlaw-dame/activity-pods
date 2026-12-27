@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import crypto from 'crypto';
 import moleculer from 'moleculer';
-import paperReleaseMode from '../utils/paper-release-mode.js';
+import paperReleaseMode from '../utils/paper-release-mode.mts';
 import { MAX_SIGNUP_CHALLENGE_BYTES } from './utils/signup-challenge.mts';
 
 const { isHostedStaging } = paperReleaseMode;

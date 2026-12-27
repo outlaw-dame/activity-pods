@@ -1,0 +1,37 @@
+# JavaScript files a pull request may add (pod-provider/backend/scripts/check-no-new-javascript.mts).
+#
+# Everything else new is written in TypeScript: .mts or .ts in the backend (Node 22.18+ runs it as it is, see
+# pod-provider/backend/docs/typescript.md), .ts or .tsx in the frontend. Files that are JavaScript today are not
+# affected; this list only says which new ones may be JavaScript, and each entry says why it has to be.
+#
+# One glob per line, matched against the path from the repository root: ** is any number of directories,
+# * anything within one directory or file name, {a,b} either one.
+
+# ESLint 8 reads its flat configuration, and the rule files it requires, only as JavaScript.
+eslint.config.{js,cjs,mjs}
+**/eslint.config.{js,cjs,mjs}
+config/eslint/**
+
+# Jest reads a TypeScript configuration only through ts-node, which is not a dependency, and loads its transformer
+# before anything is transformed.
+**/jest.config.{js,cjs,mjs}
+pod-provider/backend/tests/support/*-jest-transform.{js,cjs}
+
+# Prettier configuration files.
+**/.prettierrc.{js,cjs,mjs}
+**/prettier.config.{js,cjs,mjs}
+
+# The ActivityPods app framework is the upstream library, kept as JavaScript so upstream changes still merge.
+app-framework/**
+
+# Build output.
+**/dist/**
+
+# The documentation site's Astro configuration.
+docs/astro.config.{js,mjs}
+
+# pm2 reads its ecosystem file as JavaScript.
+**/ecosystem.config.{js,cjs}
+
+# Moleculer service fixtures the ADSP P1 proofs start by the pattern p1-fixtures/services/*.service.js.
+pod-provider/backend/p1-fixtures/**

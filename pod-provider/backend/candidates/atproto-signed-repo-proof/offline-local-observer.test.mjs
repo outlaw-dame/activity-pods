@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {spawnSync} from 'node:child_process';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import {signScopedDatasetClaim,verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';
 import {verifyOfflineScope,signOfflineLocalObservation} from './offline-local-observer.mjs';
@@ -67,7 +67,7 @@ test('actual one-shot process refuses unsafe files, secret env and wrong keys',{
   put(input,'ticket.payload',f.payload);put(input,'ticket.signature',f.signature);
   put(input,'inspector.txt',f.inspectorLine+'\n');put(input,'issuer.pem',issuer.publicKey.export({type:'spki',format:'pem'}));
   put(keys,'observer.pem',key);
-  const modeUrl=new URL('../../utils/paper-release-mode.js',import.meta.url).href;
+  const modeUrl=new URL('../../utils/paper-release-mode.mts',import.meta.url).href;
   const runtimeUrl=new URL('./offline-local-observer-once.mjs',import.meta.url).href;
   // Only the disposable test process injects ephemeral operator trust.
   const source='import mode from '+JSON.stringify(modeUrl)+';mode._resetForTests({trustedKeys:[process.argv[1]]});'+
@@ -94,7 +94,7 @@ test('actual one-shot process refuses unsafe files, secret env and wrong keys',{
       denied(containerRun([...common,image]));
       const base='/app/backend/';
       const runtime=base+'candidates/atproto-signed-repo-proof/offline-local-observer-once.mjs';
-      const source='import mode from '+JSON.stringify(base+'utils/paper-release-mode.js')+
+      const source='import mode from '+JSON.stringify(base+'utils/paper-release-mode.mts')+
         ';mode._resetForTests({trustedKeys:[process.argv[1]]});process.argv=[process.execPath,'+
         JSON.stringify(runtime)+',"/input","/keys"];process.execArgv=[];await import('+JSON.stringify(runtime)+');';
       const result=containerRun([...common,'--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production',

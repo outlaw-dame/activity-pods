@@ -1,5 +1,5 @@
 'use strict';
-const { isHostedStaging } = require('../utils/paper-release-mode');
+const { isHostedStaging } = require('../utils/paper-release-mode.mts');
 // Experimental and never autoloaded; does not own authentication or WebID.
 // Only a disposable fixture can construct an enabled candidate.
 const crypto=require('node:crypto');

@@ -29,7 +29,7 @@
 import crypto from 'node:crypto';
 import Redis from 'ioredis';
 import moleculer from 'moleculer';
-import paperReleaseMode from './paper-release-mode.js';
+import paperReleaseMode from './paper-release-mode.mts';
 
 const { MoleculerError } = moleculer.Errors;
 

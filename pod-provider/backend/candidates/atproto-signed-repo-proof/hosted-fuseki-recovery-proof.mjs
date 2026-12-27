@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { openHostedDatasetProvisioner,openHostedDatasetAdminServer } from './account-reservation-authority.mjs';
 import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
-import helperConfig from '../../utils/paper-hosted-helper-config.js';
+import helperConfig from '../../utils/paper-hosted-helper-config.mts';
 import {createHostedDatasetRequest,verifyHostedDatasetResponse,makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
 import { isPrivateFusekiAddress } from './hosted-fuseki-provisioning.mjs';
 

@@ -133,9 +133,9 @@ module.exports = tsEslint.config(
   // Keep this exception here: CRA's separate ESLint configuration lacks import-x.
   {
     files: [
-      'pod-provider/frontend/src/common/inputs/QuickCreateLocationInput/AddLocationButton.js',
-      'pod-provider/frontend/src/resources/Location/LocationForm.js',
-      'pod-provider/frontend/src/config/i18nProvider.js'
+      'pod-provider/frontend/src/common/inputs/QuickCreateLocationInput/AddLocationButton.tsx',
+      'pod-provider/frontend/src/resources/Location/LocationForm.tsx',
+      'pod-provider/frontend/src/config/i18nProvider.ts'
     ],
     rules: { 'import-x/named': 'off' }
   },
@@ -154,6 +154,18 @@ module.exports = tsEslint.config(
     rules: {
       // ...eslintJest.configs.recommended.rules,
       'global-require': 'off'
+    }
+  },
+  {
+    // Backend tests in TypeScript are CommonJS: they require() the code under test after jest.mock(), so the
+    // mocks are in place first. Fakes often have empty methods on purpose, and fixtures for free-form JSON-LD
+    // documents and Moleculer call params use `any`; the compiler still checks everything else.
+    files: ['pod-provider/backend/tests/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-var-requires': 'off',
+      '@typescript-eslint/no-require-imports': 'off',
+      '@typescript-eslint/no-empty-function': 'off',
+      '@typescript-eslint/no-explicit-any': 'warn'
     }
   },
   // Prettier

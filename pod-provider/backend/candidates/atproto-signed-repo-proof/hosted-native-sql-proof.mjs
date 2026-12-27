@@ -15,8 +15,8 @@ import {openHostedDatasetProvisioner,openHostedDatasetClaimAuthority} from './ac
 import {makeHostedDatasetProvisioner,makeHostedFusekiRequest,isPrivateFusekiAddress} from './hosted-fuseki-provisioning.mjs';
 import {verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 import {verifyNativeLocalEvent} from './dataset-native-local-event.mjs';
-import helperConfig from '../../utils/paper-hosted-helper-config.js';
-import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import helperConfig from '../../utils/paper-hosted-helper-config.mts';
+import transportLoader from '../../utils/paper-hosted-helper-transport.mts';
 import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
 import {fixedNativeSaiReadQuery} from './native-sai-pg-consent-attestor.mjs';
 import {openHostedNativeSaiReader} from './hosted-native-sai-reader.mjs';

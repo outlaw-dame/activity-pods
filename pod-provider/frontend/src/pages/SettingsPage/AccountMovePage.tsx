@@ -25,7 +25,7 @@ type MoveStatus = {
 };
 
 const AccountMovePage = () => {
-  useCheckAuthenticated();
+  useCheckAuthenticated(undefined);
   const translate = useTranslate();
   const notify = useNotify();
   const [status, setStatus] = useState<MoveStatus | null>(null);
@@ -154,6 +154,7 @@ const AccountMovePage = () => {
                   variant="contained"
                   onClick={addAlias}
                   disabled={busy || alias.trim().length === 0}
+                  sx={{ mt: '10px' }}
                   endIcon={busy && <CircularProgress size={16} />}
                 >
                   {translate('app.fediverse_move.add_alias')}

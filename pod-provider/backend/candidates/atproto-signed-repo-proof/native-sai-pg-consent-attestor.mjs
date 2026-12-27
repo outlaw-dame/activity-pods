@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import manifest from '../hosted-sai-manifest.js';
 const {assertHostedGroupApproval}=manifest;
-import releaseMode from '../../utils/paper-release-mode.js';
+import releaseMode from '../../utils/paper-release-mode.mts';
 
 const INTEROP='http://www.w3.org/ns/solid/interop#';
 const APODS='http://activitypods.org/ns/core#';

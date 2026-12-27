@@ -12,8 +12,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Pool } from 'pg';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import mode from '../../utils/paper-release-mode.js';
-import providerScope from '../../utils/paper-deployment-scope.js';
+import mode from '../../utils/paper-release-mode.mts';
+import providerScope from '../../utils/paper-deployment-scope.mts';
 import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import { createHostedReserveRequest,verifyHostedReserveResponse,createHostedConsumeRequest,verifyHostedConsumeResponse } from './hosted-coordinator-protocol.mjs';
@@ -649,7 +649,7 @@ try {
   // Independent executable process, no supplied historical ticket or
   // operator private key. Only synthetic public test trust is injected by
   // this explicitly disposable CI harness, never by the real entrypoint.
-  const modeUrl=new URL('../../utils/paper-release-mode.js',import.meta.url).href;
+  const modeUrl=new URL('../../utils/paper-release-mode.mts',import.meta.url).href;
   const runtimeUrl=new URL('./hosted-reconcile-once.mjs',import.meta.url).href;
   const runtimeSource='import mode from '+JSON.stringify(modeUrl)+';mode._resetForTests({trustedKeys:[process.argv[1]]});'+
     'process.argv=[process.execPath,'+JSON.stringify(runtimeUrl)+'];await import('+JSON.stringify(runtimeUrl)+');';
@@ -768,7 +768,7 @@ try {
   await configFor('coordinator');
   await assert.rejects(openHostedPrecompletionAuthority(),unsafe,'configured privilege set must match migration');
   await canonicalConfigFor('coordinator');
-  const configModule=(await import('../../utils/paper-hosted-helper-config.js')).default;
+  const configModule=(await import('../../utils/paper-hosted-helper-config.mts')).default;
   const validConfig=await fs.readFile(configFile,'utf8');
   const decoded=JSON.parse(validConfig);
   for(const invalid of [

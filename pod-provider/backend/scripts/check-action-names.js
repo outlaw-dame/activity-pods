@@ -29,8 +29,6 @@ for (const [key, value] of Object.entries(example)) {
 
 // Calls that are known not to resolve in a broker built this way, each with why that is safe.
 const ALLOWED = new Map([
-  // Registered only when the optional @semapps/backup service runs; the caller checks registry.hasService first.
-  ['backup.deleteDataset', 'guarded by registry.hasService'],
   // Registered by the triplestore mirror mixin only with TRIPLESTORE_MIRROR on; the caller checks that flag first.
   ['triplestore.mirror.datasetCreated', 'guarded by CONFIG.TRIPLESTORE_MIRROR'],
   // Disposable OAuth candidate services, off unless their env flags are confirmed; the policy fails closed without them.

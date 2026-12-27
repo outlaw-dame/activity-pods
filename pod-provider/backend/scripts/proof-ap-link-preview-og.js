@@ -24,7 +24,7 @@ const {
   extractFirstPreviewUrl,
   enrichNoteWithLinkPreview,
   buildLinkPreviewAttachment
-} = require('../middlewares/link-preview');
+} = require('../middlewares/link-preview.mts');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -457,7 +457,7 @@ async function run() {
     try {
       // Simulate what the middleware does: enrichActivity is not exported, but we
       // can test the full round-trip by invoking the middleware handler directly.
-      const LinkPreviewMiddleware = require('../middlewares/link-preview');
+      const { LinkPreviewMiddleware } = require('../middlewares/link-preview.mts');
       const middleware = LinkPreviewMiddleware();
 
       // Build a dummy next that captures ctx.params
@@ -512,7 +512,7 @@ async function run() {
 
     // Inbox post → passthrough without enrichment
     {
-      const middleware = require('../middlewares/link-preview')();
+      const middleware = require('../middlewares/link-preview.mts').LinkPreviewMiddleware();
       let capturedParams = null;
       const dummyNext = async ctx => {
         capturedParams = ctx.params;
@@ -534,7 +534,7 @@ async function run() {
 
     // Activity with no Note → passthrough
     {
-      const middleware = require('../middlewares/link-preview')();
+      const middleware = require('../middlewares/link-preview.mts').LinkPreviewMiddleware();
       let capturedParams = null;
       const dummyNext = async ctx => {
         capturedParams = ctx.params;

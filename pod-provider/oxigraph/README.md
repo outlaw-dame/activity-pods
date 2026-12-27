@@ -26,6 +26,16 @@ deployments use it by digest.
   - in RocksDB itself, 8 and 16 lock stripes instead of 128 for each column family's blob and table caches;
   - optional: bloom filters on every table (`ROCKSDB_BLOOM_BITS`) and one memtable budget for all stores
     (`WRITE_BUFFER_MANAGER_SIZE`, bytes).
+- `patches/0004-atomic-dataset-publication.patch`: a new dataset is initialized in a hidden scratch directory and
+  renamed into place (see "Crash-consistent dataset publication" below).
+- `patches/0005-backup-completion-line.patch`: `GET /<dataset>/data?backup=1` dumps the whole dataset as N-Quads
+  from one snapshot and ends with `# complete quads=<n>` only once every quad was written. Upstream's response ends
+  normally even when a dump fails half-way, so without this line a truncated backup looked complete. Other formats
+  or a single graph with `backup=1` are refused (400); without `backup=1` nothing changes. The line is an N-Quads
+  comment, so the dump loads back as it is. The backend's backup service (`backend/services/backup.service.mts`)
+  refuses any dump without it. A backup dump opens the dataset writable (with the read-only reopen of patch 0001, a
+  plain GET opens it read-only), so a write arriving during the nightly dump does not wait up to 60 s for the
+  read-only instance to be upgraded.
 - `prepare-source.sh DIR`: fetches the pinned source, vendors and checks the crate, applies the patches. Then
   `docker build DIR`.
 - `smoke-test.sh IMAGE`: what CI checks before publishing.

@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           for file in pod-provider/backend/services/collective-*.js \
                       pod-provider/backend/services/utils/collective-*.js \
-                      pod-provider/backend/tests/collective-*.test.js \
+                      pod-provider/backend/tests/collective-*.test.ts \
                       pod-provider/backend/tests/oauth-dpop-bound-resource.test.js \
                       pod-provider/backend/scripts/proof-provider-pds-oauth.js \
                       pod-provider/backend/scripts/proof-collective-fuseki.js \
@@ -66,7 +66,12 @@ jobs:
                       pod-provider/backend/scripts/proof-collective-provider-oidc.js \
                       pod-provider/backend/scripts/recover-collective-consent-offline.js; do
             [ -f "$file" ] || continue
-            node --check "$file"
+            case "$file" in
+              *.ts)
+                node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" "$file"
+                node --check /tmp/chk.cjs ;;
+              *) node --check "$file" ;;
+            esac
           done
 
       - name: Install system libvips for reproducible Sharp native build
@@ -150,7 +155,7 @@ jobs:
             -- \
             jest --testEnvironment=node \
               --roots=pod-provider/backend/tests \
-              --testPathIgnorePatterns='hashtag-conformance-matrix.test.js|create-unified-account.test.js'
+              --testPathIgnorePatterns='hashtag-conformance-matrix.test.ts|create-unified-account.test.ts'
 
       - name: Audit dataset names against Oxigraph and the legacy Fuseki image
         # The audit must read both stores' dataset listing and flag a name Oxigraph refuses (here one with +, which
@@ -259,7 +264,7 @@ jobs:
             --package=esbuild@0.25.4 \
             --package=esbuild-jest@0.5.0 \
             -- \
-            jest --testEnvironment=node pod-provider/backend/tests/indexed-redis-cacher.test.js
+            jest --testEnvironment=node pod-provider/backend/tests/indexed-redis-cacher.test.ts
 
       - name: Verify real provider OAuth/DPoP on Redis 8.2
         env:

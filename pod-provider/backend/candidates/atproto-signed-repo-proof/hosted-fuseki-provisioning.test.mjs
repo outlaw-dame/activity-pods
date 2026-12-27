@@ -6,7 +6,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import transportLoader from '../../utils/paper-hosted-helper-transport.mts';
 import { makeHostedDatasetProvisioner, makeHostedFusekiRequest, isPrivateFusekiAddress } from './hosted-fuseki-provisioning.mjs';
 import { signScopedDatasetClaim } from './dataset-claim-codec.mjs';
 

@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { createMoleculerFabricConfig } = require('../config/moleculer-fabric');
 const { assertNativeProtectedStorageReleased } = require('../services/utils/atproto-production-release-gate.mts');
-const { ensurePersistentUploads } = require('../utils/persistent-uploads');
+const { ensurePersistentUploads } = require('../utils/persistent-uploads.mts');
 
 function resolveMoleculerRunner() {
   // Moleculer 0.14 exports its public package entry but does not export the

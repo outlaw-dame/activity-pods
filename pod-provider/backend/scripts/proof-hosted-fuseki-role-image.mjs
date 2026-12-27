@@ -8,11 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
-import transportLoader from '../utils/paper-hosted-helper-transport.js';
+import transportLoader from '../utils/paper-hosted-helper-transport.mts';
 import {makeHostedFusekiRequest,makeHostedDatasetProvisioner} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
 import {signScopedDatasetClaim,recoverExpiredScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {verifySignedSnapshotAcquisition} from '../candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs';
-import releaseMode from '../utils/paper-release-mode.js';
+import releaseMode from '../utils/paper-release-mode.mts';
 import {encodeNativeDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
 import {verifyNativeLocalEvent} from '../candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs';
 import {verifySignedLocalObservation} from '../candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs';
@@ -267,7 +267,7 @@ async function proveAuthorizedCapture(intent,fields){
     '--entrypoint','/bin/sh',image,'-ec',script,'fixture',...args);
   const put=(v,n,b)=>change(v,'umask 077; chmod 700 /private; printf %s "$2" | base64 -d > "/private/$1"',''+n,Buffer.from(b).toString('base64'));
   const runtime='/app/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-execution.mjs';
-  const modePath='/app/backend/utils/paper-release-mode.js';
+  const modePath='/app/backend/utils/paper-release-mode.mts';
   const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
   const run=(fixture=false,sourceArgs=source,keyArgs=mount(keys,'/keys'))=>docker(...sandbox,...sourceArgs,...target,...mount(input,'/input'),...keyArgs,
     ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node','--input-type=module','-e',

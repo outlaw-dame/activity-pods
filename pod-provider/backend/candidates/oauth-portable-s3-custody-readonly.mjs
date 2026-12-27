@@ -12,7 +12,7 @@ import {isIP} from 'node:net';
 import {assertReceipt} from './oauth-s3-compliance-archive.mjs';
 import {verifyExpiredScopedDatasetClaim} from './atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {verifyDatasetCreationReceipt} from './atproto-signed-repo-proof/dataset-creation-evidence.mjs';
-import releaseMode from '../utils/paper-release-mode.js';
+import releaseMode from '../utils/paper-release-mode.mts';
 import {pinStorageTransition,verifyStorageTransitionReceipt} from './atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {pinStorageCheckpointClaim} from './atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs';
 import {pinStorageCheckpointCommitment,verifyStorageCheckpointCommitment} from './atproto-signed-repo-proof/storage-checkpoint-commitment.mjs';

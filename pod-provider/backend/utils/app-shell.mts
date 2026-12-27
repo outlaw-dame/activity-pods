@@ -37,7 +37,7 @@ const APP_FILES = new Set([
 const APP_FOLDERS = new Set(['static', 'fonts']);
 
 /**
- * First path segments of the app's own pages (frontend/src/App.js): its custom routes and the React Admin resources
+ * First path segments of the app's own pages (frontend/src/App.tsx): its custom routes and the React Admin resources
  * with screens (frontend/src/resources: Actor, Location, Profile, Tag). Matched without regard to case, as usernames
  * are. Each one longer than two letters is also a reserved username.
  */

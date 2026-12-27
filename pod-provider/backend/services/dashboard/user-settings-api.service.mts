@@ -45,6 +45,9 @@ import type { ListSubscriptionProtocol, SubscriptionUse } from '../../lib/modera
 import { sameIri } from '../../lib/actor-binding.mts';
 import { podCreationDates } from '../../lib/pod-created-at.mts';
 import type { PodDateCache } from '../../lib/pod-created-at.mts';
+import { cannotDisable, countOpenIncidents } from '../../lib/provider-pods.mts';
+import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
+import { readLastActivity } from '../../utils/pod-activity.mts';
 import {
   ADULT_CONTENT_WEB_ONLY,
   DEFAULT_LABEL_SETTINGS,
@@ -640,6 +643,22 @@ interface PodAccount {
   deletedAt?: string;
   suspended?: boolean;
   deactivated?: boolean;
+  group?: unknown;
+}
+
+/** Runs `task` after the tasks already waiting under `key`, whether those succeeded or not. */
+function runInChain<T>(chains: Map<string, Promise<unknown>>, key: string, task: () => Promise<T>): Promise<T> {
+  const previous = chains.get(key) || Promise.resolve();
+  const run = previous.then(task, task);
+  const settled = run.then(
+    () => undefined,
+    () => undefined
+  );
+  chains.set(key, settled);
+  void settled.then(() => {
+    if (chains.get(key) === settled) chains.delete(key);
+  });
+  return run;
 }
 
 /** What the owner holds of requireDelegatedModerationAccess's answer. */
@@ -729,9 +748,15 @@ interface LabelerCatalogEntry {
   directoryRank?: number;
 }
 
-/** What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. */
+/**
+ * What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. They are an entry
+ * of the owner's preferences, so the scopes that open those do too, as for followed hashtags: the authorisation
+ * screen can grant only these, and the feed scopes are for an app the owner lets do nothing else.
+ */
 const READ_FEEDS = 'read:feeds';
 const WRITE_FEEDS = 'write:feeds';
+const MAY_READ_FEEDS = [READ_FEEDS, 'read:moderation'];
+const MAY_WRITE_FEEDS = [WRITE_FEEDS, 'write:moderation'];
 
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
@@ -779,6 +804,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
   _muteResolveAttempts?: Map<string, { at: number; status: string }>;
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
+  _followedHashtagsChains?: Map<string, Promise<unknown>>;
   _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
@@ -1109,6 +1135,7 @@ export const UserSettingsApiService = {
     providerActorsRaw: process.env.PROVIDER_ACTORS || '',
     providerDataDir: process.env.PROVIDER_DATA_DIR || path.resolve('./data/provider'),
     auditLogMaxEntries: Number(process.env.AUDIT_LOG_MAX_ENTRIES) || 500,
+    podDisableSettleMs: 2000,
     atprotoAutoSyncSweepMinutes: Math.max(5, Number(process.env.ATPROTO_AUTO_SYNC_SWEEP_MINUTES) || 15),
     atprotoMirrorMinIntervalSeconds: Math.max(30, Number(process.env.ATPROTO_MIRROR_MIN_INTERVAL_SECONDS) || 300),
     blueskyDefaultLabelerDid: (process.env.BLUESKY_DEFAULT_LABELER_DID || 'did:plc:ar7c4by46qjdydhdevvrndac').trim(),
@@ -1214,6 +1241,8 @@ export const UserSettingsApiService = {
           // Provider-only platform management routes
           'GET /provider/stats': 'user-settings-api.providerStats',
           'GET /provider/pods': 'user-settings-api.providerListPods',
+          'POST /provider/pods/disable': 'user-settings-api.providerDisablePod',
+          'POST /provider/pods/enable': 'user-settings-api.providerEnablePod',
           'GET /provider/announcements': 'user-settings-api.listAnnouncements',
           'POST /provider/announcements': 'user-settings-api.createAnnouncement',
           'DELETE /provider/announcements/:id': 'user-settings-api.deleteAnnouncement',
@@ -1379,7 +1408,8 @@ export const UserSettingsApiService = {
     },
 
     async dashboardRole(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      return this.actions.whoami(ctx);
+      // parentCtx carries the signed-in user: without it whoami answers 401.
+      return this.actions.whoami({}, { parentCtx: ctx });
     },
 
     async mrfRegistryList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -1618,18 +1648,61 @@ export const UserSettingsApiService = {
         throw new MoleculerError(`Could not fetch pod list: ${(err as Error).message}`, 502, 'UPSTREAM_ERROR');
       }
 
-      const dates = await this.podCreationDates(ctx, accounts);
+      const [dates, { disabled, incidents, lastActive }] = await Promise.all([
+        this.podCreationDates(ctx, accounts),
+        this.readPodDetails(
+          ctx,
+          accounts.map(a => a.webId || a['@id']).filter((id): id is string => Boolean(id))
+        )
+      ]);
+
       const pods = accounts
         .map((a, index) => ({
           webId: a.webId || a['@id'],
           username: a.username || a.preferredUsername,
           email: a.email,
           createdAt: dates[index],
-          suspended: a.suspended === true || a.deactivated === true
+          suspended: a.suspended === true || a.deactivated === true,
+          ...this.describePod(a, webId, { disabled, incidents, lastActive })
         }))
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 
       return { data: pods, total: pods.length };
+    },
+
+    /**
+     * Disables a Pod: its owner can't sign in, and apps on both networks stop acting for them, until it is enabled.
+     * Nothing is deleted, and its profile and posts stay up (utils/disabled-pods.mts, middlewares/pod-access.mts).
+     */
+    async providerDisablePod(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = this.requireWebId(ctx);
+      this.requireProvider(webId);
+      const target = await this.requirePodToChange(ctx, webId);
+
+      // ATProto apps are signed out in the sidecar, the likeliest step to fail, so that is tried before anything
+      // changes: a failure leaves the Pod as it was, and the provider can try again.
+      await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
+      await markPodDisabled((action, params) => ctx.call(action, params), target, webId, Date.now());
+      // Sign-ins worked until now, so end any that started meanwhile, after a moment for one just accepted to reach
+      // the sidecar. The Pod is disabled: a failure is logged.
+      await new Promise(resolve => setTimeout(resolve, this.settings.podDisableSettleMs));
+      try {
+        await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: target });
+      } catch (error) {
+        this.logger.warn(`[Dashboard] A second ATProto sign-out of a disabled Pod failed: ${(error as Error)?.message}`);
+      }
+      this.recordAuditEvent(webId, 'disable_pod', { targetWebId: target });
+      return { webId: target, disabled: true };
+    },
+
+    async providerEnablePod(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = this.requireWebId(ctx);
+      this.requireProvider(webId);
+      const target = await this.requirePodToChange(ctx, webId, { enabling: true });
+
+      await clearPodDisabled((action, params) => ctx.call(action, params), target);
+      this.recordAuditEvent(webId, 'enable_pod', { targetWebId: target });
+      return { webId: target, disabled: false };
     },
 
     async listAnnouncements(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2207,7 +2280,7 @@ export const UserSettingsApiService = {
     async listProviderInboxEvents(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
-      return this.actions.listProviderInboxEventsInternal(ctx);
+      return this.actions.listProviderInboxEventsInternal(ctx.params, { parentCtx: ctx });
     },
 
     async listModerationDecisions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -3979,8 +4052,8 @@ export const UserSettingsApiService = {
      * in the account's private ATProto preferences), so Memory and Bluesky apps agree.
      */
     async listSavedFeeds(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      // The owner's own session, or an app acting for the owner with read:feeds (or write:feeds).
-      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, READ_FEEDS);
+      // The owner's own session, or an app acting for the owner with one of MAY_READ_FEEDS.
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, MAY_READ_FEEDS);
       const result = await this.callSavedFeeds<{ items?: unknown }>(ctx, 'atproto.block-enforcement.getSavedFeeds', {
         ownerUri: ownerWebId
       });
@@ -3989,8 +4062,8 @@ export const UserSettingsApiService = {
 
     /** Save, pin, unpin ({ type, value, pinned }) or remove ({ type, value, remove: true }) one feed. */
     async updateSavedFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      // The owner's own session, or an app acting for the owner with write:feeds.
-      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, WRITE_FEEDS);
+      // The owner's own session, or an app acting for the owner with one of MAY_WRITE_FEEDS.
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, MAY_WRITE_FEEDS);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const type = input.type;
       const value = typeof input.value === 'string' ? input.value.trim() : '';
@@ -4011,8 +4084,13 @@ export const UserSettingsApiService = {
       };
     },
 
+    /**
+     * Followed hashtags are one entry of the owner's preferences, so an app reaches them with the scopes that open the
+     * preferences (/apps/moderation/preferences): read:moderation to read, write:moderation to change. They are always
+     * the owner's: a request made with an app's token carries the app in meta.webId, never the person.
+     */
     async listFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const hashtags = await this.getFollowedHashtags(ctx, webId);
 
@@ -4026,13 +4104,15 @@ export const UserSettingsApiService = {
     },
 
     async followHashtag(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const normalizedTag = this.normalizeFollowedHashtagInput(input.tag || input.hashtag);
       const options = this.normalizeHashtagFollowOptions(input.options || input);
 
-      const hashtags = await this.upsertFollowedHashtag(ctx, webId, normalizedTag, options);
+      const hashtags = await this.withFollowedHashtagsLock(webId, () =>
+        this.upsertFollowedHashtag(ctx, webId, normalizedTag, options)
+      );
 
       return {
         data: {
@@ -4044,13 +4124,15 @@ export const UserSettingsApiService = {
     },
 
     async unfollowHashtag(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const fromData = this.requirePlainObject(ctx.params?.data || {}, 'data');
       const rawTag = fromData.tag || fromData.hashtag || ctx.meta?.$query?.tag || ctx.meta?.$query?.hashtag;
       const normalizedTag = this.normalizeFollowedHashtagInput(rawTag);
 
-      const hashtags = await this.removeFollowedHashtag(ctx, webId, normalizedTag);
+      const hashtags = await this.withFollowedHashtagsLock(webId, () =>
+        this.removeFollowedHashtag(ctx, webId, normalizedTag)
+      );
 
       return {
         data: {
@@ -4062,7 +4144,7 @@ export const UserSettingsApiService = {
     },
 
     async importFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const parsed = this.parseHashtagFollowImportInput(input.tags);
@@ -4073,28 +4155,29 @@ export const UserSettingsApiService = {
         input.options && typeof input.options === 'object' ? (input.options as Record<string, unknown>) : {}
       );
 
-      let hashtags = replace ? [] : await this.getFollowedHashtags(ctx, webId);
-      const existingByTag = new Map(hashtags.map(item => [String(item.tag || '').toLowerCase(), item]));
-      let added = 0;
+      const { added, hashtags } = await this.withFollowedHashtagsLock(webId, async () => {
+        const current = replace ? [] : await this.getFollowedHashtags(ctx, webId);
+        const existingByTag = new Map(current.map(item => [String(item.tag || '').toLowerCase(), item]));
+        let newTags = 0;
 
-      for (const rawTag of parsed) {
-        const normalizedTag = this.normalizeFollowedHashtagInput(rawTag);
-        const key = normalizedTag.toLowerCase();
-        if (existingByTag.has(key)) continue;
+        for (const rawTag of parsed) {
+          const normalizedTag = this.normalizeFollowedHashtagInput(rawTag);
+          const key = normalizedTag.toLowerCase();
+          if (existingByTag.has(key)) continue;
 
-        const next = {
-          tag: normalizedTag,
-          displayTag: `#${normalizedTag}`,
-          ...options,
-          createdAt: new Date().toISOString()
-        };
+          existingByTag.set(key, {
+            tag: normalizedTag,
+            displayTag: `#${normalizedTag}`,
+            ...options,
+            createdAt: new Date().toISOString()
+          });
+          newTags += 1;
+        }
 
-        existingByTag.set(key, next);
-        added += 1;
-      }
-
-      hashtags = this.enforceFollowedHashtagLimit([...existingByTag.values()]);
-      await this.setFollowedHashtags(ctx, webId, hashtags);
+        const next = this.enforceFollowedHashtagLimit([...existingByTag.values()]);
+        await this.setFollowedHashtags(ctx, webId, next);
+        return { added: newTags, hashtags: next };
+      });
 
       return {
         data: {
@@ -5233,18 +5316,13 @@ export const UserSettingsApiService = {
     /** Changes to one owner's label preferences run one at a time (each reads, changes and writes one entry). */
     withLabelPreferenceLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
       if (!this._labelPreferenceChains) this._labelPreferenceChains = new Map();
-      const chains = this._labelPreferenceChains;
-      const previous = chains.get(webId) || Promise.resolve();
-      const run = previous.then(task, task);
-      const settled = run.then(
-        () => undefined,
-        () => undefined
-      );
-      chains.set(webId, settled);
-      void settled.then(() => {
-        if (chains.get(webId) === settled) chains.delete(webId);
-      });
-      return run;
+      return runInChain(this._labelPreferenceChains, webId, task);
+    },
+
+    /** The same for one owner's followed hashtags: two quick follows would otherwise each write a list without the other. */
+    withFollowedHashtagsLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
+      if (!this._followedHashtagsChains) this._followedHashtagsChains = new Map();
+      return runInChain(this._followedHashtagsChains, webId, task);
     },
 
     /** The stored label preferences and the Mastodon-style sensitive-media settings, with their entries. */
@@ -8679,8 +8757,13 @@ export const UserSettingsApiService = {
     },
 
     async getFollowedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
-      const preferences = await this.listByContainer(ctx, webId, 'preferences');
+      const unread = { count: 0 };
+      const preferences = await this.listByContainer(ctx, webId, 'preferences', { unread });
       const { pref, resourceUri, duplicateUris } = pickPreference(preferences, HASHTAG_FOLLOWS_PREF_CATEGORY);
+      // The entry that couldn't be read may be the list: taken for an empty one, the next follow would replace it all.
+      if (!resourceUri && unread.count > 0) {
+        throw new MoleculerError('The followed hashtags could not be read', 503, 'FOLLOWED_HASHTAGS_UNREADABLE');
+      }
       const raw = decodePreferenceObject(pref?.value);
       const hashtags = Array.isArray(raw.hashtags) ? raw.hashtags : [];
 
@@ -9551,6 +9634,74 @@ export const UserSettingsApiService = {
           throw error;
         }
       }
+    },
+
+    /** The Pod a provider asked to disable or enable: an account here that may be changed. */
+    async requirePodToChange(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsContext,
+      self: string,
+      { enabling = false }: { enabling?: boolean } = {}
+    ): Promise<string> {
+      const input = ctx.params.data || ctx.params;
+      const target = typeof input.webId === 'string' ? input.webId.trim() : '';
+      if (!target || target.length > 2048) throw new MoleculerError('webId is required', 400, 'VALIDATION_ERROR');
+
+      const account = await ctx.call<(PodAccount & { deletedAt?: unknown }) | null>('auth.account.findByWebId', {
+        webId: target
+      });
+      if (!account || account.webId !== target || account.deletedAt) {
+        throw new MoleculerError('Pod not found', 404, 'POD_NOT_FOUND');
+      }
+      // Enabling is always allowed, so a Pod disabled before it became a provider's can be brought back.
+      const reason = enabling ? null : cannotDisable(account, { self, isProvider: id => this.isProviderActor(id) });
+      if (reason === 'group') {
+        throw new MoleculerError("A group can't be disabled; disable its owner's Pod instead", 409, 'POD_IS_GROUP');
+      }
+      if (reason === 'provider') {
+        throw new MoleculerError("A provider's Pod can't be disabled", 409, 'POD_IS_PROVIDER');
+      }
+      return target;
+    },
+
+    /** What the Pods page shows besides the accounts. A part that can't be read is null, and the page says so. */
+    async readPodDetails(this: UserSettingsApiServiceThis, ctx: UserSettingsContext, webIds: string[]) {
+      const orNull = <T,>(what: string, reading: Promise<T>): Promise<T | null> =>
+        reading.catch((error: unknown) => {
+          this.logger.warn(`[Dashboard] ${what} not read for the Pods page: ${(error as Error)?.message}`);
+          return null;
+        });
+      const [disabled, lastActive, incidents] = await Promise.all([
+        orNull('Disabled Pods', listDisabledPods((action, params) => ctx.call(action, params))),
+        orNull('Last activity', readLastActivity(webIds)),
+        countOpenIncidents(this._moderationCases, webIds, async did => {
+          const projection = await ctx.call<{ webId?: string } | null>('internal-identity-projection.getByDid', {
+            atprotoDid: did
+          });
+          return projection?.webId;
+        })
+      ]);
+      return { disabled: disabled && new Set(disabled.map(pod => pod.webId)), lastActive, incidents };
+    },
+
+    describePod(
+      this: UserSettingsApiServiceThis,
+      account: PodAccount,
+      self: string,
+      details: { disabled: Set<string> | null; lastActive: Map<string, string> | null; incidents: Map<string, number> }
+    ) {
+      const webId = account.webId || account['@id'] || '';
+      return {
+        // null when it couldn't be read, so the page offers neither Enable nor Disable on a guess.
+        disabled: details.disabled ? details.disabled.has(webId) : null,
+        canDisable: cannotDisable({ webId, group: account.group }, {
+          self,
+          isProvider: id => this.isProviderActor(id)
+        }) === null,
+        group: Boolean(account.group),
+        lastActiveAt: details.lastActive?.get(webId) ?? null,
+        openIncidents: details.incidents.get(webId) ?? 0
+      };
     },
 
     requireProvider(this: UserSettingsApiServiceThis, webId: string) {

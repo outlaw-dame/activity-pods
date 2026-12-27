@@ -12,7 +12,7 @@ on:
       - 'pod-provider/backend/candidates/postgres-signup-atomic-completion.js'
       - 'pod-provider/backend/candidates/postgres-bootstrap-readiness.js'
       - 'pod-provider/backend/candidates/solid-new-signup-proof.js'
-      - 'pod-provider/backend/tests/solid-new-signup-proof.test.js'
+      - 'pod-provider/backend/tests/solid-new-signup-proof.test.ts'
       - 'pod-provider/backend/scripts/proof-postgres-account-lifecycle.js'
       - 'pod-provider/backend/scripts/proof-postgres-signup-atomic-completion.js'
       - 'pod-provider/backend/scripts/proof-postgres-account-backup-restore.sh'

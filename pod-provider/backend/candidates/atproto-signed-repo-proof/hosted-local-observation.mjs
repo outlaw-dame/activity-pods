@@ -2,8 +2,8 @@
  * The supplied envelope is untrusted until checked against current operator
  * authorization, the original SQL-retained ticket and the observer public key.
  */
-import helper from '../../utils/paper-hosted-helper-config.js';
-import mode from '../../utils/paper-release-mode.js';
+import helper from '../../utils/paper-hosted-helper-config.mts';
+import mode from '../../utils/paper-release-mode.mts';
 import {openHostedDatasetReconciliationReader} from './account-reservation-authority.mjs';
 import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';
 import {verifySignedSnapshotAcquisition} from './dataset-signed-snapshot-acquisition.mjs';

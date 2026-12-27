@@ -62,7 +62,7 @@ Do not publish their values in issues, CI, documentation or logs.
   `ACTIVITYPODS_TOKEN` default that scripts and the signing service carried,
   are retired: `lib/internal-bearer-token.mts` keeps only their SHA-256
   fingerprints, every backend node (and the sidecar) refuses to start with
-  one, and `tests/internal-bearer-token.test.js` fails CI if any of them
+  one, and `tests/internal-bearer-token.test.ts` fails CI if any of them
   reappears in the source. The signing API refuses every request when no
   token is configured and compares tokens in constant time.
 - The security cleanup does not disable any auth checks, change signer

@@ -9,7 +9,7 @@ on:
       - 'pod-provider/backend/services/activitypub-provisioning.mts'
       - 'pod-provider/backend/scripts/adsp-p2-w3-remote-origin-fixture.js'
       - 'pod-provider/backend/scripts/adsp-p2-w3-loopback-bridge.js'
-      - 'pod-provider/backend/tests/adsp-p2-w3-companion.test.js'
+      - 'pod-provider/backend/tests/adsp-p2-w3-companion.test.ts'
       - 'pod-provider/docker-compose-adsp-p2-w3-external.yml'
       - 'pod-provider/docker-compose-adsp-p2-horizontal.yml'
       - 'pod-provider/backend/moleculer.config.js'
@@ -60,7 +60,7 @@ jobs:
             -- \
             jest --config ../../jest.config.js --testEnvironment=node \
               --runInBand \
-              tests/adsp-p2-w3-companion.test.js
+              tests/adsp-p2-w3-companion.test.ts
 
       - name: Prepare ephemeral external-authority token
         run: |

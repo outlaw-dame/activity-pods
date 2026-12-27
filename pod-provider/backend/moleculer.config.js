@@ -1,4 +1,4 @@
-require('./utils/outbound-user-agent').installOutboundUserAgent();
+require('./utils/outbound-user-agent.mts').installOutboundUserAgent();
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
@@ -6,22 +6,23 @@ const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
 const { AccountRouteGuardsMiddleware } = require('./middlewares/account-route-guards.mts');
 const { SessionLifetimeMiddleware } = require('./middlewares/session-lifetime.mts');
 const { OidcTokenFenceMiddleware } = require('./middlewares/oidc-token-fence.mts');
+const { PodAccessMiddleware } = require('./middlewares/pod-access.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
 const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
 const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
-const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
+const { RemoteFetchRouterMiddleware } = require('./middlewares/remote-fetch-router.mts');
 const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
 const { UndoOwnershipMiddleware } = require('./middlewares/undo-ownership.mts');
 const { HashtagNormalizationMiddleware } = require('./middlewares/hashtag-normalization.mts');
-const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
-const ContentWarningMiddleware = require('./middlewares/content-warning');
-const LinkPreviewMiddleware = require('./middlewares/link-preview');
+const { TrustEvaluatorMiddleware } = require('./middlewares/trust-evaluator.mts');
+const { ContentWarningMiddleware } = require('./middlewares/content-warning.mts');
+const { LinkPreviewMiddleware } = require('./middlewares/link-preview.mts');
 const { LongFormTextMiddleware } = require('./middlewares/long-form-text.mts');
-const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
-const MediaAudienceMiddleware = require('./middlewares/media-audience');
-const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
-const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
+const { MediaAttachmentsMiddleware } = require('./middlewares/media-attachments.mts');
+const { MediaAudienceMiddleware } = require('./middlewares/media-audience.mts');
+const { MediaFileAccessMiddleware } = require('./middlewares/media-file-access.mts');
+const { RemoteMediaProxyMiddleware } = require('./middlewares/remote-media-proxy.mts');
 const { RemoteProfileMediaMiddleware } = require('./middlewares/remote-profile-media.mts');
 const { InboxObjectLinkMiddleware } = require('./middlewares/inbox-object-link.mts');
 const { PollsMiddleware } = require('./middlewares/polls.mts');
@@ -34,11 +35,13 @@ const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
 const { FeaturePolicyMiddleware } = require('./middlewares/feature-policy.mts');
 const { LocalFragmentMiddleware } = require('./middlewares/local-fragment.mts');
 const { FederationWireReadMiddleware } = require('./middlewares/federation-wire-read.mts');
-const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
+const { AuthorAttributionMiddleware } = require('./middlewares/author-attribution.mts');
 const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
 const { Fep5bf0CollectionViewsMiddleware } = require('./middlewares/fep-5bf0-collection-views.mts');
 const { SkipOrphanBlankNodesCleanupMiddleware } = require('./middlewares/skip-orphan-blank-nodes-cleanup.mts');
-const ApdmLocalDeliveryDatasetExistMemoMiddleware = require('./middlewares/apdm-local-delivery-dataset-exist-memo');
+const {
+  ApdmLocalDeliveryDatasetExistMemoMiddleware
+} = require('./middlewares/apdm-local-delivery-dataset-exist-memo.mts');
 const { ApdmDatasetExistGuardCacheMiddleware } = require('./middlewares/apdm-dataset-exist-guard-cache.mts');
 const { AdspActionLocalityMiddleware } = require('./middlewares/adsp-action-locality.mts');
 const { AdspRootEntryEvidenceMiddleware } = require('./middlewares/adsp-root-entry-evidence.mts');
@@ -49,6 +52,7 @@ const { SharedRemoteStoreMiddleware } = require('./middlewares/shared-remote-sto
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
+const { CollectionReadAccessMiddleware } = require('./middlewares/collection-read-access.mts');
 const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
 const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
 const { PostEditHistoryMiddleware } = require('./middlewares/post-edit-history.mts');
@@ -60,8 +64,8 @@ const { ActorProfileUpdateMiddleware } = require('./middlewares/actor-profile-up
 const { PollVotesNotRepliesMiddleware } = require('./middlewares/poll-votes-not-replies.mts');
 const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
 const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
-const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
-const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
+const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation.mts');
+const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution.mts');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
 const {
   IndexedRedisCacher,
@@ -161,6 +165,8 @@ function createPodCellMiddlewares() {
   middlewares.push(
     CacherMiddleware(cacherConfig),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
+    // WebAclMiddleware leaves collections to the triplestore, which checks no rights. Keep it before AppControl.
+    CollectionReadAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
     // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
     // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.
@@ -270,6 +276,8 @@ middlewares.push(AccountRouteGuardsMiddleware({ ownUrls: [CONFIG.FRONTEND_URL, C
 middlewares.push(SessionLifetimeMiddleware());
 middlewares.push(OidcTokenFenceMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
+// Outside the checks above, so it only sees sign-ins and tokens they accepted (middlewares/pod-access.mts).
+middlewares.push(PodAccessMiddleware());
 // Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
 // instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
 middlewares.push(PodContainerBootstrapMiddleware());

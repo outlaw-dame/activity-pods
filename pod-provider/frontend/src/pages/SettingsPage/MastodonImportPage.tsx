@@ -30,7 +30,7 @@ const PROBLEM_STATUSES = new Set(['failed', 'invalid', 'skipped']);
 const MAX_PROBLEMS_SHOWN = 200;
 
 const MastodonImportPage = () => {
-  useCheckAuthenticated();
+  useCheckAuthenticated(undefined);
   const translate = useTranslate();
   const [type, setType] = useState<ImportType>('following');
   const [file, setFile] = useState<File | null>(null);

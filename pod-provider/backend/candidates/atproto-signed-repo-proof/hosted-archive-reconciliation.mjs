@@ -3,8 +3,8 @@
  * The injected read-only archive transport still requires independent
  * live IAM, endpoint and custody qualification.
  */
-import helper from '../../utils/paper-hosted-helper-config.js';
-import mode from '../../utils/paper-release-mode.js';
+import helper from '../../utils/paper-hosted-helper-config.mts';
+import mode from '../../utils/paper-release-mode.mts';
 import {openHostedDatasetReconciliationReader} from './account-reservation-authority.mjs';
 import {inspectAuthorizedDatasetCreationReceipt} from '../oauth-portable-s3-custody-readonly.mjs';
 function deny(){throw Object.assign(Error('Hosted archive reconciliation refused'),{code:'HOSTED_ARCHIVE_RECONCILIATION_REFUSED'});}

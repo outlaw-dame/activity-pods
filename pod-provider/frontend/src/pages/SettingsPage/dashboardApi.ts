@@ -274,6 +274,9 @@ export const dashboardApi = {
 
   listProviderPods: () => req('provider/pods'),
 
+  setProviderPodDisabled: (webId: string, disabled: boolean) =>
+    req(`provider/pods/${disabled ? 'disable' : 'enable'}`, { method: 'POST', body: JSON.stringify({ webId }) }),
+
   listAnnouncements: () => req('provider/announcements'),
 
   createAnnouncement: (data: { content: string; startsAt?: string; endsAt?: string; allDay?: boolean }) =>

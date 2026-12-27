@@ -4,8 +4,8 @@
  * direct table/column DML, or inherits a worker/signing/administrator role.
  * Any ambient privilege drift must refuse BEFORE processing a request.
  */
-import releaseMode from '../../utils/paper-release-mode.js';
-import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+import releaseMode from '../../utils/paper-release-mode.mts';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.mts';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
 function reject() {

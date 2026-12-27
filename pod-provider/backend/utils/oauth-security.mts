@@ -19,6 +19,11 @@ export function sanitizeErrorMessage(message: unknown): string {
     .replace(/(access_token|refresh_token|code_verifier|password)\s*[:=]\s*[^\s,]+/gi, '$1:[redacted]');
 }
 
+/** An issuer or origin as OAuth metadata names it: ATProto clients refuse one that ends in a slash. */
+export function withoutTrailingSlash(url: unknown): string {
+  return String(url || '').replace(/\/+$/, '');
+}
+
 export function parseBoolean(input: unknown, fallback = false): boolean {
   if (input == null) return fallback;
   const normalized = String(input).trim().toLowerCase();

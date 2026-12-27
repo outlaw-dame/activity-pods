@@ -3,7 +3,7 @@
 // Disposable loopback-only acceptance. No Redis/SQL writes, identity repair,
 // live credentials, automatic mutation retries, or production release override.
 const assert = require('node:assert/strict');
-const { readOwnerOnlyFile } = require('../utils/paper-release-mode');
+const { readOwnerOnlyFile } = require('../utils/paper-release-mode.mts');
 
 function origin(value) {
   const u = new URL(value);

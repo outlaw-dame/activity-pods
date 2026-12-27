@@ -1,0 +1,33 @@
+name: No new JavaScript
+
+# New code is TypeScript (pod-provider/backend/docs/typescript.md). This fails a pull request that adds a .js, .cjs,
+# .mjs or .jsx file outside .github/javascript-allowlist.txt, or renames a TypeScript file to JavaScript. JavaScript
+# files that already exist are not affected. It reads only file names from git, so it takes seconds.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: no-new-javascript-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The merge base with the target branch is needed to list what this pull request adds.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          # The check is TypeScript, run as it is; Node strips the types from 22.18 on.
+          node-version: '22.18.0'
+      - name: Fail on JavaScript files this pull request adds outside the allow list
+        # GITHUB_BASE_REF is the pull request's target branch.
+        run: node pod-provider/backend/scripts/check-no-new-javascript.mts --base "origin/$GITHUB_BASE_REF"

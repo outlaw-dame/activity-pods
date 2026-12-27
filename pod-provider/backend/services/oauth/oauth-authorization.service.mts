@@ -1,4 +1,6 @@
+import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+import { withoutTrailingSlash } from '../../utils/oauth-security.mts';
 import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
 
 /** A pushed authorization request, as oauth-par stores it. */
@@ -6,6 +8,7 @@ interface ParRecord {
   requestUri: string;
   clientId: string;
   redirectUri: string;
+  responseMode?: string;
   scope: string;
   expiresAt: number;
   loginHint?: string;
@@ -51,14 +54,23 @@ interface AuthorizationContext {
 }
 /** The parts of the service the actions use. */
 interface AuthorizationServiceThis {
-  buildRedirect: (base: string, params: Record<string, unknown> | null | undefined) => string;
+  settings: { issuer: string };
+  buildRedirect: (base: string, params: Record<string, unknown> | null | undefined, responseMode?: string) => string;
 }
 
 const { MoleculerError } = moleculer.Errors;
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
 
 export const OauthAuthorizationService = {
   name: 'oauth-authorization',
   dependencies: ['oauth-par', 'oauth-code-store', 'oauth-consent', 'oauth-consent-challenge', 'identitybindings'],
+
+  settings: {
+    // As in oauth-authorization-server-metadata: a client compares the two.
+    issuer: withoutTrailingSlash(process.env.OAUTH_ISSUER || process.env.SEMAPPS_HOME_URL || CONFIG.BASE_URL)
+  },
 
   actions: {
     getAuthorizationContext: {
@@ -135,8 +147,9 @@ export const OauthAuthorizationService = {
           return {
             redirect_uri: this.buildRedirect(parRecord.redirectUri, {
               error: 'access_denied',
-              state: parRecord.state
-            })
+              state: parRecord.state,
+              iss: this.settings.issuer
+            }, parRecord.responseMode)
           };
         }
 
@@ -182,20 +195,24 @@ export const OauthAuthorizationService = {
         return {
           redirect_uri: this.buildRedirect(parRecord.redirectUri, {
             code: code.code,
-            state: parRecord.state
-          })
+            state: parRecord.state,
+            // RFC 9207: ATProto clients check which server answered.
+            iss: this.settings.issuer
+          }, parRecord.responseMode)
         };
       }
     }
   },
 
   methods: {
-    buildRedirect(base: string, params: Record<string, unknown> | null | undefined) {
+    buildRedirect(base: string, params: Record<string, unknown> | null | undefined, responseMode?: string) {
       const url = new URL(base);
+      const answer = responseMode === 'fragment' ? new URLSearchParams() : url.searchParams;
       for (const [key, value] of Object.entries(params || {})) {
         if (value == null || value === '') continue;
-        url.searchParams.set(key, String(value));
+        answer.set(key, String(value));
       }
+      if (responseMode === 'fragment') url.hash = answer.toString();
       return url.toString();
     }
   }

@@ -16,8 +16,9 @@ const SettingsDeletePage = () => {
 
   const deleteAccount = useCallback(async () => {
     setDeletedClicked(true);
-    const host = new URL(data.id).origin;
-    const username = data.webIdData.preferredUsername;
+    // The realm's data has loaded by the time the button can be pressed.
+    const host = new URL(String(data!.id)).origin;
+    const username = data!.webIdData.preferredUsername;
 
     await fetch(urlJoin(host, '/.account/', username), {
       method: 'DELETE',

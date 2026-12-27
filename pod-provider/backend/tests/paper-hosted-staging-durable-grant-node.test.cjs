@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const mode = require('../utils/paper-release-mode');
+const mode = require('../utils/paper-release-mode.mts').default;
 const provider = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
 
 const savedEnv = { ...process.env };

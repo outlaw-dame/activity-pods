@@ -1,5 +1,5 @@
 'use strict';
-const { isHostedStaging } = require('../utils/paper-release-mode');
+const { isHostedStaging } = require('../utils/paper-release-mode.mts');
 
 const crypto = require('node:crypto');
 const api = require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;

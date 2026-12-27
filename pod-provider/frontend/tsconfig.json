@@ -1,4 +1,9 @@
 {
   "extends": "../../tsconfig.json",
-  "include": ["src/global.ts"]
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "types": ["node", "react", "react-dom"]
+  },
+  // Every source file is type-checked, by `yarn typecheck` and by react-scripts at build time.
+  "include": ["src"]
 }

@@ -16,11 +16,11 @@ on:
       - agent/adsp-p0-runtime-baseline
     paths:
       - '.github/workflows/adsp-p0-tier1-baseline.yml'
-      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.js'
+      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
       - 'pod-provider/backend/scripts/adsp-p0-tier1-summarize.js'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
-      - 'pod-provider/backend/tests/adsp-p0-tier1-summarize.test.js'
+      - 'pod-provider/backend/tests/adsp-p0-tier1-summarize.test.ts'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker/backend.dockerfile'
 

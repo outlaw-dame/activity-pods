@@ -28,6 +28,11 @@ declare module 'better-sqlite3' {
       timeout?: number;
     }
 
+    interface BackupProgress {
+      totalPages: number;
+      remainingPages: number;
+    }
+
     interface Database {
       readonly open: boolean;
       readonly inTransaction: boolean;
@@ -37,6 +42,8 @@ declare module 'better-sqlite3' {
       pragma(source: string, options?: { simple?: boolean }): unknown;
       transaction<F extends (...args: never[]) => unknown>(fn: F): Transaction<F>;
       close(): this;
+      /** SQLite's online backup API: a consistent copy of the database written to `destination`. */
+      backup(destination: string, options?: { attached?: string }): Promise<BackupProgress>;
     }
   }
 

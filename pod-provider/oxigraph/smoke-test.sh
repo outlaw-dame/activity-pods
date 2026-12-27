@@ -3,7 +3,8 @@
 #   - it refuses to start without an admin password, or with one shorter than 16 characters;
 #   - everything but the ping needs the password, and a wrong one is refused;
 #   - a Pod dataset can be created, written, queried and deleted, and its data survives a new container;
-#   - with QUERY_TIMEOUT set, queries no longer leave a sleeping thread each (upstream had one per query).
+#   - with QUERY_TIMEOUT set, queries no longer leave a sleeping thread each (upstream had one per query);
+#   - a backup dump (`?backup=1`) ends with a completion line that counts its quads, and loads back as it is.
 #
 # Usage: pod-provider/oxigraph/smoke-test.sh IMAGE
 set -euo pipefail
@@ -66,6 +67,19 @@ ask() {
     --data 'ASK { <http://a/s> <http://a/p> "smoke" }' "$url/alice/query" | tr -d ' \n'
 }
 check 'reads it back' "$(ask)" '{"head":{},"boolean":true}'
+
+# A backup dump (patch 0005) ends with a completion line counting its quads; a plain dump does not.
+dump="$(curl -s "${auth[@]}" "$url/alice/data?backup=1")"
+check 'a backup dump ends with its completion line' "$(printf '%s\n' "$dump" | tail -n 1)" '# complete quads=2'
+check 'the completion line counts every quad' "$(printf '%s\n' "$dump" | grep -vc '^#' || true)" 2
+check 'a plain dump has no completion line' "$(curl -s "${auth[@]}" "$url/alice/data" | grep -c '^# complete' || true)" 0
+check 'a backup dump is N-Quads only' "$(status "${auth[@]}" -H 'Accept: application/trig' "$url/alice/data?backup=1")" 400
+check 'a backup dump is of the whole dataset' \
+  "$(status "${auth[@]}" "$url/alice/data?backup=1&graph=http://semapps.org/webacl")" 400
+check 'a backup dump loads back as it is' "$(status "${auth[@]}" -X POST "$url/\$/datasets" --data-urlencode dbName=alice-copy)" 200
+check 'loading it' "$(printf '%s\n' "$dump" | status "${auth[@]}" -X POST -H 'Content-Type: application/n-quads' --data-binary @- "$url/alice-copy/data")" 204
+check 'the copy has the same quads' "$(curl -s "${auth[@]}" "$url/alice-copy/data?backup=1" | tail -n 1)" '# complete quads=2'
+check 'deletes the copy' "$(status "${auth[@]}" -X DELETE "$url/\$/datasets/alice-copy")" 200
 
 pid="$(docker inspect -f '{{.State.Pid}}' oxigraph-smoke)"
 threads_before="$(sudo awk '/^Threads:/ {print $2}' "/proc/$pid/status")"

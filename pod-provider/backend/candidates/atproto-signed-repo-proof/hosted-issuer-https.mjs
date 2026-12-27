@@ -1,6 +1,6 @@
 /** Nonactivated coordinator-to-issuer wrapper. */
-import configLoader from '../../utils/paper-hosted-helper-config.js';
-import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import configLoader from '../../utils/paper-hosted-helper-config.mts';
+import transportLoader from '../../utils/paper-hosted-helper-transport.mts';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import {listenHostedPeer,makeHostedPeerClient} from './hosted-peer-https.mjs';
 function unavailable(){

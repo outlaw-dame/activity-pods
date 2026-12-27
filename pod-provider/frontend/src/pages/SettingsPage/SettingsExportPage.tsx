@@ -16,7 +16,8 @@ const SettingsExportPage = () => {
 
   const exportAccount = useCallback(async () => {
     setIsLoading(true);
-    const host = new URL(data.id).origin;
+    // The realm's data has loaded by the time the button can be pressed.
+    const host = new URL(String(data!.id)).origin;
     const username = data?.webIdData.preferredUsername;
     const response = await fetch(urlJoin(host, '/.account/', username, '/export', `?withBackups=${withBackups}`), {
       method: 'POST',

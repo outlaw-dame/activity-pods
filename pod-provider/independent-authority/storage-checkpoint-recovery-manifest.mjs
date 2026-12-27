@@ -4,7 +4,7 @@
  */
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
-import releaseMode from '../backend/utils/paper-release-mode.js';
+import releaseMode from '../backend/utils/paper-release-mode.mts';
 import {pinStorageTransition} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {pinCheckpointClaimSubject,pinStorageCheckpointClaim,storageCheckpointClaimBytes} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs';
 import {pinStorageCheckpointCommitment} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment.mjs';

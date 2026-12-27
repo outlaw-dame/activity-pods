@@ -12,7 +12,7 @@ import type { DatasetTicket } from '../utils/atproto-dataset-admin-delegation.mt
 import { provisionSignupIdentity } from '../utils/signup-identity-provisioning.mts';
 import type { SignupIdentityContext, SignupIdentityService } from '../utils/signup-identity-provisioning.mts';
 import { waitForControlledContainer } from '../utils/fast-container-wait.mts';
-import paperReleaseMode from '../../utils/paper-release-mode.js';
+import paperReleaseMode from '../../utils/paper-release-mode.mts';
 import {
   createInvitationRedeemer,
   signupInvitationRequired,

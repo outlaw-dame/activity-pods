@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
-const mode = require('../utils/paper-release-mode');
+const mode = require('../utils/paper-release-mode.mts').default;
 const { makeBrowserSignupTransaction } = require('../candidates/browser-signup-transaction');
 const { createProviderEnrollmentHandoff } = require('../candidates/provider-enrollment-handoff');
 const { createDisposableJournalBoundConsentIssuer } = require('../candidates/journal-bound-consent-issuer');
@@ -18,7 +18,7 @@ const { UnifiedAccountApiService: unifiedAccountApi } = require('../services/uni
 const coordinatorClient = require('../services/utils/atproto-account-coordinator-client.mts');
 const datasetDelegation = require('../services/utils/atproto-dataset-admin-delegation.mts');
 const { ownerWebId } = require('../services/utils/disposable-provider-identity.mts');
-const scope = require('../utils/paper-deployment-scope');
+const scope = require('../utils/paper-deployment-scope.mts').default;
 const {
   AtprotoProvisioningService: atprotoProvisioning, atprotoProvisioningReleased
 } = require('../services/core/atproto-provisioning.mts');

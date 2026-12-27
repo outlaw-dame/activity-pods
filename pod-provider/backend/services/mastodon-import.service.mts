@@ -131,9 +131,9 @@ interface MastodonImportServiceThis {
   ) => Promise<boolean>;
 }
 
-// middlewares/trust-evaluator.js is still CommonJS.
+// middlewares/trust-evaluator.mts is read with require(), as before.
 const require = createRequire(import.meta.url);
-const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator.js') as {
+const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator.mts') as {
   loadEnabledTrustSources: (
     ctx: MastodonImportContext,
     webId: string,

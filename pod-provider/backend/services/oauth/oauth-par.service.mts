@@ -1,12 +1,14 @@
 import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
+import { grantableScope } from '../../utils/oauth-permissions.mts';
 
 /** The parameters of the actions. */
 interface ParParams {
   client_id: string;
   redirect_uri: string;
   response_type: string;
+  response_mode?: string;
   scope: string;
   code_challenge: string;
   code_challenge_method: string;
@@ -75,6 +77,7 @@ export const OauthParService = {
         client_id: { type: 'string', min: 1 },
         redirect_uri: { type: 'string', min: 1 },
         response_type: { type: 'string', min: 1 },
+        response_mode: { type: 'string', optional: true },
         scope: { type: 'string', min: 1 },
         code_challenge: { type: 'string', min: 43, max: 128 },
         code_challenge_method: { type: 'string', min: 1 },
@@ -86,6 +89,10 @@ export const OauthParService = {
         const body = ctx.params;
         if (body.response_type !== 'code') {
           throw new MoleculerError('response_type must be code', 400, 'INVALID_PAR_REQUEST');
+        }
+        // Browser apps read the answer from the URL's fragment, so it never reaches their server's logs.
+        if (body.response_mode !== undefined && !['query', 'fragment'].includes(body.response_mode)) {
+          throw new MoleculerError('response_mode must be query or fragment', 400, 'INVALID_PAR_REQUEST');
         }
         if (body.code_challenge_method !== 'S256') {
           throw new MoleculerError('code_challenge_method must be S256', 400, 'INVALID_PAR_REQUEST');
@@ -105,6 +112,9 @@ export const OauthParService = {
           throw new MoleculerError('requested scope exceeds client metadata scope', 400, 'INVALID_SCOPE');
         }
 
+        const { scope, refusal } = grantableScope(scopeSet);
+        if (refusal) throw new MoleculerError(refusal, 400, 'INVALID_SCOPE');
+
         const token = randomToken(24);
         const requestUri = `urn:ietf:params:oauth:request_uri:${token}`;
         const now = nowEpochSec();
@@ -114,7 +124,8 @@ export const OauthParService = {
           clientId: body.client_id,
           redirectUri: body.redirect_uri,
           responseType: body.response_type,
-          scope: body.scope,
+          responseMode: body.response_mode || undefined,
+          scope,
           codeChallenge: body.code_challenge,
           codeChallengeMethod: body.code_challenge_method,
           state: body.state || undefined,

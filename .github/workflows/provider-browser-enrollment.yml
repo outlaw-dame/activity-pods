@@ -6,8 +6,8 @@ on:
       - 'pod-provider/backend/sql/paper-account-postgres-candidate-v6-enrollment.sql'
       - 'pod-provider/backend/tests/provider-browser-enrollment-node.test.cjs'
       - 'tests/browser-enrollment/**'
-      - 'pod-provider/frontend/src/pages/SignupConsent.js'
-      - 'pod-provider/frontend/src/pages/LoginPage.js'
+      - 'pod-provider/frontend/src/pages/SignupConsent.tsx'
+      - 'pod-provider/frontend/src/pages/LoginPage.tsx'
       - '.github/workflows/provider-browser-enrollment.yml'
   workflow_dispatch:
 permissions:

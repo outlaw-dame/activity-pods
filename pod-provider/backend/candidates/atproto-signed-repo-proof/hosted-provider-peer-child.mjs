@@ -1,5 +1,5 @@
 /** Disposable isolated provider process for the real mTLS proof only. */
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import {openHostedProviderCoordinatorClient,openHostedProviderDatasetClient} from './hosted-provider-https.mjs';
 if(!process.send||process.argv.length!==4)throw Error('Disposable IPC proof required');
 mode._resetForTests({trustedKeys:[process.argv[2]]});

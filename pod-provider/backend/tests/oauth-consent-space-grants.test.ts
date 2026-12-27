@@ -1,0 +1,45 @@
+jest.mock('../config/config', () => ({ BASE_URL: 'https://pods.example' }));
+
+const { OauthApiService: serviceDefinition } = require('../services/oauth/oauth-api.service.mts');
+
+// The service methods the tests call, bound to a bare object as `this`.
+interface ConsentPageMethods {
+  describeSpaceGrants(scope: string): string[];
+  renderSpaceGrants(scope: string): string;
+  renderAuthorizePage(context: Record<string, unknown>, state: { hasSession: boolean; webId: string }): string;
+}
+type ServiceMethod = (this: unknown, ...args: unknown[]) => unknown;
+
+function service() {
+  const svc: Record<string, ServiceMethod> = {};
+  for (const [name, fn] of Object.entries(serviceDefinition.methods as Record<string, ServiceMethod>))
+    svc[name] = fn.bind(svc);
+  return svc as unknown as ConsentPageMethods;
+}
+
+describe('oauth consent: space grants in plain words', () => {
+  test('describes whose spaces, which actions, collections and manage rights', () => {
+    const lines = service().describeSpaceGrants(
+      'atproto space:com.example.group?collection=com.example.note&action=read&action=create ' +
+        'space:*?authority=*&action=read_self space:com.example.club?authority=did:plc:abc&manage=update space:com.example.bare'
+    );
+    expect(lines).toEqual([
+      'Spaces of com.example.group, your own: read everything in them; create records in com.example.note',
+      "Spaces of any type, anyone's: read your own records in them",
+      "Spaces of com.example.club, did:plc:abc's: read everything in them; write nothing (no collections named); update the spaces themselves",
+      'Spaces of com.example.bare, your own: read everything in them; write nothing (no collections named)'
+    ]);
+  });
+
+  test('renders escaped list items on the approval page, and nothing without space grants', () => {
+    const svc = service();
+    expect(svc.renderSpaceGrants('atproto transition:generic')).toBe('');
+    const html = svc.renderAuthorizePage(
+      { scope: 'atproto space:<b>?collection=%3Cx%3E', client_id: 'https://app.example/client-metadata.json' },
+      { hasSession: true, webId: 'https://pods.example/alice' }
+    );
+    expect(html).toContain('This app is asking for access to spaces');
+    expect(html).not.toContain('<b>');
+    expect(html).toContain('&lt;b&gt;');
+  });
+});

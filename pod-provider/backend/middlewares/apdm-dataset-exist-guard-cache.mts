@@ -1,4 +1,4 @@
-import { createRequire } from 'node:module';
+import { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } from './apdm-local-delivery-dataset-exist-memo.mts';
 
 /** The parts of a Moleculer Context the middleware reads. */
 interface GuardContext {
@@ -18,16 +18,6 @@ export interface ApdmDatasetExistGuardCacheOptions {
   maxEntries?: unknown;
   now?: () => number;
 }
-
-// apdm-local-delivery-dataset-exist-memo is still CommonJS. require() reads its exports however they are written; a
-// named ESM import would depend on Node spotting the properties it adds to module.exports.
-const require = createRequire(import.meta.url);
-const { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } =
-  require('./apdm-local-delivery-dataset-exist-memo.js') as {
-    DATASET_EXIST_ACTION: string;
-    getDataset: (ctx: unknown) => string | undefined;
-    isDatasetMutation: (actionName: unknown) => boolean;
-  };
 
 // SemApps checks that the dataset exists before every data operation: triplestore.query,
 // update, insert, tripleExist and countTriplesOfSubject each call triplestore.dataset.exist first,

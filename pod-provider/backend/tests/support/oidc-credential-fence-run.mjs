@@ -1,5 +1,5 @@
 // Signs in to a real oidc-provider, resets the password (raises the fence) and signs in again, for
-// tests/oidc-credential-fence.test.js. A separate Node process because oidc-provider is ES-module-only.
+// tests/oidc-credential-fence.test.ts. A separate Node process because oidc-provider is ES-module-only.
 //
 //   node oidc-credential-fence-run.mjs
 //

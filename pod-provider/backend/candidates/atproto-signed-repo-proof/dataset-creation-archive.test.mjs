@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import releaseMode from '../../utils/paper-release-mode.js';
+import releaseMode from '../../utils/paper-release-mode.mts';
 import {signScopedDatasetClaim,verifyScopedDatasetClaim} from './dataset-claim-codec.mjs';
 import {inspectPortableDatasetCreationReceipt,inspectPortableS3ObjectLock,inspectAuthorizedDatasetCreationReceipt} from '../oauth-portable-s3-custody-readonly.mjs';
 const origin='https://paper-provider.up.railway.app',now=Date.now(),issued=now-600000,committed=issued+1000,day=86400000;

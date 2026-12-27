@@ -17,8 +17,8 @@ on:
     paths:
       - '.github/workflows/apdm-phase10-dataset-existence-measurement.yml'
       - 'pod-provider/backend/config/config.js'
-      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.js'
-      - 'pod-provider/backend/middlewares/apdm-local-delivery-dataset-exist-memo.js'
+      - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
+      - 'pod-provider/backend/middlewares/apdm-local-delivery-dataset-exist-memo.mts'
       - 'pod-provider/backend/moleculer.config.js'
       - 'pod-provider/backend/scripts/apdm-phase10-compare.js'
       - 'pod-provider/backend/scripts/apdm-phase10-validate-environment.js'
@@ -27,8 +27,8 @@ on:
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery.js'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js'
-      - 'pod-provider/backend/tests/apdm-phase7-phase10-hardening.test.js'
-      - 'pod-provider/backend/tests/apdm-phase10-environment-provenance.test.js'
+      - 'pod-provider/backend/tests/apdm-phase7-phase10-hardening.test.ts'
+      - 'pod-provider/backend/tests/apdm-phase10-environment-provenance.test.ts'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker/backend.dockerfile'
 

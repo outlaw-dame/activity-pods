@@ -6,18 +6,18 @@
  * No automatic lease takeover, failed-state reuse, or response/token replay:
  * a network timeout can follow an irreversible WebID/DID operation.
  */
-import helperConfig from '../../utils/paper-hosted-helper-config.js';
+import helperConfig from '../../utils/paper-hosted-helper-config.mts';
 import { Pool } from 'pg';
 import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { verifyScopedDatasetClaimMaterial, verifyExpiredScopedDatasetClaim, recoverExpiredScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
-import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import transportLoader from '../../utils/paper-hosted-helper-transport.mts';
 import { listenHostedIssuer, makeHostedIssuerClient } from './hosted-issuer-https.mjs';
 import { makeHostedCoordinatorProtocol } from './hosted-coordinator-protocol.mjs';
 import {makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
-import peerChannel from '../../utils/paper-hosted-peer-channel.js';
+import peerChannel from '../../utils/paper-hosted-peer-channel.mts';
 import {listenHostedPeer} from './hosted-peer-https.mjs';
-import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.mts';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
 import wire from '../../services/utils/atproto-account-coordinator-client.mts';

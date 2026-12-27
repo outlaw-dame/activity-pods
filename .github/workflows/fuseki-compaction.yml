@@ -10,7 +10,7 @@ on:
     paths:
       - 'pod-provider/docker/fuseki/**'
       - 'pod-provider/scripts/fuseki-compaction-test.sh'
-      - 'pod-provider/backend/tests/fuseki-compaction-recovery.test.js'
+      - 'pod-provider/backend/tests/fuseki-compaction-recovery.test.ts'
       - 'pod-provider/scripts/fuseki-runtime-test.sh'
       - 'pod-provider/fuseki/**'
       - 'pod-provider/docker-compose.yml'

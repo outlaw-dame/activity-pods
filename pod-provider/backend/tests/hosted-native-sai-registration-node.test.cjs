@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const mode = require('../utils/paper-release-mode');
+const mode = require('../utils/paper-release-mode.mts').default;
 const { normalizeHostedManifest, HOSTED_GROUP_RIGHTS: rights } = require('../candidates/hosted-sai-manifest');
 const { makeHostedNativeSaiRegistration } = require('../candidates/hosted-native-sai-registration.cjs');
 const provider = 'https://provider.example', app = 'https://app.example/app';

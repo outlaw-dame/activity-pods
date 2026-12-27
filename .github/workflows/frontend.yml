@@ -40,6 +40,9 @@ jobs:
             git --no-pager diff -- yarn.lock | sed -n '1,240p'
           fi
 
+      - name: Type-check
+        run: yarn typecheck
+
       - name: Run tests
         run: yarn test --runInBand
 

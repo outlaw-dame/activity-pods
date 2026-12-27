@@ -1,8 +1,8 @@
 /** Shared owner-only provider role configuration. Service factories select
  * fixed login names and file keys, never request parameters. */
 import crypto from 'node:crypto';
-import mode from '../../utils/paper-release-mode.js';
-import scope from '../../utils/paper-deployment-scope.js';
+import mode from '../../utils/paper-release-mode.mts';
+import scope from '../../utils/paper-deployment-scope.mts';
 const digest=x=>crypto.createHash('sha256').update(x,'utf8').digest('hex');
 function deny(){throw Object.assign(Error('Hosted provider role configuration refused'),{code:'HOSTED_PROVIDER_ROLE_CONFIG_REFUSED',retryable:false});}
 function exact(o,keys){return o&&Object.getPrototypeOf(o)===Object.prototype&&Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));}

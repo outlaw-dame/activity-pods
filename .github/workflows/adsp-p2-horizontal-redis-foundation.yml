@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/moleculer.config.js'
       - 'pod-provider/backend/scripts/run-moleculer-fabric.js'
       - 'pod-provider/backend/scripts/proof-adsp-p2-horizontal-pod-cells.js'
-      - 'pod-provider/backend/tests/moleculer-fabric.test.js'
+      - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
       - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/docker/ecosystem.config.js'
       - 'pod-provider/docker-compose-test.yml'

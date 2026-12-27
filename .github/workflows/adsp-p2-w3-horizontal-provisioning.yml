@@ -13,9 +13,9 @@ on:
       - 'pod-provider/backend/scripts/adsp-p2-w3-remote-origin-fixture.js'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/patch-semapps-ldp-special-endpoint-race.js'
-      - 'pod-provider/backend/tests/adsp-p2-w3-horizontal-provisioning-proof.test.js'
-      - 'pod-provider/backend/tests/adsp-p2-w3-companion.test.js'
-      - 'pod-provider/backend/tests/patch-semapps-ldp-special-endpoint-race.test.js'
+      - 'pod-provider/backend/tests/adsp-p2-w3-horizontal-provisioning-proof.test.ts'
+      - 'pod-provider/backend/tests/adsp-p2-w3-companion.test.ts'
+      - 'pod-provider/backend/tests/patch-semapps-ldp-special-endpoint-race.test.ts'
       - 'pod-provider/docker-compose-adsp-p2-horizontal.yml'
       - 'pod-provider/docker-compose-adsp-p2-w3-external.yml'
       - 'pod-provider/backend/moleculer.config.js'
@@ -72,9 +72,9 @@ jobs:
             --package=esbuild-jest@0.5.0 \
             -- \
             jest --config ../../jest.config.js --testEnvironment=node --runInBand \
-              tests/adsp-p2-w3-horizontal-provisioning-proof.test.js \
-              tests/adsp-p2-w3-companion.test.js \
-              tests/patch-semapps-ldp-special-endpoint-race.test.js
+              tests/adsp-p2-w3-horizontal-provisioning-proof.test.ts \
+              tests/adsp-p2-w3-companion.test.ts \
+              tests/patch-semapps-ldp-special-endpoint-race.test.ts
 
       - name: Build production backend image once
         run: |

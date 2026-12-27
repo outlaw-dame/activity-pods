@@ -1,6 +1,6 @@
 // Process-local candidate, deliberately not registered as a Moleculer action
 // or HTTP route until the independent creation/completion boundary exists.
-import paperReleaseMode from '../../utils/paper-release-mode.js';
+import paperReleaseMode from '../../utils/paper-release-mode.mts';
 import {prepareCoordinatedSignupGrant} from './atproto-account-coordinated-signup.mts';
 import type {SignupContext,UnifiedAccountApi} from './atproto-account-coordinated-signup.mts';
 

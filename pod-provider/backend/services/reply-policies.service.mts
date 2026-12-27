@@ -107,7 +107,8 @@ export const ReplyPoliciesService = {
       dereferenceItems: true,
       sortPredicate: PUBLISHED_PREDICATE,
       sortOrder: DESC_ORDER,
-      permissions: {}
+      // As SemApps' own replies collections: anyone may read it, and each reply is checked with the reader's rights.
+      permissions: { anon: { read: true } }
     }
   },
 

@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
 const {execFileSync}=require('node:child_process');
 const path=require('node:path');
-const mode=require('../utils/paper-release-mode');
+const mode=require('../utils/paper-release-mode.mts').default;
 const operator=crypto.generateKeyPairSync('ed25519');
 const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
 const now=Math.floor(Date.now()/1000),hex='a'.repeat(64);

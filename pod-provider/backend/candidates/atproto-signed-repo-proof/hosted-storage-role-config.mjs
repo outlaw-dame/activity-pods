@@ -1,7 +1,7 @@
 /** Owner-only signed native and protected storage role configuration.
  * Fixed role selects the file names and credential; never caller input. */
 import crypto from 'node:crypto';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
 function deny(){throw Object.assign(Error('Hosted storage role configuration refused'),{code:'HOSTED_STORAGE_ROLE_CONFIG_REFUSED',retryable:false});}
 export function loadHostedStorageRoleConfig(role,env=process.env){

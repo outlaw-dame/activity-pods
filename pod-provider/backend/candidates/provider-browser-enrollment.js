@@ -1,5 +1,5 @@
 'use strict';
-const { isHostedStaging } = require('../utils/paper-release-mode');
+const { isHostedStaging } = require('../utils/paper-release-mode.mts');
 const { normalizeHostedManifest, assertHostedGroupApproval } = require('./hosted-sai-manifest');
 
 // Restricted enrollment only. No normal JWT, identity creation or completion.

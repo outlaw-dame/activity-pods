@@ -1,5 +1,5 @@
 // Issues Solid-OIDC ID tokens through a real oidc-provider token endpoint, for
-// tests/patch-oidc-provider-solid-token.test.js. Run as a separate Node process because oidc-provider is
+// tests/patch-oidc-provider-solid-token.test.ts. Run as a separate Node process because oidc-provider is
 // ES-module-only and Jest cannot import it without --experimental-vm-modules.
 //
 //   node oidc-provider-solid-token-issue.mjs <oidc-provider package root> <dpop|nodpop|plan JSON>

@@ -8,7 +8,7 @@
  * credential. The caller must run it in a separate, least-privileged
  * issuer process; ordinary SemApps providers cannot import a signing key.
  */
-import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.mts';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
 import {signScopedDatasetClaim} from './dataset-claim-codec.mjs';

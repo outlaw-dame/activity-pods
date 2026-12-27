@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
 import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
 import signup from '../../services/utils/atproto-account-coordinated-signup.mts';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import identity from '../../services/utils/signup-identity-provisioning.mts';
 import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
 const require=createRequire(import.meta.url);

@@ -22,15 +22,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import { performance } from 'perf_hooks';
-import { createRequire } from 'node:module';
-
-// apdm-phase11-query-attribution is still CommonJS. require() reads its exports however they are written; a named
-// ESM import would depend on Node spotting them in a `module.exports = { ... }` list.
-const require = createRequire(import.meta.url);
-const { classifyQueryOperation, normalizeQueryShape } = require('./apdm-phase11-query-attribution.js') as {
-  classifyQueryOperation: (query: unknown) => string;
-  normalizeQueryShape: (query: unknown) => string;
-};
+import { classifyQueryOperation, normalizeQueryShape } from './apdm-phase11-query-attribution.mts';
 
 export interface FanoutCallPathProfileOptions {
   enabled?: unknown;

@@ -28,8 +28,8 @@ interface FrontendConfigContext {
 }
 
 // Colours the frontend theme falls back to when none is configured (the documented example values).
-export const DEFAULT_COLOR_PRIMARY = '#899a44';
-export const DEFAULT_COLOR_SECONDARY = '#314a62';
+export const DEFAULT_COLOR_PRIMARY = '#7954f5';
+export const DEFAULT_COLOR_SECONDARY = '#373737';
 
 const COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
@@ -76,7 +76,7 @@ export function frontendConfigScript(config: typeof CONFIG): string {
     DEFAULT_LOCALE: setting(config.DEFAULT_LOCALE),
     ENABLE_GROUPS: config.ENABLE_GROUPS === true,
     BACKEND_URL: setting(config.BASE_URL),
-    // The address the app lives at. An app opened anywhere else moves there (frontend/src/canonicalAddress.js).
+    // The address the app lives at. An app opened anywhere else moves there (frontend/src/canonicalAddress.ts).
     APP_URL: setting(config.FRONTEND_URL),
     PROVIDER_APPS: appUris(config.PROVIDER_APPS),
     MAPBOX_ACCESS_TOKEN: setting(config.MAPBOX_ACCESS_TOKEN),

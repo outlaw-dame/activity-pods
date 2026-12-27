@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import mode from '../../utils/paper-release-mode.js';
+import mode from '../../utils/paper-release-mode.mts';
 import {createStorageRoot} from '../../services/utils/solid-storage-root.mts';
 const require=createRequire(import.meta.url);
 const handler=(schema,name)=>{

@@ -343,9 +343,10 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
     if (
       !fediseerSourceDomainsInput.trim() &&
       Array.isArray(fediseerStatus?.sourceDomains) &&
-      fediseerStatus.sourceDomains.length > 0
+      // Array.isArray above only holds when fediseerStatus is set.
+      fediseerStatus!.sourceDomains.length > 0
     ) {
-      setFediseerSourceDomainsInput(fediseerStatus.sourceDomains.join(', '));
+      setFediseerSourceDomainsInput(fediseerStatus!.sourceDomains.join(', '));
     }
   }, [fediseerSourceDomainsInput, fediseerStatus]);
 

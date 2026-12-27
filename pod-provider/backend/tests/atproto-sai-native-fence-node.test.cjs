@@ -47,6 +47,7 @@ const authorizationStubs = {
   '../utils/sai-native-records.mts': require('../services/utils/sai-native-records.mts'),
   '../utils/collective-special-rights.mts': { isGroupRight: () => false },
   '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
+  '../../utils/app-creator-rights.mts': require('../utils/app-creator-rights.mts'),
   '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
   '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } }
 };

@@ -42,7 +42,7 @@ interface RepairContext {
 }
 /** The parts of the service the actions use. */
 interface RepairServiceThis {
-  logger: { info: (message: string) => void; error: (message: string) => void };
+  logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
 }
 
 // @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
@@ -343,6 +343,40 @@ export const RepairService = {
         this.logger.info(summary);
       }
       return { pods: pods.length, opened, failed };
+    },
+    /**
+     * Applies the current app rights on files and collections (services/sai/access-authorizations.mts) to every app
+     * already installed on the given Pods ('*' for all): each app loses the old grants on the whole files and
+     * collections containers, and joins its groups for what it adds. An app registered or upgraded after this change
+     * gets them anyway; this is for those that were not.
+     */
+    async reconcileAppRights(this: RepairServiceThis, ctx: RepairContext) {
+      const { username } = ctx.params;
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
+      const failed: string[] = [];
+      let apps = 0;
+
+      for (const { webId, username: dataset, deletedAt } of accounts) {
+        if (deletedAt) continue;
+        try {
+          ctx.meta.dataset = dataset;
+          ctx.meta.webId = webId;
+          const container = await ctx.call<Container>('app-registrations.list', { webId });
+          for (const appRegistration of arrayOf(container['ldp:contains'])) {
+            const appUri = appRegistration['interop:registeredAgent'];
+            if (typeof appUri !== 'string') continue;
+            await ctx.call('access-authorizations.reconcileAppRights', { podOwner: webId, appUri });
+            apps += 1;
+          }
+        } catch (e) {
+          failed.push(webId);
+          this.logger.warn(`Could not reconcile the app rights of ${webId}: ${(e as Error).message}`);
+        }
+      }
+      this.logger.info(`Reconciled the rights of ${apps} installed apps, ${failed.length} Pods failed`);
+      return { apps, failed };
     },
     async deleteDoubleNameFromProfiles(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;

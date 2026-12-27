@@ -1,6 +1,6 @@
 import React, { useEffect, useCallback, useState } from 'react';
 import { Link, useTranslate, useNotify } from 'react-admin';
-import { Box, Button } from '@mui/material';
+import { Box, Button, Typography } from '@mui/material';
 import WarningIcon from '@mui/icons-material/Warning';
 import SimpleBox from '../../layout/SimpleBox';
 import useAccessNeeds from '../../hooks/useAccessNeeds';
@@ -71,6 +71,9 @@ const RegistrationScreen = ({ application, accessApp, isTrustedApp }: Registrati
             allowedAccessNeeds={grantedAccessNeedsUris}
             setAllowedAccessNeeds={setGrantedAccessNeedsUris}
           />
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 1, mb: 2 }}>
+            {translate('app.helper.app_uploads')}
+          </Typography>
         </>
       )}
       <Box display="flex" justifyContent="end">

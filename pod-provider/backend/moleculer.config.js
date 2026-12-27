@@ -8,6 +8,7 @@ const { SessionLifetimeMiddleware } = require('./middlewares/session-lifetime.mt
 const { OidcTokenFenceMiddleware } = require('./middlewares/oidc-token-fence.mts');
 const { PodAccessMiddleware } = require('./middlewares/pod-access.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
+const { AppCreatorRightsMiddleware } = require('./middlewares/app-creator-rights.mts');
 const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
 const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
@@ -238,6 +239,8 @@ function createPodCellMiddlewares() {
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // An app reads and changes only the files and collections it adds, through its group for the Pod.
+    AppCreatorRightsMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // WebACL write checks for LDP PUT/PATCH/DELETE/POST over HTTP (SemApps 1.3.6 left them to Fuseki secure datasets,
     // which our plain Pod datasets never use). Off switch: APODS_LDP_WRITE_CHECKS=false.
     LdpWritePermissionsMiddleware(),

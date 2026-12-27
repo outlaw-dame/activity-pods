@@ -229,7 +229,9 @@ export default {
       create_social_group: 'Créer des communautés sociales via mon fournisseur',
       read_social_groups: 'Lire les communautés auxquelles je peux accéder',
       create_wac_group: 'Créer et gérer des groupes de permissions',
-      create_collection: 'Créer et gérer des collections',
+      create_collection: 'Créer des collections',
+      create_collection_help:
+        "Elle ne voit et ne modifie que les collections qu'elle crée, pas vos abonnés, vos signets ni vos autres collections.",
       update_webid: 'Modifier mon identité (WebId)',
       write_blocks: 'Bloquer et débloquer des comptes pour moi, sur tous les réseaux',
       write_blocks_help:
@@ -304,6 +306,8 @@ export default {
       authorize_register: "Pour être utilisée, l'application requiert les autorisations suivantes",
       authorize_upgrade:
         "L'application a été mise à jour et requiert maintenant les nouvelles autorisations ci-dessous",
+      app_uploads:
+        "Une application qui peut utiliser vos données peut aussi envoyer des photos et des vidéos dans votre espace. Elle ne voit et ne modifie que les fichiers et les collections qu'elle a ajoutés, et n'y a plus accès quand vous la retirez.",
       invite_text_logged_out:
         "Un espace personnel est l'endroit où vous stockez vos données. Tout comme les comptes email, il est décentralisé, ce qui vous permet de choisir un fournisseur de confiance. Au lieu de créer un nouveau compte pour chaque nouvelle application, vous pourrez utiliser le même compte. Les applications compatibles stockeront les données dans votre espace.",
       invite_text_logged_in:

@@ -26,7 +26,7 @@ export const FilesService = {
     typeIndex: 'public',
     // MimeTypesMixin settings
     mimeTypes: {
-      accepted: ['image/*', 'video/*']
+      accepted: ['image/*', 'video/*', 'audio/*', 'text/vtt']
     }
   }
 };

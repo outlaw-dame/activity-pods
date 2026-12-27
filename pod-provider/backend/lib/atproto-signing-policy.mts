@@ -1093,9 +1093,13 @@ const SERVICE_REF_AUD_RE =
 /**
  * app.bsky.feed.getFeedSkeleton: a custom feed that picks posts for its reader ("Mutuals", "For You") is told who
  * reads by a token addressed to the feed's own server, which the AppView hands on (reference PDS: getFeed). Anyone may
- * run a feed, so this one method is signed for any bare DID. All such a token can do is ask that server for a feed.
+ * run a feed, so this method is signed for any bare DID. All such a token can do is ask that server for a feed.
+ *
+ * app.bsky.feed.sendInteractions goes to the same servers: what a reader tells a feed about its posts, such as "show
+ * less like this". All such a token can do is tell that server so.
  */
 export const FEED_SKELETON_LXM = 'app.bsky.feed.getFeedSkeleton';
+export const FEED_INTERACTIONS_LXM = 'app.bsky.feed.sendInteractions';
 
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
@@ -1140,7 +1144,7 @@ export function buildServiceAuthSigningInput({
     if (typeof aud !== 'string' || !SERVICE_REF_AUD_RE.test(aud) || aud.length > 400) {
       fail('A managed space access check is signed only for a did#serviceId service', 'SERVICE_NOT_ALLOWED', 403);
     }
-  } else if (lxm === FEED_SKELETON_LXM) {
+  } else if (lxm === FEED_SKELETON_LXM || (lxm === FEED_INTERACTIONS_LXM && !audiences.includes(aud as string))) {
     if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud) || aud === SERVICE_AUTH_CHAT_AUDIENCE) {
       fail('A feed token is signed only for the DID of a feed server', 'SERVICE_NOT_ALLOWED', 403);
     }

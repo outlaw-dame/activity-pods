@@ -110,6 +110,10 @@ describe('the approval page', () => {
     expect(describePermissions('atproto repo:app.bsky.feed.post?action=create&action=update')[1]).toBe(
       'Create and update posts for me'
     );
+    expect(describePermissions('atproto repo:app.bsky.feed.generator')[1]).toBe('Publish, edit and delete feeds as me');
+    expect(describePermissions('atproto repo:app.bsky.feed.generator?action=create&action=delete')[1]).toBe(
+      'Publish and delete feeds as me'
+    );
     // Without both create and delete, the actions are named as they are.
     expect(describePermissions('atproto repo:app.bsky.graph.follow?action=create')[1]).toBe('Create follows for me');
   });

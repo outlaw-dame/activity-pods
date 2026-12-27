@@ -745,9 +745,15 @@ interface LabelerCatalogEntry {
   directoryRank?: number;
 }
 
-/** What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. */
+/**
+ * What an app acting for the owner needs to read, or to change, the owner's saved and pinned feeds. They are an entry
+ * of the owner's preferences, so the scopes that open those do too, as for followed hashtags: the authorisation
+ * screen can grant only these, and the feed scopes are for an app the owner lets do nothing else.
+ */
 const READ_FEEDS = 'read:feeds';
 const WRITE_FEEDS = 'write:feeds';
+const MAY_READ_FEEDS = [READ_FEEDS, 'read:moderation'];
+const MAY_WRITE_FEEDS = [WRITE_FEEDS, 'write:moderation'];
 
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
@@ -4040,8 +4046,8 @@ export const UserSettingsApiService = {
      * in the account's private ATProto preferences), so Memory and Bluesky apps agree.
      */
     async listSavedFeeds(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      // The owner's own session, or an app acting for the owner with read:feeds (or write:feeds).
-      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, READ_FEEDS);
+      // The owner's own session, or an app acting for the owner with one of MAY_READ_FEEDS.
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, MAY_READ_FEEDS);
       const result = await this.callSavedFeeds<{ items?: unknown }>(ctx, 'atproto.block-enforcement.getSavedFeeds', {
         ownerUri: ownerWebId
       });
@@ -4050,8 +4056,8 @@ export const UserSettingsApiService = {
 
     /** Save, pin, unpin ({ type, value, pinned }) or remove ({ type, value, remove: true }) one feed. */
     async updateSavedFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      // The owner's own session, or an app acting for the owner with write:feeds.
-      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, WRITE_FEEDS);
+      // The owner's own session, or an app acting for the owner with one of MAY_WRITE_FEEDS.
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, MAY_WRITE_FEEDS);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const type = input.type;
       const value = typeof input.value === 'string' ? input.value.trim() : '';

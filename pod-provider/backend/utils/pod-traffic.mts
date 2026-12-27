@@ -20,6 +20,8 @@ import { providerInvitationRedis } from './provider-invitations.mts';
 export const TRAFFIC_KEY_PREFIX = 'apods:traffic:';
 export const TRAFFIC_SINCE_KEY = 'apods:traffic-since';
 export const TRAFFIC_DAY_KEY_PREFIX = 'apods:traffic-day:';
+/** The first day with a total: hours were counted before days were kept. */
+export const TRAFFIC_FIRST_DAY_KEY = 'apods:traffic-first-day';
 export const TRAFFIC_HOURS = 24;
 export const TRAFFIC_DAYS = 30;
 const HOUR_MS = 3_600_000;
@@ -73,6 +75,7 @@ async function keepDay(client: TrafficRedis, day: string): Promise<void> {
   if (sent + received < (Number(kept[0]) || 0) + (Number(kept[1]) || 0)) return;
   await client
     .multi()
+    .set(TRAFFIC_FIRST_DAY_KEY, day, 'NX')
     .hset(key, ':sent', String(sent), ':received', String(received))
     .expire(key, KEEP_DAY_SECONDS)
     .exec();
@@ -122,6 +125,8 @@ export function createTrafficMeter({
   let pending = new Map<string, Map<string, number>>();
   let timer: NodeJS.Timeout | null = null;
   let writing: Promise<void> = Promise.resolve();
+  /** Days whose hours changed since their total was kept. */
+  const unkept = new Set<string>();
 
   const add = (key: string, field: string, bytes: number, into = pending) => {
     let hour = into.get(key);
@@ -135,7 +140,7 @@ export function createTrafficMeter({
   };
 
   const write = async () => {
-    if (pending.size === 0) return;
+    if (pending.size === 0 && unkept.size === 0) return;
     const batch = pending;
     pending = new Map();
     let client: TrafficRedis;
@@ -153,12 +158,21 @@ export function createTrafficMeter({
       for (const [key, fields] of batch) for (const [field, bytes] of fields) add(key, field, bytes);
       return;
     }
+    for (const key of batch.keys()) unkept.add(key.slice(TRAFFIC_KEY_PREFIX.length, -3));
     try {
-      const days = new Set([...batch.keys()].map(key => key.slice(TRAFFIC_KEY_PREFIX.length, -3)));
-      for (const day of days) await keepDay(client, day);
+      for (const day of unkept) {
+        await keepDay(client, day);
+        unkept.delete(day);
+      }
     } catch {
-      // The hours are saved, and the next write adds them up again.
+      // The hours are saved; the day is added up again soon, also when no request comes.
+      flushLater();
     }
+  };
+  const flushLater = () => {
+    if (timer) return;
+    timer = setTimeout(() => void flush(), flushMs);
+    timer.unref();
   };
   const flush = (): Promise<void> => {
     if (timer) clearTimeout(timer);
@@ -202,10 +216,7 @@ export function createTrafficMeter({
         add(key, ':sent', sent);
         add(key, ':received', received);
         if (pod && res.statusCode < 400) add(key, pod, sent + received);
-        if (!timer) {
-          timer = setTimeout(() => void flush(), flushMs);
-          timer.unref();
-        }
+        flushLater();
       });
     }
   };
@@ -230,7 +241,7 @@ export interface Traffic {
   averagePerHour: number;
   /** Bytes per hour of each Pod, oldest first. */
   pods: Map<string, number[]>;
-  /** The last 30 days, today included, oldest first; null for a day before anything was measured. */
+  /** The last 30 days, today included, oldest first; null for a day before totals were kept. */
   days: (TrafficDay | null)[];
 }
 
@@ -247,10 +258,11 @@ export async function readTraffic({
   const starts = Array.from({ length: TRAFFIC_HOURS }, (_, index) => first + index * HOUR_MS);
   const hashes = await Promise.all(starts.map(start => client.hgetall(trafficKey(start))));
   const today = Math.floor(at / DAY_MS) * DAY_MS;
+  const firstDay = Date.parse((await client.get(TRAFFIC_FIRST_DAY_KEY)) ?? '');
   const days = await Promise.all(
     Array.from({ length: TRAFFIC_DAYS }, async (_, index): Promise<TrafficDay | null> => {
       const start = today - (TRAFFIC_DAYS - 1 - index) * DAY_MS;
-      if (start + DAY_MS <= since) return null;
+      if (!(start >= firstDay)) return null;
       const [sent, received] = await client.hmget(trafficDayKey(start), ':sent', ':received');
       return { at: new Date(start).toISOString(), sent: Number(sent) || 0, received: Number(received) || 0 };
     })

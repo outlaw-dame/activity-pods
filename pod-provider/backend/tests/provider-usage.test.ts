@@ -28,7 +28,7 @@ const NOW = Date.parse('2026-12-27T14:30:00Z');
 function fakeRedis() {
   const hashes = new Map<string, Map<string, string>>();
   const strings = new Map<string, string>();
-  const state = { down: false };
+  const state = { down: false, failing: '' };
   const hash = (key: string) => hashes.get(key) ?? hashes.set(key, new Map()).get(key)!;
   const client = {
     get: async (key: string) => strings.get(key) ?? null,
@@ -36,16 +36,19 @@ function fakeRedis() {
     hmget: async (key: string, ...fields: string[]) => fields.map(field => hashes.get(key)?.get(field) ?? null),
     multi() {
       const steps: (() => void)[] = [];
+      const keys: string[] = [];
       const multi = {
         hincrby: (key: string, field: string, by: number) =>
           step(() => hash(key).set(field, String(Number(hash(key).get(field) ?? 0) + by))),
         hset: (key: string, ...pairs: string[]) =>
+          keys.push(key) &&
           step(() => pairs.forEach((value, i) => i % 2 && hash(key).set(pairs[i - 1] as string, value))),
         set: (key: string, value: string) => step(() => strings.has(key) || strings.set(key, value)),
         del: (key: string) => step(() => hashes.delete(key)),
         expire: () => multi,
         exec: async () => {
-          if (state.down) throw new Error('Connection is closed.');
+          if (state.down || (state.failing && keys.some(key => key.startsWith(state.failing))))
+            throw new Error('Connection is closed.');
           steps.forEach(run => run());
         }
       };
@@ -185,6 +188,27 @@ describe('the traffic meter', () => {
     expect(alice[22]).toBeGreaterThan(50_000);
     expect(alice[23]).toBeGreaterThan(50_000);
     await expect(readTraffic({ redis: fakeRedis().connect })).resolves.toBeNull();
+  });
+
+  test('adds up a day again when that failed, without a new request', async () => {
+    const day = trafficDayKey(NOW);
+    now = NOW + HOUR;
+    const before = Number(redis.hashes.get(day)?.get(':sent'));
+    redis.state.failing = 'apods:traffic-day:';
+    await send('/alice/photo');
+    await meter.flush();
+    expect(Number(redis.hashes.get(day)?.get(':sent'))).toBe(before);
+    redis.state.failing = '';
+    await meter.flush();
+    expect(Number(redis.hashes.get(day)?.get(':sent'))).toBeGreaterThan(before + 50_000);
+  });
+
+  test('has no days from before their totals were kept', async () => {
+    const hourly = fakeRedis();
+    const client = await hourly.connect();
+    await client.multi().set('apods:traffic-since', '2026-12-01T00:00:00Z').exec();
+    const { days } = await readTraffic({ redis: hourly.connect, now: () => NOW });
+    expect(days.every((day: unknown) => day === null)).toBe(true);
   });
 
   test('keeps a day after its hours are gone, and shows a measured day without requests as zero', async () => {

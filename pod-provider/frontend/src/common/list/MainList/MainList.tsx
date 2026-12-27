@@ -3,6 +3,7 @@ import { useTranslate, getFieldLabelTranslationArgs, useRecordContext, useResour
 import { Box } from '@mui/material';
 import makeStyles from '@mui/styles/makeStyles';
 import LargeLabel from './LargeLabel';
+import { colors } from '../../../config/tokens';
 import type { ComponentType, ReactNode } from 'react';
 import type { ReactElement } from 'react';
 
@@ -13,7 +14,7 @@ const useStyles = makeStyles(() => ({
   divider: {
     paddingTop: 5,
     paddingBottom: 20,
-    borderBottom: '1px lightgrey solid',
+    borderBottom: `1px solid ${colors.dark10}`,
     '&:last-child': {
       borderBottom: 'none'
     }

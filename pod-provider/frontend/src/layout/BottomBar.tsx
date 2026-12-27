@@ -29,9 +29,9 @@ const useStyles = makeStyles((theme: Theme) => ({
     }
   },
   selected: {
-    color: 'black',
+    color: theme.palette.black.main,
     '& svg': {
-      fill: 'black'
+      fill: theme.palette.black.main
     }
   }
 }));

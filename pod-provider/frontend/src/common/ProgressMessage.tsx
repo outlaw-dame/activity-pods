@@ -1,6 +1,7 @@
 import React from 'react';
 import { useTranslate } from 'react-admin';
 import { Typography, Box, CircularProgress } from '@mui/material';
+import { colors } from '../config/tokens';
 
 const ProgressMessage = ({ message }: { message: string }) => {
   const translate = useTranslate();
@@ -13,12 +14,11 @@ const ProgressMessage = ({ message }: { message: string }) => {
       sx={{
         minHeight: '100vh',
         px: 2,
-        background:
-          'radial-gradient(circle at 14% 10%, rgba(91,87,229,0.12), transparent 45%), linear-gradient(180deg, #f5f7fb 0%, #eef2f9 100%)'
+        background: colors.backdrop
       }}
     >
       <CircularProgress size={88} thickness={4.8} sx={{ mb: 3, color: 'primary.main' }} />
-      <Typography align="center" sx={{ fontSize: 16, fontWeight: 600, color: '#2D2D2D' }}>
+      <Typography align="center" sx={{ fontSize: 16, fontWeight: 600, color: colors.dark }}>
         {translate(message)}
       </Typography>
     </Box>

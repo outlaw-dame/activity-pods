@@ -159,7 +159,7 @@ export const TagFormContent = () => {
                   }}
                   label={translate('app.tag.remove_members')}
                   disabled={isLoading}
-                  sx={{ color: 'red' }}
+                  sx={{ color: 'error.main' }}
                 >
                   <DeleteIcon />
                 </Button>

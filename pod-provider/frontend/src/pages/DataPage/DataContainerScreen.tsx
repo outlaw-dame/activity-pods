@@ -22,10 +22,11 @@ import ListView from '../../layout/ListView';
 import ResourceCard from '../../common/cards/ResourceCard';
 import BackButton from '../../common/buttons/BackButton';
 import { arrayOf } from '../../utils';
+import { colors } from '../../config/tokens';
 
 const useStyles = makeStyles(() => ({
   listItem: {
-    backgroundColor: 'white',
+    backgroundColor: colors.card,
     padding: 0,
     marginBottom: 8,
     boxShadow: '0px 2px 1px -1px rgb(0 0 0 / 20%), 0px 1px 1px 0px rgb(0 0 0 / 14%), 0px 1px 3px 0px rgb(0 0 0 / 12%)'

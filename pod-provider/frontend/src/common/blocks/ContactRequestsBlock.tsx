@@ -19,7 +19,7 @@ const useStyles = makeStyles((theme: Theme) => ({
     }
   },
   title: {
-    borderBottom: '1px lightgrey solid',
+    borderBottom: `1px solid ${theme.palette.divider}`,
     padding: 12
   },
   list: {
@@ -31,7 +31,7 @@ const useStyles = makeStyles((theme: Theme) => ({
     fontWeight: 'bold',
     lineHeight: 2,
     marginRight: 6,
-    color: 'black'
+    color: theme.palette.black.main
   },
   avatar: {
     width: 42,

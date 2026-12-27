@@ -55,7 +55,8 @@ const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-col
 const { CollectionReadAccessMiddleware } = require('./middlewares/collection-read-access.mts');
 const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
 const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
-const { OutboxPostCountMiddleware } = require('./middlewares/outbox-post-count.mts');
+const { CollectionTotalsMiddleware } = require('./middlewares/collection-totals.mts');
+const { StoredPostCopyReadMiddleware } = require('./middlewares/stored-post-copy-read.mts');
 const { PostEditHistoryMiddleware } = require('./middlewares/post-edit-history.mts');
 const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
@@ -168,8 +169,8 @@ function createPodCellMiddlewares() {
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     // WebAclMiddleware leaves collections to the triplestore, which checks no rights. Keep it before AppControl.
     CollectionReadAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
-    // How many posts an account has, on its outbox. Before AppControl too, which decides whom an app reads it as.
-    OutboxPostCountMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.OUTBOX_POST_COUNT }),
+    // How many items a collection has, and posts an account. Before AppControl too, which decides whom an app reads as.
+    CollectionTotalsMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.COLLECTION_TOTALS }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
     // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
     // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.
@@ -217,6 +218,9 @@ function createPodCellMiddlewares() {
     FeaturePolicyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // A fragment of a Pod's own document (<actor>#main-key) is local to that Pod, not another server's resource.
     LocalFragmentMiddleware(),
+    // The copy of a post kept in its Create reads as deleted once the post is, and otherwise says which post it is.
+    // Before the next one, so inside it. Off switch: POD_STORED_POST_COPY_READ=false.
+    StoredPostCopyReadMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Other servers read posts with the full public address and a published date, as Mastodon serves them.
     FederationWireReadMiddleware(),
     AuthorAttributionMiddleware(),

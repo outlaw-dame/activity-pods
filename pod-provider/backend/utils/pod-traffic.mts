@@ -10,7 +10,8 @@
  * Not seen here: open WebSockets, media the CDN serves, and what the federation server sends and receives itself.
  *
  * Counts are added up in memory and written to Redis every 30 seconds, one hash per hour that is kept a little over a
- * day. A crash loses those seconds at most. Without Redis the card says it can't be read, and nothing else depends on it.
+ * day. A crash loses those seconds at most, and so does a shutdown while Redis doesn't answer: the last write gets half a
+ * second (stop). Without Redis the card says it can't be read, and nothing else depends on it.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
@@ -22,6 +23,8 @@ export const TRAFFIC_HOURS = 24;
 const HOUR_MS = 3_600_000;
 const KEEP_SECONDS = 26 * 3600;
 const FLUSH_MS = 30_000;
+/** How long a shutdown waits for the last write. The process manager kills the server 1.6 s after asking it to stop. */
+const STOP_MS = 500;
 /** Pod names kept per hour between two writes; past it, requests count only in the total. */
 const MAX_PODS = 10_000;
 /** Hours kept in memory while Redis is down. */
@@ -65,6 +68,8 @@ export function requestSize(req: IncomingMessage): number {
 export interface TrafficMeter {
   track: (req: IncomingMessage, res: ServerResponse) => void;
   flush: () => Promise<void>;
+  /** The last write before the server stops; false when it didn't end in time. Never waits longer than that. */
+  stop: () => Promise<boolean>;
 }
 
 /** Counts the requests to `baseUrl`'s host and its subdomains (a Pod's handle). */
@@ -72,12 +77,14 @@ export function createTrafficMeter({
   baseUrl,
   redis = sharedRedis,
   now = () => Date.now(),
-  flushMs = FLUSH_MS
+  flushMs = FLUSH_MS,
+  stopMs = STOP_MS
 }: {
   baseUrl: string;
   redis?: Connect;
   now?: () => number;
   flushMs?: number;
+  stopMs?: number;
 }): TrafficMeter {
   const baseHost = new URL(baseUrl).hostname.toLowerCase();
   // What was already counted on each connection: one carries many requests.
@@ -121,8 +128,19 @@ export function createTrafficMeter({
     return writing;
   };
 
+  const stop = async (): Promise<boolean> => {
+    let limit: NodeJS.Timeout | undefined;
+    const late = new Promise<false>(resolve => {
+      limit = setTimeout(() => resolve(false), stopMs);
+    });
+    const saved = await Promise.race([flush().then(() => true), late]);
+    clearTimeout(limit);
+    return saved;
+  };
+
   return {
     flush,
+    stop,
     track(req, res) {
       const { socket } = req;
       const host = hostOf(req.headers.host);

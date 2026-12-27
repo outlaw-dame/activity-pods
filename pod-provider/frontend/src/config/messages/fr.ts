@@ -277,6 +277,7 @@ export default {
       settings_email: 'Modifier mon mail',
       settings_password: 'Modifier mon mot de passe',
       settings_locale: 'Changer ma langue',
+      settings_appearance: 'Apparence',
       add_contact: 'Demander une mise en relation',
       create_profile: 'Créez votre profil',
       authorize: 'Autorisation requise',
@@ -301,6 +302,10 @@ export default {
       app_permissions: "Permissions de l'application"
     },
     setting: {
+      appearance: 'Apparence',
+      appearance_auto: 'Automatique, comme cet appareil',
+      appearance_light: 'Clair',
+      appearance_dark: 'Sombre',
       profiles: 'Mes profils',
       profile: '%{smart_count} profil |||| %{smart_count} profils',
       private_profile: 'Profil privé',
@@ -423,6 +428,7 @@ export default {
       profile_picture: 'Photo de profil'
     },
     helper: {
+      appearance: 'S’applique uniquement à ce navigateur.',
       adjust_profile_picture:
         'Faites glisser la photo pour la déplacer et utilisez le curseur ou pincez pour zoomer. Le cercle montre ce que les autres verront.',
       profile_picture: 'Touchez le cadre pour choisir une photo sur votre appareil, puis enregistrez.',

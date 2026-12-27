@@ -3,6 +3,7 @@ import { Box, Button, Typography, Paper } from '@mui/material';
 import { useGetIdentity, useTranslate, useRedirect, LocalesMenuButton, useLocaleState } from 'react-admin';
 import { Link as RouterLink } from 'react-router-dom';
 import { availableLocales } from '../config/i18nProvider';
+import { colors } from '../config/tokens';
 import Header from '../common/Header';
 import StorageIcon from '@mui/icons-material/Storage';
 import AppsIcon from '@mui/icons-material/Apps';
@@ -12,27 +13,27 @@ import ChatBubbleOutlineIcon from '@mui/icons-material/ChatBubbleOutline';
 
 const usageItems = [
   {
-    icon: <StorageIcon sx={{ color: '#5B57E5', fontSize: 22 }} />,
+    icon: <StorageIcon sx={{ color: colors.landingIcon, fontSize: 22 }} />,
     titleKey: 'app.steps.1.title',
     textKey: 'app.steps.1.text'
   },
   {
-    icon: <AppsIcon sx={{ color: '#5B57E5', fontSize: 22 }} />,
+    icon: <AppsIcon sx={{ color: colors.landingIcon, fontSize: 22 }} />,
     titleKey: 'app.steps.2.title',
     textKey: 'app.steps.2.text'
   },
   {
-    icon: <LockIcon sx={{ color: '#5B57E5', fontSize: 22 }} />,
+    icon: <LockIcon sx={{ color: colors.landingIcon, fontSize: 22 }} />,
     titleKey: 'app.steps.3.title',
     textKey: 'app.steps.3.text'
   },
   {
-    icon: <PeopleIcon sx={{ color: '#5B57E5', fontSize: 22 }} />,
+    icon: <PeopleIcon sx={{ color: colors.landingIcon, fontSize: 22 }} />,
     titleKey: 'app.steps.4.title',
     textKey: 'app.steps.4.text'
   },
   {
-    icon: <ChatBubbleOutlineIcon sx={{ color: '#5B57E5', fontSize: 22 }} />,
+    icon: <ChatBubbleOutlineIcon sx={{ color: colors.landingIcon, fontSize: 22 }} />,
     titleKey: 'app.steps.5.title',
     textKey: 'app.steps.5.text'
   }
@@ -59,9 +60,9 @@ const HomePage = () => {
       {/* Top minimal header bar */}
       <Box
         sx={{
-          backgroundColor: 'rgba(255,255,255,0.7)',
+          backgroundColor: colors.landingBar,
           backdropFilter: 'blur(4px)',
-          borderBottom: '1px solid rgba(0,0,0,0.06)',
+          borderBottom: `1px solid ${colors.dark10}`,
           py: { xs: 1, sm: 1.25 },
           px: { xs: 1.25, sm: 3 },
           display: { xs: 'flex', sm: 'grid' },
@@ -76,7 +77,7 @@ const HomePage = () => {
           sx={{
             fontWeight: 600,
             fontSize: { xs: 12, sm: 15 },
-            color: '#2D2D2D',
+            color: colors.dark,
             letterSpacing: 0.2,
             textAlign: { xs: 'left', sm: 'center' },
             whiteSpace: 'nowrap',
@@ -100,7 +101,7 @@ const HomePage = () => {
       <Box
         sx={{
           minHeight: 'calc(100vh - 53px)',
-          background: 'radial-gradient(ellipse at 60% 40%, #e8e0d0 0%, #d4c9b5 40%, #c8bcaa 100%)',
+          background: colors.landing,
           backgroundSize: 'cover',
           display: 'flex',
           alignItems: 'center',
@@ -126,7 +127,7 @@ const HomePage = () => {
               sx={{
                 fontSize: { xs: 28, md: 36 },
                 fontWeight: 700,
-                color: '#1a1a1a',
+                color: colors.landingTitle,
                 lineHeight: 1.25,
                 mb: 2
               }}
@@ -138,7 +139,7 @@ const HomePage = () => {
             <Typography
               sx={{
                 fontSize: 13,
-                color: '#4a4a4a',
+                color: colors.landingText,
                 mb: 4,
                 maxWidth: 360,
                 lineHeight: 1.6
@@ -169,14 +170,14 @@ const HomePage = () => {
                 component={RouterLink}
                 to="/login"
                 sx={{
-                  borderColor: '#1a1a1a',
-                  color: '#1a1a1a',
+                  borderColor: colors.landingTitle,
+                  color: colors.landingTitle,
                   borderRadius: 50,
                   px: 3,
                   textTransform: 'none',
                   fontWeight: 600,
                   backgroundColor: 'transparent',
-                  '&:hover': { backgroundColor: 'rgba(0,0,0,0.06)', borderColor: '#1a1a1a' }
+                  '&:hover': { backgroundColor: colors.dark5, borderColor: colors.landingTitle }
                 }}
               >
                 Log-In
@@ -192,20 +193,20 @@ const HomePage = () => {
               maxWidth: 420,
               borderRadius: 4,
               p: 3.5,
-              backgroundColor: '#fff'
+              backgroundColor: colors.card
             }}
           >
-            <Typography sx={{ fontWeight: 700, fontSize: 22, mb: 2.5, color: '#1a1a1a' }}>Usage</Typography>
+            <Typography sx={{ fontWeight: 700, fontSize: 22, mb: 2.5, color: colors.landingTitle }}>Usage</Typography>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               {usageItems.map((item, idx) => (
                 <Box key={idx} sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-start' }}>
                   <Box sx={{ mt: 0.2, flexShrink: 0 }}>{item.icon}</Box>
                   <Box>
-                    <Typography sx={{ fontSize: 13, fontWeight: 600, color: '#1a1a1a', lineHeight: 1.4 }}>
+                    <Typography sx={{ fontSize: 13, fontWeight: 600, color: colors.landingTitle, lineHeight: 1.4 }}>
                       {translate(item.titleKey)}
                     </Typography>
                     {item.textKey && (
-                      <Typography sx={{ fontSize: 12, color: '#6b6b6b', mt: 0.3, lineHeight: 1.5 }}>
+                      <Typography sx={{ fontSize: 12, color: colors.text, mt: 0.3, lineHeight: 1.5 }}>
                         {translate(item.textKey)}
                       </Typography>
                     )}

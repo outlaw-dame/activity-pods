@@ -10,9 +10,8 @@ import { chartPaths, formatBytes, formatShare, sumOfDays } from '../../utils/pro
 import type { History, PodUsage } from '../../utils/providerUsage';
 import { timeAgo } from '../../utils/timeAgo';
 
-// The chart colors of the Figma "dashboard." frames; the text ones are darker, for a contrast of at least 4.5:1.
-const PURPLE = { chart: '#8563f6', text: '#6a45e8' };
-const BLUE = { chart: '#6395f6', text: '#2f66d0' };
+const PURPLE = { chart: colors.chartPurple, line: colors.chartPurpleLine, text: colors.chartPurpleText };
+const BLUE = { chart: colors.chartBlue, line: colors.chartBlueLine, text: colors.chartBlueText };
 type ChartColor = typeof PURPLE;
 
 const WIDTH = 100;
@@ -78,7 +77,7 @@ const UsageChart = ({ levels, from, color, ...curve }: UsageChartProps) => {
               left: 0,
               right: 0,
               top: (1 - at) * CHART_HEIGHT,
-              borderTop: `1px solid ${color.chart}26`
+              borderTop: `1px solid ${color.line}`
             }}
           >
             <Typography component="span" sx={{ ...scaleSx, display: 'block', mt: '1px' }}>

@@ -11,7 +11,8 @@ import i18nProvider from './config/i18nProvider';
 import * as resources from './resources';
 
 import Layout from './layout/Layout';
-import theme from './config/theme';
+import { themes } from './config/theme';
+import { useMode } from './config/colorMode';
 
 import HomePage from './pages/HomePage';
 import DataPage from './pages/DataPage/DataListPage';
@@ -35,6 +36,7 @@ import LoginPage from './pages/LoginPage';
 import NetworkPage from './pages/NetworkPage/NetworkPage';
 import NetworkActorPage from './pages/NetworkPage/NetworkActorPage';
 import NetworkRequestPage from './pages/NetworkPage/NetworkRequestPage';
+import SettingsAppearancePage from './pages/SettingsPage/SettingsAppearancePage';
 import SettingsLocalePage from './pages/SettingsPage/SettingsLocalePage';
 import SettingsProfilesPage from './pages/SettingsPage/ProfilesPage/SettingsProfilesPage';
 import CreateGroupPage from './pages/CreateGroupPage';
@@ -78,99 +80,103 @@ const queryClient = new QueryClient({
   }
 });
 
-const App = () => (
-  <StyledEngineProvider injectFirst>
-    <BrowserRouter>
-      <Admin
-        title={CONFIG.INSTANCE_NAME}
-        authProvider={authProvider}
-        dataProvider={dataProvider}
-        i18nProvider={i18nProvider}
-        loginPage={LoginPage}
-        layout={Layout}
-        theme={theme}
-        store={localStorageStore()}
-        queryClient={queryClient}
-        disableTelemetry
-      >
-        {Object.entries(resourceDefinitions).map(([key, resource]) => (
-          <Resource key={key} name={key} {...resource.config} />
-        ))}
-        <CustomRoutes noLayout>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/u/:id" element={<UserPage />} />
-          <Route path="/r" element={<RedirectPage />} />
-          <Route path="/reset-password" element={<Navigate to="/login?reset_password=1" replace />} />
-          <Route path="/initialize" element={<ProfileCreatePage />} />
-          <Route path="/authorize" element={<AuthorizePage />} />
-          <Route path="/invite/:capability" element={<InvitePage />} />
-          <Route path="/i/:intentType" element={<IntentPage />} />
-          <Route path="/groups">
-            <Route path="create" element={<CreateGroupPage />} />
-          </Route>
-        </CustomRoutes>
-        <CustomRoutes>
-          <Route path="/Profile" element={<Navigate to="/settings/profiles" replace />} />
-          <Route path="/profile" element={<Navigate to="/settings/profiles" replace />} />
-          <Route path="/network">
-            <Route index element={<NetworkPage />} />
-            <Route path="request" element={<NetworkRequestPage />} />
-            <Route path=":webfingerId" element={<NetworkActorPage />} />
-          </Route>
-          <Route path="/apps" element={<ApplicationsPage />} />
-          <Route path="/data">
-            <Route index element={<DataPage />} />
-            <Route path=":resourceUri" element={<DataResourcePage />} />
-          </Route>
-          <Route path="/settings">
-            <Route index element={<SettingsPage />} />
-            <Route path="owner" element={<SettingsOwnerDashboardPage />} />
-            <Route path="provider" element={<SettingsProviderDashboardPage />} />
-            <Route path="profiles">
-              <Route index element={<SettingsProfilesPage />} />
-              <Route path="public" element={<PublicProfilePage />} />
-              <Route path="private" element={<PrivateProfilePage />} />
+const App = () => {
+  const mode = useMode();
+  return (
+    <StyledEngineProvider injectFirst>
+      <BrowserRouter>
+        <Admin
+          title={CONFIG.INSTANCE_NAME}
+          authProvider={authProvider}
+          dataProvider={dataProvider}
+          i18nProvider={i18nProvider}
+          loginPage={LoginPage}
+          layout={Layout}
+          theme={themes[mode]}
+          store={localStorageStore()}
+          queryClient={queryClient}
+          disableTelemetry
+        >
+          {Object.entries(resourceDefinitions).map(([key, resource]) => (
+            <Resource key={key} name={key} {...resource.config} />
+          ))}
+          <CustomRoutes noLayout>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/u/:id" element={<UserPage />} />
+            <Route path="/r" element={<RedirectPage />} />
+            <Route path="/reset-password" element={<Navigate to="/login?reset_password=1" replace />} />
+            <Route path="/initialize" element={<ProfileCreatePage />} />
+            <Route path="/authorize" element={<AuthorizePage />} />
+            <Route path="/invite/:capability" element={<InvitePage />} />
+            <Route path="/i/:intentType" element={<IntentPage />} />
+            <Route path="/groups">
+              <Route path="create" element={<CreateGroupPage />} />
             </Route>
-            <Route path="email" element={<SettingsEmailPage />} />
-            <Route path="password" element={<SettingsPasswordPage />} />
-            <Route path="locale" element={<SettingsLocalePage />} />
-            <Route path="advanced" element={<AdvancedSettingsPage />} />
-            <Route path="export" element={<SettingsExportPage />} />
-            <Route path="delete" element={<SettingsDeletePage />} />
-            <Route path="move" element={<AccountMovePage />} />
-            <Route path="identity" element={<IdentityPage />} />
-            <Route path="import" element={<MastodonImportPage />} />
-            <Route path="moderation" element={<ModerationListsPage />} />
-            <Route path="moderation/reports" element={<OwnerModerationPage />} />
-            <Route path="moderation/strikes" element={<OwnerStrikesPage />} />
-            <Route path="moderation/rules" element={<ModerationPage />} />
-            <Route path="apps" element={<AppPermissionsPage />} />
-            <Route path="trust-sources" element={<TrustSourcesPage />} />
-            <Route path="mrf" element={<MrfControlPage />} />
-            <Route path="mrf/:moduleId" element={<MrfControlPage />} />
-            <Route path="mrf/traces" element={<MrfTraceViewerPage />} />
-            <Route path="mrf/traces/:traceId" element={<MrfTraceViewerPage />} />
-            <Route path="provider/announcements" element={<ProviderAnnouncementsPage />} />
-            <Route path="provider/invitations" element={<ProviderInvitationsPage />} />
-            <Route path="provider/pods" element={<ProviderPodsPage />} />
-            <Route path="provider/audit-log" element={<ProviderAuditLogPage />} />
-            <Route path="provider/moderation" element={<ProviderCrossProtocolModerationPage />} />
-            <Route path="provider/takedowns" element={<ProviderTakedownsPage />} />
-            <Route path="provider/spam" element={<ProviderSpamProtectionPage />} />
-          </Route>
-          <Route path="/group/:groupId">
-            <Route path="settings">
-              <Route index element={<GroupSettingsPage />} />
-              <Route path="profile" element={<PublicProfilePage />} />
+          </CustomRoutes>
+          <CustomRoutes>
+            <Route path="/Profile" element={<Navigate to="/settings/profiles" replace />} />
+            <Route path="/profile" element={<Navigate to="/settings/profiles" replace />} />
+            <Route path="/network">
+              <Route index element={<NetworkPage />} />
+              <Route path="request" element={<NetworkRequestPage />} />
+              <Route path=":webfingerId" element={<NetworkActorPage />} />
+            </Route>
+            <Route path="/apps" element={<ApplicationsPage />} />
+            <Route path="/data">
+              <Route index element={<DataPage />} />
+              <Route path=":resourceUri" element={<DataResourcePage />} />
+            </Route>
+            <Route path="/settings">
+              <Route index element={<SettingsPage />} />
+              <Route path="owner" element={<SettingsOwnerDashboardPage />} />
+              <Route path="provider" element={<SettingsProviderDashboardPage />} />
+              <Route path="profiles">
+                <Route index element={<SettingsProfilesPage />} />
+                <Route path="public" element={<PublicProfilePage />} />
+                <Route path="private" element={<PrivateProfilePage />} />
+              </Route>
+              <Route path="email" element={<SettingsEmailPage />} />
+              <Route path="password" element={<SettingsPasswordPage />} />
+              <Route path="appearance" element={<SettingsAppearancePage />} />
+              <Route path="locale" element={<SettingsLocalePage />} />
+              <Route path="advanced" element={<AdvancedSettingsPage />} />
               <Route path="export" element={<SettingsExportPage />} />
               <Route path="delete" element={<SettingsDeletePage />} />
+              <Route path="move" element={<AccountMovePage />} />
+              <Route path="identity" element={<IdentityPage />} />
+              <Route path="import" element={<MastodonImportPage />} />
+              <Route path="moderation" element={<ModerationListsPage />} />
+              <Route path="moderation/reports" element={<OwnerModerationPage />} />
+              <Route path="moderation/strikes" element={<OwnerStrikesPage />} />
+              <Route path="moderation/rules" element={<ModerationPage />} />
+              <Route path="apps" element={<AppPermissionsPage />} />
+              <Route path="trust-sources" element={<TrustSourcesPage />} />
+              <Route path="mrf" element={<MrfControlPage />} />
+              <Route path="mrf/:moduleId" element={<MrfControlPage />} />
+              <Route path="mrf/traces" element={<MrfTraceViewerPage />} />
+              <Route path="mrf/traces/:traceId" element={<MrfTraceViewerPage />} />
+              <Route path="provider/announcements" element={<ProviderAnnouncementsPage />} />
+              <Route path="provider/invitations" element={<ProviderInvitationsPage />} />
+              <Route path="provider/pods" element={<ProviderPodsPage />} />
+              <Route path="provider/audit-log" element={<ProviderAuditLogPage />} />
+              <Route path="provider/moderation" element={<ProviderCrossProtocolModerationPage />} />
+              <Route path="provider/takedowns" element={<ProviderTakedownsPage />} />
+              <Route path="provider/spam" element={<ProviderSpamProtectionPage />} />
             </Route>
-          </Route>
-          <Route path="*" element={<Navigate to="/network" replace />} />
-        </CustomRoutes>
-      </Admin>
-    </BrowserRouter>
-  </StyledEngineProvider>
-);
+            <Route path="/group/:groupId">
+              <Route path="settings">
+                <Route index element={<GroupSettingsPage />} />
+                <Route path="profile" element={<PublicProfilePage />} />
+                <Route path="export" element={<SettingsExportPage />} />
+                <Route path="delete" element={<SettingsDeletePage />} />
+              </Route>
+            </Route>
+            <Route path="*" element={<Navigate to="/network" replace />} />
+          </CustomRoutes>
+        </Admin>
+      </BrowserRouter>
+    </StyledEngineProvider>
+  );
+};
 
 export default App;

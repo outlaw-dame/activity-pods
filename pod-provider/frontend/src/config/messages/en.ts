@@ -270,6 +270,7 @@ export default {
       settings_email: 'Update email address',
       settings_password: 'Update password',
       settings_locale: 'Change language',
+      settings_appearance: 'Appearance',
       add_contact: 'Send a connection request',
       create_profile: 'Create your profile',
       authorize: 'Authorization required',
@@ -294,6 +295,10 @@ export default {
       export_pod: 'You can export and download all your data as a backup. The action might take a short while.'
     },
     setting: {
+      appearance: 'Appearance',
+      appearance_auto: 'Automatic, like this device',
+      appearance_light: 'Light',
+      appearance_dark: 'Dark',
       profiles: 'My profiles',
       profile: '%{smart_count} profile |||| %{smart_count} profiles',
       private_profile: 'Private profile',
@@ -415,6 +420,7 @@ export default {
       profile_picture: 'Profile picture'
     },
     helper: {
+      appearance: 'Applies to this browser only.',
       adjust_profile_picture:
         'Drag the photo to move it and use the slider or pinch to zoom. The circle shows what people will see.',
       profile_picture: 'Tap the box to pick a photo from your device, then press Save.',

@@ -84,7 +84,13 @@ const ProviderTakedownsPage: React.FC = () => {
     <>
       <PageHeader title={translate('app.dashboard.takedowns')} />
       <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 2 }}>
-        <Tabs value={filter} onChange={(_event, next: Filter) => setFilter(next)} sx={{ flex: 1, minWidth: 240 }}>
+        <Tabs
+          value={filter}
+          onChange={(_event, next: Filter) => setFilter(next)}
+          variant="scrollable"
+          allowScrollButtonsMobile
+          sx={{ flex: 1, minWidth: { xs: '100%', md: 240 } }}
+        >
           <Tab value="appealed" label={translate('app.takedown.tab_appeals')} />
           <Tab value="hidden" label={translate('app.takedown.tab_hidden')} />
           <Tab value="all" label={translate('app.takedown.tab_all')} />

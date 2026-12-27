@@ -674,7 +674,13 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
         </Alert>
       )}
 
-      <Tabs value={tab} onChange={(_, next) => setTab(next)} sx={{ mb: 2 }}>
+      <Tabs
+        value={tab}
+        onChange={(_, next) => setTab(next)}
+        variant="scrollable"
+        allowScrollButtonsMobile
+        sx={{ mb: 2 }}
+      >
         <Tab label="Apply decision" />
         <Tab label="Reports & cases" />
         <Tab label="Decision history" />

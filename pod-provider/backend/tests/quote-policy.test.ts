@@ -32,7 +32,8 @@ const podContext = (ontologyList: Ontology[]) => {
   for (const ontology of ontologyList) {
     if (ontology.preserveContextUri) continue;
     local[ontology.prefix] = ontology.namespace;
-    if (ontology.jsonldContext && typeof ontology.jsonldContext === 'object') Object.assign(local, ontology.jsonldContext);
+    if (ontology.jsonldContext && typeof ontology.jsonldContext === 'object')
+      Object.assign(local, ontology.jsonldContext);
   }
   return [AS, local];
 };
@@ -77,7 +78,9 @@ describe('quote and interaction policy terms', () => {
     const quads = await jsonld.toRDF(quotePost(context), { format: 'application/n-quads', documentLoader });
     expect(quads).toContain(`<https://w3id.org/fep/044f#quote> <${QUOTED}>`);
     expect(quads).toContain('<https://misskey-hub.net/ns#_misskey_quote>');
-    expect(quads).toContain('<https://gotosocial.org/ns#automaticApproval> <https://www.w3.org/ns/activitystreams#Public>');
+    expect(quads).toContain(
+      '<https://gotosocial.org/ns#automaticApproval> <https://www.w3.org/ns/activitystreams#Public>'
+    );
 
     const back = await jsonld.compact(await jsonld.fromRDF(quads, { format: 'application/n-quads' }), context, {
       documentLoader
@@ -89,9 +92,15 @@ describe('quote and interaction policy terms', () => {
     expect(post._misskey_quote).toBe(QUOTED);
     // The policy is a blank node; compacted from RDF it is either embedded or a reference into the graph.
     const policyRef = post.interactionPolicy;
-    const policy = typeof policyRef === 'object' && !policyRef.id ? policyRef : nodes.find(n => n.id === (policyRef.id ?? policyRef));
+    const policy =
+      typeof policyRef === 'object' && !policyRef.id
+        ? policyRef
+        : nodes.find(n => n.id === (policyRef.id ?? policyRef));
     const canQuoteRef = policy.canQuote;
-    const canQuote = typeof canQuoteRef === 'object' && !canQuoteRef.id ? canQuoteRef : nodes.find(n => n.id === (canQuoteRef.id ?? canQuoteRef));
+    const canQuote =
+      typeof canQuoteRef === 'object' && !canQuoteRef.id
+        ? canQuoteRef
+        : nodes.find(n => n.id === (canQuoteRef.id ?? canQuoteRef));
     expect([].concat(canQuote.automaticApproval)).toEqual(['as:Public']);
   });
 });
@@ -111,7 +120,9 @@ describe('default quote policy', () => {
 
   test('an unlisted post (public in cc) anyone may quote', () => {
     const activity = { ...create([]), cc: [AS_PUBLIC] };
-    expect(withDefaultQuotePolicyOnActivity(activity).object.interactionPolicy.canQuote.automaticApproval).toEqual([AS_PUBLIC]);
+    expect(withDefaultQuotePolicyOnActivity(activity).object.interactionPolicy.canQuote.automaticApproval).toEqual([
+      AS_PUBLIC
+    ]);
   });
 
   test('a followers-only post only its author may quote', () => {
@@ -122,12 +133,16 @@ describe('default quote policy', () => {
   test('a stated policy is kept, in any spelling', () => {
     const stated = create([AS_PUBLIC], { interactionPolicy: { canQuote: { automaticApproval: [] } } });
     expect(withDefaultQuotePolicyOnActivity(stated)).toBe(stated);
-    const prefixed = create([AS_PUBLIC], { 'gts:interactionPolicy': { 'gts:canQuote': { manualApproval: [AS_PUBLIC] } } });
+    const prefixed = create([AS_PUBLIC], {
+      'gts:interactionPolicy': { 'gts:canQuote': { manualApproval: [AS_PUBLIC] } }
+    });
     expect(withDefaultQuotePolicyOnActivity(prefixed)).toBe(prefixed);
   });
 
   test('other policies on the post are kept beside the default', () => {
-    const out = withDefaultQuotePolicyOnActivity(create([AS_PUBLIC], { interactionPolicy: { canLike: { automaticApproval: [AS_PUBLIC] } } }));
+    const out = withDefaultQuotePolicyOnActivity(
+      create([AS_PUBLIC], { interactionPolicy: { canLike: { automaticApproval: [AS_PUBLIC] } } })
+    );
     expect(out.object.interactionPolicy.canLike).toEqual({ automaticApproval: [AS_PUBLIC] });
     expect(out.object.interactionPolicy.canQuote).toEqual({ automaticApproval: [AS_PUBLIC] });
   });
@@ -135,7 +150,11 @@ describe('default quote policy', () => {
   test('activities that carry no post are left alone', () => {
     const like = { type: 'Like', actor: 'https://pod.example/alice', object: QUOTED };
     expect(withDefaultQuotePolicyOnActivity(like)).toBe(like);
-    const profile = { type: 'Update', actor: 'https://pod.example/alice', object: { type: 'Person', id: 'https://pod.example/alice' } };
+    const profile = {
+      type: 'Update',
+      actor: 'https://pod.example/alice',
+      object: { type: 'Person', id: 'https://pod.example/alice' }
+    };
     expect(withDefaultQuotePolicyOnActivity(profile)).toBe(profile);
   });
 
@@ -147,10 +166,25 @@ describe('default quote policy', () => {
     const note = expanded[`${AS}#object`][0];
     const policy = note['https://gotosocial.org/ns#interactionPolicy'];
     expect(policy).toBeDefined();
-    expect(policy[0]['https://gotosocial.org/ns#canQuote'][0]['https://gotosocial.org/ns#automaticApproval'][0]['@id']).toBe(AS_PUBLIC);
+    expect(
+      policy[0]['https://gotosocial.org/ns#canQuote'][0]['https://gotosocial.org/ns#automaticApproval'][0]['@id']
+    ).toBe(AS_PUBLIC);
     // Without the added terms the same document loses the policy.
     const [bare] = await jsonld.expand({ ...out, '@context': AS }, { documentLoader });
     expect(bare[`${AS}#object`][0]['https://gotosocial.org/ns#interactionPolicy']).toBeUndefined();
+  });
+
+  test('a bare post sent to the outbox gets the default too, as the outbox wraps it in a Create', () => {
+    const bare = { type: 'Note', attributedTo: 'https://pod.example/alice', content: 'hi', to: [AS_PUBLIC] };
+    const out = withDefaultQuotePolicyOnActivity(bare);
+    expect(out.type).toBe('Note');
+    expect(out.interactionPolicy).toEqual({ canQuote: { automaticApproval: [AS_PUBLIC] } });
+    const followersOnly = withDefaultQuotePolicyOnActivity({ ...bare, to: ['https://pod.example/alice/followers'] });
+    expect(followersOnly.interactionPolicy.canQuote.automaticApproval).toEqual(['https://pod.example/alice']);
+    const withContext = withDefaultQuotePolicyOnActivity({ '@context': AS, ...bare });
+    expect(withContext['@context']).toEqual([AS, expect.objectContaining({ canQuote: expect.anything() })]);
+    const stated = { ...bare, interactionPolicy: { canQuote: { automaticApproval: [] } } };
+    expect(withDefaultQuotePolicyOnActivity(stated)).toBe(stated);
   });
 
   test('an activity with no context of its own is left to the provider context', () => {
@@ -158,7 +192,9 @@ describe('default quote policy', () => {
   });
 
   test('a stored policy is read back as stated', () => {
-    expect(statedQuotePolicy({ interactionPolicy: { canQuote: { automaticApproval: [] } } })).toEqual({ automaticApproval: [] });
+    expect(statedQuotePolicy({ interactionPolicy: { canQuote: { automaticApproval: [] } } })).toEqual({
+      automaticApproval: []
+    });
     expect(statedQuotePolicy({ type: 'Note' })).toBeNull();
   });
 
@@ -171,10 +207,13 @@ describe('default quote policy', () => {
 describe('QuotePolicyMiddleware', () => {
   const run = async (params: Record<string, unknown>, stored: unknown = null) => {
     const seen: unknown[] = [];
-    const handler = QuotePolicyMiddleware({ enabled: true }).localAction(async (ctx: any) => {
-      seen.push(ctx.params);
-      return ctx.params;
-    }, { name: 'activitypub.outbox.post' });
+    const handler = QuotePolicyMiddleware({ enabled: true }).localAction(
+      async (ctx: any) => {
+        seen.push(ctx.params);
+        return ctx.params;
+      },
+      { name: 'activitypub.outbox.post' }
+    );
     const ctx = {
       params,
       call: jest.fn(async () => {
@@ -198,6 +237,20 @@ describe('QuotePolicyMiddleware', () => {
     expect(params.object.interactionPolicy.canQuote.automaticApproval).toEqual([AS_PUBLIC]);
   });
 
+  test('adds the default to a bare post sent to the outbox, and reads nothing', async () => {
+    const { params, call } = await run({
+      collectionUri: 'https://pod.example/alice/outbox',
+      type: 'Note',
+      attributedTo: 'https://pod.example/alice',
+      content: 'hi',
+      to: [AS_PUBLIC]
+    });
+    expect(params.collectionUri).toBe('https://pod.example/alice/outbox');
+    expect(params.type).toBe('Note');
+    expect(params.interactionPolicy.canQuote.automaticApproval).toEqual([AS_PUBLIC]);
+    expect(call).not.toHaveBeenCalled();
+  });
+
   test('an edit that leaves the policy out keeps the stored one', async () => {
     const { params, call } = await run(
       {
@@ -206,9 +259,16 @@ describe('QuotePolicyMiddleware', () => {
         to: [AS_PUBLIC],
         object: { id: 'https://pod.example/alice/data/n1', type: 'Note', content: 'edited', to: [AS_PUBLIC] }
       },
-      { id: 'https://pod.example/alice/data/n1', type: 'Note', interactionPolicy: { canQuote: { automaticApproval: [] } } }
+      {
+        id: 'https://pod.example/alice/data/n1',
+        type: 'Note',
+        interactionPolicy: { canQuote: { automaticApproval: [] } }
+      }
     );
-    expect(call).toHaveBeenCalledWith('ldp.resource.get', expect.objectContaining({ resourceUri: 'https://pod.example/alice/data/n1' }));
+    expect(call).toHaveBeenCalledWith(
+      'ldp.resource.get',
+      expect.objectContaining({ resourceUri: 'https://pod.example/alice/data/n1' })
+    );
     expect(params.object.interactionPolicy.canQuote).toEqual({ automaticApproval: [] });
   });
 

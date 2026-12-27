@@ -81,16 +81,21 @@ export function withDefaultQuotePolicy(object: JsonRecord, activity: JsonRecord,
   return result;
 }
 
-/** The post a Create or Update carries when it is a post a policy applies to, else null. */
-export function quotablePostOf(activity: unknown): { kind: 'Create' | 'Update'; object: JsonRecord } | null {
+/**
+ * The post a Create or Update carries when it is a post a policy applies to, else null. A bare post sent to
+ * the outbox (which the outbox wraps in a Create) is its own post: `bare` is true then.
+ */
+export function quotablePostOf(
+  activity: unknown
+): { kind: 'Create' | 'Update'; object: JsonRecord; bare?: boolean } | null {
   if (!isObject(activity)) return null;
   const types = listOf(activity.type ?? activity['@type']).map(String);
   const kind = types.includes('Create') ? 'Create' : types.includes('Update') ? 'Update' : null;
-  if (!kind || !isQuotable(activity.object)) return null;
+  if (!kind) return isQuotable(activity) ? { kind: 'Create', object: activity, bare: true } : null;
+  if (!isQuotable(activity.object)) return null;
   return { kind, object: activity.object };
 }
 
-/** A Create or Update of a post, with its post's quote policy; the same activity when nothing changes. */
 /** The terms the default policy uses, for a context that a client supplied itself. */
 export const QUOTE_POLICY_CONTEXT = Object.freeze({
   gts: quoteJsonldTerms.gts,
@@ -112,11 +117,15 @@ export function withQuotePolicyContext(context: unknown): unknown {
   return [...list, QUOTE_POLICY_CONTEXT];
 }
 
+/** A Create or Update of a post, or a bare post, with its post's quote policy; the same activity when nothing changes. */
 export function withDefaultQuotePolicyOnActivity(activity: unknown, kept: unknown = null): unknown {
   const post = quotablePostOf(activity);
   if (!post) return activity;
   const updated = withDefaultQuotePolicy(post.object, activity as JsonRecord, kept);
   if (updated === post.object) return activity;
+  if (post.bare) {
+    return '@context' in updated ? { ...updated, '@context': withQuotePolicyContext(updated['@context']) } : updated;
+  }
   const record = activity as JsonRecord;
   const object =
     updated && typeof updated === 'object' && '@context' in (updated as JsonRecord)

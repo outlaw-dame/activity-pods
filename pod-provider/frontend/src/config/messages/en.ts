@@ -228,7 +228,9 @@ export default {
       create_social_group: 'Create social communities through my provider',
       read_social_groups: 'Read communities I am allowed to access',
       create_wac_group: 'Create and manage permissions groups',
-      create_collection: 'Create and manage collections',
+      create_collection: 'Create collections',
+      create_collection_help:
+        'It can see and change only the collections it creates, not your followers, bookmarks or other collections.',
       update_webid: 'Update my identity (WebId)',
       write_blocks: 'Block and unblock accounts for me, on every network',
       write_blocks_help:
@@ -300,6 +302,8 @@ export default {
         'Now that your account is created, please create your profile. By default, your profile will only be visible to the people you accept into your network.',
       authorize_register: 'To be registered, the app requires the following authorizations',
       authorize_upgrade: 'The app has been updated and now requires the following additional authorizations',
+      app_uploads:
+        'An app that can use your data can also upload photos and videos to your Pod. It can see and change only the files and collections it added, and loses access to them when you remove the app.',
       invite_text_logged_out:
         "A personal data space is in some way similar to an email account; It's decentralized, so you can choose where your personal data is stored. Instead of creating a new account for every new app, you can login to compatible apps using your data space account. Apps then store your data in your data space.",
       invite_text_logged_in:

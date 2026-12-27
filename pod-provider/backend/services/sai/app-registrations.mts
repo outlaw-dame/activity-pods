@@ -130,6 +130,10 @@ export const AppRegistrationsService = {
         appUri
       });
 
+      // Authorizations that did not change are kept as they are: bring the rights they give in line too
+      // (services/sai/access-authorizations.mts grantContainerRights).
+      await ctx.call('access-authorizations.reconcileAppRights', { podOwner, appUri });
+
       // Retrieve the AccessGrants (which may, or may not, have changed)
       const accessGrants = await ctx.call<LdResource[]>('access-grants.getForApp', { appUri, podOwner });
 

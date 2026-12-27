@@ -11,6 +11,7 @@ import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 // provider's collective identity service only.
 import { isGroupRight } from '../utils/collective-special-rights.mts';
 import { scopesFromSpecialRights } from '../../lib/app-block-permissions.mts';
+import { appCollectionsGroupUri, appCreatorGroupUri, podUsername } from '../../utils/app-creator-rights.mts';
 
 /** An AccessAuthorization, an AccessNeedGroup or an AccessGrant, as JSON-LD. */
 type LdResource = Record<string, unknown> & { id?: string };
@@ -52,6 +53,7 @@ interface AccessAuthorizationsServiceThis {
     delete: LocalAction;
     addPermissionsFromSpecialRights: LocalAction;
     removePermissionsFromSpecialRights: LocalAction;
+    reconcileAppRights: LocalAction;
   };
   logger: { info: (message: string) => void };
 }
@@ -60,7 +62,7 @@ interface AccessAuthorizationsServiceThis {
  * Capability-only special rights (group rights, and apods:WriteBlocks / apods:WriteMutes) are enforced by their own
  * services and carry none of the legacy WebACL grants on the owner's data (activities, WebID, collections, files).
  * An authorization that holds only such rights must not open the owner's files or collections: its consent screen
- * shows none of that. An authorization with no special rights at all keeps the legacy grants, as before.
+ * shows none of that. An authorization with no special rights at all gets the files rights (grantContainerRights).
  */
 function isCapabilityOnlyRight(right: unknown) {
   return isGroupRight(right) || scopesFromSpecialRights([right]).length > 0;
@@ -68,6 +70,175 @@ function isCapabilityOnlyRight(right: unknown) {
 
 function onlyCapabilityRights(rights: unknown) {
   return Array.isArray(rights) && rights.length > 0 && rights.every(isCapabilityOnlyRight);
+}
+
+const call = (ctx: AccessAuthorizationsContext, action: string, params: Record<string, unknown>, opts?: object) =>
+  (ctx.call as unknown as (a: string, p: Record<string, unknown>, o?: object) => Promise<unknown>)(action, params, opts);
+
+/**
+ * The WebACL rights of an app on the owner's Pod that come from the special rights of its authorizations.
+ *
+ *  - apods:ReadInbox / apods:ReadOutbox: read on the activities container (unchanged).
+ *  - apods:UpdateWebId: write on the WebID (unchanged).
+ *  - Files: the app joins its creator group for this Pod (utils/app-creator-rights.mts), which has append on the files
+ *    container, to upload. Each upload is then readable and writable by that group only
+ *    (middlewares/app-creator-rights.mts): the app does not see or change the owner's other files or other apps' files.
+ *  - apods:CreateCollection: the app also joins its collections group, which has append on the collections container.
+ *    Each collection it makes is readable and writable by its creator group only. Without the right, nothing on the
+ *    collections container.
+ *
+ * Before this, every app that was not capability-only got read and write on everything in the files and collections
+ * containers (followers, following, bookmarks, the owner's uploads, other apps' collections and uploads), and kept
+ * write on the files container after its removal. Those grants are taken off here too, so an app approved under the
+ * old rules loses them when it is next approved or upgraded, or when one of its authorizations is made or removed
+ * (repair.reconcileAppRights does it for every installed app at once), unless the owner approved the same rights on
+ * that container as a data grant.
+ */
+async function grantContainerRights(ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, rights: string[]) {
+  const [activitiesUri, collectionsUri, filesUri] = await containerUris(ctx, podOwner);
+  await removeLegacyContainerRights(ctx, podOwner, appUri, collectionsUri, filesUri);
+
+  if (rights.includes('apods:ReadInbox') || rights.includes('apods:ReadOutbox')) {
+    await call(ctx, 'webacl.resource.addRights', {
+      resourceUri: activitiesUri,
+      additionalRights: { default: { user: { uri: appUri, read: true } } },
+      webId: 'system'
+    });
+  }
+  if (rights.includes('apods:UpdateWebId')) {
+    await call(ctx, 'webacl.resource.addRights', {
+      resourceUri: podOwner,
+      additionalRights: { user: { uri: appUri, write: true } },
+      webId: 'system'
+    });
+  }
+
+  const creatorGroup = appCreatorGroupUri(podOwner, appUri);
+  await call(ctx, 'webacl.resource.addRights', {
+    resourceUri: filesUri,
+    additionalRights: { group: { uri: creatorGroup, append: true } },
+    webId: 'system'
+  });
+  await joinGroup(ctx, podOwner, creatorGroup, appUri);
+
+  const collectionsGroup = appCollectionsGroupUri(podOwner, appUri);
+  if (rights.includes('apods:CreateCollection')) {
+    await call(ctx, 'webacl.resource.addRights', {
+      resourceUri: collectionsUri,
+      additionalRights: { group: { uri: collectionsGroup, append: true } },
+      webId: 'system'
+    });
+    await joinGroup(ctx, podOwner, collectionsGroup, appUri);
+  } else {
+    await leaveGroup(ctx, podOwner, collectionsGroup, appUri);
+  }
+}
+
+/**
+ * Takes off the rights given to the app itself for these special rights. The caller then reconciles the rest
+ * (reconcileContainerRights): the app's groups, and the rights its other authorizations still give.
+ */
+async function revokeContainerRights(ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, rights: string[]) {
+  const [activitiesUri] = await containerUris(ctx, podOwner);
+  if (rights.includes('apods:ReadInbox') || rights.includes('apods:ReadOutbox')) {
+    await call(ctx, 'webacl.resource.removeRights', {
+      resourceUri: activitiesUri,
+      rights: { default: { user: { uri: appUri, read: true } } },
+      webId: 'system'
+    });
+  }
+  if (rights.includes('apods:UpdateWebId')) {
+    await call(ctx, 'webacl.resource.removeRights', {
+      resourceUri: podOwner,
+      rights: { user: { uri: appUri, write: true } },
+      webId: 'system'
+    });
+  }
+}
+
+/**
+ * The grants of the old rules (see grantContainerRights), on each container where the owner did not approve a data
+ * grant for the app: a data grant on the same container gives the app the same WebACL rights, which stay.
+ */
+async function removeLegacyContainerRights(
+  ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, collectionsUri: string, filesUri: string
+) {
+  const dataAuthorizations = await call(ctx, 'data-authorizations.getForApp', { appUri, podOwner });
+  const granted = new Set(
+    (arrayOf(dataAuthorizations) as unknown[]).map((a: unknown) => (a as LdResource | null)?.['interop:hasDataRegistration'])
+  );
+  for (const resourceUri of [collectionsUri, filesUri]) {
+    if (granted.has(resourceUri)) continue;
+    await call(ctx, 'webacl.resource.removeRights', {
+      resourceUri,
+      rights: { user: { uri: appUri, write: true }, default: { user: { uri: appUri, read: true, write: true } } },
+      webId: 'system'
+    });
+  }
+}
+
+async function containerUris(ctx: AccessAuthorizationsContext, podOwner: string) {
+  return (await Promise.all([
+    call(ctx, 'activitypub.activity.getContainerUri', { webId: podOwner }),
+    call(ctx, 'activitypub.collection.getContainerUri', { webId: podOwner }),
+    call(ctx, 'files.getContainerUri', { webId: podOwner })
+  ])) as [string, string, string];
+}
+
+async function joinGroup(ctx: AccessAuthorizationsContext, podOwner: string, groupUri: string, appUri: string) {
+  const meta = { meta: { dataset: podUsername(podOwner) } };
+  if (!(await call(ctx, 'webacl.group.exist', { groupUri, webId: 'system' }, meta))) {
+    // Made as the owner: the owner gets control over the group, and nobody else can see who is in it.
+    await call(ctx, 'webacl.group.create', { groupUri, webId: podOwner }, meta);
+  } else if (await isMember(ctx, podOwner, groupUri, appUri)) {
+    // Adding again would only clear every cached right of the app (webacl.group.member-added).
+    return;
+  }
+  await call(ctx, 'webacl.group.addMember', { groupUri, memberUri: appUri, webId: 'system' }, meta);
+}
+
+async function leaveGroup(ctx: AccessAuthorizationsContext, podOwner: string, groupUri: string, appUri: string) {
+  if (!(await isMember(ctx, podOwner, groupUri, appUri))) return;
+  await call(ctx, 'webacl.group.removeMember', { groupUri, memberUri: appUri, webId: 'system' }, {
+    meta: { dataset: podUsername(podOwner) }
+  });
+}
+
+async function isMember(ctx: AccessAuthorizationsContext, podOwner: string, groupUri: string, appUri: string) {
+  return (
+    (await call(ctx, 'webacl.group.isMember', { groupUri, memberId: appUri, webId: 'system' }, {
+      meta: { dataset: podUsername(podOwner) }
+    })) === true
+  );
+}
+
+/** The app is no longer approved for anything but capabilities on this Pod: it leaves both of its groups. */
+async function leaveAppGroups(ctx: AccessAuthorizationsContext, podOwner: string, appUri: string) {
+  await leaveGroup(ctx, podOwner, appCreatorGroupUri(podOwner, appUri), appUri);
+  await leaveGroup(ctx, podOwner, appCollectionsGroupUri(podOwner, appUri), appUri);
+}
+
+/**
+ * `adding` is the special rights of an authorization being made, counted even if the list of the app's
+ * authorizations does not show it yet.
+ */
+async function reconcileContainerRights(
+  ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, adding?: string[]
+) {
+  const remaining = await call(ctx, 'access-authorizations.getForApp', { appUri, podOwner });
+  const full: string[][] = (arrayOf(remaining) as unknown[])
+    .filter((a: unknown): a is LdResource => !!a && typeof a === 'object')
+    .map((a: LdResource) => arrayOf(a['apods:hasSpecialRights']) as string[]);
+  if (adding) full.push(adding);
+  const grants = full.filter((rights: string[]) => !onlyCapabilityRights(rights));
+  if (grants.length > 0) {
+    const rights: string[] = [...new Set(grants.flat())];
+    await grantContainerRights(ctx, podOwner, appUri, rights);
+  } else {
+    const [, collectionsUri, filesUri] = await containerUris(ctx, podOwner);
+    await removeLegacyContainerRights(ctx, podOwner, appUri, collectionsUri, filesUri);
+    await leaveAppGroups(ctx, podOwner, appUri);
+  }
 }
 
 // Never store internal mutation tokens in propagating ctx.meta or client data.
@@ -228,148 +399,30 @@ export const AccessAuthorizationsService = {
     async addPermissionsFromSpecialRights(ctx: AccessAuthorizationsContext) {
       const { podOwner, appUri, specialRightsUris } = ctx.params as AccessAuthorizationsParams & { specialRightsUris: string[] };
       if (onlyCapabilityRights(specialRightsUris)) return;
-
-      // Give read permissions on all activities, if requested
-      if (specialRightsUris.includes('apods:ReadInbox') || specialRightsUris.includes('apods:ReadOutbox')) {
-        await ctx.call('webacl.resource.addRights', {
-          resourceUri: await ctx.call('activitypub.activity.getContainerUri', { webId: podOwner }),
-          additionalRights: {
-            default: {
-              user: {
-                uri: appUri,
-                read: true
-              }
-            }
-          },
-          webId: 'system'
-        });
-      }
-
-      // Give update permission on user's webId, if requested
-      if (specialRightsUris.includes('apods:UpdateWebId')) {
-        await ctx.call('webacl.resource.addRights', {
-          resourceUri: podOwner,
-          additionalRights: {
-            user: {
-              uri: appUri,
-              write: true
-            }
-          },
-          webId: 'system'
-        });
-      }
-
-      // Give read/write permissions on all existing collections
-      // plus permission to create collection, if it was requested
-      await ctx.call('webacl.resource.addRights', {
-        resourceUri: await ctx.call('activitypub.collection.getContainerUri', { webId: podOwner }),
-        additionalRights: {
-          default: {
-            user: {
-              uri: appUri,
-              read: true,
-              write: true
-            }
-          },
-          user: specialRightsUris.includes('apods:CreateCollection')
-            ? {
-                uri: appUri,
-                write: true
-              }
-            : undefined
-        },
-        webId: 'system'
-      });
-
-      // Give read/write permissions on the files container
-      await ctx.call('webacl.resource.addRights', {
-        resourceUri: await ctx.call('files.getContainerUri', { webId: podOwner }),
-        additionalRights: {
-          user: {
-            uri: appUri,
-            write: true
-          },
-          default: {
-            user: {
-              uri: appUri,
-              read: true,
-              write: true
-            }
-          }
-        },
-        webId: 'system'
-      });
+      // From all of the app's authorizations, this one included: another one may hold a right this one lacks
+      // (apods:CreateCollection, say), which must not be taken away here.
+      await reconcileContainerRights(ctx, podOwner as string, appUri as string, arrayOf(specialRightsUris) as string[]);
     },
     async removePermissionsFromSpecialRights(ctx: AccessAuthorizationsContext) {
       const { podOwner, appUri, specialRightsUris } = ctx.params as AccessAuthorizationsParams & { specialRightsUris: string[] };
       if (onlyCapabilityRights(specialRightsUris)) return;
+      await revokeContainerRights(ctx, podOwner as string, appUri as string, arrayOf(specialRightsUris) as string[]);
 
-      // Remove read permissions on all activities, if requested
-      if (specialRightsUris.includes('apods:ReadInbox') || specialRightsUris.includes('apods:ReadOutbox')) {
-        await ctx.call('webacl.resource.removeRights', {
-          resourceUri: await ctx.call('activitypub.activity.getContainerUri', { webId: podOwner }),
-          rights: {
-            default: {
-              user: {
-                uri: appUri,
-                read: true
-              }
-            }
-          },
-          webId: 'system'
-        });
-      }
-
-      // Remove update permission on user's webId, if requested
-      if (specialRightsUris.includes('apods:UpdateWebId')) {
-        await ctx.call('webacl.resource.removeRights', {
-          resourceUri: podOwner,
-          rights: {
-            user: {
-              uri: appUri,
-              write: true
-            }
-          },
-          webId: 'system'
-        });
-      }
-
-      // Remove read/write permissions on all existing collections
-      // plus permission to create collection, if it was requested
-      await ctx.call('webacl.resource.removeRights', {
-        resourceUri: await ctx.call('activitypub.collection.getContainerUri', { webId: podOwner }),
-        rights: {
-          default: {
-            user: {
-              uri: appUri,
-              read: true,
-              write: true
-            }
-          },
-          user: specialRightsUris.includes('apods:CreateCollection')
-            ? {
-                uri: appUri,
-                write: true
-              }
-            : undefined
-        },
-        webId: 'system'
-      });
-
-      // Remove read/write permissions on the files container
-      await ctx.call('webacl.resource.removeRights', {
-        resourceUri: await ctx.call('files.getContainerUri', { webId: podOwner }),
-        rights: {
-          default: {
-            user: {
-              uri: appUri,
-              read: true,
-              write: true
-            }
-          }
-        },
-        webId: 'system'
-      });
+      // Rights this authorization shares with the app's other authorizations (each one that is not capability-only
+      // gets the files rights, for one) come back from those. With none left, the app leaves its groups, and with
+      // them every right on what it added to the Pod; approving it again gives them back.
+      await reconcileContainerRights(ctx, podOwner as string, appUri as string);
+    },
+    /**
+     * Brings an app's WebACL rights from special rights in line with all of its authorizations on the Pod: the
+     * rights of the ones that are not capability-only, or none (and out of its groups) when there are none. Run when
+     * the app is approved or upgraded, so an app approved under the old rules (see grantContainerRights) loses their
+     * grants and joins its groups, and by repair.reconcileAppRights for the apps already installed.
+     */
+    async reconcileAppRights(ctx: AccessAuthorizationsContext) {
+      const { podOwner, appUri } = ctx.params;
+      if (!hasScopedAppIdentity(podOwner, appUri)) return;
+      await reconcileContainerRights(ctx, podOwner as string, appUri as string);
     },
     // Delete AccessAuthorizations which are not linked to an AccessNeedGroup (may happen on app upgrade)
     async deleteOrphans(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {

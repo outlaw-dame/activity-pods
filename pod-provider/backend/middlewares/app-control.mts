@@ -544,7 +544,11 @@ export const AppControlMiddleware = ({
 
         assertTokenIsForPod(ctx, podOwner);
 
-        // If the webId is a registered application, use the system webId to bypass WAC checks
+        // A registered application needs apods:CreateWacGroup, and then adds members as itself: SemApps lets it add
+        // to a group only where it has write or append, which is the groups it created (webacl.group.create gives
+        // their creator read, write and control). It used to run as 'system' here, which let it add anyone, itself
+        // included, to any group of the Pod: the owner's contacts group (which sees the owner's profile), another
+        // app's groups, and the groups that hold each app's rights on what it added (utils/app-creator-rights.mts).
         if (await ctx.call('app-registrations.isRegistered', { appUri: ctx.meta.webId, podOwner })) {
           const appUri = ctx.meta.webId;
 
@@ -555,17 +559,8 @@ export const AppControlMiddleware = ({
           if (!specialRights.includes('apods:CreateWacGroup')) {
             throw new E.ForbiddenError(`The application has no permission to handle ACL groups (apods:CreateWacGroup)`);
           }
-
-          ctx.meta.webId = 'system';
-
-          const result = await next(ctx);
-
-          ctx.meta.webId = appUri;
-
-          return result;
-        } else {
-          return await next(ctx);
         }
+        return await next(ctx);
       };
     } else if (action.name === 'sparqlEndpoint.query') {
       return async (ctx: AppControlContext) => {

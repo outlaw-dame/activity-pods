@@ -73,6 +73,7 @@ const specialRights: Record<string, SpecialRight> = {
   },
   'apods:CreateCollection': {
     label: 'app.authorization.create_collection',
+    help: 'app.authorization.create_collection_help',
     icon: PlaylistAddIcon
   },
   'apods:UpdateWebId': {

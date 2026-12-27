@@ -227,6 +227,11 @@ export default {
       read_inbox: 'Lire ma boîte de réception',
       read_outbox: "Lire ma boîte d'envoi",
       post_outbox: "Poster dans ma boîte d'envoi",
+      post_outbox_help:
+        "L'application peut publier, répondre, modifier et supprimer ses publications en mon nom. Tant qu'elle ne demande pas les permissions de suivi et de mentions J'aime ci-dessous, cela lui permet aussi de suivre, d'aimer et de partager pour moi.",
+      follow: 'Suivre et ne plus suivre des personnes pour moi',
+      follow_help: "L'application peut aussi accepter ou refuser des demandes d'abonnement pour moi.",
+      interact: 'Aimer, partager et réagir aux publications pour moi',
       query_sparql_endpoint: 'Rechercher mes données',
       create_social_group: 'Créer des communautés sociales via mon fournisseur',
       read_social_groups: 'Lire les communautés auxquelles je peux accéder',
@@ -246,7 +251,7 @@ export default {
         "L'application les utilise pour cacher ce que j'ai demandé de cacher, comme mes autres applications. Elle voit aussi les hashtags et les fils que je suis. Elle ne peut rien y modifier.",
       write_moderation: 'Modifier mes filtres et paramètres de modération, et masquer des comptes pour moi',
       write_moderation_help:
-        "L'application peut lire mes filtres, masquages, blocages et paramètres de modération, ajouter, modifier et retirer des filtres et des paramètres, et masquer des comptes pour moi (un masquage s'applique dans toutes les applications). Un blocage qu'elle ajoute reste dans les paramètres seulement, et elle ne peut retirer un blocage ou un masquage que si je l'autorise aussi à bloquer ou masquer pour moi. Elle peut aussi voir, suivre et ne plus suivre des hashtags et des fils pour moi.",
+        "L'application peut lire mes filtres, masquages, blocages et paramètres de modération, ajouter, modifier et retirer des filtres et des paramètres, et masquer des comptes pour moi (un masquage s'applique dans toutes les applications). Un blocage qu'elle ajoute reste dans les paramètres seulement, et elle ne peut retirer un blocage ou un masquage que si je l'autorise aussi à bloquer ou masquer pour moi. Elle peut aussi voir, suivre et ne plus suivre des hashtags et des fils pour moi, et envoyer des signalements pour moi.",
       unknown: 'Permission inconnue "%{key}"'
     },
     card: {

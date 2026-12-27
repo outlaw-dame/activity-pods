@@ -13,6 +13,8 @@ import HelpOutlineIcon from '@mui/icons-material/HelpOutline';
 import BlockIcon from '@mui/icons-material/Block';
 import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import ShieldIcon from '@mui/icons-material/Shield';
+import PersonAddIcon from '@mui/icons-material/PersonAdd';
+import FavoriteIcon from '@mui/icons-material/Favorite';
 import { arrayOf } from '../../utils';
 import { accessNeedName } from '../../utils/accessNeedName';
 import useFetchShapeTree from '../../hooks/useFetchShapeTree';
@@ -53,7 +55,18 @@ const specialRights: Record<string, SpecialRight> = {
   },
   'apods:PostOutbox': {
     label: 'app.authorization.post_outbox',
+    help: 'app.authorization.post_outbox_help',
     icon: OutboxIcon
+  },
+  // Follows and follow requests, and likes, boosts and reactions, sent through the outbox (lib/app-outbox-rights.mts).
+  'apods:Follow': {
+    label: 'app.authorization.follow',
+    help: 'app.authorization.follow_help',
+    icon: PersonAddIcon
+  },
+  'apods:Interact': {
+    label: 'app.authorization.interact',
+    icon: FavoriteIcon
   },
   'apods:QuerySparqlEndpoint': {
     label: 'app.authorization.query_sparql_endpoint',

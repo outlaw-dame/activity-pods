@@ -11,6 +11,7 @@ import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 // provider's collective identity service only.
 import { isGroupRight } from '../utils/collective-special-rights.mts';
 import { scopesFromSpecialRights } from '../../lib/app-block-permissions.mts';
+import { isOutboxCapabilityRight } from '../../lib/app-outbox-rights.mts';
 import { appCollectionsGroupUri, appCreatorGroupUri, podUsername } from '../../utils/app-creator-rights.mts';
 
 /** An AccessAuthorization, an AccessNeedGroup or an AccessGrant, as JSON-LD. */
@@ -59,13 +60,14 @@ interface AccessAuthorizationsServiceThis {
 }
 
 /**
- * Capability-only special rights (group rights, and apods:WriteBlocks / apods:WriteMutes) are enforced by their own
- * services and carry none of the legacy WebACL grants on the owner's data (activities, WebID, collections, files).
+ * Capability-only special rights (group rights, apods:WriteBlocks / apods:WriteMutes, and apods:Follow /
+ * apods:Interact) are enforced by their own services and carry none of the legacy WebACL grants on the owner's data
+ * (activities, WebID, collections, files).
  * An authorization that holds only such rights must not open the owner's files or collections: its consent screen
  * shows none of that. An authorization with no special rights at all gets the files rights (grantContainerRights).
  */
 function isCapabilityOnlyRight(right: unknown) {
-  return isGroupRight(right) || scopesFromSpecialRights([right]).length > 0;
+  return isGroupRight(right) || scopesFromSpecialRights([right]).length > 0 || isOutboxCapabilityRight(right);
 }
 
 function onlyCapabilityRights(rights: unknown) {

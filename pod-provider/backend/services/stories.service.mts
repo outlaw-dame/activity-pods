@@ -201,7 +201,7 @@ const itemOf = (live: LiveStory): StoryItem => ({
 });
 
 /** A story from another app or server, in the same form. */
-function outsideItemOf({ mediaUrl, media: _media, did, author, uri, mediaType, ...story }: ShownStory): StoryItem {
+function outsideItemOf({ mediaUrl, did, author, uri, mediaType, ...story }: ShownStory): StoryItem {
   const address = author === did ? null : author;
   return {
     uri: address,

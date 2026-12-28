@@ -101,12 +101,14 @@ describe('by person', () => {
   });
 });
 
+const nothing: (...asked: any[]) => Promise<any[]> = async () => [];
+
 function setup({ followers = [ALICE], links = {} as any, answers = {} as Record<string, any> } = {}) {
   const store = {
     put: jest.fn(async () => undefined),
     remove: jest.fn(async () => ['https://pds.example/old.jpg']),
     replace: jest.fn(async () => []),
-    liveOf: jest.fn(async (_of: any, _filter?: any): Promise<any[]> => []),
+    liveOf: jest.fn(nothing),
     sameAs: jest.fn(async (): Promise<any[]> => []),
     prune: jest.fn(async () => [])
   };

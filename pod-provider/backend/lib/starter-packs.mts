@@ -347,10 +347,6 @@ export function prepareMetadata(
 }
 
 /**
- * An account to feature: an http(s) actor URI, without credentials, query or fragment, that can be written in a
- * query. Plain http only on this provider's own origin (a local development setup).
- */
-/**
  * An ATProto account as a member: its DID (did:plc or did:web, as Bluesky starter packs name them). An
  * ActivityPub account is its actor URI.
  */
@@ -358,7 +354,18 @@ export const ATPROTO_MEMBER_RE = /^did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}
 export const isAtprotoMember = (value: unknown): value is string =>
   typeof value === 'string' && isDid(value) && ATPROTO_MEMBER_RE.test(value);
 
+/** Bridgy Fed's ActivityPub address of an ATProto account: `https://bsky.brid.gy/ap/<did>`. */
+const BRIDGED_ATPROTO_ACTOR = 'https://bsky.brid.gy/ap/';
+
+/**
+ * An account to feature: an http(s) actor URI, without credentials, query or fragment, that can be written in a
+ * query. Plain http only on this provider's own origin (a local development setup). Bridgy Fed's address of an ATProto
+ * account is that account.
+ */
 export function normalizeActorUri(value: unknown, localOrigin: string | null): string {
+  if (typeof value === 'string' && value.trim().startsWith(BRIDGED_ATPROTO_ACTOR)) {
+    return normalizeActorUri(value.trim().slice(BRIDGED_ATPROTO_ACTOR.length), localOrigin);
+  }
   if (typeof value === 'string' && value.trim().startsWith('did:')) {
     const did = value.trim();
     if (!isAtprotoMember(did)) {
@@ -707,11 +714,18 @@ export function publicItem(member: StarterPackMember): JsonObject {
 export function packDocument(
   pack: StarterPack,
   members: readonly StarterPackMember[],
-  { baseUrl = null, everyone = false }: { baseUrl?: string | null; everyone?: boolean } = {}
+  {
+    baseUrl = null,
+    everyone = false,
+    pageUrl = null
+  }: { baseUrl?: string | null; everyone?: boolean; pageUrl?: string | null } = {}
 ): JsonObject {
   const document = packToResource({ ...pack, updatedAt: lastUpdateOf(pack, members) }, { baseUrl });
-  // ActivityPub readers get ActivityPub accounts only: an ATProto-only member is in the Bluesky copy.
-  const accepted = members.filter(member => member.state === 'accepted' && !isAtprotoMember(member.actorUri));
+  // ATProto members are named by their DID, without an authorization (ATProto has none to give): another ActivityPods
+  // server shows them; Mastodon, Pixelfed and Loops pass over an item without one.
+  const accepted = members.filter(member => member.state === 'accepted');
+  // The page people open (Mastodon links to it); its id answers JSON.
+  if (pageUrl && pack.uri) document.url = `${pageUrl}?uri=${encodeURIComponent(pack.uri)}`;
   document.totalItems = accepted.length;
   const listed = everyone ? members : accepted;
   document.orderedItems = listed.map(member =>
@@ -939,8 +953,9 @@ export const isFeatureRequestIdOf = (id: unknown, curatorUri: string): id is str
 
 /**
  * Why a FeatureAuthorization fetched from another server does not back `memberUri`'s place in `packUri`, or null
- * when it does: it must be served under its own id, on the member's own server, be a FeatureAuthorization
- * attributed to the member alone, and name this pack (interactingObject) and the member (interactionTarget).
+ * when it does: it must be served under its own id, on the member's own server, be a FeatureAuthorization that
+ * names this pack (interactingObject) and the member (interactionTarget), and be attributed to nobody else.
+ * Mastodon, Pixelfed and Loops leave attributedTo out. The caller checks it only for an Accept from the member.
  */
 export function authorizationRefusal(
   doc: unknown,
@@ -951,8 +966,8 @@ export function authorizationRefusal(
   if (!sameOrigin(authorizationUri, memberUri)) return "the authorization is not on the member's server";
   if (!hasType(doc, 'FeatureAuthorization')) return 'not a FeatureAuthorization';
   const authors = idsIn(doc, ATTRIBUTED_TO_KEYS);
-  if (authors.length === 0 || !authors.every(author => sameIri(author, memberUri))) {
-    return 'the authorization is not attributed to the member';
+  if (!authors.every(author => sameIri(author, memberUri))) {
+    return 'the authorization is attributed to someone else';
   }
   const objects = idsIn(doc, INTERACTING_OBJECT_KEYS);
   if (objects.length !== 1 || !sameIri(objects[0], packUri)) return 'the authorization is for another collection';
@@ -1200,8 +1215,8 @@ export class StarterPackViewError extends Error {
 
 /**
  * The sidecar's answer for a pack elsewhere, checked again here (it is another service's output): a found pack
- * becomes a view, anything else a StarterPackViewError. A pack whose own address or curator does not match what
- * was asked for counts as unavailable.
+ * becomes a view, anything else a StarterPackViewError. A pack asked for by its page (https) comes back under its
+ * own address, which the sidecar read it from; one asked for by an at:// address must have that address.
  */
 export function viewFromRemoteResult(body: unknown, requested: string): StarterPackView {
   const result = (body && typeof body === 'object' ? body : {}) as JsonObject;
@@ -1214,7 +1229,15 @@ export function viewFromRemoteResult(body: unknown, requested: string): StarterP
   const source = pack.source === 'activitypub' || pack.source === 'atproto' ? pack.source : null;
   const curator = memberId(pack.curator);
   const name = text(pack.name, 300);
-  if (!source || pack.uri !== requested || !curator || !name) throw new StarterPackViewError('unavailable');
+  const uri = pack.uri === requested ? requested : normalizePackAddress(pack.uri, null);
+  // Only bsky.app has pages for Bluesky packs.
+  const byPage =
+    source === 'atproto'
+      ? requested.startsWith('https://bsky.app/')
+      : requested.startsWith('https://') && uri?.startsWith('https://') === true;
+  if (!source || !uri || (uri !== requested && !byPage) || !curator || !name) {
+    throw new StarterPackViewError('unavailable');
+  }
   const members: StarterPackView['members'] = [];
   const seen = new Set<string>();
   for (const entry of Array.isArray(pack.members) ? pack.members : []) {
@@ -1230,7 +1253,7 @@ export function viewFromRemoteResult(body: unknown, requested: string): StarterP
   const count = typeof pack.memberCount === 'number' && Number.isFinite(pack.memberCount) ? pack.memberCount : 0;
   return {
     source,
-    uri: requested,
+    uri,
     curator,
     name,
     description: text(pack.description),

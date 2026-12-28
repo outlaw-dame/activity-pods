@@ -151,6 +151,9 @@ describe('starter pack input', () => {
     expect(lib.normalizeActorUri(REMOTE, local)).toBe(REMOTE);
     expect(lib.normalizeActorUri(` ${BSKY} `, local)).toBe(BSKY);
     expect(lib.normalizeActorUri('did:web:alice.example', local)).toBe('did:web:alice.example');
+    // Bridgy Fed's address of a Bluesky account is that account.
+    expect(lib.normalizeActorUri(`https://bsky.brid.gy/ap/${BSKY}`, local)).toBe(BSKY);
+    expect(() => lib.normalizeActorUri('https://bsky.brid.gy/ap/did:plc:short', local)).toThrow();
     for (const bad of ['did:plc:short', 'did:key:z6Mk', 'did:plc:ABCDEFGHIJKLMNOPQRSTUVWX', 'did:web:a/b']) {
       expect(() => lib.normalizeActorUri(bad, local)).toThrow(lib.StarterPackInputError);
     }
@@ -554,6 +557,9 @@ interface HarnessOptions {
   atproto?: boolean;
   atprotoStatus?: number | (() => number);
   remotePacks?: Record<string, unknown>;
+  membership?: string | null;
+  originals?: Record<string, string> | 'down';
+  packNames?: Record<string, string>;
 }
 
 // An entry of the service's `activities` (ActivitiesHandlerMixin): how an activity is matched and handled.
@@ -606,8 +612,15 @@ function harness({
   atproto = false,
   atprotoStatus = 200,
   // Packs elsewhere, as the sidecar reads them from their origin: { uri: answer body | HTTP status }.
-  remotePacks = {}
+  remotePacks = {},
+  // What the sidecar answers about leaving a Bluesky pack (null: it cannot).
+  membership = 'left',
+  // Bridged copies the sidecar knows, with the person's own account ('down': it cannot look now).
+  originals = {},
+  // How a pack must name an account, where that is not the person's own account.
+  packNames = {}
 }: HarnessOptions = {}) {
+  const membershipSent: { method?: string; auth?: string; body: any }[] = [];
   const remoteAsked: (string | null)[] = [];
   // What was sent to the sidecar's ATProto writer; the body is the JSON it was given.
   const atprotoSent: { method?: string; auth?: string; body: any }[] = [];
@@ -643,6 +656,10 @@ function harness({
           json: async () => (status === 200 ? { state: 'published' } : { error: 'unavailable' })
         };
       }
+      if (String(url).endsWith('/internal/starter-packs/atproto/membership')) {
+        membershipSent.push({ method: init.method, auth: init.headers.authorization, body: JSON.parse(init.body) });
+        return { ok: membership !== null, status: membership ? 200 : 503, json: async () => ({ state: membership }) };
+      }
       if (String(url).includes('/internal/starter-packs/remote?')) {
         expect(init.headers.authorization).toBe('Bearer token');
         const uri = new URL(String(url)).searchParams.get('uri');
@@ -651,6 +668,27 @@ function harness({
         const answer = uri! in remotePacks ? remotePacks[uri!] : { state: 'absent' };
         if (typeof answer === 'number') return { ok: false, status: answer, json: async () => ({}) };
         return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(answer)) };
+      }
+      if (String(url).endsWith('/internal/starter-packs/originals')) {
+        expect(init.headers.authorization).toBe('Bearer token');
+        if (originals === 'down') return { ok: false, status: 503, json: async () => ({}) };
+        const { accounts } = JSON.parse(init.body) as { accounts: string[] };
+        // The sidecar takes at most 50 at a time.
+        if (accounts.length > 50) return { ok: false, status: 400, json: async () => ({}) };
+        const known = originals;
+        const named: Record<string, string> = { ...originals, ...packNames };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            originals: Object.fromEntries(accounts.filter(id => known[id]).map(id => [id, known[id]])),
+            copies: Object.fromEntries(
+              Object.entries(known).flatMap(([did, uri]) => (accounts.includes(uri) ? [[uri, did]] : []))
+            ),
+            members: Object.fromEntries(accounts.filter(id => named[id]).map(id => [id, named[id]])),
+            unknown: []
+          })
+        };
       }
       if (String(url).endsWith('/internal/moderation/domain-blocks')) {
         if (serverBlocks === 'down') return { ok: false, status: 503, json: async () => ({}) };
@@ -955,7 +993,8 @@ function harness({
     receive,
     blockSet,
     atprotoSent,
-    remoteAsked
+    remoteAsked,
+    membershipSent
   };
 }
 
@@ -1396,7 +1435,7 @@ describe('starter packs service', () => {
     expect(h.writes.slice(before).filter(w => w.action === 'post')).toHaveLength(0);
   });
 
-  test('a Bluesky account: asked about by its DID, accepted, and left out of the ActivityPub shape', async () => {
+  test('a Bluesky account: asked about by its DID, accepted, and named by it, without an authorization, to other servers', async () => {
     const h = harness();
     const { data, members } = await h.run('createPack', ALICE, {
       name: 'P',
@@ -1413,8 +1452,107 @@ describe('starter packs service', () => {
     const owner = await h.run('getMine', ALICE, { id: data.id });
     expect(owner.data.members.map((m: StarterPackMember) => m.actorUri)).toEqual(expect.arrayContaining([BSKY]));
     const served = await h.get('anon', data.uri);
-    expect(served.orderedItems.map((item: ServedItem) => item.featuredObject)).toEqual([ALICE]);
-    expect(served.totalItems).toBe(1);
+    expect(served.orderedItems.map((item: ServedItem) => item.featuredObject).sort()).toEqual([BSKY, ALICE].sort());
+    expect(served.totalItems).toBe(2);
+    const item = served.orderedItems.find((entry: ServedItem) => entry.featuredObject === BSKY);
+    expect(item).toEqual({
+      id: expect.any(String),
+      type: 'FeaturedItem',
+      featuredObject: BSKY,
+      published: expect.any(String)
+    });
+  });
+
+  test('a bridged copy is added as the person: a fediverse account is asked on its own server', async () => {
+    const originals = { [BSKY]: REMOTE, [BSKY2]: BOB };
+    const h = harness({ originals });
+    const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY] });
+    expect(members).toEqual([{ actorUri: REMOTE, result: 'pending' }]);
+    expect(h.consentAsked).toEqual([{ actorUri: REMOTE }]);
+    // Someone here, by their own copy; and nobody twice.
+    const added = await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [BSKY, REMOTE, BSKY2] });
+    expect(added.members.map((m: { actorUri: string }) => m.actorUri)).toEqual([REMOTE, BOB]);
+    // Bridgy Fed's address of a Bluesky account is that account.
+    const other = await harness().run('createPack', ALICE, { name: 'Q', members: [`https://bsky.brid.gy/ap/${BSKY}`] });
+    expect(other.members).toEqual([{ actorUri: BSKY, result: 'accepted' }]);
+  });
+
+  test('someone whose server never answers pack requests is in it through their bridged account', async () => {
+    const h = harness({ packNames: { [REMOTE]: BSKY } });
+    const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    expect(members).toEqual([{ actorUri: BSKY, result: 'accepted' }]);
+    // Leaving on Bluesky then is that account itself.
+    const left = await h.run('leftOnAtproto', 'anon', { curatorWebId: ALICE, packUri: data.uri, memberDid: BSKY });
+    expect(left).toEqual({ left: true });
+  });
+
+  test('nobody is added while it cannot be known whose copy they are; an unusable address changes nothing', async () => {
+    const create = (originals: Record<string, string> | 'down') =>
+      harness({ originals }).run('createPack', ALICE, { name: 'P', members: [BSKY] });
+    expect((await create('down')).members).toEqual([{ actorUri: BSKY, result: 'refused', reason: 'unavailable' }]);
+    expect((await create({ [BSKY]: 'http://plain.example/users/x' })).members).toEqual([
+      { actorUri: BSKY, result: 'accepted' }
+    ]);
+  });
+
+  test('a block or a blocked domain of either account of a person keeps both out', async () => {
+    const add = async (options: HarnessOptions, actorUri: string) =>
+      (await harness(options).run('createPack', ALICE, { name: 'P', members: [actorUri] })).members[0].result;
+    const silent = { originals: { [BSKY]: REMOTE }, packNames: { [BSKY]: BSKY, [REMOTE]: BSKY } };
+    const domain = new URL(REMOTE).hostname;
+    for (const given of [BSKY, REMOTE]) {
+      expect(await add(silent, given)).toBe('accepted');
+      expect(await add({ ...silent, blocks: [[ALICE, REMOTE]] }, given)).toBe('refused');
+      expect(await add({ ...silent, atBlocks: [[ALICE, BSKY, 'blocking']] }, given)).toBe('refused');
+      expect(await add({ ...silent, atBlocks: [[ALICE, BSKY, 'blockedBy']] }, given)).toBe('refused');
+      expect(await add({ ...silent, domainBlocks: [[ALICE, domain]] }, given)).toBe('refused');
+      expect(await add({ ...silent, serverBlocks: [domain] }, given)).toBe('refused');
+    }
+  });
+
+  test('either account of a person takes them out of a pack', async () => {
+    const own = harness({ originals: { [BSKY]: REMOTE } });
+    const bridged = harness({ originals: { [BSKY]: REMOTE }, packNames: { [REMOTE]: BSKY, [BSKY]: BSKY } });
+    for (const h of [own, bridged]) {
+      for (const given of [REMOTE, BSKY]) {
+        const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+        const { members } = await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUris: [given] });
+        expect(members).toEqual([{ actorUri: given, result: 'removed' }]);
+      }
+    }
+  });
+
+  test('a Bluesky block of the bridged account takes someone out who is in the pack as themselves', async () => {
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [];
+    const h = harness({ originals: { [BSKY]: REMOTE }, atBlocks });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    expect(await h.run('recheckAtprotoMembers', 'system', { curatorUri: ALICE })).toEqual({ removed: 0 });
+    atBlocks.push([ALICE, BSKY, 'blocking']);
+    expect(await h.run('recheckAtprotoMembers', 'system', { curatorUri: ALICE })).toEqual({ removed: 1 });
+    expect((await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [REMOTE] })).members[0]).toMatchObject({
+      result: 'refused',
+      reason: 'blocked'
+    });
+  });
+
+  test('a later block of either account takes the person out', async () => {
+    const domain = new URL(REMOTE).hostname;
+    const states = async (h: ReturnType<typeof harness>, id: string) =>
+      (await h.run('getMine', ALICE, { id })).data.members
+        .filter((m: StarterPackMember) => m.state === 'accepted' && m.actorUri !== ALICE)
+        .map((m: StarterPackMember) => m.actorUri);
+    const domainBlocks: DomainBlock[] = [];
+    const h = harness({ originals: { [BSKY]: REMOTE }, packNames: { [BSKY]: BSKY }, domainBlocks });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY, BSKY2] });
+    expect(await h.run('removeBlockedAccount', 'system', { curatorUri: ALICE, actorUri: REMOTE })).toEqual({
+      removed: 1
+    });
+    expect(await states(h, data.id)).toEqual([BSKY2]);
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [BSKY] });
+    expect(await states(h, data.id)).toHaveLength(2);
+    domainBlocks.push([ALICE, domain]);
+    expect(await h.run('removeDomainBlocked', 'system', { curatorUri: ALICE })).toEqual({ removed: 1 });
+    expect(await states(h, data.id)).toEqual([BSKY2]);
   });
 
   test('blocks either way, on both protocols, keep an account out', async () => {
@@ -1463,7 +1601,7 @@ describe('starter packs service', () => {
   });
 
   test("a block made later takes the account out of the curator's packs", async () => {
-    const atBlocks: AtBlock[] = [];
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [];
     const h = harness({ atBlocks });
     const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE, BSKY, BSKY2, BOB] });
     expect(h.itemOf(data.uri, REMOTE)).toBeDefined();
@@ -1491,7 +1629,7 @@ describe('starter packs service', () => {
 
   test('two accounts here: an ATProto block between their DIDs counts, when adding and later', async () => {
     const ALICE_DID = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
-    const atBlocks: AtBlock[] = [[CAROL, ALICE_DID, 'blocking']]; // Carol blocks Alice in a Bluesky app (or a block list)
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [[CAROL, ALICE_DID, 'blocking']]; // Carol blocks Alice in a Bluesky app (or a block list)
     const h = harness({ atBlocks, dids: { [ALICE]: ALICE_DID } });
     const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
     const byActor = Object.fromEntries(members.map((m: AdditionResult) => [m.actorUri, m]));
@@ -1530,7 +1668,7 @@ describe('starter packs service', () => {
   });
 
   test('a recheck that cannot run, or finds the pack busy, runs again rather than keeping the account', async () => {
-    const atBlocks: AtBlock[] = [];
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [];
     const atPartial = new Set<string>();
     const h = harness({ atBlocks, atPartial });
     const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY] });
@@ -1966,6 +2104,9 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
       expect(check(bad)).toBeTruthy();
     }
     expect(check({})).toBeNull();
+    // As Mastodon, Pixelfed and Loops serve it: without attributedTo.
+    expect(check({ attributedTo: undefined })).toBeNull();
+    expect(check({ attributedTo: undefined, interactionTarget: BOB })).toBeTruthy();
 
     // Backed: accepted, its authorization kept, its item public, followers told. A later answer changes nothing.
     await h.receive(accept, ALICE);
@@ -2464,12 +2605,15 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     const view = (await h.run('viewPack', DAN, { uri: data.uri })).data;
     expect(view).toMatchObject({ source: 'local', uri: data.uri, curator: ALICE, name: 'P', complete: true });
     expect(view.members.map((m: ViewMember) => m.id)).toEqual([ALICE, BOB]);
-    expect(view.viewer).toEqual({ isCurator: false });
+    expect(view.viewer).toEqual({ isCurator: false, isMember: false });
     expect(h.remoteAsked).toEqual([]);
 
     const hidden = await h.run('createPack', ALICE, { name: 'Q', discoverable: false });
     await expect(h.run('viewPack', DAN, { uri: hidden.data.uri })).rejects.toMatchObject({ code: 404 });
-    expect((await h.run('viewPack', ALICE, { uri: hidden.data.uri })).data.viewer).toEqual({ isCurator: true });
+    expect((await h.run('viewPack', ALICE, { uri: hidden.data.uri })).data.viewer).toEqual({
+      isCurator: true,
+      isMember: true
+    });
     await expect(h.run('viewPack', DAN, { uri: `${ALICE}/data/notes/x` })).rejects.toMatchObject({ code: 404 });
   });
 
@@ -2536,6 +2680,20 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     await expect(h2.run('viewPack', DAN, { uri: theirs })).rejects.toMatchObject({ code: 404 });
   });
 
+  test('someone is hidden when the viewer blocked their other account, whichever the pack names', async () => {
+    const other = { originals: { [BSKY2]: REMOTE } };
+    const seen = async (named: string, blocks: Partial<HarnessOptions>) => {
+      const h = harness({ ...other, ...blocks, remotePacks: { [AT_PACK]: atPack([named, BOB]) } });
+      return (await h.run('viewPack', DAN, { uri: AT_PACK })).data.members.map((m: ViewMember) => m.id);
+    };
+    expect(await seen(REMOTE, {})).toEqual([REMOTE, BOB]);
+    expect(await seen(REMOTE, { atBlocks: [[DAN, BSKY2, 'blocking']] })).toEqual([BOB]);
+    expect(await seen(BSKY2, {})).toEqual([BSKY2, BOB]);
+    expect(await seen(BSKY2, { blocks: [[DAN, REMOTE]] })).toEqual([BOB]);
+    // The sidecar not answering is not "no block".
+    await expect(seen(REMOTE, { originals: 'down' })).rejects.toMatchObject({ code: 503 });
+  });
+
   test('a curator the viewer blocks on Bluesky hides their pack', async () => {
     const h = harness({ atBlocks: [[DAN, BSKY, 'blocking']], remotePacks: { [AT_PACK]: atPack([BSKY2]) } });
     await expect(h.run('viewPack', DAN, { uri: AT_PACK })).rejects.toMatchObject({ code: 404 });
@@ -2594,5 +2752,118 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     }
     await expect(h.run('viewPack', 'anon', { uri: AP_PACK })).rejects.toMatchObject({ code: 401 });
     expect(h.remoteAsked).toEqual([]);
+  });
+
+  test('a pack asked for by its page is shown under its own address', async () => {
+    const page = 'https://bsky.app/starter-pack/birder.example/3kabcdefghijk';
+    const apPage = 'https://mastodon.example/@a/collections/7';
+    const ap = (uri: string) => ({
+      state: 'found',
+      pack: { source: 'activitypub', uri, curator: REMOTE, name: 'C', members: [], feeds: [], complete: true }
+    });
+    const h = harness({
+      dids: { [DAN]: BSKY2 },
+      remotePacks: { [page]: atPack([BSKY2]), [apPage]: ap(AP_PACK), 'https://evil.example/x': ap(`${ALICE}/data/x`) }
+    });
+    const view = (await h.run('viewPack', DAN, { uri: page })).data;
+    expect(view.uri).toBe(AT_PACK);
+    expect(view.viewer).toEqual({ isCurator: false, isMember: true });
+    expect((await h.run('viewPack', DAN, { uri: apPage })).data.uri).toBe(AP_PACK);
+    await expect(h.run('viewPack', DAN, { uri: 'https://evil.example/x' })).rejects.toMatchObject({ code: 404 });
+  });
+});
+
+describe('leaving packs on Bluesky', () => {
+  const AT_PACK = `at://${BSKY}/app.bsky.graph.starterpack/3kabcdefghijk`;
+
+  test('the sidecar writes the opt-out, and takes it away again', async () => {
+    const h = harness();
+    expect(await h.run('removeMe', DAN, { packUri: AT_PACK })).toEqual({
+      data: { packUri: AT_PACK, state: 'revoked' }
+    });
+    expect(await h.run('removeMe', DAN, { packUri: AT_PACK, undo: true })).toEqual({
+      data: { packUri: AT_PACK, state: null }
+    });
+    expect(h.membershipSent.map(({ method, auth, body }) => [method, auth, body])).toEqual([
+      ['PUT', 'Bearer token', { webId: DAN, packUri: AT_PACK, left: true }],
+      ['PUT', 'Bearer token', { webId: DAN, packUri: AT_PACK, left: false }]
+    ]);
+    await expect(h.run('removeMe', DAN, { packUri: `at://${BSKY}/app.bsky.feed.post/3k` })).rejects.toMatchObject({
+      code: 400
+    });
+    for (const [membership, code] of [
+      ['absent', 404],
+      ['skipped', 409],
+      [null, 503]
+    ] as const) {
+      await expect(harness({ membership }).run('removeMe', DAN, { packUri: AT_PACK })).rejects.toMatchObject({ code });
+    }
+  });
+
+  test('someone who leaves our pack on Bluesky leaves it here, an account of ours included', async () => {
+    const BOB_DID = 'did:plc:cdefghijklmnopqrstuvwxyz';
+    const h = harness({ dids: { [BOB]: BOB_DID } });
+    const { data } = await h.run('createPack', ALICE, { name: 'P' });
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [BOB, BSKY] });
+    const states = async () =>
+      Object.fromEntries(
+        (await h.run('getMine', ALICE, { id: data.id })).data.members.map((m: StarterPackMember) => [
+          m.actorUri,
+          m.state
+        ])
+      );
+    expect(await states()).toMatchObject({ [BOB]: 'accepted', [BSKY]: 'accepted' });
+    const left = (memberDid: string, extra = {}) =>
+      h.run('leftOnAtproto', 'anon', { curatorWebId: ALICE, packUri: data.uri, memberDid, ...extra });
+    expect(await left(BSKY)).toEqual({ left: true });
+    expect(await left(BOB_DID)).toEqual({ left: true });
+    expect(await left(BSKY)).toEqual({ left: false });
+    expect(await states()).toMatchObject({ [BOB]: 'revoked', [BSKY]: 'revoked', [ALICE]: 'accepted' });
+    await expect(left(BSKY, { packUri: 'https://else.example/p' })).rejects.toMatchObject({ code: 400 });
+    await expect(left('https://a.example/u')).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('a fediverse account that leaves on Bluesky as its bridged copy leaves the pack as itself', async () => {
+    const originals: Record<string, string> = { [BSKY]: REMOTE };
+    const h = harness({ originals });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY] });
+    const left = (packUri: string, memberDid: string, on = h) =>
+      on.run('leftOnAtproto', 'anon', { curatorWebId: ALICE, packUri, memberDid });
+    expect(await left(data.uri, BSKY)).toEqual({ left: true });
+    const own = await h.run('getMine', ALICE, { id: data.id });
+    expect(own.data.members.find((m: StarterPackMember) => m.actorUri === REMOTE).state).toBe('revoked');
+    // Not known just now: an error, so that the sidecar reports it again.
+    const down = harness({ originals: 'down' });
+    const other = await down.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    await expect(left(other.data.uri, BSKY, down)).rejects.toMatchObject({ code: 503 });
+  });
+
+  test('only the sidecar may say so', async () => {
+    const routes: any[] = [];
+    await service.started.call({
+      settings: { ...service.settings, serverBlocksSweepMs: 0, internalToken: 'secret' },
+      broker: { call: async (_name: string, { route }: any) => route && routes.push(route) }
+    });
+    const route = routes.find(r => r.name === 'starter-packs-internal');
+    const call = (authorization?: string) => route.onBeforeCall({}, {}, { headers: { authorization } });
+    expect(() => call('Bearer secret')).not.toThrow();
+    for (const wrong of [undefined, 'Bearer other', 'secret']) expect(() => call(wrong)).toThrow();
+  });
+
+  test('a pack links to its page in the app', () => {
+    const { packPageUrl } = require('../services/starter-packs.service.mts');
+    expect(packPageUrl('https://paper.example/starter-packs/?x=1')).toBe('https://paper.example/starter-packs/');
+    for (const bad of [undefined, '', 'nope', 'http://paper.example/', 'javascript:x'])
+      expect(packPageUrl(bad)).toBeNull();
+    const pack = lib.packFromResource({
+      id: `${ALICE}/data/starter-packs/1`,
+      type: 'FeaturedCollection',
+      attributedTo: ALICE,
+      name: 'P'
+    });
+    expect(lib.packDocument(pack, [], { pageUrl: 'https://paper.example/starter-packs/' }).url).toBe(
+      `https://paper.example/starter-packs/?uri=${encodeURIComponent(`${ALICE}/data/starter-packs/1`)}`
+    );
+    expect(lib.packDocument(pack, []).url).toBeUndefined();
   });
 });

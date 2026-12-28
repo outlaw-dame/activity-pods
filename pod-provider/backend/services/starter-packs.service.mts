@@ -86,7 +86,7 @@
  * Writes are rate-limited per user (bucket starter_pack_write).
  */
 
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
 import urlJoin from 'url-join';
 import moleculer from 'moleculer';
@@ -149,6 +149,7 @@ import {
   isPackId,
   itemToResource,
   nextMemberState,
+  normalizeActorUri,
   normalizeActorUris,
   normalizePackAddress,
   packDocument,
@@ -219,6 +220,20 @@ export const FORGET_MAX_PACKS = 200;
 const RELATIONSHIPS_BATCH = 50;
 /** Block checks run at once for one pack view (up to 150 members). */
 const VIEW_CHECK_CONCURRENCY = 8;
+/** How many accounts the sidecar looks up at once (its limit). */
+const ORIGINALS_BATCH = 50;
+
+/** What the sidecar says about bridged accounts, by the address asked about. */
+interface OriginalsAnswer {
+  /** The person's own account behind a copy. */
+  originals: Record<string, unknown>;
+  /** The bridge's ATProto account for an account on the fediverse. */
+  copies: Record<string, unknown>;
+  /** The address a pack should name, where that is another one. */
+  members: Record<string, unknown>;
+  /** Accounts that may be, or have, a bridged one, which could not be looked up now. */
+  unknown: string[];
+}
 /** user-settings-api's DOMAIN_BLOCKS_CHANGED_EVENT (named here so as not to load that service). */
 export const DOMAIN_BLOCKS_CHANGED_EVENT = 'user-settings.domain-blocks-changed';
 export const FORGET_MAX_RECORDS = 2000;
@@ -278,9 +293,13 @@ interface StarterPacksThis {
     distributedLock: boolean;
     lockTtlMs: number;
     lockWaitMs: number;
+    pageUrl: string | null;
+    internalRoutePath: string;
+    internalToken: string;
     consentSidecarUrl: string;
     consentSidecarToken: string;
     consentTimeoutMs: number;
+    originalsTimeoutMs: number;
     atprotoRecheckDelayMs: number;
     serverBlocksCacheMs: number;
     serverBlocksSweepMs: number;
@@ -407,6 +426,17 @@ interface Methods {
   ): Promise<{ curatorBlocks: boolean; blocksCurator: boolean }>;
   readRemotePack(uri: string): Promise<StarterPackView>;
   viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
+  directlyHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
+  packAddresses(
+    ctx: StarterPacksContext,
+    curatorUri: string,
+    actorUris: string[]
+  ): Promise<{ addresses: string[]; unchecked: Set<string> }>;
+  samePersonAmong(members: StarterPackMember[], actorUri: string): Promise<{ accounts: Set<string>; unknown: boolean }>;
+  copiesAmong(members: StarterPackMember[]): Promise<{ copies: Map<string, string>; unknown: boolean }>;
+  originalsAmong(members: StarterPackMember[]): Promise<{ people: Map<string, string>; unknown: boolean }>;
+  originalOf(did: string): Promise<string | null>;
+  askOriginals(accounts: string[]): Promise<OriginalsAnswer>;
   checkConsent(actorUris: string[]): Promise<Map<string, true | string>>;
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
@@ -433,7 +463,8 @@ interface Methods {
     actorUris: string[],
     now: string,
     created: CreatedRecords,
-    publish: boolean
+    publish: boolean,
+    unchecked?: Set<string>
   ): Promise<AdditionResult[]>;
   findAuthorizations(ctx: StarterPacksContext, memberUri: string, packUri?: string): Promise<SparqlRow[]>;
   findRequests(ctx: StarterPacksContext, memberUri: string, packUri?: string): Promise<SparqlRow[]>;
@@ -465,6 +496,7 @@ interface Methods {
   featuredCollectionsUri(actorUri: string): string;
   ensureFeaturedCollections(ctx: StarterPacksContext, actorUri: string): Promise<string>;
   memberAnswer(ctx: StarterPacksContext, memberUri: string, packUri: unknown, event: MemberEvent): Promise<JsonObject>;
+  leaveAtprotoPack(webId: string, packUri: string, left: boolean): Promise<{ data: JsonObject }>;
   revokeMembershipsFor(ctx: StarterPacksContext, memberUri: string, curatorUri: string | null): Promise<number>;
   forgetCuratorPacks(ctx: StarterPacksContext, curatorUri: string, budget: { left: number }): Promise<number>;
 }
@@ -472,6 +504,21 @@ type Self = StarterPacksThis & Methods;
 
 const httpError = (message: string, code: number, type: string, data?: unknown) =>
   new MoleculerError(message, code, type, data);
+
+const sameSecret = (expected: string, given: string): boolean => {
+  const a = Buffer.from(expected);
+  const b = Buffer.from(given);
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+};
+
+/** An https address without a query (http on this machine only), or null. */
+export function packPageUrl(value: string | undefined): string | null {
+  if (!value || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  const isLocalhost = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalhost)) return null;
+  return `${url.origin}${url.pathname}`;
+}
 
 /** The pack URI a member answers about: an http(s) IRI that can be written in a query. */
 function requirePackUri(value: unknown): string {
@@ -516,6 +563,11 @@ export const StarterPacksService = {
     createOnFirstUse: true,
     routePath: '/api/dashboard/starter-packs',
     baseUrl: CONFIG.BASE_URL || null,
+    // The page that shows a pack to people, in the app: it gets the pack's address as ?uri= (the packs' `url`).
+    pageUrl: packPageUrl(process.env.POD_STARTER_PACK_PAGE_URL),
+    // Where the sidecar tells that someone left a pack on Bluesky.
+    internalRoutePath: '/api/internal/starter-packs',
+    internalToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     maxPacksPerCurator: Math.max(1, Number.parseInt(process.env.POD_STARTER_PACKS_MAX || '', 10) || 100),
     distributedLock: process.env.POD_STARTER_PACK_DISTRIBUTED_LOCK !== 'false',
     lockTtlMs: 30_000,
@@ -523,6 +575,8 @@ export const StarterPacksService = {
     consentSidecarUrl: sidecarBaseUrl(process.env, ['STARTER_PACKS_SIDECAR_URL', 'FOLLOWED_TAGS_SIDECAR_URL']),
     consentSidecarToken: process.env.SIDECAR_TOKEN || '',
     consentTimeoutMs: 15_000,
+    // Bridged accounts are looked up at their servers and at the bridge.
+    originalsTimeoutMs: 20_000,
     atprotoRecheckDelayMs: 2_000,
     // Domains the whole server blocks (the sidecar's moderation rules): read for every account added from elsewhere,
     // and checked every few minutes for new ones, whose accounts leave every pack. 0 turns the sweep off
@@ -625,6 +679,23 @@ export const StarterPacksService = {
       },
       toBottom: false
     });
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'starter-packs-internal',
+        path: this.settings.internalRoutePath,
+        authorization: false,
+        authentication: false,
+        bodyParsers: { json: { strict: true, limit: '16kb' } },
+        onBeforeCall: (_ctx: unknown, _route: unknown, req: { headers: Record<string, string | undefined> }) => {
+          const given = /^Bearer\s+(\S+)$/iu.exec((req.headers.authorization || '').trim())?.[1];
+          if (!given || !sameSecret(this.settings.internalToken, given)) {
+            throw httpError('Unauthorized', 401, 'UNAUTHORIZED');
+          }
+        },
+        aliases: { 'POST /left': action('leftOnAtproto') }
+      },
+      toBottom: false
+    });
   },
 
   actions: {
@@ -662,7 +733,11 @@ export const StarterPacksService = {
         // Rights should already keep an undiscoverable pack from anyone else; this does not rely on them alone.
         if (!everyone && !pack.discoverable) throw httpError('Not found', 404, 'NOT_FOUND');
         const members = await this.listMembers(ctx, pack);
-        return packDocument(pack, members, { baseUrl: this.settings.baseUrl, everyone });
+        return packDocument(pack, members, {
+          baseUrl: this.settings.baseUrl,
+          everyone,
+          pageUrl: this.settings.pageUrl
+        });
       }
     },
     ...refuseDirectWrites(),
@@ -740,6 +815,18 @@ export const StarterPacksService = {
           let removed = await this.removeFromCuratorPacks(ctx, accountUri, members =>
             this.atprotoBlockedSet(ctx, accountUri, members)
           );
+          // Accounts elsewhere, by the ATProto account the bridge keeps for them.
+          let unknown = false;
+          removed += await this.removeFromCuratorPacks(ctx, accountUri, async members => {
+            const known = await this.copiesAmong(members);
+            unknown ||= known.unknown;
+            const copies = members.flatMap(member => {
+              const did = known.copies.get(member.actorUri);
+              return did ? [{ ...member, actorUri: did }] : [];
+            });
+            const blocked = await this.atprotoBlockedSet(ctx, accountUri, copies);
+            return new Set([...known.copies].filter(([, did]) => blocked.has(did)).map(([uri]) => uri));
+          });
           // As a member: the packs of curators here that they are in (or asked to be in).
           const [authorizations, requests] = await Promise.all([
             this.findAuthorizations(ctx, accountUri),
@@ -759,6 +846,7 @@ export const StarterPacksService = {
             await this.memberAnswer(ctx, accountUri, packUri, 'revoke');
             removed += 1;
           }
+          if (unknown) throw new Error('some bridged accounts could not be looked up');
           return removed;
         };
         try {
@@ -802,6 +890,18 @@ export const StarterPacksService = {
             }
             return going;
           });
+          // Bridged accounts, by the server the person is on.
+          let unknown = false;
+          removed += await this.removeFromCuratorPacks(ctx, curatorUri, async members => {
+            const known = await this.originalsAmong(members);
+            unknown ||= known.unknown;
+            const going = new Set<string>();
+            for (const [did, own] of known.people) {
+              const url = this.domainUrlOf(own);
+              if (url && (await findActorDomainBlock(ctx, curatorUri, url, { strict: true }))) going.add(did);
+            }
+            return going;
+          });
           // As a member: packs on a blocked domain they are in (or asked to be in) are left, and their curators told.
           const [authorizations, requests] = await Promise.all([
             this.findAuthorizations(ctx, curatorUri),
@@ -819,6 +919,7 @@ export const StarterPacksService = {
             await this.memberAnswer(ctx, curatorUri, packUri, 'revoke');
             removed += 1;
           }
+          if (unknown) throw new Error('some bridged accounts could not be looked up');
           return { removed };
         } catch (error) {
           this.logger.warn('[starter-packs] removing domain-blocked accounts will run again', {
@@ -967,6 +1068,13 @@ export const StarterPacksService = {
                     }
                     return going;
                   });
+                  // Bridged accounts, by the server the person is on. One whose server is gone holds nothing up.
+                  removed += await this.removeFromCuratorPacks(ctx, webId, async members => {
+                    const { people } = await this.originalsAmong(members);
+                    return new Set(
+                      [...people].filter(([, own]) => this.serverBlocksHost(own, fresh)).map(([did]) => did)
+                    );
+                  });
                 } catch (error) {
                   failures.push(error);
                 }
@@ -1004,11 +1112,19 @@ export const StarterPacksService = {
         const attempt = Number(ctx.params.attempt) || 0;
         if (!isSparqlSafeIri(curatorUri) || !this.isLocal(curatorUri)) return { removed: 0 };
         try {
-          const removed = await this.removeFromCuratorPacks(
+          let removed = await this.removeFromCuratorPacks(
             ctx,
             curatorUri,
             members => new Set(members.filter(m => sameIri(m.actorUri, actorUri)).map(m => m.actorUri))
           );
+          // The same person may be in a pack by their other account (a bridged one).
+          let unknown = false;
+          removed += await this.removeFromCuratorPacks(ctx, curatorUri, async members => {
+            const same = await this.samePersonAmong(members, actorUri);
+            unknown ||= same.unknown;
+            return same.accounts;
+          });
+          if (unknown) throw new Error('some bridged accounts could not be looked up');
           return { removed };
         } catch (error) {
           this.logger.warn('[starter-packs] removing a blocked account will run again', {
@@ -1315,15 +1431,19 @@ export const StarterPacksService = {
           // Each pack elsewhere is a read of its origin (the sidecar keeps it a few minutes).
           await enforceUserRateLimit(ctx, VIEW_RATE_LIMIT_BUCKET, viewer, this.logger);
           view = await this.readRemotePack(uri);
+          // A page elsewhere that names a pack here: that pack is seen at its own address, under its own rules.
+          if (this.isLocal(view.uri)) throw httpError('Not found', 404, 'NOT_FOUND');
         }
         const isCurator = sameIri(view.curator, viewer);
+        const viewerDid = view.source === 'atproto' ? await this.localDidOf(ctx, viewer).catch((): null => null) : null;
+        const isMember = view.members.some(member => sameIri(member.id, viewer) || member.id === viewerDid);
         const hidden = await this.viewerHidden(ctx, viewer, [
           ...(isCurator ? [] : [view.curator]),
           ...view.members.map(member => member.id)
         ]);
         if (hidden.has(view.curator)) throw httpError('Not found', 404, 'NOT_FOUND');
         view.members = view.members.filter(member => !hidden.has(member.id));
-        return { data: { ...view, viewer: { isCurator } } };
+        return { data: { ...view, viewer: { isCurator, isMember } } };
       }
     },
 
@@ -1342,7 +1462,8 @@ export const StarterPacksService = {
         }
         await this.rateLimit(ctx, webId);
         await this.checkImages(ctx, webId, metadata!);
-        actorUris = await this.resolveLocalDids(ctx, actorUris);
+        const { addresses, unchecked } = await this.packAddresses(ctx, webId, actorUris);
+        actorUris = await this.resolveLocalDids(ctx, addresses);
 
         // One creation at a time per curator, so that two cannot both pass the limit.
         return this.withLock(`curator:${webId}`, async () => {
@@ -1389,7 +1510,8 @@ export const StarterPacksService = {
                 [webId, ...actorUris.filter(uri => !sameIri(uri, webId))],
                 now,
                 created,
-                false
+                false,
+                unchecked
               );
             } catch (error) {
               await this.rollback(ctx, created);
@@ -1528,7 +1650,8 @@ export const StarterPacksService = {
           this.inputError(error);
         }
         await this.rateLimit(ctx, webId);
-        actorUris = await this.resolveLocalDids(ctx, actorUris!);
+        const { addresses, unchecked } = await this.packAddresses(ctx, webId, actorUris!);
+        actorUris = await this.resolveLocalDids(ctx, addresses);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
@@ -1537,7 +1660,7 @@ export const StarterPacksService = {
           const created: CreatedRecords = { items: [], authorizations: [], requests: [] };
           let results: AdditionResult[];
           try {
-            results = await this.addMembers(ctx, pack, members, actorUris!, now, created, pack.discoverable);
+            results = await this.addMembers(ctx, pack, members, actorUris!, now, created, pack.discoverable, unchecked);
           } catch (error) {
             await this.rollback(ctx, created);
             throw error;
@@ -1576,16 +1699,26 @@ export const StarterPacksService = {
         await this.rateLimit(ctx, webId);
         actorUris = await this.resolveLocalDids(ctx, actorUris!);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
+        // Someone may be in the pack by their other account (see packAddresses); looked up before the lock is held.
+        const current = await this.listMembers(ctx, found);
+        const stored = new Map<string, string>();
+        for (const actorUri of actorUris) {
+          if (findMember(current, actorUri)) continue;
+          const { accounts, unknown } = await this.samePersonAmong(current, actorUri);
+          const [other] = accounts;
+          if (other) stored.set(actorUri, other);
+          else if (unknown) throw httpError('Could not look this account up right now', 503, 'STARTER_PACK_DID_LOOKUP');
+        }
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
           let members = await this.listMembers(ctx, pack);
           const removed: StarterPackMember[] = [];
           const results = actorUris!.map(actorUri => {
-            const member = findMember(members, actorUri);
+            const member = findMember(members, stored.get(actorUri) ?? actorUri);
             if (!member) return { actorUri, result: 'not_member' };
             // Declined and revoked entries stay, so that the account is not asked again.
             if (member.state === 'rejected' || member.state === 'revoked') return { actorUri, result: 'kept' };
-            removed.push(member);
+            if (!removed.includes(member)) removed.push(member);
             return { actorUri, result: 'removed' };
           });
           for (const member of removed) {
@@ -1686,7 +1819,47 @@ export const StarterPacksService = {
       async handler(this: Self, ctx: StarterPacksContext) {
         const webId = this.requireWebId(ctx);
         await this.rateLimit(ctx, webId);
-        return this.memberAnswer(ctx, webId, ctx.params.packUri, 'revoke');
+        const packUri = ctx.params.packUri;
+        if (typeof packUri === 'string' && packUri.trim().startsWith('at://')) {
+          return this.leaveAtprotoPack(webId, packUri.trim(), ctx.params.undo !== true);
+        }
+        return this.memberAnswer(ctx, webId, packUri, 'revoke');
+      }
+    },
+
+    /**
+     * The sidecar saw an account leave one of our packs on Bluesky (its public app.bsky.graph.referencelistoptout):
+     * it leaves the pack here too, and so on every network.
+     */
+    leftOnAtproto: {
+      visibility: 'published',
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const { curatorWebId, packUri, memberDid } = ctx.params;
+        if (
+          typeof curatorWebId !== 'string' ||
+          typeof packUri !== 'string' ||
+          !isAtprotoMember(memberDid) ||
+          ![curatorWebId, packUri].every(uri => isSparqlSafeIri(uri) && this.isLocal(uri))
+        ) {
+          throw httpError('send curatorWebId, packUri and memberDid', 400, 'VALIDATION_ERROR');
+        }
+        let [member = memberDid] = await this.resolveLocalDids(ctx, [memberDid]);
+        if (member === memberDid) {
+          if (await this.revokeRemoteItem(ctx, curatorWebId, packUri, member, null)) return { left: true };
+          // A fediverse account is in the pack as itself, and left as its bridged copy. When the copy cannot be looked
+          // up now, the sidecar is told so and reports it again.
+          const own = await this.originalOf(memberDid);
+          if (!own) return { left: false };
+          member = own;
+        }
+        if (this.isLocal(member)) {
+          // An account here: its own consent record goes too.
+          const { data } = (await this.memberAnswer(ctx, member, packUri, 'revoke')) as {
+            data: { state: string | null };
+          };
+          return { left: data.state !== null };
+        }
+        return { left: await this.revokeRemoteItem(ctx, curatorWebId, packUri, member, null) };
       }
     },
 
@@ -2592,12 +2765,48 @@ export const StarterPacksService = {
     },
 
     /**
-     * Accounts the viewer should not be shown, from their side: an ATProto block either way (block lists
+     * Accounts the viewer should not be shown. Someone on both networks is hidden when either of their accounts
+     * is: a bridged copy by the account it copies, an account elsewhere by the copy the bridge keeps for it. When
+     * the bridge itself cannot be asked, the address the pack uses still counts. Throws when a check cannot run.
+     */
+    async viewerHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
+      const hidden = await this.directlyHidden(ctx, viewerUri, ids);
+      const { consentSidecarUrl, consentSidecarToken } = this.settings;
+      if (!consentSidecarUrl || !consentSidecarToken) return hidden;
+      const shown = [...new Set(ids)].filter(id => !hidden.has(id) && (isAtprotoMember(id) || !this.isLocal(id)));
+      const batches: string[][] = [];
+      for (let i = 0; i < shown.length; i += ORIGINALS_BATCH) batches.push(shown.slice(i, i + ORIGINALS_BATCH));
+      const others = new Map<string, string>();
+      try {
+        for (const answer of await Promise.all(batches.map(batch => this.askOriginals(batch)))) {
+          if (answer.unknown.length > 0) {
+            this.logger.warn('[starter-packs] some bridged accounts could not be checked for a viewer', {
+              count: answer.unknown.length
+            });
+          }
+          for (const [id, other] of [...Object.entries(answer.originals), ...Object.entries(answer.copies)]) {
+            if (typeof other === 'string' && (isAtprotoMember(other) || isSparqlSafeIri(other))) others.set(id, other);
+          }
+        }
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not check bridged accounts for a viewer', {
+          error: (error as Error)?.message
+        });
+        throw httpError('Could not check this pack right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
+      }
+      if (others.size === 0) return hidden;
+      const hiddenOthers = await this.directlyHidden(ctx, viewerUri, [...others.values()]);
+      for (const [id, other] of others) if (hiddenOthers.has(other)) hidden.add(id);
+      return hidden;
+    },
+
+    /**
+     * The accounts among these that a block hides by the address given: an ATProto block either way (block lists
      * included, Bluesky accounts in batches), an ActivityPub block either way for accounts here, the viewer's own
      * block of an account elsewhere, and the viewer's and the server's domain blocks. Cached answers are fine for
      * a view (a block made just now applies once the cache turns over). Throws when a check cannot run.
      */
-    async viewerHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
+    async directlyHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
       const hidden = new Set<string>();
       const others = [...new Set(ids)].filter(id => !sameIri(id, viewerUri));
       const dids = others.filter(id => isAtprotoMember(id));
@@ -2719,6 +2928,42 @@ export const StarterPacksService = {
     },
 
     /**
+     * Leaves a Bluesky starter pack, or (`left` false) comes back: the sidecar writes the opt-out Bluesky reads to
+     * the account's own repo, or takes it away. The record is public, like everything there.
+     */
+    async leaveAtprotoPack(this: Self, webId: string, packUri: string, left: boolean) {
+      if (!normalizePackAddress(packUri, null)) {
+        throw httpError('packUri must be the address of a starter pack', 400, 'VALIDATION_ERROR', { field: 'packUri' });
+      }
+      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
+      let state: unknown;
+      try {
+        if (!consentSidecarUrl || !consentSidecarToken) throw new Error('no sidecar token');
+        const response = await fetch(`${consentSidecarUrl}/internal/starter-packs/atproto/membership`, {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${consentSidecarToken}`,
+            'content-type': 'application/json',
+            accept: 'application/json'
+          },
+          body: JSON.stringify({ webId, packUri, left }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(consentTimeoutMs)
+        });
+        if (!response.ok) throw new Error(`the sidecar answered ${response.status}`);
+        state = ((await response.json()) as { state?: unknown } | null)?.state;
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not leave a Bluesky pack', { error: (error as Error)?.message });
+        throw httpError('This could not be done right now, try again later', 503, 'STARTER_PACK_UNAVAILABLE');
+      }
+      if (state === 'absent') throw httpError('Not found', 404, 'NOT_FOUND');
+      if (state === 'skipped') {
+        throw httpError('This account is not on Bluesky, so it is in no pack there', 409, 'STARTER_PACK_NO_ATPROTO');
+      }
+      return { data: { packUri, state: left ? 'revoked' : null } };
+    },
+
+    /**
      * A DID that belongs to an account here is that account (its WebID): the account's own consent, approval
      * setting and blocks apply, and it cannot be in a pack twice. A lookup that fails adds nothing (503).
      */
@@ -2742,6 +2987,129 @@ export const StarterPacksService = {
         if (!out.some(existing => sameIri(existing, resolved))) out.push(resolved);
       }
       return out;
+    },
+
+    /**
+     * The address each account goes into a pack by, from the sidecar: someone's bridged copy (Bridgy Fed) is the person's
+     * own account, asked and shown as themselves; someone whose server never answers pack requests is in it through
+     * their bridged account, when they have one. A block or a blocked domain of either account is one of the person:
+     * the blocked one is named then, and refused. `unchecked` accounts may be copies whose person is not known just now.
+     */
+    async packAddresses(this: Self, ctx: StarterPacksContext, curatorUri: string, actorUris: string[]) {
+      const elsewhere = actorUris.filter(uri => !this.isLocal(uri));
+      const unchecked = new Set<string>();
+      let answer: OriginalsAnswer = { originals: {}, copies: {}, members: {}, unknown: [] };
+      if (elsewhere.length > 0) {
+        try {
+          answer = await this.askOriginals(elsewhere);
+        } catch (error) {
+          this.logger.warn('[starter-packs] could not look up bridged accounts', { error: (error as Error)?.message });
+          answer.unknown = elsewhere.filter(isAtprotoMember);
+        }
+      }
+      const usable = (named: Record<string, unknown>, uri: string) => {
+        try {
+          return Object.hasOwn(named, uri) ? normalizeActorUri(named[uri], this.localOrigin()) : null;
+        } catch {
+          return null; // Not an address an account can have: the account stays as it is.
+        }
+      };
+      const out: string[] = [];
+      for (const uri of actorUris) {
+        let address = usable(answer.members, uri) ?? uri;
+        const other = usable(answer.originals, uri) ?? usable(answer.copies, uri) ?? (address === uri ? null : address);
+        if (other && !sameIri(other, curatorUri)) {
+          for (const one of [uri, other]) {
+            const blocks = await this.blockState(ctx, curatorUri, one, this.isLocal(one));
+            if (blocks.curatorBlocks || blocks.blocksCurator) address = one;
+          }
+        }
+        // An account of their own is never held up by the bridge being down.
+        if (isAtprotoMember(uri) && answer.unknown.includes(uri)) unchecked.add(address);
+        if (!out.some(existing => sameIri(existing, address))) out.push(address);
+      }
+      return { addresses: out, unchecked };
+    },
+
+    /** The members that are the other account (own or bridged) of the person with this one. */
+    async samePersonAmong(this: Self, members: StarterPackMember[], actorUri: string) {
+      const none = { accounts: new Set<string>(), unknown: false };
+      if (this.isLocal(actorUri)) return none;
+      if (isAtprotoMember(actorUri)) {
+        if (members.every(member => isAtprotoMember(member.actorUri))) return none;
+        const own = await this.originalOf(actorUri);
+        const accounts = members.map(member => member.actorUri).filter(uri => own && sameIri(uri, own));
+        return { accounts: new Set(accounts), unknown: false };
+      }
+      const { people, unknown } = await this.originalsAmong(members);
+      return {
+        accounts: new Set([...people].filter(([, own]) => sameIri(own, actorUri)).map(([did]) => did)),
+        unknown
+      };
+    },
+
+    /** The ATProto accounts the bridge keeps for the members elsewhere; `unknown` when some could not be looked up now. */
+    async copiesAmong(this: Self, members: StarterPackMember[]) {
+      const actors = members.map(m => m.actorUri).filter(uri => !isAtprotoMember(uri) && !this.isLocal(uri));
+      const copies = new Map<string, string>();
+      let unknown = false;
+      for (let i = 0; i < actors.length; i += ORIGINALS_BATCH) {
+        const answer = await this.askOriginals(actors.slice(i, i + ORIGINALS_BATCH));
+        if (answer.unknown.length > 0) unknown = true;
+        for (const [uri, did] of Object.entries(answer.copies)) {
+          if (typeof did === 'string' && isAtprotoMember(did)) copies.set(uri, did);
+        }
+      }
+      return { copies, unknown };
+    },
+
+    /** The people behind the bridged copies among these members; `unknown` when some could not be looked up now. */
+    async originalsAmong(this: Self, members: StarterPackMember[]) {
+      const dids = members.map(member => member.actorUri).filter(isAtprotoMember);
+      const people = new Map<string, string>();
+      let unknown = false;
+      for (let i = 0; i < dids.length; i += ORIGINALS_BATCH) {
+        const answer = await this.askOriginals(dids.slice(i, i + ORIGINALS_BATCH));
+        if (answer.unknown.length > 0) unknown = true;
+        for (const [did, original] of Object.entries(answer.originals)) {
+          if (typeof original === 'string') people.set(did, original);
+        }
+      }
+      return { people, unknown };
+    },
+
+    /** The person's own account behind a bridged copy; null when it is none. Throws (503) when that is not known now. */
+    async originalOf(this: Self, did: string) {
+      try {
+        const { originals, unknown } = await this.askOriginals([did]);
+        if (Object.hasOwn(originals, did)) return normalizeActorUri(originals[did], this.localOrigin());
+        if (unknown.length > 0) throw new Error('not looked up');
+        return null;
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not look a bridged account up', { error: (error as Error)?.message });
+        throw httpError('Could not look this account up right now', 503, 'STARTER_PACK_DID_LOOKUP');
+      }
+    },
+
+    async askOriginals(this: Self, accounts: string[]) {
+      const { consentSidecarUrl, consentSidecarToken, originalsTimeoutMs } = this.settings;
+      if (!consentSidecarUrl || !consentSidecarToken) throw new Error('no sidecar token');
+      const response = await fetch(`${consentSidecarUrl}/internal/starter-packs/originals`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
+        body: JSON.stringify({ accounts }),
+        signal: AbortSignal.timeout(originalsTimeoutMs)
+      });
+      if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+      const body = (await response.json()) as Record<string, unknown> | null;
+      const named = (value: unknown) => (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+      if (!Array.isArray(body?.unknown)) throw new Error('sidecar answered without what it could not look up');
+      return {
+        originals: named(body.originals),
+        copies: named(body.copies),
+        members: named(body.members),
+        unknown: body.unknown.filter((id): id is string => typeof id === 'string')
+      };
     },
 
     /**
@@ -2964,13 +3332,15 @@ export const StarterPacksService = {
       actorUris: string[],
       now: string,
       created: CreatedRecords,
-      publish: boolean
+      publish: boolean,
+      unchecked = new Set<string>()
     ) {
       const results: AdditionResult[] = [];
       // Accounts elsewhere that may be added: asked about in one request.
       const consent = await this.checkConsent(
         actorUris.filter(uri => !this.isLocal(uri) && !sameIri(uri, pack.curator) && !findMember(members, uri))
       );
+      for (const actorUri of unchecked) consent.set(actorUri, 'unreadable');
       for (const actorUri of actorUris) {
         const existing = findMember(members, actorUri);
         const isLocal = this.isLocal(actorUri);
@@ -3484,7 +3854,10 @@ export const StarterPacksService = {
       }
       if (!pack || !pack.discoverable) return [];
       const members = await this.listMembers(ctx, pack);
-      const document = packDocument(pack, members, { baseUrl: this.settings.baseUrl });
+      const document = packDocument(pack, members, {
+        baseUrl: this.settings.baseUrl,
+        pageUrl: this.settings.pageUrl
+      });
       const type = kind === 'add' ? 'Add' : 'Update';
       await this.postAs(ctx, curatorUri, build(type, document));
       if (kind === 'add') await this.sendFeatureRequests(ctx, curatorUri, packUri);

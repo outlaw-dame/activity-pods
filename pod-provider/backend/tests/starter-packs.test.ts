@@ -560,6 +560,7 @@ interface HarnessOptions {
   membership?: string | null;
   originals?: Record<string, string> | 'down';
   packNames?: Record<string, string>;
+  appRights?: Record<string, string[]>;
 }
 
 // An entry of the service's `activities` (ActivitiesHandlerMixin): how an activity is matched and handled.
@@ -618,7 +619,8 @@ function harness({
   // Bridged copies the sidecar knows, with the person's own account ('down': it cannot look now).
   originals = {},
   // How a pack must name an account, where that is not the person's own account.
-  packNames = {}
+  packNames = {},
+  appRights = {}
 }: HarnessOptions = {}) {
   const membershipSent: { method?: string; auth?: string; body: any }[] = [];
   const remoteAsked: (string | null)[] = [];
@@ -816,6 +818,10 @@ function harness({
         }
         return JSON.parse(JSON.stringify(r));
       }
+      case 'app-registrations.isRegistered':
+        return Boolean(appRights[`${params.appUri} ${params.podOwner}`]);
+      case 'access-authorizations.getSpecialRights':
+        return appRights[`${params.appUri} ${params.podOwner}`];
       case 'activitypub.actor.get':
         if (!actors.includes(params.actorUri)) throw Object.assign(new Error('not found'), { code: 404 });
         return {
@@ -953,6 +959,10 @@ function harness({
   });
   const run = (name: string, webId: string | null, params?: Record<string, unknown>) =>
     service.actions[name].handler.call(self, ctxFor(webId, params));
+  const runWith = (name: string, meta: Record<string, unknown>, params?: Record<string, unknown>) => {
+    const ctx = { ...ctxFor(null, params), meta };
+    return service.actions[name].handler.call(self, ctx);
+  };
   const get = (webId: string, uri: string) =>
     service.actions.get.handler.call(self, ctxFor(webId, { resourceUri: uri, webId }));
   const records = (type: string, owner: string) =>
@@ -982,6 +992,7 @@ function harness({
     writes,
     events,
     run,
+    runWith,
     get,
     ctxFor,
     records,
@@ -2678,6 +2689,31 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
       }
     });
     await expect(h2.run('viewPack', DAN, { uri: theirs })).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('an app acts for the person who gave it the right to post, and for nobody else', async () => {
+    const app = 'https://app.example/actor';
+    const h = harness({
+      appRights: { [`${app} ${ALICE}`]: ['apods:PostOutbox'], [`${app} ${BOB}`]: ['apods:ReadInbox'] }
+    });
+    const as = (person: string) => ({ webId: app, impersonatedUser: person });
+    const meta: Record<string, unknown> = as(ALICE);
+    const { data } = await h.runWith('createPack', meta, { name: 'P', members: [ALICE] });
+    expect(data.uri.startsWith(`${ALICE}/`)).toBe(true);
+    // What it runs afterwards runs as the person.
+    expect(meta).toMatchObject({ webId: ALICE, impersonatedUser: undefined });
+    expect((await h.runWith('listMine', as(ALICE))).data).toHaveLength(1);
+    for (const person of [BOB, CAROL]) {
+      for (const name of ['listMine', 'featuringMe', 'listRequests', 'getApproval', 'createPack', 'removeMe']) {
+        await expect(h.runWith(name, as(person), { name: 'P' })).rejects.toMatchObject({
+          code: 403,
+          data: { missingRight: 'apods:PostOutbox' }
+        });
+      }
+    }
+    // An app on its own, or for someone of another server, is nobody here.
+    await expect(h.runWith('listMine', { webId: app })).rejects.toMatchObject({ code: 401 });
+    await expect(h.runWith('listMine', as(REMOTE))).rejects.toMatchObject({ code: 401 });
   });
 
   test('someone is hidden when the viewer blocked their other account, whichever the pack names', async () => {

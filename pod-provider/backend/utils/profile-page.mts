@@ -41,7 +41,7 @@ const asArray = (value: unknown): unknown[] => (value == null ? [] : Array.isArr
 /** What a person wrote, as plain text; it is escaped again where it is shown. */
 const text = (value: unknown): string =>
   typeof value === 'string'
-    ? sanitizeHtml(value.replace(/<(?:br|\/p|\/li|\/div)\b[^>]*>/giu, ' $&'), {
+    ? sanitizeHtml(value.replace(/<(?:br|\/p|\/li|\/div)\b[^<>]*>/giu, ' $&'), {
         allowedTags: [],
         allowedAttributes: {}
       })
@@ -152,7 +152,10 @@ export function createProfilePage({
       if ((id ?? atId) !== actorUri) return false;
       html = renderProfilePage(actor as JsonRecord, actorUri);
     } catch (error) {
-      logger?.warn?.(`[ProfilePage] Could not show a profile: ${(error as Error)?.message}`);
+      // A private or missing profile is an ordinary answer, and the gateway gives it.
+      const code = Number((error as { code?: unknown } | null)?.code);
+      if (!(code >= 400 && code < 500))
+        logger?.warn?.(`[ProfilePage] Could not show a profile: ${(error as Error)?.message}`);
       return false;
     }
     if (res.headersSent || res.destroyed) return true;

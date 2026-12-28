@@ -137,6 +137,15 @@ describe('the page at a profile address', () => {
     expect(html.length).toBeLessThan(1024 * 1024);
   });
 
+  test('a bio made of unclosed tags is read quickly', () => {
+    const started = Date.now();
+    renderProfilePage(
+      { type: 'Person', preferredUsername: 'alice', summary: '<br'.repeat(60_000) },
+      'https://pods.example/alice'
+    );
+    expect(Date.now() - started).toBeLessThan(1_500);
+  });
+
   async function serve(
     read: (username: string, actorUri: string) => Promise<unknown>,
     headers = {},

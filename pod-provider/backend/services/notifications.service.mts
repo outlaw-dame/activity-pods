@@ -880,7 +880,7 @@ const NotificationsService = {
     },
     /**
      * For Stories: `bells`, everyone whose posts the account asked to hear about, [{ uri, did }]; `close`, the people
-     * here it interacts with most; and `followedDids`, whom it follows on ATProto. A bell stays when its person is
+     * it interacts with most, each by their address or ATProto identity; and `followedDids`, whom it follows on ATProto. A bell stays when its person is
      * unfollowed, so the caller checks the follow.
      */
     storyPeople: {
@@ -894,6 +894,17 @@ const NotificationsService = {
         ]);
         const followed = did ? await this.followedDids(ctx, did) : null;
         return { bells, close, followedDids: [...(followed ?? [])] };
+      }
+    },
+    /** For Stories: the account did this to someone who isn't here, known by their address or ATProto identity. */
+    addTie: {
+      visibility: 'protected',
+      async handler(
+        this: NotificationsServiceThis,
+        ctx: { params: { account: string; person: string; kind: NotificationKind } }
+      ) {
+        const { account, person, kind } = ctx.params;
+        if (this.isLocalActor(account) && !this.isLocalActor(person)) await this.tiesStore?.add(account, person, kind);
       }
     },
     recordIntent: {

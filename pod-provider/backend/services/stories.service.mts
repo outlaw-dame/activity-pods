@@ -12,6 +12,8 @@
  *   GET    /api/stories/:id/media the picture or video: anyone's live one, or the account's own past one
  *   DELETE /api/stories/:id       takes a story down and deletes the account's copy, file included
  *   GET    /api/stories-activitypub/:id   the story for a server that got its key with the notice (a bearcap)
+ *   GET    /api/stories-activitypub/server   says that this server takes stories (utils/story-servers.mts)
+ *   POST   /api/internal/stories  the sidecar passes on stories from other apps and servers, and which are over
  *
  * `media` is a file the app put on the account's own Pod. A picture is a JPEG of 1080 by 1920, under 1 MB, with any
  * words already drawn on it: every app that shows stories takes that, so nothing has to be made for each of them. A
@@ -23,6 +25,9 @@
  * notices to fediverse servers follow. After 24 hours every one is taken down, with the public picture; the author's
  * copy stays for them. The clock is in Postgres (utils/stories-store.mts): each step is tried again until it is done,
  * also after a restart.
+ *
+ * Stories from other apps and servers (utils/outside-stories.mts) are shown beside those posted here. Their people have
+ * an address (`uri`), an ATProto identity (`did`) or both; `author` in `seen` is the address, or else the identity.
  *
  * Nobody is told who watched a story. What an account has seen is kept only for its own devices, for two days.
  *
@@ -69,12 +74,16 @@ import type { PlannerContext } from '../utils/activitypub-delivery-planner.mts';
 import { alertDid, alertUri } from '../utils/alerts-store.mts';
 import { resolveActingAccount, type ActingAccountContext } from '../utils/app-acting-account.mts';
 import type { PoolLike } from '../utils/notifications-store.mts';
+import { OutsideStories, type ShownStory } from '../utils/outside-stories.mts';
+import { OutsideStoriesStore } from '../utils/outside-stories-store.mts';
 import { readableOwnFile } from '../utils/own-file.mts';
-import { originOf } from '../utils/remote-media-links.mts';
+import { originOf, readRemoteMediaSettings, RemoteMediaLinks } from '../utils/remote-media-links.mts';
+import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { readRemoteFetchSettings, SidecarRemoteFetch } from '../utils/sidecar-remote-fetch.mts';
 import { StoriesStore, type LiveStory, type People, type StoryRow, type StoryTarget } from '../utils/stories-store.mts';
 import { StoryRepo } from '../utils/story-atproto.mts';
-import { StoryServers } from '../utils/story-servers.mts';
+import { personViews, type SeenTo, type StoryItem } from '../utils/story-people.mts';
+import { APPLICATION_REL, storyServerActor, StoryServers } from '../utils/story-servers.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 import { upstreamFromEnv } from './app-atproto-records-api.service.mts';
 
@@ -112,6 +121,7 @@ interface ApiContext {
     impersonatedUser?: string;
     storyKey?: string;
     storyRange?: string;
+    internalStoriesCaller?: boolean;
     $statusCode?: number;
     $responseType?: string;
     $responseHeaders?: Record<string, string>;
@@ -123,6 +133,7 @@ interface StoriesThis {
     enabled: boolean;
     path: string;
     serversPath: string;
+    internalPath: string;
     pgUrl: string;
     baseUrl: string;
     uploadsRoot: string;
@@ -131,19 +142,25 @@ interface StoriesThis {
     externalDelivery: boolean;
     upstream: string;
     token: string;
+    sidecar: string;
+    sidecarToken: string;
   };
   broker: { call: Call };
   logger: Record<'info' | 'warn' | 'error', (message: string, detail?: Json) => void>;
   store: StoriesStore | null;
+  outside: OutsideStories | null;
   repo: StoryRepo;
   servers: StoryServers;
   timer: NodeJS.Timeout | null;
   ticking: boolean;
   prunedAt: number;
   requireStore: () => StoriesStore;
+  serverUrl: () => string;
   postedAlready: (author: string, file: string) => Promise<LiveStory | null>;
   account: (ctx: ApiContext, reads?: boolean) => Promise<string>;
-  blockBetween: (account: string, story: Story) => Promise<boolean>;
+  ofPerson: (account: string, uri: string | null, did: string | null) => Promise<StoryItem[]>;
+  removeOutside: (account: string, id: string) => Promise<boolean>;
+  blockBetween: (account: string, person: { uri: string | null; did: string | null }) => Promise<boolean>;
   systemOpts: (account: string) => CallOpts;
   container: (account: string, create: boolean) => Promise<string>;
   filePath: (account: string, url: string) => Promise<{ path: string; mimeType: string }>;
@@ -161,6 +178,11 @@ interface StoriesThis {
 
 const invalid = (reason: string) => new MoleculerError(reason, 400, 'InvalidRequest');
 const notFound = () => new MoleculerError('There is no such story', 404, 'NotFound');
+/** Compared by their hashes, so that the time it takes says nothing. */
+const sameSecret = (given: string | undefined, expected: string) => {
+  const hash = (value: string) => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(hash(given ?? ''), hash(expected));
+};
 const isMissing = (error: unknown) => (error as { code?: unknown } | null)?.code === 404;
 
 /** A story as apps get it: its file's address stays out, since only the author may read that. */
@@ -168,15 +190,21 @@ function view({ story, mediaUrl, mimeType }: LiveStory) {
   return { ...story, did: undefined, file: undefined, media: mediaUrl ? { url: mediaUrl, type: mimeType } : null };
 }
 
-/** A person's live stories, oldest first; `seen` is null for the account's own. */
-function personView(items: LiveStory[], seen: Map<string, number> | null) {
-  const { author, did } = items[0]!.story;
-  const seenTo = seen ? (seen.get(author) ?? 0) : Infinity;
-  const isNew = (live: LiveStory) => new Date(live.story.createdAt).getTime() > seenTo;
+const itemOf = (live: LiveStory): StoryItem => ({
+  uri: live.story.author,
+  did: live.story.did ?? null,
+  address: live.story.uri,
+  view: view(live)
+});
+
+/** A story from another app or server, in the same form. */
+function outsideItemOf({ mediaUrl, media: _media, did, author, uri, mediaType, ...story }: ShownStory): StoryItem {
+  const address = author === did ? null : author;
   return {
-    account: { uri: author, did: did ?? null },
-    unseen: items.some(isNew),
-    items: items.map(live => ({ ...view(live), unseen: isNew(live) }))
+    uri: address,
+    did,
+    address: uri,
+    view: { ...story, uri, author: address ?? author, media: { url: mediaUrl, type: mediaType } }
   };
 }
 
@@ -191,11 +219,12 @@ export function rangeOf(header: unknown, size: number): [number, number] | null 
 
 const StoriesService = {
   name: 'stories',
-  dependencies: ['api'],
+  dependencies: ['api', 'nodeinfo'],
   settings: {
     enabled: process.env.POD_STORIES !== 'false',
     path: '/api/stories',
     serversPath: '/api/stories-activitypub',
+    internalPath: '/api/internal/stories',
     pgUrl: process.env.NOTIFICATIONS_PG_URL || process.env.DATABASE_URL || '',
     baseUrl: String(process.env.SEMAPPS_HOME_URL || '').replace(/\/$/u, ''),
     uploadsRoot: path.resolve(process.env.MEDIA_PIPELINE_UPLOADS_ROOT || path.join(process.cwd(), 'uploads')),
@@ -203,11 +232,14 @@ const StoriesService = {
     pipelineToken: String(process.env.MEDIA_PIPELINE_TOKEN || '').trim(),
     externalDelivery: (process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || '').trim().toLowerCase() === 'external',
     upstream: upstreamFromEnv(),
-    token: String(process.env.ACTIVITYPODS_TOKEN || '').trim()
+    token: String(process.env.ACTIVITYPODS_TOKEN || '').trim(),
+    sidecar: sidecarBaseUrl(process.env, ['STORIES_SIDECAR_URL', 'MRF_ADMIN_BASE_URL']),
+    sidecarToken: String(process.env.SIDECAR_TOKEN || '').trim()
   },
 
   created(this: StoriesThis) {
     this.store = null;
+    this.outside = null;
     this.timer = null;
     this.ticking = false;
     this.prunedAt = 0;
@@ -236,8 +268,10 @@ const StoriesService = {
     });
     pool.on('error', error => this.logger.error('[stories] Postgres pool error', { error: error.message }));
     const store = new StoriesStore(pool);
+    const outside = new OutsideStoriesStore(pool);
     try {
       await store.ensureSchema();
+      await outside.ensureSchema();
     } catch (error) {
       // Start anyway: the Pod must not go down with this database.
       this.logger.error('[stories] Off: Postgres did not answer', { error: (error as Error).message });
@@ -245,6 +279,24 @@ const StoriesService = {
       return;
     }
     this.store = store;
+    const media = readRemoteMediaSettings();
+    const { pipelineOrigin, timeoutMs, localOrigins } = media;
+    this.outside = new OutsideStories({
+      store: outside,
+      call: (action, params) => this.broker.call(action, params),
+      postedHere: (did, ids) => store.postedHere(did, ids),
+      publicUrl: blob => this.publicUrl(blob),
+      sidecar: { origin: this.settings.sidecar, token: this.settings.sidecarToken },
+      media: {
+        links: media.enabled
+          ? new RemoteMediaLinks({ pipelineOrigin, token: media.token, timeoutMs, logger: this.logger })
+          : null,
+        pipeline: this.settings.pipeline,
+        token: this.settings.pipelineToken,
+        localOrigins
+      },
+      logger: this.logger
+    });
 
     const noStore = (ctx: ApiContext) => {
       ctx.meta.$responseHeaders = {
@@ -287,10 +339,37 @@ const StoriesService = {
           noStore(ctx);
           ctx.meta.storyKey = /^Bearer\s+(\S+)$/iu.exec(String(req.headers.authorization || '').trim())?.[1];
         },
-        aliases: { 'GET /:id': 'stories.forServer' }
+        aliases: { 'GET /server': 'stories.server', 'GET /:id': 'stories.forServer' }
       },
       toBottom: false
     });
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'stories-internal',
+        path: this.settings.internalPath,
+        mappingPolicy: 'restrict',
+        authorization: false,
+        authentication: false,
+        bodyParsers: { json: { strict: true, limit: '2mb' } },
+        onBeforeCall: (ctx: ApiContext, _route: unknown, req: { headers: Record<string, string | undefined> }) => {
+          noStore(ctx);
+          const given = /^Bearer\s+(\S+)$/iu.exec(String(req.headers.authorization || '').trim())?.[1];
+          if (!sameSecret(given, token)) throw new MoleculerError('Unauthorized', 401, 'Unauthorized');
+          // Only this route sets it, so no other route can reach the action.
+          ctx.meta.internalStoriesCaller = true;
+        },
+        aliases: { 'POST /': 'stories.receive' }
+      },
+      toBottom: false
+    });
+    // Other servers learn from our NodeInfo that we take stories.
+    if (this.settings.externalDelivery) {
+      await this.broker.call('nodeinfo.addLink', { rel: APPLICATION_REL, href: this.serverUrl() }).catch(error =>
+        this.logger.warn('[stories] Other servers aren’t told that this one takes stories', {
+          error: (error as Error).message
+        })
+      );
+    }
     this.timer = setInterval(() => void this.tick(), TICK_MS);
     this.timer.unref?.();
   },
@@ -300,6 +379,7 @@ const StoriesService = {
     this.timer = null;
     await this.store?.pool.end?.().catch(() => undefined);
     this.store = null;
+    this.outside = null;
   },
 
   events: {
@@ -309,7 +389,8 @@ const StoriesService = {
         const { type, actor, object } = ctx.params?.activity || {};
         const target = typeof object === 'string' ? object : (object as Json | null | undefined)?.id;
         if (!this.store || type !== 'Delete' || typeof actor !== 'string' || target !== actor) return;
-        await this.store.endAll(actor).catch(error =>
+        const elsewhere = this.outside?.receive({ gone: [{ author: actor }] });
+        await Promise.all([this.store.endAll(actor), elsewhere]).catch(error =>
           this.logger.warn('[stories] A deleted account’s stories stay up until they expire', {
             account: actor,
             error: (error as Error).message
@@ -413,15 +494,14 @@ const StoriesService = {
         const account = await this.account(ctx);
         const { people: wanted = 'close' } = ctx.params;
         if (wanted !== 'close' && wanted !== 'following') throw invalid('people must be close or following');
-        const [own, rows, chosen, hidden, seen] = await Promise.all([
-          store.liveOf({ uris: [account], dids: [] }),
+        const self: People = { uris: [account], dids: [] };
+        const [own, ownElsewhere, rows, chosen, hidden, seen] = await Promise.all([
+          store.liveOf(self),
+          this.outside?.liveOf(self) ?? [],
           this.broker.call<{ followed?: { value?: string } }[]>(
             'triplestore.query',
             {
-              query: `SELECT DISTINCT ?followed WHERE {
-                <${account}/following> <${AS_NS}items> ?followed .
-                FILTER(STRSTARTS(STR(?followed), "${this.settings.baseUrl}/"))
-              }`,
+              query: `SELECT DISTINCT ?followed WHERE { <${account}/following> <${AS_NS}items> ?followed }`,
               accept: MIME_TYPES.JSON,
               dataset: getDatasetFromUri(account),
               webId: 'system'
@@ -444,23 +524,25 @@ const StoriesService = {
           uris: known((Array.isArray(rows) ? rows : []).map(row => row.followed?.value)),
           dids: chosen.followedDids
         };
+        const isDid = (person: string) => person.startsWith('did:');
         const close: People = {
-          uris: [...known(chosen.bells.map(({ uri }) => uri)), ...chosen.close],
-          dids: known(chosen.bells.map(({ did }) => did))
+          uris: [...known(chosen.bells.map(({ uri }) => uri)), ...chosen.close.filter(person => !isDid(person))],
+          dids: [...known(chosen.bells.map(({ did }) => did)), ...chosen.close.filter(isDid)]
         };
-        const people = new Map<string, LiveStory[]>();
-        const live = await store.liveOf(wanted === 'following' ? followed : close, {
-          followed,
-          except: [account, ...hidden],
-          people: MAX_PEOPLE
-        });
-        for (const one of live) people.set(one.story.author, [...(people.get(one.story.author) ?? []), one]);
-        const newest = (items: LiveStory[]) => items[items.length - 1]!.story.createdAt;
+        // Someone hidden by one of their identities is hidden by the other too.
+        const hiddenToo = chosen.bells
+          .filter(({ uri, did }) => hidden.includes(uri ?? '') || hidden.includes(did ?? ''))
+          .flatMap(({ uri, did }) => known([uri, did]));
+        const whom = wanted === 'following' ? followed : close;
+        const filter = { followed, except: [account, ...hidden, ...hiddenToo], people: MAX_PEOPLE };
+        const [live, elsewhere] = await Promise.all([
+          store.liveOf(whom, filter),
+          this.outside?.liveOf(whom, filter) ?? []
+        ]);
+        const views = (items: StoryItem[], seenTo: SeenTo) => personViews(items, chosen.bells, seenTo);
         return {
-          own: own.map(view),
-          people: [...people]
-            .sort(([, a], [, b]) => newest(b).localeCompare(newest(a)))
-            .map(([, items]) => personView(items, seen))
+          own: views([...own.map(itemOf), ...ownElsewhere.map(outsideItemOf)], null).flatMap(({ items }) => items),
+          people: views([...live.map(itemOf), ...elsewhere.map(outsideItemOf)], seen).slice(0, MAX_PEOPLE)
         };
       }
     },
@@ -468,18 +550,20 @@ const StoriesService = {
     /** One person's stories, for their profile. A mute doesn't hide them there; a block does, whoever made it. */
     ofAccount: {
       async handler(this: StoriesThis, ctx: ApiContext) {
-        const store = this.requireStore();
+        this.requireStore();
         const account = await this.account(ctx);
         const uri = alertUri(ctx.params.uri);
         const did = alertDid(ctx.params.did);
         if (!uri && !did) throw invalid('uri or did is needed');
-        const items = await store.liveOf({ uris: uri ? [uri] : [], dids: did ? [did] : [] }, { people: 1 });
-        const story = items[0]?.story;
-        if (!story) return { account: null, unseen: false, items: [] };
-        if (story.author !== account && (await this.blockBetween(account, story))) {
-          return { account: null, unseen: false, items: [] };
-        }
-        return personView(items, story.author === account ? null : await store.seen(account));
+        const none = { account: null, unseen: false, items: [] };
+        const items = await this.ofPerson(account, uri, did);
+        const first = items[0];
+        if (!first) return none;
+        const own = first.uri === account;
+        const identity = items.find(item => item.did)?.did ?? did;
+        if (!own && (await this.blockBetween(account, { uri: first.uri ?? uri, did: identity }))) return none;
+        // They were asked for as one person.
+        return personViews(items, [{ uri, did }], own ? null : await this.requireStore().seen(account))[0] ?? none;
       }
     },
 
@@ -488,8 +572,8 @@ const StoriesService = {
         const store = this.requireStore();
         const account = await this.account(ctx);
         const { author, to } = ctx.params;
-        if (typeof author !== 'string' || author.length > 2048 || !author.startsWith(`${this.settings.baseUrl}/`)) {
-          throw invalid('author must be an account of this provider');
+        if (typeof author !== 'string' || !(alertUri(author) || alertDid(author))) {
+          throw invalid('author must be an account’s address or ATProto identity');
         }
         if (typeof to !== 'string' || Number.isNaN(Date.parse(to))) throw invalid('to must be a date and time');
         await store.markSeen(account, author, new Date(to).toISOString());
@@ -584,10 +668,29 @@ const StoriesService = {
           void this.tick();
           return {};
         }
+        if (await this.removeOutside(account, id)) return {};
         const story = await this.readCopy(account, id);
         if (!story) throw notFound();
         await this.deleteCopy(story);
         return {};
+      }
+    },
+
+    /** From the sidecar. A failure makes it send the same again. */
+    receive: {
+      async handler(this: StoriesThis, ctx: ApiContext) {
+        if (ctx.meta.internalStoriesCaller !== true) throw notFound();
+        this.requireStore();
+        await this.outside?.receive(ctx.params);
+        return {};
+      }
+    },
+
+    /** This server's own document, which other servers read before they send it stories. */
+    server: {
+      handler(this: StoriesThis, ctx: ApiContext) {
+        ctx.meta.$responseType = 'application/activity+json';
+        return storyServerActor(this.serverUrl(), `${this.settings.baseUrl}/inbox`);
       }
     },
 
@@ -597,16 +700,9 @@ const StoriesService = {
         const store = this.requireStore();
         const id = String(ctx.params.id ?? '');
         const row = TID.test(id) ? await store.live(id) : null;
-        const given = crypto
-          .createHash('sha256')
-          .update(String(ctx.meta.storyKey ?? ''))
-          .digest();
-        const expected = crypto
-          .createHash('sha256')
-          .update(row?.key ?? crypto.randomUUID())
-          .digest();
+        const allowed = sameSecret(ctx.meta.storyKey, row?.key ?? crypto.randomUUID());
         // The same answer for a wrong key as for no story.
-        if (!row?.blob || !row.mediaUrl || !crypto.timingSafeEqual(given, expected)) throw notFound();
+        if (!row?.blob || !row.mediaUrl || !allowed) throw notFound();
         ctx.meta.$responseType = 'application/activity+json';
         return storyObject(row.story, { url: row.mediaUrl, mimeType: row.blob.mimeType });
       }
@@ -646,28 +742,86 @@ const StoriesService = {
       return account;
     },
 
+    serverUrl(this: StoriesThis) {
+      return `${this.settings.baseUrl}${this.settings.serversPath}/server`;
+    },
+
+    /** Everything one person has up that the account may see, wherever they posted it. */
+    async ofPerson(this: StoriesThis, account: string, uri: string | null, did: string | null) {
+      const here = (
+        await this.requireStore().liveOf({ uris: uri ? [uri] : [], dids: did ? [did] : [] }, { people: 1 })
+      ).map(itemOf);
+      const { outside } = this;
+      if (!outside) return here;
+      const isHere = (address: string | null | undefined) => !!address?.startsWith(`${this.settings.baseUrl}/`);
+      const local = here[0]?.uri ?? (isHere(uri) ? uri : did && (await outside.localOf(did)));
+      const of: People = { uris: local ? [local] : [], dids: [] };
+      if (!local) {
+        // On ActivityPub a story is for its author's followers.
+        const asked = uri && !/[\s<>"{}|\\^`]/u.test(uri);
+        const follows = asked
+          ? this.broker.call<unknown>(
+              'triplestore.query',
+              {
+                query: `ASK { <${account}/following> <${AS_NS}items> <${uri}> }`,
+                accept: MIME_TYPES.JSON,
+                dataset: getDatasetFromUri(account),
+                webId: 'system'
+              },
+              this.systemOpts(account)
+            )
+          : false;
+        const [mayRead] = await Promise.all([follows, did ? outside.refresh(did) : null]);
+        if (mayRead === true) of.uris.push(uri!);
+        if (did) of.dids.push(did);
+      }
+      return [...here, ...(await outside.liveOf(of)).map(outsideItemOf)];
+    },
+
+    /** Takes down what the account posted with another app: every record of that picture or video. */
+    async removeOutside(this: StoriesThis, account: string, id: string) {
+      const stories = (await this.outside?.store.sameAs(id, account)) ?? [];
+      const session = stories.length > 0 ? await this.repo.session(account) : null;
+      if (!session) return false;
+      for (const { uri, did } of stories) {
+        const [collection, rkey] = uri.slice(`at://${did}/`.length).split('/');
+        if (did !== session.did || !collection || !rkey) continue;
+        await this.repo.remove(session, collection, rkey);
+        await this.outside?.store.remove(account, uri);
+      }
+      return true;
+    },
+
     /** Whether either blocked the other, on either network. Throws when that can't be checked. */
-    async blockBetween(this: StoriesThis, account: string, { author, did }: Story) {
+    async blockBetween(
+      this: StoriesThis,
+      account: string,
+      { uri: author, did }: { uri: string | null; did: string | null }
+    ) {
       const binding = await this.broker.call<{ atprotoDid?: string } | null>(
         'identitybindings.getByCanonicalAccountId',
         { canonicalAccountId: account }
       );
-      const related = async (ownerUri: string, otherDid: string | undefined) => {
-        if (!otherDid) return false;
+      const related = async (ownerUri: string | null, otherDid: string | null | undefined) => {
+        if (!ownerUri || !otherDid) return false;
         const answer = await this.broker.call<{ blocking?: boolean; blockedBy?: boolean } | null>(
           'atproto.block-enforcement.relationship',
           { ownerUri, did: otherDid, complete: true }
         );
         return answer?.blocking === true || answer?.blockedBy === true;
       };
-      const isBlocked = (ownerUri: string, actorUri: string) =>
+      const isBlocked = async (ownerUri: string | null, actorUri: string | null) =>
+        !!ownerUri &&
+        !!actorUri &&
         this.broker.call<boolean>('activitypub.block-enforcement.isBlocked', { ownerUri, actorUri });
+      // The blocks of someone elsewhere are known here only on ATProto, which the first of the last two covers.
+      const here = author?.startsWith(`${this.settings.baseUrl}/`) ? author : null;
       try {
         const answers = await Promise.all([
           isBlocked(account, author),
-          isBlocked(author, account),
+          isBlocked(here, account),
           related(account, did),
-          related(author, binding?.atprotoDid)
+          related(here, binding?.atprotoDid)
         ]);
         return answers.some(Boolean);
       } catch (error) {
@@ -910,6 +1064,7 @@ const StoriesService = {
         if (Date.now() - this.prunedAt > PRUNE_MS) {
           this.prunedAt = Date.now();
           await this.store.prune();
+          await this.outside?.prune();
         }
       } catch (error) {
         this.logger.warn('[stories] The clock missed a round', { error: (error as Error).message });

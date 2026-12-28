@@ -309,6 +309,15 @@ export class StoriesStore {
     return rows.map(liveStoryOf).reverse();
   }
 
+  /** Which of these ATProto records are stories posted here. */
+  async postedHere(did: string, ids: string[]): Promise<Set<string>> {
+    const { rows } = await this.pool.query(
+      `SELECT id FROM pod_stories WHERE id = ANY($1::text[]) AND story->>'did' = $2`,
+      [ids, did]
+    );
+    return new Set(rows.map(row => String(row.id)));
+  }
+
   /** How many stories the author has up or on their way. */
   async count(author: string): Promise<number> {
     const { rows } = await this.pool.query<{ count: string }>(

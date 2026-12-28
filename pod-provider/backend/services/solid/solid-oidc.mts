@@ -8,7 +8,7 @@ import moleculerWeb from 'moleculer-web';
 import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
-import { solidDpopMode, solidDpopRequired } from '../../utils/solid-dpop-policy.mts';
+import { solidDpopMode, solidDpopRequired, streamProofOrigins } from '../../utils/solid-dpop-policy.mts';
 import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
 import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 import {
@@ -362,6 +362,57 @@ export const SolidOidcService = {
      * even if the app is registered again (utils/oidc-app-approval.mts). Called before the registration is deleted,
      * so a failure here stops the removal. Not published on the API gateway.
      */
+    /**
+     * Checks a DPoP proof that the sidecar forwards from a stream request (internal-streaming-principal-api): the proof
+     * must be signed by the key the app token is bound to, for the stream request's method and address, and not seen
+     * before. The address must be https on the Pod's own origin or one of APODS_STREAMING_PUBLIC_ORIGINS, without query
+     * or fragment, as a proof's htu is. True only for a valid proof; never throws. Not published on the API gateway.
+     */
+    verifyForwardedDpop: {
+      visibility: 'public',
+      params: {
+        token: { type: 'string', min: 1, max: 16384 },
+        proof: { type: 'string', min: 1, max: 8192 },
+        method: { type: 'string', min: 1, max: 16 },
+        url: { type: 'string', min: 1, max: 4096 }
+      },
+      async handler(
+        this: SolidOidcServiceThis,
+        ctx: {
+          params: { token: string; proof: string; method: string; url: string };
+          call: OidcContext['call'];
+        }
+      ) {
+        try {
+          const { token, proof, method, url } = ctx.params;
+          if (!this.dpopRedis) return false;
+          const target = new URL(url);
+          if (
+            target.search ||
+            target.hash ||
+            target.username ||
+            target.password ||
+            !streamProofOrigins(this.settings.baseUrl).has(target.origin)
+          )
+            return false;
+          const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+          if (!payload) return false;
+          await verifySolidDpop({
+            proof,
+            idToken: token,
+            verifiedToken: payload,
+            method: method.toUpperCase(),
+            targetUrl: target.toString(),
+            expectedIssuer: this.settings.baseUrl,
+            reserveReplay: async (key: string, ttl: number) =>
+              (await (this.dpopRedis as Redis).set('atproto:dpop:replay:' + key, '1', 'EX', ttl, 'NX')) === 'OK'
+          });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    },
     fenceAppSignIns: {
       visibility: 'public',
       params: { podOwner: { type: 'string', max: 2048 }, appUri: { type: 'string', max: 2048 } },

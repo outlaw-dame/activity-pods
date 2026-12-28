@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import moleculerWeb from 'moleculer-web';
 import moleculer from 'moleculer';
 import { resolveOauthSessionSecret } from '../lib/oauth-session-secret.mts';
+import { solidDpopRequired } from '../utils/solid-dpop-policy.mts';
 
 const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as { BASE_URL: string };
@@ -38,6 +39,10 @@ interface StreamingPrincipalContext {
     origin?: unknown;
     userAgent?: unknown;
     xForwardedFor?: unknown;
+    /** The stream request's DPoP proof, method and public address (origin and path), as the sidecar forwards them. */
+    dpop?: unknown;
+    method?: unknown;
+    url?: unknown;
   };
   meta: { $responseHeaders?: Record<string, string> };
   call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
@@ -81,6 +86,16 @@ const { MoleculerError } = moleculer.Errors;
 function parseBearerToken(value: unknown) {
   if (!value || typeof value !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(value.trim());
+  return match ? match[1] : null;
+}
+
+/**
+ * The token in a forwarded user Authorization header: "Bearer <token>", or "DPoP <token>" as an app whose token is
+ * bound to its key sends it (RFC 9449). The internal route's own credential stays Bearer only.
+ */
+function parseUserToken(value: unknown) {
+  if (!value || typeof value !== 'string') return null;
+  const match = /^(?:Bearer|DPoP)\s+(\S+)$/i.exec(value.trim());
   return match ? match[1] : null;
 }
 
@@ -246,7 +261,7 @@ export const InternalStreamingPrincipalApiService = {
       ctx: StreamingPrincipalContext,
       forwardedAuthorization: string
     ) {
-      const userToken = parseBearerToken(forwardedAuthorization);
+      const userToken = parseUserToken(forwardedAuthorization);
       if (!userToken) {
         return null;
       }
@@ -263,8 +278,8 @@ export const InternalStreamingPrincipalApiService = {
      * signature (jwk.verifyToken) and the app's admission. auth.jwt.decodeToken does not verify the signature, so
      * it only tells the two kinds apart here, never who the token is for. An app's token gives the user behind it
      * only while the user has registered the app and granted it apods:ReadInbox (the right to read what reaches
-     * them). DPoP-bound tokens can't be checked through a stream (no proof comes with it): with DPoP enforced, an
-     * app token is refused. Null when the token doesn't verify.
+     * them). A token bound to the app's key also needs a valid DPoP proof for the stream request, which the sidecar
+     * forwards (solid-oidc.verifyForwardedDpop). Null when the token doesn't verify.
      */
     async verifiedPrincipal(this: StreamingPrincipalServiceThis, ctx: StreamingPrincipalContext, token: string) {
       const claims = await ctx.call<{ azp?: unknown } | null>('auth.jwt.decodeToken', { token }).catch(() => null);
@@ -274,15 +289,22 @@ export const InternalStreamingPrincipalApiService = {
           .catch(() => null);
         return normalizeResolvedPrincipal(session);
       }
-      // A stream brings no DPoP proof yet, so with proofs required of every app ("all") an app token is refused here.
-      // Proofs required only of bound tokens (the default) don't apply to streams until the sidecar forwards one.
-      if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') return null;
       const payload = await ctx
-        .call<{ azp?: unknown; webid?: unknown } | null>('jwk.verifyToken', { token })
+        .call<{ azp?: unknown; webid?: unknown; cnf?: unknown } | null>('jwk.verifyToken', { token })
         .catch(() => null);
       const app = typeof payload?.azp === 'string' ? payload.azp : '';
       const user = normalizePrincipal(typeof payload?.webid === 'string' ? payload.webid : '');
       if (!app || !user) return null;
+      // A token bound to the app's key works only with a valid DPoP proof from that key, as on any other request
+      // (utils/solid-dpop-policy.mts). The sidecar forwards the stream request's proof, method and public address.
+      if (solidDpopRequired(payload)) {
+        const { dpop, method, url } = ctx.params ?? {};
+        if (typeof dpop !== 'string' || typeof method !== 'string' || typeof url !== 'string') return null;
+        const proven = await ctx
+          .call<boolean>('solid-oidc.verifyForwardedDpop', { token, proof: dpop, method, url })
+          .catch(() => false);
+        if (proven !== true) return null;
+      }
       const admitted = await paperAppAccess(this.broker, user, app, this.settings.baseUrl).catch(() => false);
       if (!admitted) return null;
       const registered = await ctx

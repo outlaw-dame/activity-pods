@@ -411,7 +411,7 @@ interface Methods {
   ): Promise<{ curatorBlocks: boolean; blocksCurator: boolean }>;
   readRemotePack(uri: string): Promise<StarterPackView>;
   viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
-  originalsOf(actorUris: string[]): Promise<string[]>;
+  originalsOf(actorUris: string[], mustKnow?: boolean): Promise<string[]>;
   checkConsent(actorUris: string[]): Promise<Map<string, true | string>>;
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
@@ -1761,8 +1761,15 @@ export const StarterPacksService = {
         ) {
           throw httpError('send curatorWebId, packUri and memberDid', 400, 'VALIDATION_ERROR');
         }
-        const [member = memberDid] = await this.resolveLocalDids(ctx, [memberDid]);
-        if (member !== memberDid) {
+        let [member = memberDid] = await this.resolveLocalDids(ctx, [memberDid]);
+        if (member === memberDid) {
+          if (await this.revokeRemoteItem(ctx, curatorWebId, packUri, member, null)) return { left: true };
+          // A fediverse account is in the pack as itself, and left as its bridged copy. When the copy cannot be looked
+          // up now, the sidecar is told so and reports it again.
+          [member = memberDid] = await this.originalsOf([memberDid], true);
+          if (member === memberDid) return { left: false };
+        }
+        if (this.isLocal(member)) {
           // An account here: its own consent record goes too.
           const { data } = (await this.memberAnswer(ctx, member, packUri, 'revoke')) as {
             data: { state: string | null };
@@ -2865,9 +2872,10 @@ export const StarterPacksService = {
 
     /**
      * Someone's bridged copy on ATProto (Bridgy Fed) is the person's own ActivityPub account, so that they are asked
-     * and shown as themselves. The sidecar finds the copies; when it cannot just now, accounts stay as they are.
+     * and shown as themselves. The sidecar finds the copies; when it cannot just now, accounts stay as they are,
+     * or with `mustKnow` nothing is answered (503).
      */
-    async originalsOf(this: Self, actorUris: string[]) {
+    async originalsOf(this: Self, actorUris: string[], mustKnow = false) {
       const dids = actorUris.filter(uri => isAtprotoMember(uri));
       const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
       if (dids.length === 0 || !consentSidecarUrl || !consentSidecarToken) return actorUris;
@@ -2880,10 +2888,12 @@ export const StarterPacksService = {
           signal: AbortSignal.timeout(consentTimeoutMs)
         });
         if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
-        const body = (await response.json()) as { originals?: unknown } | null;
+        const body = (await response.json()) as { originals?: unknown; complete?: unknown } | null;
+        if (mustKnow && body?.complete !== true) throw new Error('not every account could be looked up');
         if (body?.originals && typeof body.originals === 'object') originals = body.originals as typeof originals;
       } catch (error) {
         this.logger.warn('[starter-packs] could not look up bridged accounts', { error: (error as Error)?.message });
+        if (mustKnow) throw httpError('Could not look this account up right now', 503, 'STARTER_PACK_DID_LOOKUP');
       }
       const out: string[] = [];
       for (const uri of actorUris) {

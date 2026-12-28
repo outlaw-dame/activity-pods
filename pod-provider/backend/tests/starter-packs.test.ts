@@ -675,7 +675,8 @@ function harness({
           ok: true,
           status: 200,
           json: async () => ({
-            originals: Object.fromEntries(accounts.filter(id => known[id]).map(id => [id, known[id]]))
+            originals: Object.fromEntries(accounts.filter(id => known[id]).map(id => [id, known[id]])),
+            complete: true
           })
         };
       }
@@ -2725,6 +2726,21 @@ describe('leaving packs on Bluesky', () => {
     expect(await states()).toMatchObject({ [BOB]: 'revoked', [BSKY]: 'revoked', [ALICE]: 'accepted' });
     await expect(left(BSKY, { packUri: 'https://else.example/p' })).rejects.toMatchObject({ code: 400 });
     await expect(left('https://a.example/u')).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('a fediverse account that leaves on Bluesky as its bridged copy leaves the pack as itself', async () => {
+    const originals: Record<string, string> = { [BSKY]: REMOTE };
+    const h = harness({ originals });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY] });
+    const left = (packUri: string, memberDid: string, on = h) =>
+      on.run('leftOnAtproto', 'anon', { curatorWebId: ALICE, packUri, memberDid });
+    expect(await left(data.uri, BSKY)).toEqual({ left: true });
+    const own = await h.run('getMine', ALICE, { id: data.id });
+    expect(own.data.members.find((m: StarterPackMember) => m.actorUri === REMOTE).state).toBe('revoked');
+    // Not known just now: an error, so that the sidecar reports it again.
+    const down = harness({ originals: 'down' });
+    const other = await down.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    await expect(left(other.data.uri, BSKY, down)).rejects.toMatchObject({ code: 503 });
   });
 
   test('only the sidecar may say so', async () => {

@@ -366,13 +366,11 @@ const StoriesService = {
       toBottom: false
     });
     // Other servers learn from our NodeInfo that we take stories.
-    if (this.settings.externalDelivery) {
-      await this.broker.call('nodeinfo.addLink', { rel: APPLICATION_REL, href: this.serverUrl() }).catch(error =>
-        this.logger.warn('[stories] Other servers aren’t told that this one takes stories', {
-          error: (error as Error).message
-        })
-      );
-    }
+    await this.broker.call('nodeinfo.addLink', { rel: APPLICATION_REL, href: this.serverUrl() }).catch(error =>
+      this.logger.warn('[stories] Other servers aren’t told that this one takes stories', {
+        error: (error as Error).message
+      })
+    );
     this.timer = setInterval(() => void this.tick(), TICK_MS);
     this.timer.unref?.();
   },
@@ -1002,9 +1000,14 @@ const StoriesService = {
       return targets.filter(target => target !== null) as StoryTarget[];
     },
 
-    /** Hands an activity to the sidecar for these servers, through the queue every other activity goes through. */
+    /** Sends an activity to these servers the way every other one goes: through the sidecar, or by SemApps itself. */
     async deliver(this: StoriesThis, activity: Json, targets: StoryTarget[]) {
       if (targets.length === 0) return;
+      if (!this.settings.externalDelivery) {
+        const recipientUris = targets.map(target => target.actorUri);
+        await this.broker.call('activitypub.outbox.enqueueRemotePosts', { activity, recipientUris });
+        return;
+      }
       const deliveryPlan = await buildDeliveryPlanV1(this.actingAs(activity.actor as string), {
         activity,
         remoteRecipientUris: targets.map(target => target.actorUri),
@@ -1025,8 +1028,7 @@ const StoriesService = {
       }
       let { mediaUrl, targets } = row;
       if (!targets) {
-        const federates = this.settings.externalDelivery && fitsPixelfed(story, blob);
-        targets = federates ? await this.storyServersOf(story.author) : [];
+        targets = fitsPixelfed(story, blob) ? await this.storyServersOf(story.author) : [];
       }
       if (!mediaUrl) mediaUrl = await this.publicUrl(blob);
       if (targets.length > 0 && !mediaUrl) throw new Error('The story’s picture has no public address yet');

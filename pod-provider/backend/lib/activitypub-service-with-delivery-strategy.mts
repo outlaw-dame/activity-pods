@@ -82,6 +82,13 @@ export type EnqueueHandoff = typeof enqueueDeliveryHandoff;
 
 export const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.3.6';
 const REMOTE_DELIVERY_MODES = new Set<string>(['native', 'external']);
+/** Tried again after 3 minutes and up to 48 hours, as SemApps does. Nothing is kept of one that is over. */
+const REMOTE_POST_OPTIONS = {
+  attempts: 10,
+  backoff: { type: 'exponential', delay: 180_000 },
+  removeOnComplete: true,
+  removeOnFail: true
+};
 export const REMOTE_DELIVERY_PLANNED_EVENT = 'activitypub.outbox.remote-delivery.handoff-queued';
 const PUBLIC_ADDRESSES = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const ACTIVITY_TYPE_NAMES = new Set([
@@ -637,6 +644,7 @@ export interface OutboxServiceSchemaOptions {
 interface OutboxRuntimeThis {
   settings: DeliverySettings;
   getQueue?: unknown;
+  createJob?: (queueName: string, jobId: unknown, payload: unknown, options?: unknown) => unknown;
   deliveryHandoffRetention?: ReturnType<typeof startDeliveryHandoffRetention> | null;
 }
 
@@ -704,6 +712,25 @@ export function createOutboxServiceSchema({
           assertExternalDeliveryConfiguration(this.settings);
           const intentId = await enqueueHandoff!(this as unknown as HandoffService, ctx.params.deliveryPlan);
           return { intentId };
+        }
+      },
+      // For what is sent without being posted to the outbox (stories), when SemApps delivers: its own queue signs and
+      // sends each one, as it does what the outbox posts.
+      enqueueRemotePosts: {
+        params: { activity: { type: 'object' }, recipientUris: { type: 'array', items: 'string' } },
+        async handler(
+          this: OutboxRuntimeThis,
+          ctx: { params: { activity: Record<string, unknown>; recipientUris: string[] } }
+        ) {
+          if (normalizeRemoteDeliveryMode(this.settings.remoteDeliveryMode) !== 'native') {
+            throw new Error('ActivityPub remote posts are the sidecar’s to send in external mode.');
+          }
+          const activity = toFederationWireActivity(ctx.params.activity);
+          await Promise.all(
+            ctx.params.recipientUris.map(recipientUri =>
+              this.createJob!('remotePost', recipientUri, { recipientUri, activity }, REMOTE_POST_OPTIONS)
+            )
+          );
         }
       }
     },

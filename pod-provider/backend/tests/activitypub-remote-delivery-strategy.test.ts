@@ -10,6 +10,7 @@ const {
   assertSupportedSemappsVersion,
   createActivityPubServiceWithDeliveryStrategy,
   createOutboxPostHandler,
+  createOutboxServiceSchema,
   normalizeRemoteDeliveryMode,
   resolveSemappsInternalPaths
 } = require('../lib/activitypub-service-with-delivery-strategy.mts');
@@ -377,6 +378,30 @@ describe('APDM Phase 2-4 ActivityPub remote delivery strategy', () => {
     expect(outbox!.queues.deliveryHandoff).toEqual(expect.objectContaining({ name: '*' }));
     expect(typeof outbox!.queues.deliveryHandoff.process).toBe('function');
     expect(typeof (outbox!.actions!.enqueueDeliveryHandoff as ActionSchema).handler).toBe('function');
+  });
+
+  test('what is sent without the outbox goes to SemApps’ own queue in native mode only', async () => {
+    const internals = { OutboxService: { name: 'activitypub.outbox', actions: { post: { handler: jest.fn() } } } };
+    const { actions } = createOutboxServiceSchema({ internals } as never);
+    const params = {
+      activity: { type: 'Add', actor: 'https://pods.example/alice', to: ['as:Public'] },
+      recipientUris: ['https://a.example/users/bob', 'https://b.example/users/dan']
+    };
+    const createJob = jest.fn(async () => undefined);
+    const run = (remoteDeliveryMode: string) =>
+      actions.enqueueRemotePosts.handler.call({ settings: { remoteDeliveryMode }, createJob } as never, { params });
+
+    await run('native');
+    expect(createJob.mock.calls).toEqual(
+      params.recipientUris.map(recipientUri => [
+        'remotePost',
+        recipientUri,
+        { recipientUri, activity: { ...params.activity, to: ['https://www.w3.org/ns/activitystreams#Public'] } },
+        expect.objectContaining({ attempts: 10 })
+      ])
+    );
+    await expect(run('external')).rejects.toThrow(/sidecar/u);
+    expect(createJob).toHaveBeenCalledTimes(2);
   });
 
   test('external mode records SemApps 1.3.6 per-recipient localPost jobs and still sends them to the native queue', async () => {

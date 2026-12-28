@@ -591,6 +591,28 @@ describe('the Stories API', () => {
     );
   });
 
+  test('where SemApps delivers, the notices go through its own queue', async () => {
+    const bob = 'https://pixel.example/users/a';
+    const { service, calls } = setup({ answers: { 'triplestore.query': [{ follower: { value: bob } }] } });
+    service.settings.externalDelivery = false;
+    await service.work(row());
+    await service.work(
+      row({
+        state: 'ending',
+        targets: [{ actorUri: bob, inboxUrl: 'https://pixel.example/i', targetDomain: 'pixel.example' }]
+      })
+    );
+    const sent = calls.filter(({ action }) => action.startsWith('activitypub.outbox.'));
+    expect(sent.map(({ action }) => action)).toEqual([
+      'activitypub.outbox.enqueueRemotePosts',
+      'activitypub.outbox.enqueueRemotePosts'
+    ]);
+    expect(sent.map(({ params }) => params)).toEqual([
+      { activity: expect.objectContaining({ type: 'Add', actor: ALICE }), recipientUris: [bob] },
+      { activity: expect.objectContaining({ type: 'Delete', actor: ALICE }), recipientUris: [bob] }
+    ]);
+  });
+
   test('a story with a warning goes to neither Flashes nor Pixelfed', async () => {
     const { service, calls } = setup({
       answers: { 'triplestore.query': [{ follower: { value: 'https://pixel.example/users/a' } }] }

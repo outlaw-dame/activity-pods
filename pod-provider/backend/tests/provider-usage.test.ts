@@ -423,21 +423,31 @@ test('adds the federation server to the totals and the charts, and keeps the par
 });
 
 test('adds what the CDN served, only for the hours and days in which the rest was counted', async () => {
-  const period = (sent: number) => ({ at: new Date(NOW - 2 * HOUR).toISOString(), sent, received: 0 });
+  const at = (hoursAgo: number, sent: number) => ({
+    at: new Date(NOW - hoursAgo * HOUR).toISOString(),
+    sent,
+    received: 0
+  });
   const traffic = {
-    hours: [null, period(0), period(10)],
+    hours: [null, at(1, 0), at(0, 10)],
     total: 10,
     averagePerHour: 5,
-    days: [null, period(40)],
+    days: [null, at(0, 40)],
     pods: new Map()
   };
-  const cdn = { hours: [period(9000), period(100), period(300)], days: [period(9000), period(500)] };
+  const cdn = { hours: [at(2, 9000), at(1, 100), at(0, 300)], days: [at(24, 9000), at(0, 500)] };
   const { bandwidth } = await describeUsage(new Map(), traffic, null, { cdn }, NOW);
-  expect(bandwidth.hours).toEqual([null, period(100), period(310)]);
-  expect(bandwidth.days).toEqual([null, period(540)]);
+  expect(bandwidth.hours).toEqual([null, at(1, 100), at(0, 310)]);
+  expect(bandwidth.days).toEqual([null, at(0, 540)]);
   expect(bandwidth.total).toBe(410);
-  expect(bandwidth.averagePerHour).toBe(205);
+  expect(bandwidth.averagePerHour).toBe(405);
   expect(bandwidth.sources.cdn).toEqual({ day: 400, month: 500 });
+
+  // An answer kept since the hour before: nothing moves into the next hour.
+  const kept = { hours: [at(3, 8000), at(2, 9000), at(1, 100)], days: cdn.days };
+  const later = await describeUsage(new Map(), traffic, null, { cdn: kept }, NOW);
+  expect(later.bandwidth.hours).toEqual([null, at(1, 100), at(0, 10)]);
+  expect(later.bandwidth.sources.cdn.day).toBe(100);
 });
 
 describe('the CDN', () => {

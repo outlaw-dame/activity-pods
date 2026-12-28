@@ -51,10 +51,12 @@ const together = (left: Periods, right: Periods): Periods =>
 
 /**
  * The CDN's history reaches back to before anything was counted here. Those hours and days stay empty: with one part
- * alone they would read as quiet ones.
+ * alone they would read as quiet ones. Matched by time, since its answer is kept for minutes and can be an hour behind.
  */
-const within = (periods: Periods, counted: Periods): Periods =>
-  counted.map((period, index) => (period ? periods[index] ?? null : null));
+const within = (periods: Periods, counted: Periods): Periods => {
+  const byTime = new Map(periods.map(period => [period?.at, period]));
+  return counted.map(period => byTime.get(period?.at) ?? null);
+};
 
 /** `accounts` maps the name in a Pod's address to its WebID; names of no Pod (a page, a deleted account) are left out. */
 export async function describeUsage(

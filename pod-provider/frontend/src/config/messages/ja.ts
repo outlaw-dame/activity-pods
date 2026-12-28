@@ -354,7 +354,9 @@ export default {
       read: '読み取り',
       append: '追記',
       write: '書き込み',
-      control: '管理',
+      control: '共有',
+      control_help:
+        'このアプリは、他のアプリが作成したものも含め、これらを他の人と共有し、閲覧できる人を変更できます。',
       read_inbox: '受信箱を読む',
       read_outbox: '送信箱を読む',
       post_outbox: '送信箱に投稿する',

@@ -361,7 +361,9 @@ export default {
       read: 'Ler',
       append: 'Acrescentar',
       write: 'Modificar',
-      control: 'Administrar',
+      control: 'Compartilhar',
+      control_help:
+        'O aplicativo pode compartilhá-los com outras pessoas e mudar quem pode vê-los, inclusive os criados por outros aplicativos.',
       read_inbox: 'Ler minha caixa de entrada',
       read_outbox: 'Ler minha caixa de saída',
       post_outbox: 'Publicar na minha caixa de saída',

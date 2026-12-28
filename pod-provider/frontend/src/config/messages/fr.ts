@@ -361,7 +361,9 @@ export default {
       read: 'Lire',
       append: 'Enrichir',
       write: 'Écrire',
-      control: 'Administrer',
+      control: 'Partager',
+      control_help:
+        "L'application peut les partager avec d'autres personnes et changer qui peut les voir, y compris ceux créés par d'autres applications.",
       read_inbox: 'Lire ma boîte de réception',
       read_outbox: "Lire ma boîte d'envoi",
       post_outbox: "Poster dans ma boîte d'envoi",

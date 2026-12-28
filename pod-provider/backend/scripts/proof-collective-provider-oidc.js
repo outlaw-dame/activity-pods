@@ -14,7 +14,8 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveHostedScopedConsentHttp, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
-const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify } = require('jose');
+const appCredentials = require('./lib/proof-app-credentials.cjs');
+const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify, calculateJwkThumbprint } = require('jose');
 
 const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
 const app = 'https://app-e2e.test:3443';
@@ -150,7 +151,7 @@ async function proveNativeApplicationAcl({ person, token, evidence, dataset }) {
     const res = await response(uri, {
       method,
       headers: { accept: 'application/ld+json',
-        ...(bearer ? { authorization: 'Bearer ' + bearer } : {}),
+        ...(await appCredentials.headers(bearer, method, uri)),
         ...(body === undefined ? {} : { 'content-type': 'application/sparql-update' }) },
       ...(body === undefined ? {} : { body })
     });
@@ -162,6 +163,10 @@ async function proveNativeApplicationAcl({ person, token, evidence, dataset }) {
   // must get through native authentication; an invalid signature must not.
   assert.equal(await request(publicTarget, person.token), 200, 'Owner public registration read failed');
   assert.equal(await request(publicTarget, token), 200, 'App public registration read failed');
+  // The same bound token without a proof is refused: whoever copies it can't use it without the app's key.
+  const unproven = await response(publicTarget, { headers: { accept: 'application/ld+json', authorization: 'Bearer ' + token } });
+  await unproven.body?.cancel();
+  assert.equal(unproven.status, 401, 'Bound app ID token worked without a DPoP proof');
   const parts = token.split('.');
   assert.equal(parts.length, 3);
   // Corrupt the first signature character (not the base64url padding bits).
@@ -316,6 +321,11 @@ async function main() {
     'OIDC signed subject does not match authenticated user');
   assert.equal(verified.payload.azp, canonicalClientId,
     'OIDC authorized app does not match its registered client identifier');
+  // Signed in with a DPoP proof, so the ID token is bound to the app's key and the Pod accepts it only with a fresh
+  // proof from that key on each request (utils/solid-dpop-policy.mts).
+  assert.equal(verified.payload.cnf?.jkt, await calculateJwkThumbprint(keyPair.publicJwk),
+    'OIDC ID token is not bound to the app key that signed in');
+  appCredentials.register(tokens.id_token, keyPair);
   assert.equal(canonicalClientId, app + '/app',
     'Solid-OIDC and SAI must share one exact app URI');
   // An unregistered browser Origin must never receive an ACAO wildcard or
@@ -369,7 +379,8 @@ async function main() {
   for (const route of ['register-app','upgrade-app','remove-app']) {
     const res = await response(base + '/.auth-agent/' + route, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens.id_token },
+      headers: { 'content-type': 'application/json',
+        ...(await appCredentials.headers(tokens.id_token, 'POST', base + '/.auth-agent/' + route)) },
       body: JSON.stringify(route === 'remove-app' ? {appUri: canonicalClientId} :
         {appUri: canonicalClientId, acceptedAccessNeeds: [], acceptedSpecialRights: hostedProof.requiredRights})
     });

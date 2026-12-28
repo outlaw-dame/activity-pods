@@ -1966,6 +1966,9 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
       expect(check(bad)).toBeTruthy();
     }
     expect(check({})).toBeNull();
+    // As Mastodon, Pixelfed and Loops serve it: without attributedTo.
+    expect(check({ attributedTo: undefined })).toBeNull();
+    expect(check({ attributedTo: undefined, interactionTarget: BOB })).toBeTruthy();
 
     // Backed: accepted, its authorization kept, its item public, followers told. A later answer changes nothing.
     await h.receive(accept, ALICE);

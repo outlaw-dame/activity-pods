@@ -939,8 +939,9 @@ export const isFeatureRequestIdOf = (id: unknown, curatorUri: string): id is str
 
 /**
  * Why a FeatureAuthorization fetched from another server does not back `memberUri`'s place in `packUri`, or null
- * when it does: it must be served under its own id, on the member's own server, be a FeatureAuthorization
- * attributed to the member alone, and name this pack (interactingObject) and the member (interactionTarget).
+ * when it does: it must be served under its own id, on the member's own server, be a FeatureAuthorization that
+ * names this pack (interactingObject) and the member (interactionTarget), and be attributed to nobody else.
+ * Mastodon, Pixelfed and Loops leave attributedTo out. The caller checks it only for an Accept from the member.
  */
 export function authorizationRefusal(
   doc: unknown,
@@ -951,8 +952,8 @@ export function authorizationRefusal(
   if (!sameOrigin(authorizationUri, memberUri)) return "the authorization is not on the member's server";
   if (!hasType(doc, 'FeatureAuthorization')) return 'not a FeatureAuthorization';
   const authors = idsIn(doc, ATTRIBUTED_TO_KEYS);
-  if (authors.length === 0 || !authors.every(author => sameIri(author, memberUri))) {
-    return 'the authorization is not attributed to the member';
+  if (!authors.every(author => sameIri(author, memberUri))) {
+    return 'the authorization is attributed to someone else';
   }
   const objects = idsIn(doc, INTERACTING_OBJECT_KEYS);
   if (objects.length !== 1 || !sameIri(objects[0], packUri)) return 'the authorization is for another collection';

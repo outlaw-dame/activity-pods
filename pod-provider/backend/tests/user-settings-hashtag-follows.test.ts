@@ -26,7 +26,8 @@ describe('user-settings hashtag follows', () => {
         info: jest.fn(),
         error: jest.fn()
       },
-      ...serviceDefinition.methods
+      ...serviceDefinition.methods,
+      broker: { call: jest.fn() }
     };
 
     let preferenceResource: PreferenceResource | null = null;
@@ -129,6 +130,8 @@ describe('user-settings hashtag follows', () => {
     service.settings.followedTagsSidecarUrl = 'http://sidecar:8080';
     service.settings.followedTagsSidecarToken = 'secret';
     service.settings.followedTagsSidecarSync = true;
+    // With the hashtags of the feeds the person made, which don't become followed ones.
+    service.broker.call.mockResolvedValue(['nier', 'ai']);
     fetch.mockReset();
     fetch.mockResolvedValue({ ok: true, status: 200 });
 
@@ -142,8 +145,14 @@ describe('user-settings hashtag follows', () => {
     expect(init).toMatchObject({ method: 'PUT', headers: { authorization: 'Bearer secret' } });
     expect(JSON.parse(init.body)).toEqual({
       webId: 'http://localhost:3000/alice/profile/card#me',
-      tags: ['ai', 'artificialintelligence']
+      tags: ['ai', 'artificialintelligence', 'nier']
     });
+    expect(service.broker.call).toHaveBeenCalledWith('custom-feeds.tagsOf', {
+      webId: 'http://localhost:3000/alice/profile/card#me'
+    });
+    ctx.params = {};
+    const { data } = await serviceDefinition.actions.listFollowedHashtags.call(service, ctx);
+    expect(data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['ai', 'artificialintelligence']);
 
     // A sidecar that is down costs one retry and a log line, never the person's change.
     fetch.mockReset();

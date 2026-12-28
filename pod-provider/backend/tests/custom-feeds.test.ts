@@ -1,0 +1,206 @@
+/**
+ * The feeds a person makes (lib/custom-feeds.mts, services/custom-feeds.service.mts) and their routes
+ * (services/dashboard/user-settings-api.service.mts): the input rules, what is stored and read back, the limit, who may
+ * act, and the hashtags passed on. The store and the lock are doubles.
+ */
+jest.mock('@semapps/ldp', () => ({
+  ControlledContainerMixin: {},
+  getDatasetFromUri: (uri: string) => new URL(uri).pathname.split('/')[1]
+}));
+jest.mock('@semapps/mime-types', () => ({ MIME_TYPES: { JSON: 'application/ld+json' } }));
+jest.mock('../config/config.js', () => ({ BASE_URL: 'https://pods.example.org/' }));
+jest.mock('../utils/provider-invitations.mts', () => ({
+  providerInvitationRedis: jest.fn(),
+  invitationRequired: jest.fn(() => false)
+}));
+
+const lib = require('../lib/custom-feeds.mts');
+const { CustomFeedsService: definition } = require('../services/custom-feeds.service.mts');
+const { UserSettingsApiService: settings } = require('../services/dashboard/user-settings-api.service.mts');
+
+const ALICE = 'https://pods.example.org/alice';
+const CONTAINER = `${ALICE}/data/custom-feeds/`;
+const DID = 'did:plc:abcdefghijklmnopqrstuvwx';
+const word = (value: string) => ({ type: 'word', value });
+
+/** The service on a store that is a map of resources. */
+function pod() {
+  const store = new Map<string, Record<string, unknown>>();
+  const told: unknown[] = [];
+  const call = jest.fn(async (action: string, params: Record<string, any>): Promise<unknown> => {
+    switch (action) {
+      case 'rate-limiter.check':
+        return { allowed: true };
+      case 'ldp.container.exist':
+        return true;
+      case 'ldp.container.post':
+        store.set(params.forcedResourceUri, params.resource);
+        return params.forcedResourceUri;
+      case 'ldp.resource.put':
+        store.set(params.resource.id, params.resource);
+        return true;
+      case 'ldp.resource.exist':
+        return store.has(params.resourceUri);
+      case 'ldp.resource.delete':
+        return store.delete(params.resourceUri);
+      case 'triplestore.query':
+        return [...store].map(([uri, r]) => ({
+          feed: { value: uri },
+          name: { value: r.name },
+          ...(r.summary ? { summary: { value: r.summary } } : {}),
+          rules: { value: r.feedRules },
+          onHome: { value: String(r.feedOnHome) },
+          published: { value: r.published },
+          updated: { value: r.updated }
+        }));
+      case 'user-settings-api.syncFollowedTags':
+        told.push(params);
+        return undefined;
+      default:
+        throw new Error(`Unexpected action call: ${action}`);
+    }
+  });
+  const service: Record<string, any> = {
+    settings: { ...definition.settings },
+    logger: { warn: jest.fn() },
+    actions: { getContainerUri: async () => CONTAINER },
+    ...definition.methods,
+    withOwnerLock: (_owner: string, task: () => Promise<unknown>) => task()
+  };
+  const act = (action: string, params: Record<string, unknown> = {}, webId = ALICE) =>
+    definition.actions[action].handler.call(service, { params, meta: { webId }, call });
+  return { store, told, act, service };
+}
+
+describe('feed rules', () => {
+  test('one entry for a word and its hashtag, on one line, without the #', () => {
+    const { include, exclude } = lib.prepareFeed({
+      name: '  My \n games ',
+      include: [word('#NieR'), word('nier'), word(' Final  Fantasy '), word('FinalFantasy')],
+      exclude: [word('spoilers'), { type: 'account', value: DID, handle: '@a.example' }]
+    });
+    expect(include).toEqual([word('NieR'), word('Final Fantasy')]);
+    expect(exclude).toEqual([word('spoilers'), { type: 'account', value: DID, handle: '@a.example' }]);
+  });
+
+  test('refuses what a feed cannot have', () => {
+    const feed = { name: 'Games', include: [word('NieR')] };
+    for (const [change, field] of [
+      [{ name: ' ' }, 'name'],
+      [{ name: 'x'.repeat(25) }, 'name'],
+      [{ description: 'x'.repeat(301) }, 'description'],
+      [{ include: [] }, 'include'],
+      [{ include: [word('...')] }, 'include'],
+      [{ include: Array.from({ length: 51 }, (_, i) => word(`w${i}`)) }, 'include'],
+      [{ exclude: [{ type: 'list', value: 'x' }] }, 'exclude'],
+      [{ exclude: [{ type: 'account', value: 'http://other.example/u' }] }, 'exclude'],
+      [{ onHome: 'yes' }, 'onHome'],
+      [{ nmae: 'x' }, 'nmae']
+    ] as const) {
+      expect(() => lib.prepareFeed({ ...feed, ...change })).toThrow(expect.objectContaining({ field }));
+    }
+    expect(() => lib.prepareFeed({}, { partial: true })).toThrow(/nothing to change/);
+  });
+
+  test('hashtags: every feed gets its turn, up to the limit', () => {
+    const many = { include: Array.from({ length: 50 }, (_, i) => word(`tag${i}`)), exclude: [] };
+    const feeds = [many, many, { include: [word("Baldur's Gate 3"), word('2026')], exclude: [word('giveaway')] }];
+    expect(lib.tagsOfFeeds(feeds)[1]).toBe('baldursgate3');
+    expect(lib.tagsOfFeeds(feeds)).not.toContain('giveaway');
+    const distinct = Array.from({ length: 5 }, (_, f) => ({
+      include: Array.from({ length: 50 }, (__, i) => word(`f${f}t${i}`)),
+      exclude: []
+    }));
+    expect(lib.tagsOfFeeds(distinct)).toHaveLength(200);
+  });
+});
+
+describe('custom-feeds service', () => {
+  test('makes, reads, changes and deletes a feed; the sidecar hears only of other hashtags', async () => {
+    const { act, store, told } = pod();
+    const { data: made } = await act('createFeed', {
+      name: 'Games',
+      description: '"Quoted"',
+      onHome: true,
+      include: [word('NieR')],
+      exclude: [word('spoilers')]
+    });
+    expect(made.uri).toBe(`${CONTAINER}${made.id}`);
+    expect(told).toEqual([{ webId: ALICE }]);
+    expect((await act('listMine')).data.feeds).toEqual([made]);
+
+    const { data: renamed } = await act('updateFeed', { id: made.id, name: 'JRPGs', description: null });
+    expect(renamed).toMatchObject({ name: 'JRPGs', description: null, onHome: true, include: [word('NieR')] });
+    await act('updateFeed', { id: made.id, exclude: [] });
+    expect(told).toHaveLength(1);
+    await act('updateFeed', { id: made.id, include: [word('Persona')] });
+    expect(told).toHaveLength(2);
+    expect((await act('getMine', { id: made.id })).data.include).toEqual([word('Persona')]);
+
+    await act('removeFeed', { id: made.id });
+    expect(store.size).toBe(0);
+    expect(told).toHaveLength(3);
+    await expect(act('removeFeed', { id: made.id })).rejects.toMatchObject({ code: 404 });
+    await expect(act('getMine', { id: '../x' })).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('keeps to the limit, and to what is directly in the feeds container', async () => {
+    const { act, store, service } = pod();
+    service.settings.maxFeedsPerOwner = 1;
+    await act('createFeed', { name: 'One', include: [word('a')] });
+    await expect(act('createFeed', { name: 'Two', include: [word('b')] })).rejects.toMatchObject({
+      code: 422,
+      type: 'FEED_LIMIT_REACHED'
+    });
+    const [stored] = [...store.values()];
+    store.set(`${CONTAINER}x/y`, stored!);
+    expect((await act('listMine')).data.feeds).toHaveLength(1);
+  });
+
+  test('a feed whose rules cannot be read is not shown as an empty one, and can be deleted', async () => {
+    const { act, store } = pod();
+    store.set(`${CONTAINER}bad`, { name: 'Bad', feedRules: '{"version":9}', published: '2026-01-01' });
+    expect((await act('listMine')).data.feeds).toEqual([]);
+    await expect(act('updateFeed', { id: 'bad', name: 'Good' })).rejects.toMatchObject({ code: 404 });
+    await act('removeFeed', { id: 'bad' });
+    expect(store.size).toBe(0);
+  });
+
+  test('is for people of this provider, and not written through the LDP API', async () => {
+    const { act } = pod();
+    for (const webId of ['anon', 'system', 'https://other.example/alice']) {
+      await expect(act('listMine', {}, webId)).rejects.toMatchObject({ code: 401 });
+    }
+    for (const action of ['post', 'put', 'patch', 'delete']) {
+      expect(() => act(action, { webId: ALICE })).toThrow(/dashboard\/feeds\/mine/);
+    }
+  });
+});
+
+describe('the routes of own feeds', () => {
+  const APP = 'https://memory.example/app';
+  const appCtx = (scope: string, params: Record<string, unknown> = {}) => ({
+    meta: { webId: APP, impersonatedUser: ALICE, tokenPayload: { scope } },
+    params,
+    call: jest.fn(async () => ({ data: {} }))
+  });
+  const service = { settings: {}, logger: { warn: jest.fn() }, ...settings.methods };
+
+  test('an app that may change feeds acts for the owner, with only the fields of a feed', async () => {
+    const ctx = appCtx('openid webid read:feeds write:feeds', { id: 'f1', name: 'B', webId: 'https://evil.example/' });
+    await settings.actions.updateOwnFeed.call(service, ctx);
+    expect(ctx.call).toHaveBeenCalledWith(
+      'custom-feeds.updateFeed',
+      { id: 'f1', name: 'B' },
+      { meta: { webId: ALICE } }
+    );
+  });
+
+  test('an app that may only read them cannot change them', async () => {
+    const readOnly = { ...service, findAppConsentForClient: async () => null };
+    const ctx = appCtx('openid webid read:feeds', { id: 'f1' });
+    await settings.actions.listOwnFeeds.call(readOnly, ctx);
+    expect(ctx.call).toHaveBeenCalledWith('custom-feeds.listMine', {}, { meta: { webId: ALICE } });
+    await expect(settings.actions.removeOwnFeed.call(readOnly, ctx)).rejects.toMatchObject({ code: 403 });
+  });
+});

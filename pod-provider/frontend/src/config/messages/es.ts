@@ -821,11 +821,11 @@ export default {
         'Puede guardar ajustes propios de una aplicación que no afectan a las reglas comunes de tu Pod',
       read_trust: 'Leer las fuentes de confianza',
       read_trust_help: 'Puede leer tus paquetes de moderación de confianza y tus listas externas',
-      read_feeds: 'Leer los canales fijados',
-      read_feeds_help: 'Puede ver los canales que guardaste y fijaste',
-      write_feeds: 'Fijar canales',
+      read_feeds: 'Leer tus canales',
+      read_feeds_help: 'Puede ver los canales que guardaste, fijaste y creaste, también los privados',
+      write_feeds: 'Cambiar tus canales',
       write_feeds_help:
-        'Puede guardar, fijar, dejar de fijar y quitar canales por ti. Las aplicaciones de Bluesky de tu cuenta muestran los mismos',
+        'Puede guardar, fijar, dejar de fijar y quitar canales por ti, y crear, cambiar y eliminar los tuyos. Las aplicaciones de Bluesky de tu cuenta muestran los mismos canales fijados',
       read_chat: 'Leer los chats cifrados',
       read_chat_help:
         'Puede obtener tus chats cifrados y su historial para descifrarlos en tu dispositivo. Tu Pod solo guarda copias bloqueadas: ve quién escribió a quién y cuándo, nunca lo que se dijo',

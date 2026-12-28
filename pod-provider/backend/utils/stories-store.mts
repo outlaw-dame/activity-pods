@@ -36,6 +36,12 @@ export interface StoryRow {
   attempts: number;
 }
 
+/** People, each by their address here or their ATProto identity. */
+export interface People {
+  uris: string[];
+  dids: string[];
+}
+
 export interface LiveStory {
   story: Story;
   mediaUrl: string | null;
@@ -73,6 +79,7 @@ CREATE TABLE IF NOT EXISTS pod_stories (
 );
 CREATE INDEX IF NOT EXISTS pod_stories_next ON pod_stories (next_at);
 CREATE INDEX IF NOT EXISTS pod_stories_author ON pod_stories (author, created_at);
+CREATE INDEX IF NOT EXISTS pod_stories_did ON pod_stories ((story->>'did'));
 CREATE UNIQUE INDEX IF NOT EXISTS pod_stories_file ON pod_stories (author, (story->>'file')) WHERE state <> 'ending';
 CREATE TABLE IF NOT EXISTS pod_story_seen (
   account TEXT NOT NULL,
@@ -273,18 +280,31 @@ export class StoriesStore {
     return rows[0].state === 'posting' ? 'posting' : liveStoryOf(rows[0]);
   }
 
-  /** The live stories of those of these authors who posted last, oldest story first. */
-  async liveOf(authors: string[], people = 100): Promise<LiveStory[]> {
-    if (authors.length === 0) return [];
+  /**
+   * The live stories of those of these people who posted last, oldest story first. With `followed`, only of those who
+   * are in it too; never of anyone in `except` (addresses and DIDs).
+   */
+  async liveOf(
+    of: People,
+    {
+      followed = null,
+      except = [],
+      people = 100
+    }: { followed?: People | null; except?: string[]; people?: number } = {}
+  ): Promise<LiveStory[]> {
+    if (of.uris.length + of.dids.length === 0) return [];
     const { rows } = await this.pool.query(
       `WITH up AS (
          SELECT ${LIVE_COLUMNS}, author, created_at FROM pod_stories
-          WHERE author = ANY($1::text[]) AND state = 'live' AND expires_at > now()
+          WHERE (author = ANY($1::text[]) OR story->>'did' = ANY($2::text[]))
+            AND ($3::text[] IS NULL OR author = ANY($3) OR story->>'did' = ANY($4::text[]))
+            AND author <> ALL($5::text[]) AND COALESCE(story->>'did', '') <> ALL($5)
+            AND state = 'live' AND expires_at > now()
        ), latest AS (
-         SELECT author FROM up GROUP BY author ORDER BY max(created_at) DESC LIMIT $2
+         SELECT author FROM up GROUP BY author ORDER BY max(created_at) DESC LIMIT $6
        )
        SELECT * FROM up WHERE author IN (SELECT author FROM latest) ORDER BY created_at DESC LIMIT ${MAX_ROWS}`,
-      [authors, people]
+      [of.uris, of.dids, followed?.uris ?? null, followed?.dids ?? null, except, people]
     );
     return rows.map(liveStoryOf).reverse();
   }

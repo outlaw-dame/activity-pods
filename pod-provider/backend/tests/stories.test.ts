@@ -5,7 +5,7 @@
  */
 import type { AtBlob, Story } from '../lib/stories.mts';
 import type { PoolLike } from '../utils/notifications-store.mts';
-import type { StoryRow, StoriesStore as StoriesStoreClass } from '../utils/stories-store.mts';
+import type { People, StoryRow, StoriesStore as StoriesStoreClass } from '../utils/stories-store.mts';
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -364,7 +364,16 @@ describe('the Stories API', () => {
         retry: jest.fn(async () => undefined),
         remove: jest.fn(async () => undefined),
         live: jest.fn(async () => null),
-        liveOf: jest.fn(async (authors: string[]) => authors.flatMap(author => liveOf[author] ?? [])),
+        liveOf: jest.fn(
+          async (of: People, { followed, except = [] }: { followed?: People; except?: string[] } = {}) => {
+            const isIn = (people: People, one: any) =>
+              people.uris.includes(one.author) || people.dids.includes(one.did);
+            return Object.values(liveOf)
+              .flat()
+              .filter(({ story: one }) => isIn(of, one) && (!followed || isIn(followed, one)))
+              .filter(({ story: one }) => !except.includes(one.author) && !except.includes(one.did));
+          }
+        ),
         seen: jest.fn(async () => new Map()),
         markSeen: jest.fn(async () => undefined)
       }
@@ -457,24 +466,42 @@ describe('the Stories API', () => {
     expect(service.store.takeBack).toHaveBeenCalledTimes(1);
   });
 
-  test('the row: people followed here, the newest first, without muted ones; what was opened is seen', async () => {
+  test('the row: people whose bell is on and close ones, the newest first, without muted ones; what was opened is seen', async () => {
     const carol = `${BASE}/carol`;
     const muted = `${BASE}/muted`;
+    const dave = `${BASE}/dave`;
+    const erin = `${BASE}/erin`;
     const at = (author: string, minutes: number) => ({
-      story: story({ author, createdAt: new Date(Date.now() - minutes * 60_000).toISOString() }),
+      story: story({
+        author,
+        did: `did:web:${author.split('/').at(-1)}`,
+        createdAt: new Date(Date.now() - minutes * 60_000).toISOString()
+      }),
       mediaUrl: CDN,
       mimeType: 'image/jpeg'
     });
     const { service, run } = setup({
       answers: {
-        'triplestore.query': [ALICE, BOB, carol, muted].map(value => ({ followed: { value } })),
-        'user-settings-api.notificationExclusions': { actorUris: [muted], dids: [] }
+        'triplestore.query': [ALICE, BOB, muted, dave].map(value => ({ followed: { value } })),
+        // Carol is followed on Bluesky, and her bell was turned on there. Erin's bell stayed after an unfollow.
+        'notifications.storyPeople': {
+          bells: [
+            { uri: null, did: 'did:web:carol' },
+            { uri: muted, did: null },
+            { uri: erin, did: null }
+          ],
+          close: [BOB],
+          followedDids: ['did:web:carol']
+        },
+        'user-settings-api.notificationExclusions': { actorUris: [], dids: ['did:web:muted'] }
       },
       liveOf: {
         [ALICE]: [at(ALICE, 1)],
         [BOB]: [at(BOB, 50), at(BOB, 30)],
         [carol]: [at(carol, 5)],
-        [muted]: [at(muted, 2)]
+        [muted]: [at(muted, 2)],
+        [dave]: [at(dave, 3)],
+        [erin]: [at(erin, 4)]
       }
     });
     service.store.seen.mockResolvedValueOnce(new Map([[BOB, Date.now() - 40 * 60_000]]));
@@ -483,6 +510,41 @@ describe('the Stories API', () => {
     expect(answer.people.map((person: any) => person.account.uri)).toEqual([carol, BOB]);
     expect(answer.people[1].items.map((item: any) => item.unseen)).toEqual([false, true]);
     expect(JSON.stringify(answer)).not.toContain(FILE);
+    // The setting that shows everyone followed.
+    const all = await run('list', { people: 'following' }).answer;
+    expect(all.people.map((person: any) => person.account.uri)).toEqual([dave, carol, BOB]);
+    await expect(run('list', { people: 'x' }).answer).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('anyone’s stories are on their profile, by either address, unless one blocked the other', async () => {
+    const live = { story: story({ author: BOB, did: 'did:web:bob' }), mediaUrl: CDN, mimeType: 'image/jpeg' };
+    const answers: Record<string, any> = {
+      'identitybindings.getByCanonicalAccountId': { atprotoDid: 'did:web:alice' },
+      'activitypub.block-enforcement.isBlocked': false,
+      'atproto.block-enforcement.relationship': { blocking: false, blockedBy: false }
+    };
+    const { service, run } = setup({ answers, liveOf: { [BOB]: [live] } });
+    for (const who of [{ uri: BOB }, { did: 'did:web:bob' }]) {
+      expect(await run('ofAccount', who).answer).toMatchObject({
+        account: { uri: BOB, did: 'did:web:bob' },
+        unseen: true,
+        items: [{ id: live.story.id, unseen: true }]
+      });
+    }
+    // One's own is never new.
+    expect(await run('ofAccount', { uri: BOB }, { webId: BOB }).answer).toMatchObject({ unseen: false });
+    const none = { account: null, unseen: false, items: [] };
+    expect(await run('ofAccount', { uri: `${BASE}/carol` }).answer).toEqual(none);
+    answers['activitypub.block-enforcement.isBlocked'] = ({ ownerUri }: any) => ownerUri === BOB;
+    expect(await run('ofAccount', { uri: BOB }).answer).toEqual(none);
+    answers['activitypub.block-enforcement.isBlocked'] = false;
+    answers['atproto.block-enforcement.relationship'] = ({ did }: any) => ({ blockedBy: did === 'did:web:bob' });
+    expect(await run('ofAccount', { uri: BOB }).answer).toEqual(none);
+    // Not knowing is not a no.
+    answers['atproto.block-enforcement.relationship'] = () => Promise.reject(new Error('down'));
+    await expect(run('ofAccount', { uri: BOB }).answer).rejects.toMatchObject({ code: 503 });
+    await expect(run('ofAccount').answer).rejects.toMatchObject({ code: 400 });
+    expect(service.logger.warn).toHaveBeenCalled();
   });
 
   test('after posting: Flashes’ record, and a notice to one follower on each Pixelfed server that answers', async () => {
@@ -682,7 +744,7 @@ describePg('the clock (Postgres)', () => {
     const one = story();
     await store.begin(one, 'key');
     expect(await claimed()).toEqual([]);
-    expect(await store.liveOf([ALICE])).toEqual([]);
+    expect(await store.liveOf({ uris: [ALICE], dids: [] })).toEqual([]);
     expect(await store.publish(one.id, blob(), null)).toBe(true);
     const [row] = await store.claim(10);
     expect(row).toMatchObject({ story: one, state: 'live', blob: blob(), attempts: 1, targets: null });
@@ -690,7 +752,9 @@ describePg('the clock (Postgres)', () => {
     expect(await store.sending(one.id, [])).toBe(true);
     await store.sent(one.id, [], CDN);
     expect(await claimed()).toEqual([]);
-    expect(await store.liveOf([ALICE])).toEqual([{ story: one, mediaUrl: CDN, mimeType: 'image/jpeg' }]);
+    expect(await store.liveOf({ uris: [ALICE], dids: [] })).toEqual([
+      { story: one, mediaUrl: CDN, mimeType: 'image/jpeg' }
+    ]);
     // At rest, so taking it down starts at once.
     await store.end(one.id, ALICE, false);
     expect(await claimed()).toEqual([{ id: one.id, state: 'ending', keep: false }]);
@@ -700,7 +764,7 @@ describePg('the clock (Postgres)', () => {
     const old = story({ expiresAt: new Date(Date.now() - 1000).toISOString() });
     await store.begin(old, 'key');
     await store.publish(old.id, blob(), CDN);
-    expect(await store.liveOf([ALICE])).toEqual([]);
+    expect(await store.liveOf({ uris: [ALICE], dids: [] })).toEqual([]);
     expect(await claimed()).toEqual([{ id: old.id, state: 'ending', keep: true }]);
     const stuck = story();
     await store.begin(stuck, 'key');
@@ -767,14 +831,24 @@ describePg('the clock (Postgres)', () => {
   });
 
   test('with more people than fit, those who posted last are the ones shown', async () => {
-    const early = story({ author: BOB, createdAt: new Date(Date.now() - 60_000).toISOString() });
+    const early = story({ author: BOB, did: 'did:web:bob', createdAt: new Date(Date.now() - 60_000).toISOString() });
     const late = story();
     for (const one of [late, early]) {
       await store.begin(one, 'key');
       await store.publish(one.id, blob(), CDN);
     }
-    expect((await store.liveOf([ALICE, BOB])).map(live => live.story.author)).toEqual([BOB, ALICE]);
-    expect((await store.liveOf([ALICE, BOB], 1)).map(live => live.story.author)).toEqual([ALICE]);
+    expect((await store.liveOf({ uris: [ALICE, BOB], dids: [] })).map(live => live.story.author)).toEqual([BOB, ALICE]);
+    expect(
+      (await store.liveOf({ uris: [ALICE, BOB], dids: [] }, { people: 1 })).map(live => live.story.author)
+    ).toEqual([ALICE]);
+    // Someone left out takes nobody's place, and only followed people are there when that is asked.
+    const authors = async (...args: Parameters<typeof store.liveOf>) =>
+      (await store.liveOf(...args)).map(live => live.story.author);
+    const both = { uris: [ALICE], dids: ['did:web:bob'] };
+    expect(await authors(both, { people: 1, except: [ALICE] })).toEqual([BOB]);
+    expect(await authors(both, { except: ['did:web:bob'] })).toEqual([ALICE]);
+    expect(await authors(both, { followed: { uris: [], dids: ['did:web:bob'] } })).toEqual([BOB]);
+    expect(await authors(both, { followed: { uris: [], dids: [] } })).toEqual([]);
   });
 
   test('what was seen only moves forward, and never past now', async () => {

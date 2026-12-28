@@ -43,7 +43,7 @@ const { StoriesService, rangeOf } = require('../services/stories.service.mts');
 const { StoryObjectsService } = require('../services/story-objects.service.mts');
 const { StoriesStore } = require('../utils/stories-store.mts');
 const { StoryRepo } = require('../utils/story-atproto.mts');
-const { StoryServers } = require('../utils/story-servers.mts');
+const { storyServerActor, StoryServers } = require('../utils/story-servers.mts');
 
 const BASE = 'https://pod.example';
 const ALICE = `${BASE}/alice`;
@@ -245,10 +245,16 @@ describe('which fediverse servers get a story', () => {
     [`https://${host}/nodeinfo/2.0`]: { software: { name } }
   });
 
-  test('those that say they are Pixelfed themselves, asked once', async () => {
+  test('Pixelfed’s and those that say they take stories, each for itself, asked once', async () => {
+    const says = (host: string) => storyServerActor(`https://${host}/actor`, `https://${host}/inbox`);
     const pages: Record<string, unknown> = {
       ...nodeinfo('pixel.example', 'Pixelfed'),
       ...nodeinfo('masto.example', 'mastodon'),
+      'https://masto.example/actor': { ...says('masto.example'), implements: { href: 'https://example.org/other' } },
+      ...nodeinfo('otherpod.example', 'activitypods'),
+      'https://otherpod.example/actor': says('otherpod.example'),
+      ...nodeinfo('copy.example', 'activitypods'),
+      'https://copy.example/actor': says('otherpod.example'),
       'https://liar.example/.well-known/nodeinfo': {
         links: [{ rel: 'http://nodeinfo.diaspora.software/ns/schema/2.0', href: 'https://pixel.example/nodeinfo/2.0' }]
       }
@@ -257,10 +263,18 @@ describe('which fediverse servers get a story', () => {
       pages[url] ? answer(pages[url]) : { ok: false, status: 404, statusText: 'Not Found', unavailable: false }
     );
     const servers = new StoryServers(fetchPage);
-    const hosts = ['pixel.example', 'masto.example', 'liar.example', 'gone.example'];
-    expect([...(await servers.among(hosts))]).toEqual(['pixel.example']);
+    const hosts = [
+      'pixel.example',
+      'masto.example',
+      'otherpod.example',
+      'copy.example',
+      'liar.example',
+      'gone.example'
+    ];
+    const showing = async () => [...(await servers.among(hosts))].sort();
+    expect(await showing()).toEqual(['otherpod.example', 'pixel.example']);
     const asked = fetchPage.mock.calls.length;
-    expect([...(await servers.among(hosts))]).toEqual(['pixel.example']);
+    expect(await showing()).toEqual(['otherpod.example', 'pixel.example']);
     expect(fetchPage).toHaveBeenCalledTimes(asked);
   });
 });
@@ -493,7 +507,9 @@ describe('the Stories API', () => {
           close: [BOB],
           followedDids: ['did:web:carol']
         },
-        'user-settings-api.notificationExclusions': { actorUris: [], dids: ['did:web:muted'] }
+        'user-settings-api.notificationExclusions': { actorUris: [], dids: ['did:web:muted'] },
+        'atproto.block-enforcement.relationships': ({ dids }: any) =>
+          Object.fromEntries(dids.map((did: string) => [did, { blocking: false, blockedBy: false }]))
       },
       liveOf: {
         [ALICE]: [at(ALICE, 1)],
@@ -741,11 +757,13 @@ describePg('the clock (Postgres)', () => {
     (await store.claim(10)).map(row => ({ id: row.story.id, state: row.state, keep: row.keepCopy }));
 
   test('nobody sees a story before it is up; then it is sent once and waits for its end', async () => {
-    const one = story();
+    const one = story({ did: 'did:web:alice' });
     await store.begin(one, 'key');
     expect(await claimed()).toEqual([]);
     expect(await store.liveOf({ uris: [ALICE], dids: [] })).toEqual([]);
     expect(await store.publish(one.id, blob(), null)).toBe(true);
+    expect([...(await store.postedHere('did:web:alice', [one.id, newTid()]))]).toEqual([one.id]);
+    expect((await store.postedHere('did:web:bob', [one.id])).size).toBe(0);
     const [row] = await store.claim(10);
     expect(row).toMatchObject({ story: one, state: 'live', blob: blob(), attempts: 1, targets: null });
     expect(await claimed()).toEqual([]);

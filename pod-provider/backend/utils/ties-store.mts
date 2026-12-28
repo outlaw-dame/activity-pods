@@ -1,6 +1,6 @@
 /**
  * Whom an account interacts with most, for the people in its Stories: a few points for each like, repost, reply,
- * quote, mention or message it sends to someone here, on either network, added up by day.
+ * quote, mention or message it sends to someone, on either network, added up by day.
  *
  * Someone is close when that happened on several different days of the last month, so one busy evening isn't enough.
  * It is made from what the account did itself, never from what others did to it. Only the account's own Stories read
@@ -61,7 +61,7 @@ export class TiesStore {
     }
   }
 
-  /** `account` did something of this kind to `person`. Kinds that aren't an interaction, like a follow, add nothing. */
+  /** `account` did something of this kind to `person`, an address or a DID. Kinds that aren't an interaction, like a follow, add nothing. */
   async add(account: string, person: string, kind: NotificationKind): Promise<void> {
     const points = POINTS[kind];
     if (!points || account === person) return;

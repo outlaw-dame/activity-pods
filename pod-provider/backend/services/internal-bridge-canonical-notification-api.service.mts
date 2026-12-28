@@ -4,6 +4,7 @@ import moleculer from 'moleculer';
 import moleculerWeb from 'moleculer-web';
 import { didOfActorRef, splitAtprotoRecipients } from '../lib/atproto-block-enforcement.mts';
 import { isLocalAccount } from '../lib/local-account.mts';
+import { alertDid } from '../utils/alerts-store.mts';
 import { excerptOf, groupKeyFor } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
 
@@ -63,6 +64,8 @@ const MAX_DURABLE_RECIPIENTS = 64;
 const BLOCK_CHECK_HOLD_MS = 2 * 60 * 1000;
 const BLOCK_CHECK_HELD = 'BLOCKS_UNREADABLE';
 const MAX_HELD_OWNERS = 10000;
+/** A post that mentions more people than this says little about any of them. */
+const MAX_TIED_MENTIONS = 10;
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 
@@ -145,6 +148,7 @@ interface NotificationServiceThis {
   resolveObjectOwner: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
   resolveWebIdForDid: (ctx: NotificationContext, did: string) => Promise<string | null>;
   ownerOfRef: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
+  countTies: (ctx: NotificationContext, params: CanonicalPayload, intentId: string, kind: string) => Promise<void>;
   buildDrafts: (
     payload: CanonicalPayload,
     recipients: string[],
@@ -763,6 +767,13 @@ export const InternalBridgeCanonicalNotificationApiService = {
         };
       };
 
+      void this.countTies(ctx, params, canonicalIntentId, kind).catch(err =>
+        this.logger.warn('[CanonicalNotificationApi] Interactions not counted for Stories', {
+          canonicalIntentId,
+          error: (err as ErrorLike | null | undefined)?.message
+        })
+      );
+
       // ActivityPub-origin intents are our own users' posts, mirrored to ATProto. Their local
       // recipients already got the real activity in their inbox, and the inbox writer recorded it;
       // a second notification from here would be a duplicate.
@@ -816,6 +827,53 @@ export const InternalBridgeCanonicalNotificationApiService = {
         );
       }
       return receipt(false, perAccount.length);
+    },
+
+    /**
+     * What an account here did to someone who isn't here counts for how close they are, for the people in its Stories
+     * (utils/ties-store.mts). Someone here gets a notification of it, which counts by itself.
+     */
+    async countTies(
+      this: NotificationServiceThis,
+      ctx: NotificationContext,
+      params: CanonicalPayload,
+      intentId: string,
+      kind: string
+    ) {
+      const did = didOfActorRef(params.actor);
+      const known = (params.actor as ActorRef | null | undefined)?.activityPubActorUri;
+      const account = known && this.isHttpUrl(known) ? known : did && (await this.resolveWebIdForDid(ctx, did));
+      if (!account || !(await isLocalAccount(ctx, account, this.settings.baseUrl))) return;
+
+      const ties = new Map<string, NotificationKind>();
+      const add = (person: unknown, tie: NotificationKind) => {
+        if (typeof person !== 'string' || person.length > MAX_URI_LENGTH || ties.has(person)) return;
+        if (alertDid(person) || (this.isHttpUrl(person) && !person.startsWith(`${this.settings.baseUrl}/`))) {
+          ties.set(person, tie);
+        }
+      };
+      /** The post's owner, by whichever network it is on. */
+      const addOwner = async (ref: unknown, tie: NotificationKind) => {
+        const { atUri } = (ref && typeof ref === 'object' ? ref : {}) as ObjectRef;
+        const owner = typeof atUri === 'string' ? /^at:\/\/(did:[^/]+)\//u.exec(atUri)?.[1] : undefined;
+        add(owner ?? (await this.resolveObjectOwner(ctx, ref)), tie);
+      };
+      if (kind === 'ReactionAdd') await addOwner(params.object, 'favourite');
+      else if (kind === 'ShareAdd') await addOwner(params.object, 'reblog');
+      else if (kind === 'PostCreate') {
+        await addOwner(params.inReplyTo, 'reply');
+        await addOwner(params.quoteOf, 'quote');
+        for (const person of (Array.isArray(params.mentions) ? params.mentions : []).slice(0, MAX_TIED_MENTIONS)) {
+          add(person, 'mention');
+        }
+      }
+      const elsewhere: { person: string; kind: NotificationKind }[] = [];
+      for (const [person, tie] of ties) {
+        // An account here is known by its address; its notification counts.
+        if (alertDid(person) && (await this.resolveWebIdForDid(ctx, person))) continue;
+        elsewhere.push({ person, kind: tie });
+      }
+      if (elsewhere.length > 0) await ctx.call('notifications.countTies', { intentId, account, ties: elsewhere });
     },
 
     /** Writes `status` rows for the local accounts that get alerts from this post's author and may. */

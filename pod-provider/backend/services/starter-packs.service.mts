@@ -149,6 +149,7 @@ import {
   isPackId,
   itemToResource,
   nextMemberState,
+  normalizeActorUri,
   normalizeActorUris,
   normalizePackAddress,
   packDocument,
@@ -410,6 +411,7 @@ interface Methods {
   ): Promise<{ curatorBlocks: boolean; blocksCurator: boolean }>;
   readRemotePack(uri: string): Promise<StarterPackView>;
   viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
+  originalsOf(actorUris: string[]): Promise<string[]>;
   checkConsent(actorUris: string[]): Promise<Map<string, true | string>>;
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
@@ -539,8 +541,7 @@ export const StarterPacksService = {
     pageUrl: packPageUrl(process.env.POD_STARTER_PACK_PAGE_URL),
     // Where the sidecar tells that someone left a pack on Bluesky.
     internalRoutePath: '/api/internal/starter-packs',
-    internalToken:
-      process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
+    internalToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     maxPacksPerCurator: Math.max(1, Number.parseInt(process.env.POD_STARTER_PACKS_MAX || '', 10) || 100),
     distributedLock: process.env.POD_STARTER_PACK_DISTRIBUTED_LOCK !== 'false',
     lockTtlMs: 30_000,
@@ -1365,8 +1366,7 @@ export const StarterPacksService = {
           if (this.isLocal(view.uri)) throw httpError('Not found', 404, 'NOT_FOUND');
         }
         const isCurator = sameIri(view.curator, viewer);
-        const viewerDid =
-          view.source === 'atproto' ? await this.localDidOf(ctx, viewer).catch((): null => null) : null;
+        const viewerDid = view.source === 'atproto' ? await this.localDidOf(ctx, viewer).catch((): null => null) : null;
         const isMember = view.members.some(member => sameIri(member.id, viewer) || member.id === viewerDid);
         const hidden = await this.viewerHidden(ctx, viewer, [
           ...(isCurator ? [] : [view.curator]),
@@ -1393,7 +1393,7 @@ export const StarterPacksService = {
         }
         await this.rateLimit(ctx, webId);
         await this.checkImages(ctx, webId, metadata!);
-        actorUris = await this.resolveLocalDids(ctx, actorUris);
+        actorUris = await this.resolveLocalDids(ctx, await this.originalsOf(actorUris));
 
         // One creation at a time per curator, so that two cannot both pass the limit.
         return this.withLock(`curator:${webId}`, async () => {
@@ -1579,7 +1579,7 @@ export const StarterPacksService = {
           this.inputError(error);
         }
         await this.rateLimit(ctx, webId);
-        actorUris = await this.resolveLocalDids(ctx, actorUris!);
+        actorUris = await this.resolveLocalDids(ctx, await this.originalsOf(actorUris!));
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
@@ -2859,6 +2859,41 @@ export const StarterPacksService = {
           if (webId) resolved = webId;
         }
         if (!out.some(existing => sameIri(existing, resolved))) out.push(resolved);
+      }
+      return out;
+    },
+
+    /**
+     * Someone's bridged copy on ATProto (Bridgy Fed) is the person's own ActivityPub account, so that they are asked
+     * and shown as themselves. The sidecar finds the copies; when it cannot just now, accounts stay as they are.
+     */
+    async originalsOf(this: Self, actorUris: string[]) {
+      const dids = actorUris.filter(uri => isAtprotoMember(uri));
+      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
+      if (dids.length === 0 || !consentSidecarUrl || !consentSidecarToken) return actorUris;
+      let originals: Record<string, unknown> = {};
+      try {
+        const response = await fetch(`${consentSidecarUrl}/internal/starter-packs/originals`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
+          body: JSON.stringify({ accounts: dids }),
+          signal: AbortSignal.timeout(consentTimeoutMs)
+        });
+        if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+        const body = (await response.json()) as { originals?: unknown } | null;
+        if (body?.originals && typeof body.originals === 'object') originals = body.originals as typeof originals;
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not look up bridged accounts', { error: (error as Error)?.message });
+      }
+      const out: string[] = [];
+      for (const uri of actorUris) {
+        let own = uri;
+        try {
+          if (Object.hasOwn(originals, uri)) own = normalizeActorUri(originals[uri], this.localOrigin());
+        } catch {
+          // Not an address an account can have: the account stays as it is.
+        }
+        if (!out.some(existing => sameIri(existing, own))) out.push(own);
       }
       return out;
     },

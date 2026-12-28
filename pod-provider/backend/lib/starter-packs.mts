@@ -347,10 +347,6 @@ export function prepareMetadata(
 }
 
 /**
- * An account to feature: an http(s) actor URI, without credentials, query or fragment, that can be written in a
- * query. Plain http only on this provider's own origin (a local development setup).
- */
-/**
  * An ATProto account as a member: its DID (did:plc or did:web, as Bluesky starter packs name them). An
  * ActivityPub account is its actor URI.
  */
@@ -358,7 +354,18 @@ export const ATPROTO_MEMBER_RE = /^did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}
 export const isAtprotoMember = (value: unknown): value is string =>
   typeof value === 'string' && isDid(value) && ATPROTO_MEMBER_RE.test(value);
 
+/** Bridgy Fed's ActivityPub address of an ATProto account: `https://bsky.brid.gy/ap/<did>`. */
+const BRIDGED_ATPROTO_ACTOR = 'https://bsky.brid.gy/ap/';
+
+/**
+ * An account to feature: an http(s) actor URI, without credentials, query or fragment, that can be written in a
+ * query. Plain http only on this provider's own origin (a local development setup). Bridgy Fed's address of an ATProto
+ * account is that account.
+ */
 export function normalizeActorUri(value: unknown, localOrigin: string | null): string {
+  if (typeof value === 'string' && value.trim().startsWith(BRIDGED_ATPROTO_ACTOR)) {
+    return normalizeActorUri(value.trim().slice(BRIDGED_ATPROTO_ACTOR.length), localOrigin);
+  }
   if (typeof value === 'string' && value.trim().startsWith('did:')) {
     const did = value.trim();
     if (!isAtprotoMember(did)) {
@@ -714,8 +721,9 @@ export function packDocument(
   }: { baseUrl?: string | null; everyone?: boolean; pageUrl?: string | null } = {}
 ): JsonObject {
   const document = packToResource({ ...pack, updatedAt: lastUpdateOf(pack, members) }, { baseUrl });
-  // ActivityPub readers get ActivityPub accounts only: an ATProto-only member is in the Bluesky copy.
-  const accepted = members.filter(member => member.state === 'accepted' && !isAtprotoMember(member.actorUri));
+  // ATProto members are named by their DID, without an authorization (ATProto has none to give): another ActivityPods
+  // server shows them; Mastodon, Pixelfed and Loops pass over an item without one.
+  const accepted = members.filter(member => member.state === 'accepted');
   // The page people open (Mastodon links to it); its id answers JSON.
   if (pageUrl && pack.uri) document.url = `${pageUrl}?uri=${encodeURIComponent(pack.uri)}`;
   document.totalItems = accepted.length;

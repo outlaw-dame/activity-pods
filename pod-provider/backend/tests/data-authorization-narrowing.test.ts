@@ -151,4 +151,44 @@ describe('the access authorization of a group whose data grant was removed', () 
     expect(posted).toEqual([]);
     expect(deleted).toEqual([`${owner}/data/access-1`]);
   });
+
+  test('two groups sharing a removed need ask for it once, so the second group cannot grant it anew', async () => {
+    const groups = ['https://app.example/groups/a', 'https://app.example/groups/b'];
+    const generated: string[] = [];
+    const posted: Record<string, unknown>[] = [];
+    const ctx = {
+      params: {
+        accessNeedGroups: groups,
+        acceptedAccessNeeds: [NEED],
+        acceptedSpecialRights: [],
+        podOwner: owner,
+        appUri: app
+      },
+      call: jest.fn(async (name: string, args: any) => {
+        if (name === 'ldp.remote.get') return { 'interop:hasAccessNeed': [NEED] };
+        if (name === 'data-authorizations.generateFromAccessNeed') {
+          generated.push(args.accessNeedUri);
+          // The first visit removes the grant; a second one would find none and grant the new modes
+          return generated.length === 1 ? null : `${owner}/data/auth-new`;
+        }
+        throw Error('Unexpected service call ' + name);
+      })
+    };
+    await AccessAuthorizationsService.actions.generateFromAccessNeedGroups.call(
+      {
+        logger: { info: () => undefined },
+        actions: {
+          getByAccessNeedGroup: async () => undefined,
+          delete: async () => undefined,
+          post: async ({ resource }: { resource: Record<string, unknown> }) => {
+            posted.push(resource);
+            return `${owner}/data/access`;
+          }
+        }
+      },
+      ctx
+    );
+    expect(generated).toEqual([NEED]);
+    expect(posted).toEqual([]);
+  });
 });

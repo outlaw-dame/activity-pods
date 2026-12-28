@@ -282,6 +282,19 @@ describe('what is kept and shown', () => {
       expect((await run('list')).people).toEqual([]);
     });
 
+    test('a block on ATProto hides someone’s fediverse stories too, when the bell knows both identities', async () => {
+      const blocks = jest.fn(({ dids }: any) => ({ [dids[0]]: { blockedBy: true } }));
+      const { run, store } = api({
+        'atproto.block-enforcement.relationships': blocks,
+        'triplestore.query': [{ followed: { value: PIA } }],
+        'notifications.storyPeople': { bells: [{ uri: PIA, did: DAN }], close: [], followedDids: [] }
+      });
+      const theirs = { ...kept({ author: PIA, uri: 'https://pixel.example/s/1' }), id: newTid() };
+      store.liveOf.mockImplementation(async (of: any) => (of.uris.includes(PIA) ? [theirs] : []));
+      expect((await run('list')).people).toEqual([]);
+      expect(blocks).toHaveBeenCalledWith(expect.objectContaining({ dids: [DAN] }));
+    });
+
     test('a profile: a fediverse story for followers only, an ATProto one for anyone, unless blocked', async () => {
       const answers: Record<string, any> = {
         'triplestore.query': false,

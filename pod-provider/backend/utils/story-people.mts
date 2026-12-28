@@ -60,7 +60,12 @@ export function personViews(
   seenTo: SeenTo
 ): PersonView[] {
   const uriOf = new Map<string, string>();
-  for (const { uri, did } of [...pairs, ...items]) if (uri && did) uriOf.set(did, uri);
+  const didOf = new Map<string, string>();
+  for (const { uri, did } of [...pairs, ...items]) {
+    if (!uri || !did) continue;
+    uriOf.set(did, uri);
+    didOf.set(uri, did);
+  }
   const people = new Map<string, StoryItem[]>();
   for (const item of items) {
     const key = item.uri ?? uriOf.get(item.did!) ?? item.did!;
@@ -69,7 +74,7 @@ export function personViews(
   return [...people]
     .map(([key, theirs]) => {
       const sorted = once(theirs).sort((a, b) => a.view.createdAt.localeCompare(b.view.createdAt));
-      const did = theirs.find(item => item.did)?.did ?? null;
+      const did = theirs.find(item => item.did)?.did ?? didOf.get(key) ?? null;
       const seen = seenTo ? Math.max(seenTo.get(key) ?? 0, (did && seenTo.get(did)) || 0) : Infinity;
       const isNew = ({ view }: StoryItem) => new Date(view.createdAt).getTime() > seen;
       return {

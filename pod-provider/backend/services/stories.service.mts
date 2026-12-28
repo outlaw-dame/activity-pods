@@ -542,14 +542,12 @@ const StoriesService = {
           store.liveOf(whom, filter),
           this.outside?.liveOf(whom, filter) ?? []
         ]);
-        const shown = [...here.map(itemOf), ...elsewhere.map(outsideItemOf)];
-        const blocked = await this.blockedAmong(account, known(shown.map(({ did }) => did)));
         const views = (items: StoryItem[], seenTo: SeenTo) => personViews(items, chosen.bells, seenTo);
+        const people = views([...here.map(itemOf), ...elsewhere.map(outsideItemOf)], seen);
+        const blocked = await this.blockedAmong(account, known(people.map(person => person.account.did)));
         return {
           own: views([...own.map(itemOf), ...ownElsewhere.map(outsideItemOf)], null).flatMap(({ items }) => items),
-          people: views(shown, seen)
-            .filter(({ account: { did } }) => !did || !blocked.has(did))
-            .slice(0, MAX_PEOPLE)
+          people: people.filter(({ account: { did } }) => !did || !blocked.has(did)).slice(0, MAX_PEOPLE)
         };
       }
     },

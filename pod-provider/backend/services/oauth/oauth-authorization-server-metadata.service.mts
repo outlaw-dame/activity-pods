@@ -41,7 +41,8 @@ export const OauthAuthorizationServerMetadataService = {
     authorizationEndpoint: process.env.OAUTH_AUTHORIZATION_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/authorize'),
     tokenEndpoint: process.env.OAUTH_TOKEN_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/token'),
     parEndpoint: process.env.OAUTH_PAR_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/par'),
-    revocationEndpoint: process.env.OAUTH_REVOCATION_ENDPOINT || '',
+    // RFC 7009: apps find where to sign themselves out (POST /oauth/revoke), as on Bluesky's servers.
+    revocationEndpoint: process.env.OAUTH_REVOCATION_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/revoke'),
     dpopNonceEndpoint: process.env.OAUTH_DPOP_NONCE_ENDPOINT || joinUrl(normalizedBaseUrl, '/oauth/dpop-nonce'),
     scopesSupported: String(process.env.OAUTH_SCOPES_SUPPORTED || DEFAULT_SCOPES).split(',').map(v => v.trim()).filter(Boolean)
   },

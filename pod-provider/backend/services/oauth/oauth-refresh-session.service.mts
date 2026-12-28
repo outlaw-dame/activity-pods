@@ -23,6 +23,8 @@ interface RefreshRecord {
   createdAt: number;
   expiresAt: number;
   rotatedAt?: number;
+  /** When the owner approved the sign-in this family belongs to (epoch seconds), kept through every renewal. */
+  familyCreatedAt?: number;
 }
 /** The parameters of the actions. */
 interface RefreshSessionParams {
@@ -35,6 +37,7 @@ interface RefreshSessionParams {
   familyId: string;
   oauthPgRevision?: string;
   refreshToken: string;
+  familyCreatedAt?: number;
 }
 /** The parts of a Moleculer Context the actions use. */
 interface RefreshSessionContext {
@@ -118,7 +121,8 @@ export const OauthRefreshSessionService = {
         consentGrantId: { type: 'string', pattern: '^[A-Za-z0-9_-]{32}$' },
         dpopJkt: { type: 'string', min: 8 },
         familyId: { type: 'string', optional: true },
-        oauthPgRevision: { type: 'string', optional: true }
+        oauthPgRevision: { type: 'string', optional: true },
+        familyCreatedAt: { type: 'number', integer: true, positive: true, optional: true }
       },
       async handler(this: RefreshSessionServiceThis, ctx: RefreshSessionContext) {
         const p=ctx.params;
@@ -138,7 +142,8 @@ export const OauthRefreshSessionService = {
           clientId:p.clientId,scope:p.scope,
           consentGrantId:p.consentGrantId,dpopJkt:p.dpopJkt,
           ...(pgEpoch.enabled()?{oauthPgRevision:p.oauthPgRevision}:{}),
-          active:true,createdAt:now,expiresAt:now+this.settings.ttlSec
+          active:true,createdAt:now,expiresAt:now+this.settings.ttlSec,
+          familyCreatedAt:p.familyCreatedAt??now
         };
         const result=await this.redis.eval(ISSUE_REFRESH,5,
           this.tokenKey(tokenId),this.refreshTokenLookupKey(refreshToken),
@@ -191,7 +196,8 @@ export const OauthRefreshSessionService = {
           clientId:old.clientId,scope:old.scope,
           consentGrantId:old.consentGrantId,dpopJkt:old.dpopJkt,
           ...(pgEpoch.enabled()?{oauthPgRevision:old.oauthPgRevision}:{}),
-          active:true,createdAt:now,expiresAt:now+ttl
+          active:true,createdAt:now,expiresAt:now+ttl,
+          familyCreatedAt:old.familyCreatedAt??old.createdAt
         };
         const consumed={...old,active:false,rotatedAt:now};
         // CAS old ciphertext AND current consent generation, then write the
@@ -214,6 +220,7 @@ export const OauthRefreshSessionService = {
         return {
           previousTokenId:old.tokenId,refreshToken,
           tokenId:newId,familyId:old.familyId,expiresIn:ttl,
+          familyCreatedAt:old.familyCreatedAt??old.createdAt,
           did:old.did,canonicalAccountId:old.canonicalAccountId,
           clientId:old.clientId,scope:old.scope,
           consentGrantId:old.consentGrantId,

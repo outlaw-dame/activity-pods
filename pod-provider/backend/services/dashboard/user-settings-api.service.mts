@@ -51,7 +51,8 @@ import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
 import { readLastActivity } from '../../utils/pod-activity.mts';
 import { describeUsage } from '../../lib/provider-usage.mts';
-import { currentCdnTraffic } from '../../utils/cdn-traffic.mts';
+import { createCdnUsage } from '../../utils/cdn-owners.mts';
+import { originOf } from '../../utils/media-delivery-binding.mts';
 import { readFederationTraffic } from '../../utils/usage-sources.mts';
 import { readTraffic } from '../../utils/pod-traffic.mts';
 import { moderationSummaryMail } from '../../utils/mail-texts.mts';
@@ -796,6 +797,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   reportBridgeCircuit: CircuitBreaker;
   _announcements: Announcement[];
   _podDates: PodDateCache;
+  _cdnUsage: ReturnType<typeof createCdnUsage>;
   _invitations: Invitation[];
   _auditLog: AuditEntry[];
   _moderationDecisions: ModerationDecision[];
@@ -1186,6 +1188,11 @@ export const UserSettingsApiService = {
     // In-memory stores for provider-level data (file-backed on mutations)
     this._announcements = [];
     this._podDates = new Map();
+    const { mrfAdminBaseUrl, mrfAdminToken } = this.settings;
+    this._cdnUsage = createCdnUsage({
+      origin: originOf(process.env.SEMAPPS_HOME_URL) ?? '',
+      federation: { baseUrl: mrfAdminBaseUrl, token: mrfAdminToken }
+    });
     this._invitations = [];
     this._auditLog = [];
     this._moderationDecisions = [];
@@ -1702,8 +1709,9 @@ export const UserSettingsApiService = {
         readFederationTraffic({ baseUrl: this.settings.mrfAdminBaseUrl, token: this.settings.mrfAdminToken }).catch(
           orNull('Federation traffic')
         ),
-        currentCdnTraffic().catch(orNull('CDN traffic'))
+        this._cdnUsage().catch(orNull('CDN traffic'))
       ]);
+      if (cdn?.problem) orNull('Which Pod the CDN media is from')(new Error(cdn.problem));
       const names = new Map<string, string>();
       for (const account of accounts) {
         const pod = account.webId || account['@id'];

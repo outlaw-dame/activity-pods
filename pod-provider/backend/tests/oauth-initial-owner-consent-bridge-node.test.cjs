@@ -428,6 +428,8 @@ if(process.env.PAPER_OWNER_OAUTH_REDIS_DISPOSABLE==='confirmed') {
         .setIssuedAt().setExpirationTime('2m').sign(privateKey);
       const ctx={params:{token},call:async(name,args)=>{
         if(name==='jwk.get')return {publicJwk};
+        // The account's sign-in fence (utils/oauth-sign-in-fence.mts): no password reset or change here.
+        if(name==='triplestore.query')return [];
         if(name==='oauth-consent.get')
           return oauthConsent.actions.get.handler.call({
             redis,settings:{keyPrefix:'oauth:grant'}

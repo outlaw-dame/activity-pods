@@ -5,11 +5,11 @@
  *  - GET  /api/translation            whether translation is on, which service does it, and the limits of a request
  *  - GET  /api/translation/languages  the languages it translates from and to
  *  - POST /api/translation            { texts, target, source?, format? } -> { translations: [{ text, source }], ... }
- *  - PUT  /api/translation/own        { service, key?, url? }: the account's own service, used instead of the provider's
- *  - DELETE /api/translation/own      back to the provider's
+ *  - DELETE /api/translation/own      removes an account's own key that is still kept here
  *
- * An account's own key is encrypted in Postgres (utils/translation-own.mts), is never answered, and is only for that
- * account. When their service fails the provider's does not step in: the texts would go somewhere they did not choose.
+ * People's own keys are not taken here any more: whoever runs this provider could open them. Paper keeps them on people's
+ * devices and asks the service from there. One set before that stays in use, for its account only, until it is removed
+ * (utils/translation-own.mts); it is never answered. When their service fails the provider's does not step in: the texts would go somewhere they did not choose.
  *
  * The service's key stays here, and its server never sees who asked: only the texts and the languages are sent. An app
  * should say which service translated (`service` is in every answer), and must clean translated HTML as it cleans the
@@ -43,9 +43,7 @@ import {
   openOwnTranslation,
   ownTranslationError,
   ownTranslationKey,
-  ownTranslationSettings,
-  readOwnTranslation,
-  sealOwnTranslation
+  ownTranslationSettings
 } from '../utils/translation-own.mts';
 import type { OwnTranslation, OwnTranslationRow } from '../utils/translation-own.mts';
 import type { PoolLike } from '../utils/notifications-store.mts';
@@ -85,7 +83,7 @@ interface Engine {
   offered: { languages: ServiceLanguage[]; until: number } | null;
 }
 interface OwnTranslations {
-  store: Pick<OwnTranslationStore, 'get' | 'set' | 'remove'>;
+  store: Pick<OwnTranslationStore, 'get' | 'remove'>;
   key: Buffer;
 }
 interface TranslationApiThis {
@@ -198,7 +196,6 @@ export const TranslationApiService = {
           'GET /': 'translation-api.status',
           'GET /languages': 'translation-api.languages',
           'POST /': 'translation-api.translate',
-          'PUT /own': 'translation-api.setOwn',
           'DELETE /own': 'translation-api.removeOwn'
         }
       },
@@ -211,36 +208,6 @@ export const TranslationApiService = {
   actions: {
     async status(this: TranslationApiThis, ctx: ApiContext) {
       return this.statusFor(await this.requireAccount(ctx));
-    },
-
-    /** Checked with the service before it is kept, so a mistyped key is told at once. */
-    async setOwn(this: TranslationApiThis, ctx: ApiContext) {
-      const account = await this.requireAccount(ctx);
-      const { store, key } = this.requireOwnTranslations();
-      const details = readOwnTranslation(ctx.params);
-      await enforceUserRateLimit(ctx, 'translation_own_key', account, this.logger);
-
-      const row = { service: details.service, sealed: sealOwnTranslation(key, account, details) };
-      const engine = this.ownEngine(account, row, details);
-      const offered = await this.languages(engine);
-      if (details.service === 'libretranslate') {
-        // Its list of languages is open to anyone: only a translation tells whether it takes the key.
-        const from = offered.find(language => language.targets?.some(target => target !== language.code));
-        const target = from?.targets?.find(each => each !== from.code);
-        if (!from || !target) throw ownTranslationError(null, details.service);
-        try {
-          await engine.client.translate({ texts: ['OK'], source: from.code, target, format: 'text' });
-        } catch (error) {
-          return this.fail(error, engine);
-        }
-      }
-      try {
-        await store.set(account, row);
-      } catch (error) {
-        this.logger.error(`[Translation] An account's own service was not saved: ${(error as Error)?.message}`);
-        throw new MoleculerError('Your key could not be saved, please try again', 503, 'TRANSLATION_UNAVAILABLE');
-      }
-      return this.statusFor(account);
     },
 
     async removeOwn(this: TranslationApiThis, ctx: ApiContext) {
@@ -414,9 +381,8 @@ export const TranslationApiService = {
           free: Boolean(details && isFreeDeepl(details)),
           readable: Boolean(details)
         },
-        ownServices: this.ownTranslations
-          ? (Object.keys(TRANSLATION_SERVICES) as TranslationServiceId[]).map(serviceInfo)
-          : [],
+        // The services an account could set a key for here: none, any more. Apps from before still read this.
+        ownServices: [],
         limits: { texts: MAX_TEXTS, characters: MAX_CHARACTERS }
       };
     },

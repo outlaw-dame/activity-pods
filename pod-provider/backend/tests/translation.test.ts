@@ -12,10 +12,9 @@ const {
 const {
   fetchPublic,
   openOwnTranslation,
-  ownTranslationKey,
-  readOwnTranslation,
-  sealOwnTranslation
+  ownTranslationKey
 } = require('../utils/translation-own.mts');
+const { encryptWithKey } = require('../lib/atproto-sync-secret.mts');
 const { TranslationApiService } = require('../services/translation-api.service.mts');
 
 const ALICE = 'https://pod.example/alice';
@@ -425,7 +424,9 @@ describe('the API', () => {
     });
   });
 
-  describe("an account's own service", () => {
+  describe("an account's own service, set before keys stayed on people's devices", () => {
+    const sealOwnTranslation = (key: Buffer, account: string, own: object): string =>
+      encryptWithKey(key, JSON.stringify({ account, ...own }));
     const BOB = { webId: 'https://pod.example/bob' };
     const setUpOwn = (env: Record<string, string> = PROTON) => {
       const base = setUp(env);
@@ -439,7 +440,6 @@ describe('the API', () => {
         key: ownTranslationKey(Buffer.alloc(32, 7)),
         store: {
           get: async (account: string) => rows.get(account) ?? null,
-          set: async (account: string, row: { service: string; sealed: string }) => void rows.set(account, row),
           remove: async (account: string) => void rows.delete(account)
         }
       };
@@ -447,13 +447,18 @@ describe('the API', () => {
         made.push({ settings, options });
         return own;
       };
-      return { ...base, rows, made, own };
+      const old = (details: { service: string; key: string | null; url?: string }) =>
+        rows.set(ALICE, {
+          service: details.service,
+          sealed: sealOwnTranslation(base.self.ownTranslations.key, ALICE, { url: null, ...details })
+        });
+      return { ...base, rows, made, own, old };
     };
-    const refusal = (status: number) => Object.assign(new Error('no'), { name: 'ServiceError', status });
 
     test('is used for that account only, outside the daily limits, and the key is never answered', async () => {
-      const { call, client, own, rows, used, made } = setUpOwn();
-      const status = await call('setOwn', { service: 'deepl', key: ' my-key ' });
+      const { call, client, own, rows, used, made, old } = setUpOwn();
+      old({ service: 'deepl', key: 'my-key' });
+      const status = await call('status');
       expect(status).toMatchObject({
         available: true,
         service: { id: 'deepl' },
@@ -461,9 +466,9 @@ describe('the API', () => {
         own: { service: { id: 'deepl' }, free: false, readable: true, url: null }
       });
       expect(JSON.stringify([status, [...rows]])).not.toContain('my-key');
-      expect(made[0]!.settings).toMatchObject({ apiKey: 'my-key', baseUrl: 'https://api.deepl.com' });
 
       const mine = await call('translate', { texts: ['oui'], target: 'en' });
+      expect(made[0]!.settings).toMatchObject({ apiKey: 'my-key', baseUrl: 'https://api.deepl.com' });
       expect(mine).toMatchObject({ service: { id: 'deepl' }, translations: [{ text: 'own oui' }] });
       expect(used()).toEqual([]);
       const bobs = await call('translate', { texts: ['oui'], target: 'en' }, BOB);
@@ -476,51 +481,47 @@ describe('the API', () => {
     });
 
     test('works where the provider has none', async () => {
-      const { call } = setUpOwn({});
+      const { call, old } = setUpOwn({});
       expect(await call('status')).toMatchObject({ available: false, own: null });
-      expect((await call('status')).ownServices).toHaveLength(3);
-      await call('setOwn', { service: 'proton', key: 'k' });
+      old({ service: 'proton', key: 'k' });
       expect(await call('translate', { texts: ['oui'], target: 'en' })).toMatchObject({ service: { id: 'proton' } });
       await expect(call('translate', { texts: ['oui'], target: 'en' }, BOB)).rejects.toMatchObject({ type: 'TRANSLATION_OFF' });
     });
 
     test('a key replaced elsewhere counts at once', async () => {
-      const { self, call, rows, made } = setUpOwn();
-      await call('setOwn', { service: 'deepl', key: 'one' });
+      const { call, made, old } = setUpOwn();
+      old({ service: 'deepl', key: 'one' });
       await call('translate', { texts: ['oui'], target: 'en' });
-      const details = { service: 'deepl', key: 'two', url: null };
-      rows.set(ALICE, { service: 'deepl', sealed: sealOwnTranslation(self.ownTranslations.key, ALICE, details) });
+      old({ service: 'deepl', key: 'two' });
       await call('translate', { texts: ['oui'], target: 'en' });
       expect(made.at(-1)!.settings.apiKey).toBe('two');
     });
 
-    test('a service that does not work is not saved', async () => {
-      const { call, own, rows } = setUpOwn();
-      own.languages.mockRejectedValueOnce(new TypeError('fetch failed'));
-      const server = { service: 'libretranslate', url: 'https://lt.example' };
-      await expect(call('setOwn', server)).rejects.toMatchObject({ code: 422, type: 'TRANSLATION_SERVER_FAILED' });
-      // A list of languages with nothing to translate to.
-      await expect(call('setOwn', server)).rejects.toMatchObject({ type: 'TRANSLATION_SERVER_FAILED' });
-      own.languages.mockResolvedValue([{ code: 'en', name: 'English', source: true, target: true, targets: ['en', 'fr'] }]);
-      own.translate.mockRejectedValueOnce(refusal(403));
-      await expect(call('setOwn', server)).rejects.toMatchObject({ code: 422 });
-      expect(rows.size).toBe(0);
-      expect(await call('setOwn', server)).toMatchObject({ own: { url: 'https://lt.example' } });
+    test('no new key is taken: whoever runs the provider could open it', async () => {
+      const { self, call } = setUpOwn();
+      expect((await call('status')).ownServices).toEqual([]);
+      const routes: any[] = [];
+      Object.assign(self, { ownStore: null, settings: { ...self.settings, pgUrl: '' } });
+      self.broker = { call: jest.fn(async (_action: string, { route }: any) => void routes.push(route)) };
+      await (TranslationApiService as any).started.call(self);
+      expect(Object.keys(routes[0].aliases).sort()).toEqual(['DELETE /own', 'GET /', 'GET /languages', 'POST /']);
+      expect((TranslationApiService as any).actions).not.toHaveProperty('setOwn');
     });
 
     test('a refused key is told apart from the provider being refused', async () => {
-      const { self, call } = setUpOwn();
+      const { self, call, old } = setUpOwn();
       const { fetchImpl } = answering({ status: 403 });
+      old({ service: 'deepl', key: 'x' });
       self.createClient = (settings: object) => createTranslationClient(settings, { fetchImpl });
-      await expect(call('setOwn', { service: 'deepl', key: 'x' })).rejects.toMatchObject({
+      await expect(call('translate', { texts: ['oui'], target: 'en' })).rejects.toMatchObject({
         code: 422,
         type: 'TRANSLATION_KEY_REFUSED'
       });
     });
 
     test("when it can't be read, the provider's service does not step in", async () => {
-      const { self, call, client } = setUpOwn();
-      await call('setOwn', { service: 'deepl', key: 'x' });
+      const { self, call, client, old } = setUpOwn();
+      old({ service: 'deepl', key: 'x' });
       const { key, store } = self.ownTranslations;
       self.ownEngines.clear();
       self.ownTranslations = { store, key: ownTranslationKey(Buffer.alloc(32, 8)) };
@@ -534,14 +535,15 @@ describe('the API', () => {
     test('off on this provider', async () => {
       const { call } = setUp();
       expect(await call('status')).toMatchObject({ own: null, ownServices: [] });
-      await expect(call('setOwn', { service: 'deepl', key: 'x' })).rejects.toMatchObject({ code: 409 });
+      await expect(call('removeOwn')).rejects.toMatchObject({ code: 409 });
     });
 
-    test('an app has to be registered to set it', async () => {
-      const { call, rows } = setUpOwn();
+    test('an app has to be registered to remove it', async () => {
+      const { call, rows, old } = setUpOwn();
+      old({ service: 'deepl', key: 'x' });
       const app = { webId: APP, impersonatedUser: ALICE };
-      await expect(call('setOwn', { service: 'deepl', key: 'x' }, app, false)).rejects.toMatchObject({ code: 403 });
-      expect(rows.size).toBe(0);
+      await expect(call('removeOwn', {}, app, false)).rejects.toMatchObject({ code: 403 });
+      expect(rows.size).toBe(1);
     });
 
     test('a deleted account leaves no key behind, also while own keys are turned off', async () => {
@@ -558,18 +560,6 @@ describe('the API', () => {
       await (TranslationApiService as any).actions.forgetAccount.handler.call(self, { params: BOB });
       expect(remove).toHaveBeenCalledWith(BOB.webId);
       await self.closeStore();
-    });
-
-    test.each([
-      [{ service: 'constructor', key: 'x' }],
-      [{ service: 'deepl' }],
-      [{ service: 'deepl', key: 'a\r\nb' }],
-      [{ service: 'proton', key: 'x'.repeat(513) }],
-      [{ service: 'libretranslate' }],
-      [{ service: 'libretranslate', url: 'http://lt.example' }],
-      [{ service: 'libretranslate', url: 'https://me:pw@lt.example' }]
-    ])('%j is refused', input => {
-      expect(() => readOwnTranslation(input)).toThrow(expect.objectContaining({ code: 400 }));
     });
 
     test('a sealed row opens for its own account only', () => {

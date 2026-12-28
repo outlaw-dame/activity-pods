@@ -429,6 +429,7 @@ interface Methods {
     curatorUri: string,
     actorUris: string[]
   ): Promise<{ addresses: string[]; unchecked: Set<string> }>;
+  samePersonAmong(members: StarterPackMember[], actorUri: string): Promise<{ accounts: Set<string>; unknown: boolean }>;
   originalsAmong(members: StarterPackMember[]): Promise<{ people: Map<string, string>; unknown: boolean }>;
   originalOf(did: string): Promise<string | null>;
   askOriginals(accounts: string[]): Promise<OriginalsAnswer>;
@@ -1100,17 +1101,10 @@ export const StarterPacksService = {
           );
           // The same person may be in a pack by their other account (a bridged one).
           let unknown = false;
-          let person: Promise<string | null> | null = null;
           removed += await this.removeFromCuratorPacks(ctx, curatorUri, async members => {
-            if (isAtprotoMember(actorUri)) {
-              if (members.every(m => isAtprotoMember(m.actorUri))) return new Set<string>();
-              person ??= this.originalOf(actorUri);
-              const own = await person;
-              return new Set(members.filter(m => own && sameIri(m.actorUri, own)).map(m => m.actorUri));
-            }
-            const known = await this.originalsAmong(members);
-            unknown ||= known.unknown;
-            return new Set([...known.people].filter(([, own]) => sameIri(own, actorUri)).map(([did]) => did));
+            const same = await this.samePersonAmong(members, actorUri);
+            unknown ||= same.unknown;
+            return same.accounts;
           });
           if (unknown) throw new Error('some bridged accounts could not be looked up');
           return { removed };
@@ -1687,16 +1681,26 @@ export const StarterPacksService = {
         await this.rateLimit(ctx, webId);
         actorUris = await this.resolveLocalDids(ctx, actorUris!);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
+        // Someone may be in the pack by their other account (see packAddresses); looked up before the lock is held.
+        const current = await this.listMembers(ctx, found);
+        const stored = new Map<string, string>();
+        for (const actorUri of actorUris) {
+          if (findMember(current, actorUri)) continue;
+          const { accounts, unknown } = await this.samePersonAmong(current, actorUri);
+          const [other] = accounts;
+          if (other) stored.set(actorUri, other);
+          else if (unknown) throw httpError('Could not look this account up right now', 503, 'STARTER_PACK_DID_LOOKUP');
+        }
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
           let members = await this.listMembers(ctx, pack);
           const removed: StarterPackMember[] = [];
           const results = actorUris!.map(actorUri => {
-            const member = findMember(members, actorUri);
+            const member = findMember(members, stored.get(actorUri) ?? actorUri);
             if (!member) return { actorUri, result: 'not_member' };
             // Declined and revoked entries stay, so that the account is not asked again.
             if (member.state === 'rejected' || member.state === 'revoked') return { actorUri, result: 'kept' };
-            removed.push(member);
+            if (!removed.includes(member)) removed.push(member);
             return { actorUri, result: 'removed' };
           });
           for (const member of removed) {
@@ -2970,6 +2974,23 @@ export const StarterPacksService = {
         if (!out.some(existing => sameIri(existing, address))) out.push(address);
       }
       return { addresses: out, unchecked };
+    },
+
+    /** The members that are the other account (own or bridged) of the person with this one. */
+    async samePersonAmong(this: Self, members: StarterPackMember[], actorUri: string) {
+      const none = { accounts: new Set<string>(), unknown: false };
+      if (this.isLocal(actorUri)) return none;
+      if (isAtprotoMember(actorUri)) {
+        if (members.every(member => isAtprotoMember(member.actorUri))) return none;
+        const own = await this.originalOf(actorUri);
+        const accounts = members.map(member => member.actorUri).filter(uri => own && sameIri(uri, own));
+        return { accounts: new Set(accounts), unknown: false };
+      }
+      const { people, unknown } = await this.originalsAmong(members);
+      return {
+        accounts: new Set([...people].filter(([, own]) => sameIri(own, actorUri)).map(([did]) => did)),
+        unknown
+      };
     },
 
     /** The people behind the bridged copies among these members; `unknown` when some could not be looked up now. */

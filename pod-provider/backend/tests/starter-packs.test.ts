@@ -1507,6 +1507,18 @@ describe('starter packs service', () => {
     }
   });
 
+  test('either account of a person takes them out of a pack', async () => {
+    const own = harness({ originals: { [BSKY]: REMOTE } });
+    const bridged = harness({ originals: { [BSKY]: REMOTE }, packNames: { [REMOTE]: BSKY, [BSKY]: BSKY } });
+    for (const h of [own, bridged]) {
+      for (const given of [REMOTE, BSKY]) {
+        const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+        const { members } = await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUris: [given] });
+        expect(members).toEqual([{ actorUri: given, result: 'removed' }]);
+      }
+    }
+  });
+
   test('a later block of either account takes the person out', async () => {
     const domain = new URL(REMOTE).hostname;
     const states = async (h: ReturnType<typeof harness>, id: string) =>

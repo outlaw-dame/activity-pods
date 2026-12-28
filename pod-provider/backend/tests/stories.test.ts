@@ -591,7 +591,9 @@ describe('the Stories API', () => {
     const live = row();
     service.store.live.mockResolvedValue(live);
     const { ctx, answer } = run('media', { id: live.story.id });
-    (await answer).destroy();
+    const chunks: Buffer[] = [];
+    for await (const chunk of await answer) chunks.push(chunk);
+    expect(Buffer.concat(chunks)).toEqual(jpeg(1080, 1920));
     expect(ctx.meta.$responseType).toBe('image/jpeg');
   });
 

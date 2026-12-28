@@ -132,7 +132,7 @@ export const DataAuthorizationsService = {
      * approval, since the grant keeps the modes the owner approved. The replacement keeps the classes the owner
      * approved (apods:grantedTypes) and the same data registration.
      */
-    async narrowToAccessNeed(ctx: DataAuthorizationsContext) {
+    async narrowToAccessNeed(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       const { dataAuthorization, accessNeedUri, podOwner, appUri } = ctx.params as DataAuthorizationsParams & {
         dataAuthorization: LdResource;
       };

@@ -10,6 +10,8 @@
  *   - value: value / http://schema.org#value / https://schema.org/value
  */
 
+import { orderAttachments } from './actor-attachment-order.mts';
+
 type JsonRecord = Record<string, unknown>;
 
 export interface NoteMetadata {
@@ -113,7 +115,7 @@ export const hasActorType = (object: unknown): boolean => {
   return types.some(type => ACTOR_TYPES.has(type));
 };
 
-const isLegacyPropertyValue = (item: unknown): boolean => {
+export const isLegacyPropertyValue = (item: unknown): boolean => {
   if (!item || typeof item !== 'object') return false;
   return [...LEGACY_PROPERTY_VALUE_TYPES].some(type => hasType(item, type));
 };
@@ -186,6 +188,21 @@ export const normalizeLegacyPropertyValue = (item: unknown): NoteMetadata | null
   };
 };
 
+/** The address of a field whose whole value is one link, as Mastodon and our own Pods write them. */
+const linkedAddress = (value: string): string | null => {
+  const href = /^\s*<a\s[^>]*?href="([^"]*)"[^>]*>[^<]*<\/a>\s*$/iu.exec(value.slice(0, 5000))?.[1];
+  return href
+    ? normalizeComparableHref(
+        href
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&#39;/g, "'")
+          .replace(/&amp;/g, '&')
+      )
+    : null;
+};
+
 /**
  * Normalize attachment entries that represent actor metadata according to
  * FEP-fb2a while keeping non-metadata attachments untouched.
@@ -193,8 +210,10 @@ export const normalizeLegacyPropertyValue = (item: unknown): NoteMetadata | null
  * @param {object} actorObject
  * @returns {object}
  */
-export const normalizeActorMetadataAttachments = <T,>(actorObject: T): T | JsonRecord => {
-  if (!hasActorType(actorObject)) return actorObject;
+export const normalizeActorMetadataAttachments = <T,>(stored: T): T | JsonRecord => {
+  if (!hasActorType(stored)) return stored;
+  // Entries are rebuilt below from the fields they are known to have, so their order has to be applied before.
+  const actorObject = orderAttachments(stored);
   const raw = (actorObject as JsonRecord).attachment;
   if (raw == null) return actorObject;
 
@@ -202,6 +221,7 @@ export const normalizeActorMetadataAttachments = <T,>(actorObject: T): T | JsonR
   const passOne: unknown[] = [];
   const leftovers: unknown[] = [];
   const seenNames = new Set<string>();
+  const seenLinks = new Set<string | null>();
   let anyChanged = false;
 
   for (const item of items) {
@@ -217,6 +237,7 @@ export const normalizeActorMetadataAttachments = <T,>(actorObject: T): T | JsonR
     if (link) {
       passOne.push(link);
       if (link.name) seenNames.add(link.name.toLowerCase());
+      seenLinks.add(normalizeComparableHref(link.href));
       if (link !== item) anyChanged = true;
       continue;
     }
@@ -228,7 +249,9 @@ export const normalizeActorMetadataAttachments = <T,>(actorObject: T): T | JsonR
     const legacy = normalizeLegacyPropertyValue(item);
     if (legacy) {
       const key = legacy.name.toLowerCase();
-      if (!seenNames.has(key)) {
+      // A copy of a link without a title is named after its site, so its address is what gives it away.
+      const address = linkedAddress(legacy.content);
+      if (!seenNames.has(key) && !(address && seenLinks.has(address))) {
         passOne.push(legacy);
         seenNames.add(key);
         anyChanged = true;

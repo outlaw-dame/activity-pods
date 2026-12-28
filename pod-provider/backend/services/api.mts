@@ -6,6 +6,8 @@ import { optimizeApiRouteOrder, prioritizeExplicitAliases } from '../utils/api-r
 import type { ApiGateway } from '../utils/api-route-ordering.mts';
 import { applyContentIsolationHeaders, createAppShellProxy } from '../utils/app-shell.mts';
 import type { AppShellProxy } from '../utils/app-shell.mts';
+import { createProfilePage, profilePageUsername } from '../utils/profile-page.mts';
+import type { ProfilePage } from '../utils/profile-page.mts';
 import { createTrafficMeter } from '../utils/pod-traffic.mts';
 import type { TrafficMeter } from '../utils/pod-traffic.mts';
 import { WebSocketMixin } from '../mixins/websocket.mts';
@@ -52,6 +54,8 @@ const isSafeMethod = (method: unknown): boolean => method === 'GET' || method ==
 interface ApiServiceThis extends ApiGateway {
   logger?: { info: (message: string) => void; warn: (message: string) => void };
   appShellProxy?: AppShellProxy | null;
+  profilePage?: ProfilePage | null;
+  broker: { call: (action: string, params: Record<string, unknown>, opts?: object) => Promise<unknown> };
   trafficMeter?: TrafficMeter | null;
   markSignedRequest: (ctx: ApiContext) => void;
 }
@@ -98,6 +102,24 @@ export const ApiService = {
       logger: this.logger
     });
     if (this.appShellProxy) this.logger?.info('[AppShell] Serving the web app from this address');
+    // The web page at a profile's address, with rel="me" on its links (utils/profile-page.mts).
+    this.profilePage = createProfilePage({
+      baseUrl: CONFIG.BASE_URL,
+      logger: this.logger,
+      read: async (username, actorUri) => {
+        const account = (await this.broker.call('auth.account.findByUsername', { username })) as {
+          username?: string;
+          webId?: string;
+          deletedAt?: string;
+        } | null;
+        if (!account?.username || account.deletedAt || account.webId !== actorUri) return null;
+        return this.broker.call(
+          'ldp.resource.get',
+          { resourceUri: actorUri, accept: 'application/ld+json', webId: 'anon' },
+          { meta: { dataset: account.username, webId: 'anon' } }
+        );
+      }
+    });
     // How much data goes in and out, for the provider's Bandwidth card. PROVIDER_TRAFFIC_USAGE=false turns it off.
     this.trafficMeter =
       process.env.PROVIDER_TRAFFIC_USAGE === 'false' ? null : createTrafficMeter({ baseUrl: CONFIG.BASE_URL });
@@ -184,7 +206,10 @@ export const ApiService = {
         if (this.appShellProxy?.(req, res)) return undefined;
         applyContentIsolationHeaders(req, res);
       }
-      return (ApiGatewayService as unknown as ApiGatewayUsed).methods.httpHandler.call(this, req, res, next);
+      const gateway = () =>
+        (ApiGatewayService as unknown as ApiGatewayUsed).methods.httpHandler.call(this, req, res, next);
+      if (req.headers.upgrade || !this.profilePage || !profilePageUsername(req, CONFIG.BASE_URL)) return gateway();
+      return this.profilePage(req, res).then(answered => (answered ? undefined : gateway()));
     },
     // Overwrite optimization method to put catchAll routes at the end
     // See https://github.com/moleculerjs/moleculer-web/issues/335

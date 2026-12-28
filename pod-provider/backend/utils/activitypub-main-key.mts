@@ -13,6 +13,8 @@
  * `<actor>#main-key` (same PEM, same owner), and the signer uses that keyId.
  * The `…/keys/main` resource stays as SemApps' own record of the key.
  */
+import { orderAttachments } from './actor-attachment-order.mts';
+import { presentProfileFields, presentProfileUrl } from './actor-profile-fields.mts';
 import { isSharedInboxEnabled, sharedInboxUrlOverride } from './activitypub-shared-inbox.mts';
 
 type JsonRecord = Record<string, unknown>;
@@ -147,7 +149,7 @@ export function presentActivityStreamsActor<T>(actor: T): T {
       changed = true;
     }
   }
-  return changed ? (presented as unknown as T) : actor;
+  return presentProfileFields(presentProfileUrl(orderAttachments(changed ? (presented as unknown as T) : actor)));
 }
 
 /**

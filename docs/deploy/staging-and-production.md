@@ -252,6 +252,29 @@ LibreTranslate in Docker starts `LT_THREADS` processes (4 unless set), and each 
 1.11.0, about 120 MB for a process and 130 MB more for each direction it has translated. Each
 language has two, to and from English.
 
+## People's own AI service
+
+The provider has no AI service here, so nothing is sent anywhere until a person adds one of their own in their app: an
+OpenAI key, or the https address of a model server they run (Ollama, LM Studio, vLLM and others that speak OpenAI's chat
+format). It reads a post before it goes out and says whether it may come across as hateful, threatening, rude or about
+self-harm. That is advice to the author; nothing is held back.
+
+```
+GET    /api/ai            which service is set, never its key
+PUT    /api/ai/own        { "service": "openai", "key": "…" }
+PUT    /api/ai/own        { "service": "server", "url": "https://ai.example", "model": "…", "key": "…" }
+DELETE /api/ai/own
+POST   /api/ai/check      { "text": "…" }  ->  { "kinds": ["rude"] }
+```
+
+An OpenAI key is used for OpenAI's moderation tool alone, the one that keeps nothing of what it reads. The addresses of
+AI companies are refused as a server of one's own. The service gets the words without links, names and addresses, and
+not who wrote them; neither is logged. Apps should ask only about posts that are about to be public.
+
+Keys are kept like those for translation: in Postgres, encrypted with a key derived from `ATPROTO_SYNC_SECRET_KEY`, and
+reached only at a public address. Whoever holds that secret and the database can open them. `AI_OWN_KEYS=false` turns
+this off.
+
 ## Moving Pods between stores: the mirror
 
 Oxigraph is the default store. A provider still on Fuseki moves its Pods with the backend's triplestore mirror

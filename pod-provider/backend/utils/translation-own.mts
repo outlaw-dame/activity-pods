@@ -6,12 +6,12 @@
  * service is set, replace it or remove it. The encryption key is derived from ATPROTO_SYNC_SECRET_KEY, which already
  * guards the outside passwords people store here.
  */
-import crypto from 'crypto';
 import fetch from 'node-fetch';
 import moleculer from 'moleculer';
-import { decryptWithKey, encryptWithKey } from '../lib/atproto-sync-secret.mts';
 import type { PoolLike } from './notifications-store.mts';
 import { assertSafeTarget, guardedAgent } from './oauth-http.mts';
+import { OwnKeyStore, openOwn, ownKeyFor, sealOwn } from './own-key-store.mts';
+import type { OwnKeyRow } from './own-key-store.mts';
 import { TRANSLATION_SERVICES, readTranslationSettings, translationError } from './translation.mts';
 import type { TranslationFetch, TranslationServiceId, TranslationSettings } from './translation.mts';
 
@@ -119,85 +119,18 @@ export function ownTranslationError(error: unknown, service: TranslationServiceI
 
 // ─── Storage ─────────────────────────────────────────────────────────────────
 
-/** A key of its own, so what is sealed here can't be opened as (or swapped with) the other stored secrets. */
-export const ownTranslationKey = (master: Buffer): Buffer =>
-  Buffer.from(crypto.hkdfSync('sha256', master, '', 'activitypods:translation-own-key:v1', 32));
+export const ownTranslationKey = (master: Buffer): Buffer => ownKeyFor(master, 'activitypods:translation-own-key:v1');
 
-/** The account is sealed in, so a row copied to another account does not open there. */
 export const sealOwnTranslation = (key: Buffer, account: string, own: OwnTranslation): string =>
-  encryptWithKey(key, JSON.stringify({ account, ...own }));
+  sealOwn(key, account, own);
 
-/** Null when it can't be opened: the provider's secret changed, or the row is not this account's. */
-export function openOwnTranslation(key: Buffer, account: string, sealed: string): OwnTranslation | null {
-  try {
-    const { account: owner, ...own } = JSON.parse(decryptWithKey(key, sealed)) as OwnTranslation & { account: string };
-    return owner === account ? own : null;
-  } catch {
-    return null;
-  }
-}
+export const openOwnTranslation = (key: Buffer, account: string, sealed: string): OwnTranslation | null =>
+  openOwn<OwnTranslation>(key, account, sealed);
 
-export interface OwnTranslationRow {
-  service: TranslationServiceId;
-  sealed: string;
-}
+export type OwnTranslationRow = OwnKeyRow<TranslationServiceId>;
 
-const SCHEMA_LOCK = 734_221_917;
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS pod_translation_own (
-  account TEXT PRIMARY KEY,
-  service TEXT NOT NULL,
-  sealed TEXT NOT NULL,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-)`;
-
-export class OwnTranslationStore {
-  pool: PoolLike;
-  ready: Promise<void> | null = null;
-
+export class OwnTranslationStore extends OwnKeyStore<TranslationServiceId> {
   constructor(pool: PoolLike) {
-    this.pool = pool;
-  }
-
-  /** Before each use, so a database that was away when the Pod started is found once it is back. */
-  ensureSchema(): Promise<void> {
-    this.ready ??= (async () => {
-      const client = await this.pool.connect();
-      try {
-        await client.query('SELECT pg_advisory_lock($1)', [SCHEMA_LOCK]);
-        try {
-          await client.query(SCHEMA_SQL);
-        } finally {
-          await client.query('SELECT pg_advisory_unlock($1)', [SCHEMA_LOCK]);
-        }
-      } finally {
-        client.release();
-      }
-    })().catch(error => {
-      this.ready = null;
-      throw error;
-    });
-    return this.ready;
-  }
-
-  async get(account: string): Promise<OwnTranslationRow | null> {
-    await this.ensureSchema();
-    const { rows } = await this.pool.query('SELECT service, sealed FROM pod_translation_own WHERE account = $1', [account]);
-    const row = rows[0];
-    return row ? { service: String(row.service) as TranslationServiceId, sealed: String(row.sealed) } : null;
-  }
-
-  async set(account: string, { service, sealed }: OwnTranslationRow): Promise<void> {
-    await this.ensureSchema();
-    await this.pool.query(
-      `INSERT INTO pod_translation_own (account, service, sealed) VALUES ($1, $2, $3)
-       ON CONFLICT (account) DO UPDATE SET service = $2, sealed = $3, updated_at = now()`,
-      [account, service, sealed]
-    );
-  }
-
-  async remove(account: string): Promise<void> {
-    await this.ensureSchema();
-    await this.pool.query('DELETE FROM pod_translation_own WHERE account = $1', [account]);
+    super(pool, 'pod_translation_own', 734_221_917);
   }
 }

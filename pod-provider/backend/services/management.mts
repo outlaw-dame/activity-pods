@@ -222,6 +222,15 @@ export const ManagementService = {
             );
         }
 
+        // Their own AI key, if they set one.
+        if (this.broker.registry.hasService('ai-api')) {
+          await ctx
+            .call('ai-api.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(`[management] AI key not cleared for a deleted account: ${(error as Error)?.message}`)
+            );
+        }
+
         // Delete uploads.
         const uploadsPath = path.join('./uploads/', username);
         await fs.promises.rm(uploadsPath, { recursive: true, force: true });

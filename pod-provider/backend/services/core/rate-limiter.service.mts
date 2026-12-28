@@ -36,6 +36,8 @@
  *   moderation_list_read   300 / user / hour   (read a moderation list elsewhere, when not cached)
  *   translation            600 / user / hour   (translate texts; characters have their own daily limits)
  *   translation_own_key     20 / user / hour   (set an own translation key, tried with its service)
+ *   ai_check               300 / user / hour   (read a post with an own AI service before it goes out)
+ *   ai_own_key              20 / user / hour   (set an own AI service, tried before it is kept)
  *   captions_make           40 / user / hour   (have captions made for a video or sound)
  *   stories_post            60 / user / hour   (post a story)
  *
@@ -114,6 +116,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Translation (services/translation-api.service.mts); how much is translated is limited in characters a day.
   translation: { windowSec: 3_600, max: 600 }, // 600 translation requests / user / hour
   translation_own_key: { windowSec: 3_600, max: 20 }, // 20 tries of an own translation key / user / hour
+  // An account's own AI service (services/ai-api.service.mts).
+  ai_check: { windowSec: 3_600, max: 300 }, // 300 posts read / user / hour
+  ai_own_key: { windowSec: 3_600, max: 20 }, // 20 tries of an own AI service / user / hour
   // Captions (services/app-captions-api.service.mts): each request runs a speech model.
   captions_make: { windowSec: 3_600, max: 40 }, // 40 files / user / hour
   // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.

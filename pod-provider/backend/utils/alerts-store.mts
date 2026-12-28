@@ -210,6 +210,15 @@ export class AlertsStore {
     return { items, cursor: items.length === size && last ? last.id : null };
   }
 
+  /** Everyone whose posts the account asked to hear about, by each address they are known by. */
+  async subjects(account: string): Promise<{ uri: string | null; did: string | null }[]> {
+    const res = await this.pool.query<{ subject_uri: string | null; subject_did: string | null }>(
+      `SELECT subject_uri, subject_did FROM pod_alert_subscriptions WHERE account = $1 AND posts LIMIT ${MAX_ALERTS}`,
+      [account]
+    );
+    return res.rows.map(row => ({ uri: row.subject_uri, did: row.subject_did }));
+  }
+
   /** Every account with alerts for a person known by these addresses. */
   async subscribersOf(subjectUris: string[], subjectDids: string[]): Promise<AlertRow[]> {
     const uris = subjectUris.filter(Boolean);

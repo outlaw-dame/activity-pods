@@ -167,6 +167,7 @@ describePg('alerts store (Postgres)', () => {
     expect(merged).toMatchObject({ subjectUri: BOB, subjectDid: DID, replies: true });
     expect((await store.list(ALICE, 50)).items).toHaveLength(1);
     expect((await store.subscribersOf([], [DID])).map(r => r.account)).toEqual([ALICE]);
+    expect(await store.subjects(ALICE)).toEqual([{ uri: BOB, did: DID }]);
     expect(await store.put(ALICE, { uri: null, did: DID }, { posts: false, replies: false })).toBe('removed');
     expect(await store.get(ALICE, BOB, null)).toBeNull();
   });

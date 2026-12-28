@@ -49,6 +49,8 @@ export interface Story {
   id: string;
   uri: string;
   author: string;
+  /** The author's ATProto identity; not kept on their private copy. */
+  did?: string;
   type: 'image' | 'video';
   /** The author's own file, private to them. */
   file: string;

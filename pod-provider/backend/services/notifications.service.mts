@@ -864,6 +864,13 @@ const NotificationsService = {
         return out;
       }
     },
+    /** For Stories: everyone whose posts the account asked to hear about, [{ uri, did }]; nobody while alerts are off. */
+    alertSubjects: {
+      visibility: 'protected',
+      async handler(this: NotificationsServiceThis, ctx: { params: { account: string } }) {
+        return this.alertsStore ? this.alertsStore.subjects(ctx.params.account) : [];
+      }
+    },
     recordIntent: {
       visibility: 'protected',
       async handler(

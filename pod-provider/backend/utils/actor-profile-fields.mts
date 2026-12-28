@@ -56,6 +56,26 @@ const toPropertyValue = (item: unknown): PropertyValue | null => {
   return note ? { type: 'PropertyValue', name: note.name, value: note.content } : null;
 };
 
+/** Whether a profile's own address answers with a web page (utils/profile-page.mts). Off: APDM_PROFILE_PAGE=false. */
+export const isProfilePageEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  !['0', 'false', 'off', 'no'].includes(
+    String(env.APDM_PROFILE_PAGE ?? '')
+      .trim()
+      .toLowerCase()
+  );
+
+/**
+ * Names the profile's web page as the actor's `url`. SemApps keeps there the address of the profile document, a
+ * resource with only data. Mastodon opens `url` as someone's profile page, and it verifies a link of ours only when
+ * the linked page links back to exactly that address, which nobody would paste.
+ */
+export function presentProfileUrl<T>(actor: T, env: NodeJS.ProcessEnv = process.env): T {
+  if (!actor || typeof actor !== 'object' || Array.isArray(actor) || !isProfilePageEnabled(env)) return actor;
+  const { id, url } = actor as unknown as JsonRecord;
+  if (typeof id !== 'string' || typeof url !== 'string' || !url.startsWith(`${id}/`)) return actor;
+  return { ...actor, url: id };
+}
+
 /**
  * Returns the actor with a `PropertyValue` for each of its links and facts, or the same object when it has
  * none, or already has fields in that form.

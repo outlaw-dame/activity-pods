@@ -14,7 +14,7 @@
 import sanitizeHtml from 'sanitize-html';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hasActorType, normalizeLinkMetadata, normalizeNoteMetadata } from './actor-metadata.mts';
-import { escapeHtml, relMeAnchor } from './actor-profile-fields.mts';
+import { escapeHtml, isProfilePageEnabled, relMeAnchor } from './actor-profile-fields.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -137,14 +137,7 @@ export function createProfilePage({
   env = process.env,
   logger
 }: ProfilePageOptions): ProfilePage | null {
-  if (
-    ['0', 'false', 'off', 'no'].includes(
-      String(env.APDM_PROFILE_PAGE ?? '')
-        .trim()
-        .toLowerCase()
-    )
-  )
-    return null;
+  if (!isProfilePageEnabled(env)) return null;
   const root = baseUrl.replace(/\/+$/u, '');
   return async (req, res) => {
     const username = profilePageUsername(req, baseUrl);

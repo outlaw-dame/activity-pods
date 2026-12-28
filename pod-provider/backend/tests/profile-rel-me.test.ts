@@ -1,7 +1,7 @@
 'use strict';
 
 const http: typeof import('node:http') = require('node:http');
-const { presentProfileFields } = require('../utils/actor-profile-fields.mts');
+const { presentProfileFields, presentProfileUrl } = require('../utils/actor-profile-fields.mts');
 const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
 const { normalizeActorMetadataAttachments } = require('../utils/actor-metadata.mts');
 const { applyContentIsolationHeaders } = require('../utils/app-shell.mts');
@@ -64,6 +64,16 @@ describe('profile fields other servers read', () => {
     expect(shown.attachment.slice(0, 4)).toEqual(input.attachment);
     expect(shown['@context'].at(-1)).toEqual(expect.objectContaining({ value: 'schema:value' }));
     expect(JSON.stringify(input)).toBe(before);
+  });
+
+  test("the profile's address is its web page, not the profile document only data lives at", () => {
+    const stored = { ...actor(), url: 'https://pods.example/alice/data/9f16' };
+    expect(presentActivityStreamsActor(stored).url).toBe('https://pods.example/alice');
+    expect(stored.url).toBe('https://pods.example/alice/data/9f16');
+    // A page of their own elsewhere stays, and so does everything when there is no web page.
+    const elsewhere = { ...actor(), url: 'https://alice.example/' };
+    expect(presentProfileUrl(elsewhere)).toBe(elsewhere);
+    expect(presentProfileUrl(stored, { APDM_PROFILE_PAGE: 'false' })).toBe(stored);
   });
 
   test('a single attachment works, and nothing is added twice or to a profile without fields', () => {

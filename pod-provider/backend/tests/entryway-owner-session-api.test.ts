@@ -194,10 +194,12 @@ describe('Entryway Solid-OIDC owner-session proof', () => {
 
   test('cannot mint a proof while DPoP verification or the route gate is disabled', async () => {
     delete process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED;
+    process.env.APODS_SOLID_OIDC_DPOP_BOUND_ENFORCE = 'false';
     await expect(service.actions.issue.handler.call(instance, context())).rejects.toMatchObject({
       type: 'ENTRYWAY_OWNER_SESSION_CONFIGURATION_INVALID',
       code: 503
     });
+    delete process.env.APODS_SOLID_OIDC_DPOP_BOUND_ENFORCE;
     process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED = 'true';
     instance.settings.enabled = false;
     await expect(service.actions.issue.handler.call(instance, context())).rejects.toMatchObject({
@@ -205,6 +207,18 @@ describe('Entryway Solid-OIDC owner-session proof', () => {
       code: 503
     });
     instance.settings.enabled = true;
+    const unbound = context();
+    unbound.meta.dpopVerified = false;
+    await expect(service.actions.issue.handler.call(instance, unbound)).rejects.toMatchObject({
+      type: 'ENTRYWAY_OWNER_SESSION_CONFIGURATION_INVALID',
+      code: 503
+    });
+  });
+
+  test('mints for a proof verified under the default, proofs for bound tokens only', async () => {
+    delete process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED;
+    // A bound token whose proof the gateway verified sets dpopVerified; an unbound token never does.
+    await expect(service.actions.issue.handler.call(instance, context())).resolves.toBeDefined();
     const unbound = context();
     unbound.meta.dpopVerified = false;
     await expect(service.actions.issue.handler.call(instance, unbound)).rejects.toMatchObject({

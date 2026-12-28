@@ -293,6 +293,26 @@ describe('reads through the proxy', () => {
     });
   });
 
+  test('keeps JSON-LD literals, language maps and lists of a frame', async () => {
+    const doc = {
+      type: CREATE,
+      published: [{ '@value': '2026-12-28T00:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }],
+      summaryMap: { en: 'hello', 'pt-BR': 'olá' },
+      object: { '@list': ['https://remote.example/n/1', { id: 'https://remote.example/i/1', type: IMAGE }] }
+    };
+    await expect(read(doc).promise).resolves.toEqual({
+      type: CREATE,
+      published: [{ '@value': '2026-12-28T00:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }],
+      summaryMap: { en: 'hello', 'pt-BR': 'olá' },
+      object: { '@list': ['https://remote.example/n/1', 'https://remote.example/i/1'] }
+    });
+  });
+
+  test('does not take a node with content for a language map', async () => {
+    const result = await read({ type: CREATE, object: { content: 'private', en: 'text' } }).promise;
+    expect(result).toEqual({ type: CREATE });
+  });
+
   test('refuses an answer too large to check', async () => {
     const orderedItems = Array.from({ length: 2001 }, (_, i) => ({ type: NOTE, id: 'n' + i }));
     await expect(read({ type: PAGE, orderedItems }).promise).rejects.toMatchObject(FORBIDDEN);

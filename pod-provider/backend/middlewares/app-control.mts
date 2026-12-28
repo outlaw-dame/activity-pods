@@ -262,6 +262,16 @@ const MAX_PROXY_READ_DEPTH = 5;
 const nodeTypes = (node: JsonRecord) => arrayOf(node.type ?? node['@type']);
 const nodeId = (node: JsonRecord) => [node.id, node['@id']].find((v): v is string => typeof v === 'string' && v !== '');
 const isNode = (value: unknown): value is JsonRecord => !!value && typeof value === 'object' && !Array.isArray(value);
+/** A language map: text by language tag, with no id or type of its own. */
+const isLanguageMap = (node: JsonRecord) =>
+  nodeId(node) === undefined &&
+  nodeTypes(node).length === 0 &&
+  Object.keys(node).length > 0 &&
+  Object.entries(node).every(
+    ([key, text]) =>
+      /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$|^@none$/u.test(key) &&
+      (typeof text === 'string' || (Array.isArray(text) && text.every(item => typeof item === 'string')))
+  );
 /** A node that only names something ({ id } or { '@id' }), with no content of its own. */
 const isBareReference = (node: JsonRecord) =>
   nodeId(node) !== undefined && Object.keys(node).every(key => key === 'id' || key === '@id');
@@ -339,7 +349,17 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
       }
       return kept;
     }
-    if (isNode(value)) return limitNode(value, scope, depth);
+    if (isNode(value)) {
+      // A JSON-LD literal ({ '@value' }) is a value, not a resource: a timestamp, a typed number.
+      if ('@value' in value) return value;
+      // A JSON-LD list or set holds values: each is checked as the frame's own would be.
+      for (const container of ['@list', '@set']) {
+        if (container in value) return { ...value, [container]: await limitValue(arrayOf(value[container]), scope, depth) };
+      }
+      // A language map (contentMap, summaryMap: { en: '...' }) is text, like the frame's plain strings.
+      if (isLanguageMap(value)) return value;
+      return limitNode(value, scope, depth);
+    }
     return value;
   };
   /** Checks every embedded object of an activity or a collection, whatever property holds it. */

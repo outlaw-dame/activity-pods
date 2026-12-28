@@ -51,6 +51,7 @@ import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
 import { readLastActivity } from '../../utils/pod-activity.mts';
 import { describeUsage } from '../../lib/provider-usage.mts';
+import { currentCdnTraffic } from '../../utils/cdn-traffic.mts';
 import { readFederationTraffic } from '../../utils/usage-sources.mts';
 import { readTraffic } from '../../utils/pod-traffic.mts';
 import { moderationSummaryMail } from '../../utils/mail-texts.mts';
@@ -1694,13 +1695,14 @@ export const UserSettingsApiService = {
           this.logger.warn(`[Dashboard] ${what} not read: ${(error as Error)?.message}`);
           return null;
         };
-      const [accounts, traffic, storage, federation] = await Promise.all([
+      const [accounts, traffic, storage, federation, cdn] = await Promise.all([
         this.findCurrentAccounts(ctx),
         readTraffic().catch(orNull('Bandwidth')),
         readStorage().catch(orNull('Storage')),
         readFederationTraffic({ baseUrl: this.settings.mrfAdminBaseUrl, token: this.settings.mrfAdminToken }).catch(
           orNull('Federation traffic')
-        )
+        ),
+        currentCdnTraffic().catch(orNull('CDN traffic'))
       ]);
       const names = new Map<string, string>();
       for (const account of accounts) {
@@ -1708,7 +1710,7 @@ export const UserSettingsApiService = {
         const name = podNameOf(pod);
         if (pod && name) names.set(name, pod);
       }
-      return describeUsage(names, traffic, storage, federation);
+      return describeUsage(names, traffic, storage, { federation, cdn });
     },
 
     async providerListPods(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {

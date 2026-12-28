@@ -17,6 +17,7 @@ const {
 } = require('../utils/pod-traffic.mts');
 const { measureStorage, podNameOf, readStorage, saveStorageReading } = require('../utils/pod-storage.mts');
 const { describeUsage } = require('../lib/provider-usage.mts');
+const { keepingCdnTraffic, readCdnSettings, readCdnTraffic } = require('../utils/cdn-traffic.mts');
 const { readDatabaseSizes, readFederationTraffic, readStoredMedia } = require('../utils/usage-sources.mts');
 const { measuresHere } = require('../services/pod-storage.service.mts');
 const { UserSettingsApiService } = require('../services/dashboard/user-settings-api.service.mts');
@@ -410,15 +411,143 @@ test('adds the federation server to the totals and the charts, and keeps the par
     pods: new Map()
   };
   const federation = { hours: [null, period(200), period(400)], days: [period(1000), period(600)] };
-  const { bandwidth } = await describeUsage(new Map(), traffic, null, federation, NOW);
+  const { bandwidth } = await describeUsage(new Map(), traffic, null, { federation }, NOW);
   expect(bandwidth.hours).toEqual([null, period(200), period(410)]);
   expect(bandwidth.days).toEqual([period(1000), period(640)]);
   expect(bandwidth.total).toBe(610);
   expect(bandwidth.averagePerHour).toBe(310);
-  expect(bandwidth.sources).toEqual({ pods: { day: 10, month: 40 }, federation: { day: 600, month: 1600 } });
-  const alone = await describeUsage(new Map(), traffic, null, null, NOW);
+  expect(bandwidth.sources).toEqual({ pods: { day: 10, month: 40 }, federation: { day: 600, month: 1600 }, cdn: null });
+  const alone = await describeUsage(new Map(), traffic, null, {}, NOW);
   expect(alone.bandwidth.total).toBe(10);
   expect(alone.bandwidth.sources.federation).toBeNull();
+});
+
+test('adds what the CDN served, only for the hours and days in which the rest was counted', async () => {
+  const period = (sent: number) => ({ at: new Date(NOW - 2 * HOUR).toISOString(), sent, received: 0 });
+  const traffic = {
+    hours: [null, period(0), period(10)],
+    total: 10,
+    averagePerHour: 5,
+    days: [null, period(40)],
+    pods: new Map()
+  };
+  const cdn = { hours: [period(9000), period(100), period(300)], days: [period(9000), period(500)] };
+  const { bandwidth } = await describeUsage(new Map(), traffic, null, { cdn }, NOW);
+  expect(bandwidth.hours).toEqual([null, period(100), period(310)]);
+  expect(bandwidth.days).toEqual([null, period(540)]);
+  expect(bandwidth.total).toBe(410);
+  expect(bandwidth.averagePerHour).toBe(205);
+  expect(bandwidth.sources.cdn).toEqual({ day: 400, month: 500 });
+});
+
+describe('the CDN', () => {
+  const now = Date.parse('2026-12-28T04:30:00Z');
+  const cloudflare = (answer: unknown, zones = [{ id: 'z1', name: 'example.org' }]) => {
+    const calls: { url: string; body?: any; headers: Record<string, string> }[] = [];
+    const fetchImpl = async (url: string, init: { headers: Record<string, string>; body?: string }) => {
+      calls.push({ url, headers: init.headers, body: init.body && JSON.parse(init.body) });
+      const body = url.includes('/zones?') ? { result: zones } : answer;
+      return { ok: true, status: 200, json: async () => body };
+    };
+    return { calls, fetchImpl };
+  };
+  const group = (dimensions: Record<string, string>, edgeResponseBytes: number) => ({
+    dimensions,
+    sum: { edgeResponseBytes }
+  });
+  const settings = { token: 'secret', hosts: ['media.example.org'], now };
+  const failure = async (promise: Promise<unknown>) =>
+    promise.then(
+      () => null,
+      error => error.message
+    );
+
+  test('reads the bytes of the media address by hour and by day', async () => {
+    const { calls, fetchImpl } = cloudflare({
+      data: {
+        viewer: {
+          zones: [
+            {
+              hours: [
+                group({ datetimeHour: '2026-12-28T04:00:00Z' }, 7),
+                group({ datetimeHour: '2026-12-27T05:00:00Z' }, 5)
+              ],
+              days: [group({ date: '2026-12-28' }, 7), group({ date: '2026-11-29' }, 3)]
+            }
+          ]
+        }
+      },
+      errors: null
+    });
+    const { hours, days } = await readCdnTraffic({ ...settings, fetchImpl });
+    expect(hours).toHaveLength(24);
+    expect(hours[0]).toEqual({ at: '2026-12-27T05:00:00.000Z', sent: 5, received: 0 });
+    expect(hours[22].sent).toBe(0);
+    expect(hours[23].sent).toBe(7);
+    expect(days).toHaveLength(30);
+    expect(days[0]).toEqual({ at: '2026-11-29T00:00:00.000Z', sent: 3, received: 0 });
+    expect(days[29].sent).toBe(7);
+    expect(calls[1]?.body.variables.zone).toBe('z1');
+    expect(calls[1]?.body.variables.hours).toMatchObject({
+      clientRequestHTTPHost_in: ['media.example.org'],
+      datetime_geq: '2026-12-27T05:00:00.000Z'
+    });
+    expect(calls[1]?.headers.authorization).toBe('Bearer secret');
+  });
+
+  test('is an error when Cloudflare refuses or leaves something out, never a zero', async () => {
+    const asked = (answer: unknown, zones?: { id: string; name: string }[]) =>
+      failure(readCdnTraffic({ ...settings, fetchImpl: cloudflare(answer, zones).fetchImpl }));
+    expect(await asked({ data: null, errors: [{ message: 'not authorized' }] })).toBe('Cloudflare: not authorized');
+    expect(await asked({ data: { viewer: { zones: [] } } })).toBe('unexpected answer from Cloudflare');
+    expect(await asked({}, [{ id: 'z2', name: 'notexample.org' }])).toBe(
+      "the Cloudflare token can't read the domain of media.example.org"
+    );
+  });
+
+  test('is left out until a token and an address are set', async () => {
+    const { calls, fetchImpl } = cloudflare({});
+    expect(await readCdnTraffic({ ...settings, token: '', fetchImpl })).toBeNull();
+    expect(await readCdnTraffic({ ...settings, hosts: [], fetchImpl })).toBeNull();
+    expect(calls).toHaveLength(0);
+    expect(
+      readCdnSettings({
+        CLOUDFLARE_ANALYTICS_TOKEN: ' t ',
+        CLOUDFLARE_ANALYTICS_HOSTS: 'https://A.example/x, b.example'
+      })
+    ).toEqual({ token: 't', hosts: ['a.example', 'b.example'] });
+    expect(readCdnSettings({ S3_PUBLIC_BASE_URL: 'https://cdn.example/media' })).toEqual({
+      token: '',
+      hosts: ['cdn.example']
+    });
+  });
+
+  test('is asked once in five minutes, and again a minute after a failure', async () => {
+    let time = 0;
+    let asked = 0;
+    let fails = false;
+    const current = keepingCdnTraffic(
+      async () => {
+        asked += 1;
+        if (fails) throw new Error('down');
+        return { hours: [], days: [] };
+      },
+      () => time
+    );
+    await current();
+    time = 299_000;
+    await current();
+    expect(asked).toBe(1);
+    time = 300_000;
+    fails = true;
+    expect(await failure(current())).toBe('down');
+    expect(await failure(current())).toBe('down');
+    expect(asked).toBe(2);
+    time = 361_000;
+    fails = false;
+    await current();
+    expect(asked).toBe(3);
+  });
 });
 
 test('shows the five largest current Pods, and counts the rest as everything else', async () => {

@@ -105,7 +105,7 @@ export default {
         since_total: '%{size} depuis le %{date}',
         top_pods: 'Les plus actifs ces dernières 24 heures',
         bandwidth_scope:
-          'Le trafic du serveur de fédération vaut pour tous les Pods à la fois : les Pods ci-dessus ne montrent que celui de ce serveur.',
+          'Le trafic du serveur de fédération et du CDN vaut pour tous les Pods à la fois : les Pods ci-dessus ne montrent que celui de ce serveur.',
         storage_detail: 'Mesuré %{ago}. Le disque de %{total} de ce serveur est rempli à %{percent}.',
         storage_scope:
           "Un média du CDN n'est stocké qu'une fois, quel que soit le nombre de Pods qui l'utilisent : il compte dans tout le reste.",

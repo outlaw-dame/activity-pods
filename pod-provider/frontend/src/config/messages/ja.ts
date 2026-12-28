@@ -100,7 +100,7 @@ export default {
         since_total: '%{date}から%{size}',
         top_pods: '過去24時間の上位',
         bandwidth_scope:
-          '連合サーバーの通信量はすべてのPodの合計なので、上のPodにはこのサーバーの通信量だけが表示されます。',
+          '連合サーバーとCDNの通信量はすべてのPodの合計なので、上のPodにはこのサーバーの通信量だけが表示されます。',
         storage_detail: '%{ago}に計測。このサーバーの%{total}のディスクは%{percent}使用されています。',
         storage_scope:
           'CDN用のメディアは、いくつのPodが使っていても1回だけ保存されるため、「その他すべて」に含まれます。',

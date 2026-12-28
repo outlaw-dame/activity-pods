@@ -13,6 +13,9 @@ function escapeOidcError(value) {
 // one, oidc-provider fails on the first cookie it sets, so every authorization
 // request answers 500 while discovery still works. Refuse to start instead.
 const MIN_COOKIE_SECRET_LENGTH = 32;
+// ID token lifetimes (ttl.IdToken): a year for an app that can't renew its sign-in, an hour for one that can.
+const ID_TOKEN_SECONDS = 31536000;
+const ID_TOKEN_RENEWING_SECONDS = 3600;
 function assertCookieSecret(secret) {
   // Surrounding whitespace doesn't count: 32 spaces is not a key.
   if (typeof secret !== 'string' || secret.trim().length < MIN_COOKIE_SECRET_LENGTH) {
@@ -204,9 +207,13 @@ module.exports = (settings, privateJwk) => ({
     // (utils/oidc-app-approval.mts), so removing an app still ends its renewals.
     Grant: (ctx, grant) =>
       String(grant?.openid?.scope || '').split(' ').includes('offline_access') ? 31536000 : 30,
-    // Since we currently use ID tokens instead of Access tokens with DPOP, keep it active for one year.
-    // Community Solid Server use one hour (3600s) which is a g)ood default if it is used only to generate an access token
-    IdToken: 31536000,
+    // Apps call the Pod with the ID token itself. An app that can renew its sign-in (a refresh token comes with this
+    // ID token, which for a public client means it is bound to the app's DPoP key) gets one hour, as on Community
+    // Solid Server, so a leaked token stops working within the hour; the app renews before then. An app that can't
+    // renew keeps one year, or it would be signed out every hour: apps made with SemApps' sign-in library
+    // (@semapps/auth-provider, the ActivityPods app framework) keep only the ID token and never renew. Removing an app
+    // still ends both at once (utils/oidc-app-approval.mts).
+    IdToken: ctx => (ctx?.oidc?.entities?.RefreshToken ? ID_TOKEN_RENEWING_SECONDS : ID_TOKEN_SECONDS),
     // 3 hours, just in case the user take long to login or authorize. Community Solid Server uses one hour (3600s)
     // If interaction expires on authorization, an error notification will be shown. If the user tries to install again the app, it will work.
     Interaction: 10800,
@@ -244,3 +251,6 @@ module.exports = (settings, privateJwk) => ({
     `;
   }
 });
+
+module.exports.ID_TOKEN_SECONDS = ID_TOKEN_SECONDS;
+module.exports.ID_TOKEN_RENEWING_SECONDS = ID_TOKEN_RENEWING_SECONDS;

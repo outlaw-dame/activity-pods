@@ -225,6 +225,74 @@ describe('reads through the proxy', () => {
     expect(result).not.toContain('deep');
   });
 
+  test('checks pages embedded under next, prev, last and current, and any other property', async () => {
+    const image = (n: number) => ({ id: 'https://remote.example/i/' + n, type: IMAGE, url: 'secret.png' });
+    const result = await read({
+      type: PAGE,
+      orderedItems: [],
+      next: { type: PAGE, orderedItems: [image(1)] },
+      prev: { type: PAGE, orderedItems: [image(2)] },
+      last: { type: PAGE, orderedItems: [image(3)] },
+      current: { type: PAGE, orderedItems: [image(4)] },
+      partOf: { type: AS + 'OrderedCollection', first: { type: PAGE, items: [image(5)] } }
+    }).promise;
+    expect(JSON.stringify(result)).not.toContain('secret.png');
+    expect(result).toMatchObject({ next: { orderedItems: ['https://remote.example/i/1'] } });
+  });
+
+  test("checks an activity's target, origin and result too", async () => {
+    const result = await read({
+      type: CREATE,
+      object: 'https://remote.example/n/1',
+      target: { id: 'https://remote.example/i/1', type: IMAGE },
+      result: { type: QUESTION, name: 'secret' }
+    }).promise;
+    expect(result).toEqual({
+      type: CREATE,
+      object: 'https://remote.example/n/1',
+      target: 'https://remote.example/i/1'
+    });
+  });
+
+  test('keeps an actor whole, icon and keys included', async () => {
+    const actor = {
+      type: AS + 'Person',
+      icon: { type: IMAGE, url: 'avatar.png' },
+      publicKey: { id: 'https://remote.example/users/bob#main-key', publicKeyPem: 'PEM' }
+    };
+    await expect(read(JSON.parse(JSON.stringify(actor))).promise).resolves.toEqual(actor);
+  });
+
+  test('returns a @graph without the properties of its enclosing node', async () => {
+    const result = await read({
+      '@context': 'https://www.w3.org/ns/activitystreams',
+      id: 'https://remote.example/doc',
+      type: IMAGE,
+      content: 'private',
+      '@graph': [{ type: NOTE, id: 'a' }]
+    }).promise;
+    expect(result).toEqual({
+      '@context': 'https://www.w3.org/ns/activitystreams',
+      id: 'https://remote.example/doc',
+      '@graph': [{ type: NOTE, id: 'a' }]
+    });
+  });
+
+  test('leaves null and plain values of a frame as they are', async () => {
+    const doc = {
+      type: CREATE,
+      object: null,
+      published: '2026-12-28T00:00:00Z',
+      to: ['https://remote.example/followers']
+    };
+    await expect(read({ ...doc }).promise).resolves.toEqual(doc);
+    await expect(read({ type: AS + 'OrderedCollection', first: null, totalItems: 3 }).promise).resolves.toEqual({
+      type: AS + 'OrderedCollection',
+      first: null,
+      totalItems: 3
+    });
+  });
+
   test('refuses an answer too large to check', async () => {
     const orderedItems = Array.from({ length: 2001 }, (_, i) => ({ type: NOTE, id: 'n' + i }));
     await expect(read({ type: PAGE, orderedItems }).promise).rejects.toMatchObject(FORBIDDEN);

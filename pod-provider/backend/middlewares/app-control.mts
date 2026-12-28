@@ -242,17 +242,18 @@ const includesActivityOrActor = (types: unknown[]) => types.some(t => ACTIVITY_A
 const includesActor = (types: unknown[]) => types.some(t => ACTOR_TYPES.has(t));
 
 const AS_NS = 'https://www.w3.org/ns/activitystreams#';
+const COLLECTION_TYPES = ['Collection', 'OrderedCollection', 'CollectionPage', 'OrderedCollectionPage'].map(
+  t => AS_NS + t
+);
 /**
- * What a read through the proxy may return whatever the app was granted: actors, activities and collections
- * frame content but are not content themselves. What they carry (an activity's object, a collection's items)
- * is checked against the app's read grants as content of its own.
+ * Activities and collections frame content without being content: they come back whatever the app was granted,
+ * and every object they embed, in any property, is checked as a node of its own.
  */
-const FRAME_TYPES = new Set<unknown>([
-  ...ACTIVITY_AND_ACTOR_TYPES,
-  ...['Collection', 'OrderedCollection', 'CollectionPage', 'OrderedCollectionPage'].map(t => AS_NS + t)
-]);
-/** The properties of a frame that carry content, in their compacted, prefixed and full forms. */
-const CARRIED = ['object', 'items', 'orderedItems', 'first'].flatMap(p => [p, 'as:' + p, AS_NS + p]);
+const WALKED_TYPES = new Set<unknown>([...Object.values(FULL_ACTIVITY_TYPES), ...COLLECTION_TYPES]);
+/** Actors come back whatever the app was granted, as before, and as a whole: their icon and keys stay. */
+const FRAME_TYPES = new Set<unknown>([...WALKED_TYPES, ...ACTOR_TYPES]);
+/** The properties of a node that are never content (its id, type and context). */
+const NODE_KEYS = new Set(['@context', 'id', '@id', 'type', '@type']);
 /** A read is refused rather than walked past this many nodes. */
 const MAX_PROXY_READ_NODES = 2000;
 /** Frames nested deeper than this (a boost of a boost of ...) carry only ids. */
@@ -260,6 +261,7 @@ const MAX_PROXY_READ_DEPTH = 5;
 
 const nodeTypes = (node: JsonRecord) => arrayOf(node.type ?? node['@type']);
 const nodeId = (node: JsonRecord) => [node.id, node['@id']].find((v): v is string => typeof v === 'string' && v !== '');
+const isNode = (value: unknown): value is JsonRecord => !!value && typeof value === 'object' && !Array.isArray(value);
 /** A node that only names something ({ id } or { '@id' }), with no content of its own. */
 const isBareReference = (node: JsonRecord) =>
   nodeId(node) !== undefined && Object.keys(node).every(key => key === 'id' || key === '@id');
@@ -268,27 +270,24 @@ const isBareReference = (node: JsonRecord) =>
  * Keeps a read through the proxy, which is signed as the Pod owner, to what the app was granted (gap 4).
  * The owner's signature opens what remote servers show only to the owner, such as followers-only posts
  * and direct messages, so every content node in the answer must be of a type the app may read:
- *  - the answer itself (or, for a @graph, at least one of its nodes) must be typed: untyped or non-JSON-LD
- *    answers are refused;
+ *  - the answer must be a typed JSON-LD node, or a @graph of them: untyped or non-JSON-LD answers are refused;
  *  - a top-level content node of another type refuses the read;
- *  - content carried by a frame (an activity's object, a collection's items) of another type is replaced by
- *    its id, which the app can fetch again, signed and checked, or unsigned for what is public; a node with
- *    no id is removed. An untyped node is kept only as a bare reference ({ id }), otherwise left as its id, and
- *    frames nested past MAX_PROXY_READ_DEPTH carry only ids.
+ *  - an activity or a collection comes back, and every object it embeds, in any property (object, target, items,
+ *    first, next, last ...), is checked: content of another type is left as its id, which the app can fetch again,
+ *    signed and checked, or unsigned for what is public; a node with no id is removed;
+ *  - an untyped embedded node is kept only as a bare reference ({ id }), otherwise left as its id;
+ *  - frames nested past MAX_PROXY_READ_DEPTH carry only ids;
+ *  - a @graph keeps only its granted nodes, and comes back with nothing of the enclosing node but its context and id.
+ * Each node's types are read in its effective context (the document's, then each embedded @context).
  * Changes the answer in place and returns it.
  */
-const limitProxyRead = async (
-  ctx: AppControlContext,
-  result: unknown,
-  allowedTypes: unknown[]
-): Promise<unknown> => {
-  if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTypes: unknown[]): Promise<unknown> => {
+  if (!isNode(result)) {
     throw new E.ForbiddenError('The proxy only returns typed JSON-LD resources to applications');
   }
-  const doc = result as JsonRecord;
-  // A node's types are read in its effective context: the document's, then each embedded @context on the way down
-  // (a later context overrides an earlier one). Each distinct context gets a number, so the expansion cache tells
-  // the same type names apart when they mean different things.
+  const doc = result;
+  // Each distinct context gets a number, so the expansion cache tells the same type names apart when they mean
+  // different things. A later context overrides an earlier one.
   interface Scope {
     id: number;
     context: unknown;
@@ -310,91 +309,84 @@ const limitProxyRead = async (
     return found;
   };
   let visited = 0;
-  // Frames are always allowed; content is allowed when one of its types is granted for reading.
   const classify = async (node: JsonRecord, scope: Scope) => {
     visited += 1;
     if (visited > MAX_PROXY_READ_NODES) {
       throw new E.ForbiddenError('The resource fetched through the proxy is too large to check');
     }
     const types = await expand(nodeTypes(node), scope);
-    // A node that also declares a frame type (a Note that says it is a Create) has its carried content checked too.
-    const frame = types.some(t => FRAME_TYPES.has(t));
-    if (types.length > 0 && types.every(t => FRAME_TYPES.has(t))) return { verdict: 'allowed' as const, frame };
-    return { verdict: types.some(t => allowedTypes.includes(t)) ? ('allowed' as const) : ('refused' as const), frame };
+    const walk = types.some(t => WALKED_TYPES.has(t));
+    if (types.length > 0 && types.every(t => FRAME_TYPES.has(t))) return { allowed: true, walk };
+    return { allowed: types.some(t => allowedTypes.includes(t)), walk };
   };
-  // Past the depth limit nothing is read further: carried nodes are left as their ids, so the limit bounds the work
-  // without letting anything through unchecked.
-  const walkCarried = async (frame: JsonRecord, scope: Scope, depth: number): Promise<void> => {
-    for (const key of CARRIED) {
-      if (!(key in frame)) continue;
-      const value = frame[key];
-      const list = Array.isArray(value) ? value : [value];
+  const asReference = (node: JsonRecord): unknown => (isBareReference(node) ? node : nodeId(node));
+
+  /** One embedded node: kept (and walked if it frames content), or reduced to a reference, or undefined. */
+  const limitNode = async (node: JsonRecord, scope: Scope, depth: number): Promise<unknown> => {
+    if (depth >= MAX_PROXY_READ_DEPTH || nodeTypes(node).length === 0) return asReference(node);
+    const nodeScope = scopeOf(node, scope);
+    const { allowed, walk } = await classify(node, nodeScope);
+    if (!allowed) return nodeId(node);
+    if (walk) await walkFrame(node, nodeScope, depth + 1);
+    return node;
+  };
+  const limitValue = async (value: unknown, scope: Scope, depth: number): Promise<unknown> => {
+    if (Array.isArray(value)) {
       const kept: unknown[] = [];
-      for (const child of list) {
-        if (typeof child === 'string') {
-          kept.push(child);
-          continue;
-        }
-        if (!child || typeof child !== 'object' || Array.isArray(child)) continue;
-        // An untyped node is kept only as a bare reference: content with no type is not content the app may read.
-        if (depth >= MAX_PROXY_READ_DEPTH || nodeTypes(child as JsonRecord).length === 0) {
-          if (isBareReference(child as JsonRecord)) kept.push(child);
-          else {
-            const id = nodeId(child as JsonRecord);
-            if (id) kept.push(id);
-          }
-          continue;
-        }
-        const childScope = scopeOf(child as JsonRecord, scope);
-        const { verdict, frame: carries } = await classify(child as JsonRecord, childScope);
-        if (verdict === 'allowed') {
-          if (carries) await walkCarried(child as JsonRecord, childScope, depth + 1);
-          kept.push(child);
-        } else {
-          const id = nodeId(child as JsonRecord);
-          if (id) kept.push(id);
-        }
+      for (const item of value) {
+        const limited = await limitValue(item, scope, depth);
+        if (limited !== undefined) kept.push(limited);
       }
-      frame[key] = Array.isArray(value) ? kept : kept.length > 0 ? kept[0] : nodeId(value as JsonRecord);
-      if (frame[key] === undefined) delete frame[key];
+      return kept;
     }
+    if (isNode(value)) return limitNode(value, scope, depth);
+    return value;
   };
+  /** Checks every embedded object of an activity or a collection, whatever property holds it. */
+  async function walkFrame(frame: JsonRecord, scope: Scope, depth: number): Promise<void> {
+    for (const key of Object.keys(frame)) {
+      if (NODE_KEYS.has(key)) continue;
+      const limited = await limitValue(frame[key], scope, depth);
+      if (limited === undefined) delete frame[key];
+      else frame[key] = limited;
+    }
+  }
 
   if (Array.isArray(doc['@graph'])) {
     const kept: unknown[] = [];
-    let typed = 0;
     for (const node of doc['@graph'] as unknown[]) {
-      if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
-      // An untyped node stays only as a bare reference, as in walkCarried.
-      if (nodeTypes(node as JsonRecord).length === 0) {
-        if (isBareReference(node as JsonRecord)) kept.push(node);
+      if (!isNode(node)) continue;
+      if (nodeTypes(node).length === 0) {
+        if (isBareReference(node)) kept.push(node);
         continue;
       }
-      typed += 1;
-      const nodeScope = scopeOf(node as JsonRecord, rootScope);
-      const { verdict, frame } = await classify(node as JsonRecord, nodeScope);
-      if (verdict === 'allowed') {
-        if (frame) await walkCarried(node as JsonRecord, nodeScope, 0);
-        kept.push(node);
-      }
+      const nodeScope = scopeOf(node, rootScope);
+      const { allowed, walk } = await classify(node, nodeScope);
+      if (!allowed) continue;
+      if (walk) await walkFrame(node, nodeScope, 0);
+      kept.push(node);
     }
-    if (typed === 0 || !kept.some(node => node && typeof node === 'object' && nodeTypes(node as JsonRecord).length > 0)) {
-      throw new E.ForbiddenError("The resource fetched through the proxy holds nothing of a type the app may read");
+    if (!kept.some(node => isNode(node) && nodeTypes(node).length > 0)) {
+      throw new E.ForbiddenError('The resource fetched through the proxy holds nothing of a type the app may read');
     }
-    doc['@graph'] = kept;
-    return doc;
+    // The enclosing node keeps only its context and id: its own properties are not checked content.
+    const graphDoc: JsonRecord = { '@graph': kept };
+    if ('@context' in doc) graphDoc['@context'] = doc['@context'];
+    const id = nodeId(doc);
+    if (id) graphDoc[doc['@id'] === id ? '@id' : 'id'] = id;
+    return graphDoc;
   }
 
   if (nodeTypes(doc).length === 0) {
     throw new E.ForbiddenError('The proxy only returns typed JSON-LD resources to applications');
   }
-  const { verdict, frame } = await classify(doc, rootScope);
-  if (verdict === 'refused') {
+  const { allowed, walk } = await classify(doc, rootScope);
+  if (!allowed) {
     throw new E.ForbiddenError(
       `The type of the resource being fetched (${(await expand(nodeTypes(doc), rootScope)).join(', ')}) is not authorized`
     );
   }
-  if (frame) await walkCarried(doc, rootScope, 0);
+  if (walk) await walkFrame(doc, rootScope, 0);
   return doc;
 };
 

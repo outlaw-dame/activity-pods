@@ -507,7 +507,9 @@ describe('the Stories API', () => {
           close: [BOB],
           followedDids: ['did:web:carol']
         },
-        'user-settings-api.notificationExclusions': { actorUris: [], dids: ['did:web:muted'] }
+        'user-settings-api.notificationExclusions': { actorUris: [], dids: ['did:web:muted'] },
+        'atproto.block-enforcement.relationships': ({ dids }: any) =>
+          Object.fromEntries(dids.map((did: string) => [did, { blocking: false, blockedBy: false }]))
       },
       liveOf: {
         [ALICE]: [at(ALICE, 1)],

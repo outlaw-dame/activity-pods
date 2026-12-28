@@ -100,6 +100,8 @@ const POSTING_WAIT_MS = 170_000;
 const MAX_LIVE = 100;
 const MAX_PEOPLE = 100;
 const MAX_PAGE = 50;
+/** How many people's blocks one call checks, one after another. */
+const BLOCKS_AT_ONCE = 10;
 const PIPELINE_TIMEOUT_MS = 10_000;
 const AS_NS = 'https://www.w3.org/ns/activitystreams#';
 
@@ -161,6 +163,7 @@ interface StoriesThis {
   ofPerson: (account: string, uri: string | null, did: string | null) => Promise<StoryItem[]>;
   removeOutside: (account: string, id: string) => Promise<boolean>;
   blockBetween: (account: string, person: { uri: string | null; did: string | null }) => Promise<boolean>;
+  blockedAmong: (account: string, dids: string[]) => Promise<Set<string>>;
   systemOpts: (account: string) => CallOpts;
   container: (account: string, create: boolean) => Promise<string>;
   filePath: (account: string, url: string) => Promise<{ path: string; mimeType: string }>;
@@ -535,14 +538,18 @@ const StoriesService = {
           .flatMap(({ uri, did }) => known([uri, did]));
         const whom = wanted === 'following' ? followed : close;
         const filter = { followed, except: [account, ...hidden, ...hiddenToo], people: MAX_PEOPLE };
-        const [live, elsewhere] = await Promise.all([
+        const [here, elsewhere] = await Promise.all([
           store.liveOf(whom, filter),
           this.outside?.liveOf(whom, filter) ?? []
         ]);
+        const shown = [...here.map(itemOf), ...elsewhere.map(outsideItemOf)];
+        const blocked = await this.blockedAmong(account, known(shown.map(({ did }) => did)));
         const views = (items: StoryItem[], seenTo: SeenTo) => personViews(items, chosen.bells, seenTo);
         return {
           own: views([...own.map(itemOf), ...ownElsewhere.map(outsideItemOf)], null).flatMap(({ items }) => items),
-          people: views([...live.map(itemOf), ...elsewhere.map(outsideItemOf)], seen).slice(0, MAX_PEOPLE)
+          people: views(shown, seen)
+            .filter(({ account: { did } }) => !did || !blocked.has(did))
+            .slice(0, MAX_PEOPLE)
         };
       }
     },
@@ -790,6 +797,32 @@ const StoriesService = {
         await this.outside?.store.remove(account, uri);
       }
       return true;
+    },
+
+    /** Those of these ATProto identities with a block between them and the account, or that couldn't be checked. */
+    async blockedAmong(this: StoriesThis, account: string, dids: string[]) {
+      const blocked = new Set<string>();
+      const waiting = [...new Set(dids)];
+      const groups: string[][] = [];
+      while (waiting.length > 0) groups.push(waiting.splice(0, BLOCKS_AT_ONCE));
+      await Promise.all(
+        groups.map(async group => {
+          const answers = await this.broker
+            .call<Record<string, { blocking?: boolean; blockedBy?: boolean }>>(
+              'atproto.block-enforcement.relationships',
+              { ownerUri: account, dids: group, complete: true }
+            )
+            .catch(error => {
+              this.logger.warn('[stories] Blocks could not be checked', { error: (error as Error).message });
+              return null;
+            });
+          for (const did of group) {
+            const answer = answers?.[did];
+            if (!answer || answer.blocking || answer.blockedBy) blocked.add(did);
+          }
+        })
+      );
+      return blocked;
     },
 
     /** Whether either blocked the other, on either network. Throws when that can't be checked. */

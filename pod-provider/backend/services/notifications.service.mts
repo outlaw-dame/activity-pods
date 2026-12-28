@@ -896,15 +896,22 @@ const NotificationsService = {
         return { bells, close, followedDids: [...(followed ?? [])] };
       }
     },
-    /** For Stories: the account did this to someone who isn't here, known by their address or ATProto identity. */
-    addTie: {
+    /**
+     * For Stories: the account did this to people who aren't here, each known by their address or ATProto identity.
+     * An intent that comes again counts once.
+     */
+    countTies: {
       visibility: 'protected',
       async handler(
         this: NotificationsServiceThis,
-        ctx: { params: { account: string; person: string; kind: NotificationKind } }
+        ctx: { params: { intentId: string; account: string; ties: { person: string; kind: NotificationKind }[] } }
       ) {
-        const { account, person, kind } = ctx.params;
-        if (this.isLocalActor(account) && !this.isLocalActor(person)) await this.tiesStore?.add(account, person, kind);
+        const { intentId, account } = ctx.params;
+        const ties = ctx.params.ties.filter(({ person }) => !this.isLocalActor(person));
+        if (!this.store || !this.tiesStore || !this.isLocalActor(account) || ties.length === 0) return;
+        const { duplicate } = await this.store.recordIntent(`${intentId}:ties`, []);
+        if (duplicate) return;
+        for (const { person, kind } of ties) await this.tiesStore.add(account, person, kind);
       }
     },
     recordIntent: {

@@ -148,7 +148,7 @@ interface NotificationServiceThis {
   resolveObjectOwner: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
   resolveWebIdForDid: (ctx: NotificationContext, did: string) => Promise<string | null>;
   ownerOfRef: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
-  countTies: (ctx: NotificationContext, params: CanonicalPayload, kind: string) => Promise<void>;
+  countTies: (ctx: NotificationContext, params: CanonicalPayload, intentId: string, kind: string) => Promise<void>;
   buildDrafts: (
     payload: CanonicalPayload,
     recipients: string[],
@@ -767,7 +767,7 @@ export const InternalBridgeCanonicalNotificationApiService = {
         };
       };
 
-      void this.countTies(ctx, params, kind).catch(err =>
+      void this.countTies(ctx, params, canonicalIntentId, kind).catch(err =>
         this.logger.warn('[CanonicalNotificationApi] Interactions not counted for Stories', {
           canonicalIntentId,
           error: (err as ErrorLike | null | undefined)?.message
@@ -833,7 +833,13 @@ export const InternalBridgeCanonicalNotificationApiService = {
      * What an account here did to someone who isn't here counts for how close they are, for the people in its Stories
      * (utils/ties-store.mts). Someone here gets a notification of it, which counts by itself.
      */
-    async countTies(this: NotificationServiceThis, ctx: NotificationContext, params: CanonicalPayload, kind: string) {
+    async countTies(
+      this: NotificationServiceThis,
+      ctx: NotificationContext,
+      params: CanonicalPayload,
+      intentId: string,
+      kind: string
+    ) {
       const did = didOfActorRef(params.actor);
       const known = (params.actor as ActorRef | null | undefined)?.activityPubActorUri;
       const account = known && this.isHttpUrl(known) ? known : did && (await this.resolveWebIdForDid(ctx, did));
@@ -861,11 +867,13 @@ export const InternalBridgeCanonicalNotificationApiService = {
           add(person, 'mention');
         }
       }
+      const elsewhere: { person: string; kind: NotificationKind }[] = [];
       for (const [person, tie] of ties) {
         // An account here is known by its address; its notification counts.
         if (alertDid(person) && (await this.resolveWebIdForDid(ctx, person))) continue;
-        await ctx.call('notifications.addTie', { account, person, kind: tie });
+        elsewhere.push({ person, kind: tie });
       }
+      if (elsewhere.length > 0) await ctx.call('notifications.countTies', { intentId, account, ties: elsewhere });
     },
 
     /** Writes `status` rows for the local accounts that get alerts from this post's author and may. */

@@ -14,6 +14,7 @@ const { StoriesService } = require('../services/stories.service.mts');
 const {
   InternalBridgeCanonicalNotificationApiService
 } = require('../services/internal-bridge-canonical-notification-api.service.mts');
+const { NotificationsService } = require('../services/notifications.service.mts');
 const { OutsideStories } = require('../utils/outside-stories.mts');
 const { OutsideStoriesStore, outsideStoryOf } = require('../utils/outside-stories-store.mts');
 const { LinksUnavailableError, linkKey } = require('../utils/remote-media-links.mts');
@@ -247,11 +248,13 @@ describe('what is kept and shown', () => {
     const dans = () => ({ ...kept(), id: newTid() });
 
     test('the row holds followed people from elsewhere, by address or identity, and never a muted one', async () => {
-      const { run, store } = api({
+      const answers: Record<string, any> = {
+        'atproto.block-enforcement.relationships': { [DAN]: { blocking: false, blockedBy: false } },
         'triplestore.query': [{ followed: { value: PIA } }],
         'notifications.storyPeople': { bells: [{ uri: PIA, did: 'did:web:pia' }], close: [DAN], followedDids: [DAN] },
         'user-settings-api.notificationExclusions': { actorUris: [], dids: ['did:web:pia'] }
-      });
+      };
+      const { run, store } = api(answers);
       const one = dans();
       store.liveOf.mockImplementation(async (of: any) => (of.dids.length > 0 ? [one] : []));
       const answer = await run('list');
@@ -272,6 +275,11 @@ describe('what is kept and shown', () => {
         }
       ]);
       expect(JSON.stringify(answer)).not.toContain('pds.example');
+      // They blocked the account since, or that can't be checked now.
+      answers['atproto.block-enforcement.relationships'] = { [DAN]: { blocking: false, blockedBy: true } };
+      expect((await run('list')).people).toEqual([]);
+      answers['atproto.block-enforcement.relationships'] = () => Promise.reject(new Error('down'));
+      expect((await run('list')).people).toEqual([]);
     });
 
     test('a profile: a fediverse story for followers only, an ATProto one for anyone, unless blocked', async () => {
@@ -341,7 +349,7 @@ test('likes, reposts, replies and mentions of people elsewhere count for how clo
   for (const [name, method] of Object.entries<any>(methods)) service[name] = method.bind(service);
   const ctx = {
     call: jest.fn(async (action: string, params: any) => {
-      if (action === 'notifications.addTie') ties.push(params);
+      if (action === 'notifications.countTies') ties.push(params);
       if (action === 'internal-identity-projection.getByDid')
         return params.atprotoDid === ALICE_DID ? { webId: ALICE } : null;
       if (action === 'ldp.resource.get') return { attributedTo: PIA };
@@ -351,8 +359,9 @@ test('likes, reposts, replies and mentions of people elsewhere count for how clo
   };
   const count = async (kind: string, params: any) => {
     ties.length = 0;
-    await service.countTies(ctx, { actor: { did: ALICE_DID }, ...params }, kind);
-    return ties.map(({ account, person, kind: tie }) => [account, person, tie]);
+    await service.countTies(ctx, { actor: { did: ALICE_DID }, ...params }, 'intent-1', kind);
+    expect(ties.every(({ intentId }) => intentId === 'intent-1')).toBe(true);
+    return ties.flatMap(({ account, ties: some }) => some.map((tie: any) => [account, tie.person, tie.kind]));
   };
   expect(await count('ReactionAdd', { object: { atUri: `at://${DAN}/app.bsky.feed.post/1` } })).toEqual([
     [ALICE, DAN, 'favourite']
@@ -373,6 +382,19 @@ test('likes, reposts, replies and mentions of people elsewhere count for how clo
   expect(
     await count('ReactionAdd', { actor: { did: DAN }, object: { atUri: `at://${ALICE_DID}/app.bsky.feed.post/1` } })
   ).toEqual([]);
+});
+
+test('an interaction that is delivered again counts once', async () => {
+  const seen = new Set<string>();
+  const service: any = {
+    isLocalActor: (uri: string) => uri.startsWith(`${BASE}/`),
+    store: { recordIntent: jest.fn(async (id: string) => ({ duplicate: seen.has(id) || !seen.add(id) })) },
+    tiesStore: { add: jest.fn(async () => undefined) }
+  };
+  const params = { intentId: 'intent-1', account: ALICE, ties: [{ person: DAN, kind: 'favourite' }] };
+  for (let time = 0; time < 2; time += 1)
+    await NotificationsService.actions.countTies.handler.call(service, { params });
+  expect(service.tiesStore.add.mock.calls).toEqual([[ALICE, DAN, 'favourite']]);
 });
 
 const PG_URL = process.env.NOTIFICATIONS_TEST_PG_URL;

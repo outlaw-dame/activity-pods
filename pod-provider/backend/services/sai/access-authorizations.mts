@@ -314,9 +314,13 @@ export const AccessAuthorizationsService = {
         if (acceptedAccessNeeds) {
           for (const accessNeedUri of arrayOf(accessNeedGroup['interop:hasAccessNeed'])) {
             if (acceptedAccessNeeds.includes(accessNeedUri)) {
-              dataAuthorizationsUris.push(
-                await ctx.call('data-authorizations.generateFromAccessNeed', { accessNeedUri, podOwner, appUri })
-              );
+              // None when an upgrade's need no longer asks for any mode the owner approved
+              const dataAuthorizationUri = await ctx.call('data-authorizations.generateFromAccessNeed', {
+                accessNeedUri,
+                podOwner,
+                appUri
+              });
+              if (dataAuthorizationUri) dataAuthorizationsUris.push(dataAuthorizationUri);
             }
           }
         }

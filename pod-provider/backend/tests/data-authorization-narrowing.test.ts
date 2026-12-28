@@ -2,9 +2,11 @@
 // modes the app no longer asks for. It never gains modes without a new approval.
 jest.mock('@semapps/ldp', () => ({
   arrayOf: (value: unknown) => (value == null ? [] : ([] as unknown[]).concat(value)),
-  ControlledContainerMixin: {}
+  ControlledContainerMixin: {},
+  getWebIdFromUri: (uri: string) => uri
 }));
 const { DataAuthorizationsService } = require('../services/sai/data-authorizations.mts');
+const { AccessAuthorizationsService } = require('../services/sai/access-authorizations.mts');
 
 const owner = 'https://provider.example/alice';
 const app = 'https://app.example/client';
@@ -87,6 +89,13 @@ describe('an approved access need the app now asks less of', () => {
     expect(f.posted[0]).toMatchObject({ 'interop:accessMode': ['acl:Read'] });
   });
 
+  test('a need that asks only for modes the owner did not approve removes the grant and grants nothing new', async () => {
+    const f = run(['acl:Append']);
+    await expect(f.result).resolves.toBeNull();
+    expect(f.deleted).toEqual([existing.id]);
+    expect(f.posted).toEqual([]);
+  });
+
   test('a need that names no mode at all is left alone', async () => {
     const f = run([]);
     await expect(f.result).resolves.toBe(existing.id);
@@ -98,5 +107,48 @@ describe('an approved access need the app now asks less of', () => {
     const f = run(['acl:Read'], older);
     await f.result;
     expect(f.posted[0]).not.toHaveProperty('apods:grantedTypes');
+  });
+});
+
+describe('the access authorization of a group whose data grant was removed', () => {
+  test('lists no data grant for it, and goes when nothing else in the group was approved', async () => {
+    const group = 'https://app.example/groups/main';
+    const deleted: string[] = [];
+    const posted: Record<string, unknown>[] = [];
+    const ctx = {
+      params: {
+        accessNeedGroups: [group],
+        acceptedAccessNeeds: [NEED],
+        acceptedSpecialRights: [],
+        podOwner: owner,
+        appUri: app
+      },
+      call: jest.fn(async (name: string) => {
+        if (name === 'ldp.remote.get') return { 'interop:hasAccessNeed': [NEED] };
+        if (name === 'data-authorizations.generateFromAccessNeed') return null;
+        throw Error('Unexpected service call ' + name);
+      })
+    };
+    await AccessAuthorizationsService.actions.generateFromAccessNeedGroups.call(
+      {
+        logger: { info: () => undefined },
+        actions: {
+          getByAccessNeedGroup: async () => ({
+            id: `${owner}/data/access-1`,
+            'interop:hasDataAuthorization': [existing.id]
+          }),
+          delete: async ({ resourceUri }: { resourceUri: string }) => {
+            deleted.push(resourceUri);
+          },
+          post: async ({ resource }: { resource: Record<string, unknown> }) => {
+            posted.push(resource);
+            return `${owner}/data/access-2`;
+          }
+        }
+      },
+      ctx
+    );
+    expect(posted).toEqual([]);
+    expect(deleted).toEqual([`${owner}/data/access-1`]);
   });
 });

@@ -85,11 +85,12 @@ export const DataAuthorizationsService = {
       );
 
       if (dataAuthorization) {
-        const narrowed = await this.actions.narrowToAccessNeed<string | undefined>(
+        const narrowed = await this.actions.narrowToAccessNeed<string | null | undefined>(
           { dataAuthorization, accessNeedUri, podOwner, appUri },
           { parentCtx: ctx }
         );
-        if (narrowed) return narrowed;
+        // null: the need no longer asks for any mode the owner approved, so the grant is gone and nothing replaces it
+        if (narrowed !== undefined) return narrowed;
         this.logger.info(`Found data authorization ${dataAuthorization.id} linked with access need ${accessNeedUri}`);
         return dataAuthorization.id;
       } else {
@@ -128,9 +129,11 @@ export const DataAuthorizationsService = {
     /**
      * When the app now asks, in an access need the owner already approved, for fewer access modes than they approved
      * (an upgrade that needs less), replace the grant with one that has only the modes both allow, and return its URI.
-     * Otherwise return nothing, and the grant stays as it is: a need that asks for more is never applied without a new
-     * approval, since the grant keeps the modes the owner approved. The replacement keeps the classes the owner
-     * approved (apods:grantedTypes) and the same data registration.
+     * When it asks only for modes the owner did not approve, remove the grant and return null: the modes it no longer
+     * asks for go, and the new ones need a new approval. Otherwise return undefined, and the grant stays as it is: a
+     * need that asks for more is never applied without a new approval, since the grant keeps the modes the owner
+     * approved. The replacement keeps the classes the owner approved (apods:grantedTypes) and the same data
+     * registration.
      */
     async narrowToAccessNeed(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       const { dataAuthorization, accessNeedUri, podOwner, appUri } = ctx.params as DataAuthorizationsParams & {
@@ -141,7 +144,15 @@ export const DataAuthorizationsService = {
       const asked = new Set(accessModes(accessNeed?.['interop:accessMode']));
       const kept = approved.filter(mode => asked.has(mode));
       // Nothing to take away, or a need that names no mode at all (left as it is rather than read as "none")
-      if (kept.length === approved.length || kept.length === 0) return undefined;
+      if (kept.length === approved.length || asked.size === 0) return undefined;
+
+      if (kept.length === 0) {
+        this.logger.info(
+          `Data authorization ${dataAuthorization.id} removed: access need ${accessNeedUri} no longer asks for a mode the owner approved`
+        );
+        await this.actions.delete({ resourceUri: dataAuthorization.id, webId: podOwner }, { parentCtx: ctx });
+        return null;
+      }
 
       this.logger.info(
         `Data authorization ${dataAuthorization.id} narrowed to ${kept.join(', ')}: access need ${accessNeedUri} asks for less`

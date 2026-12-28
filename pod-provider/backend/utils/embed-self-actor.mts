@@ -1,4 +1,4 @@
-import { presentActivityStreamsActor } from './activitypub-main-key.mts';
+import { mainKeyIdFor, presentActivityStreamsActor, presentMainKey } from './activitypub-main-key.mts';
 
 type JsonRecord = Record<string, unknown>;
 type ActorReader = (action: string, params: JsonRecord) => Promise<unknown>;
@@ -11,6 +11,27 @@ const idOf = (value: unknown): string | null => {
   }
   return null;
 };
+
+/**
+ * The actor with its key under the id it signs with, `<actor>#main-key`. Mastodon keeps keys by id: sent under the id
+ * the key has in the Pod's store, it refuses every later signature of the account. A read inside the Pod gives only
+ * the key's URI, so the key is looked up. Null when it can't be, and then the actor shouldn't be sent.
+ */
+async function withMainKey(actor: JsonRecord, actorUri: string, read: ActorReader): Promise<JsonRecord | null> {
+  const stored = actor.publicKey;
+  if (stored == null) return actor;
+  let key: unknown = stored;
+  const keyUri = idOf(stored);
+  if (keyUri && typeof (stored as JsonRecord).publicKeyPem !== 'string') {
+    try {
+      key = await read('ldp.resource.get', { resourceUri: keyUri, webId: 'anon', accept: 'application/ld+json' });
+    } catch {
+      return null;
+    }
+  }
+  const presented = presentMainKey({ ...actor, publicKey: key });
+  return idOf(presented.publicKey) === mainKeyIdFor(actorUri) ? presented : null;
+}
 
 /**
  * For an actor's Update of itself whose object is only the actor's URI, returns the activity with the
@@ -39,5 +60,6 @@ export async function embedSelfActor<T extends JsonRecord>(
   // The actor keeps its own @context inside the object, so its extra terms still resolve. SemApps types
   // a Pod's actor ["Person", "foaf:Person"]; it is presented with its one ActivityStreams type, as an
   // activity+json read of the actor is, because receivers (the ATProto bridge, Akkoma) match on one type.
-  return { ...activity, object: presentActivityStreamsActor(actor) };
+  const withKey = await withMainKey(actor as JsonRecord, actorUri, read);
+  return withKey ? { ...activity, object: presentActivityStreamsActor(withKey) } : activity;
 }

@@ -236,6 +236,27 @@ describe('embedSelfActor', () => {
     expect(semappsActor.type).toEqual(['Person', 'foaf:Person']);
   });
 
+  test('sends the key under the id the account signs with, so that servers keep accepting its signatures', async () => {
+    const keyUri = `${ACTOR}/data/key-1`;
+    const key = { id: keyUri, owner: ACTOR, publicKeyPem: 'PEM' };
+    const activity = { type: 'Update', actor: ACTOR, object: ACTOR, to: [AS_PUBLIC] };
+    const reader = (publicKey: unknown, stored: unknown) => async (action: string) => {
+      if (action === 'activitypub.actor.get') return { ...publicActor, publicKey };
+      if (!stored) throw new Error('not found');
+      return stored;
+    };
+    // Inside the Pod the actor only names its key.
+    for (const publicKey of [key, keyUri, { id: keyUri }]) {
+      const out = await embedSelfActor(activity, ACTOR, reader(publicKey, key));
+      expect(out.object.publicKey).toEqual({ id: `${ACTOR}#main-key`, owner: ACTOR, publicKeyPem: 'PEM' });
+    }
+    // Without its key the actor isn't sent: servers then read it themselves.
+    await expect(embedSelfActor(activity, ACTOR, reader(keyUri, null))).resolves.toBe(activity);
+    await expect(
+      embedSelfActor(activity, ACTOR, reader(keyUri, { ...key, owner: 'https://x.example/b' }))
+    ).resolves.toBe(activity);
+  });
+
   test.each([
     ['another type', { type: 'Create', object: ACTOR }],
     ['an Update of something else', { type: 'Update', object: `${ACTOR}/data/note` }],

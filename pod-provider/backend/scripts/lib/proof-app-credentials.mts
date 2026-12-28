@@ -6,10 +6,10 @@
 // to send without a proof). The CommonJS proof scripts load it with require(), as they load other .mts helpers.
 import crypto from 'node:crypto';
 import { SignJWT } from 'jose';
-import type { CryptoKey, JWK, KeyObject } from 'jose';
+import type { JWK } from 'jose';
 
 interface AppKeyPair {
-  privateKey: CryptoKey | KeyObject;
+  privateKey: Parameters<SignJWT['sign']>[0];
   publicJwk: JWK;
 }
 

@@ -324,7 +324,7 @@ const StoriesService = {
         }
 
         const session = await this.repo.session(author);
-        if (!session) throw new MoleculerError('This account can’t post stories here', 403, 'Forbidden');
+        if (!session) throw new MoleculerError('This account has no ATProto identity here', 409, 'NoIdentity');
         const id = newTid();
         const now = Date.now();
         const container = await this.container(author, true);

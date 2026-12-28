@@ -1,0 +1,183 @@
+'use strict';
+
+const http: typeof import('node:http') = require('node:http');
+const { presentProfileFields } = require('../utils/actor-profile-fields.mts');
+const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
+const { normalizeActorMetadataAttachments } = require('../utils/actor-metadata.mts');
+const { applyContentIsolationHeaders } = require('../utils/app-shell.mts');
+const { createProfilePage, profilePageUsername, renderProfilePage } = require('../utils/profile-page.mts');
+import type { AddressInfo } from 'node:net';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+const MASTODON = 'https://mastodon.example/@alice';
+const actor = () => ({
+  '@context': ['https://www.w3.org/ns/activitystreams', 'https://pods.example/.well-known/context.jsonld'],
+  id: 'https://pods.example/alice',
+  type: ['Person', 'foaf:Person'],
+  preferredUsername: 'alice',
+  name: 'Alice <script>alert(1)</script>',
+  summary: '<p>Photos &amp; films &amp;lt;b&amp;gt;</p><p onclick="x()">Paris</p>',
+  icon: { type: 'Image', url: 'https://pods.example/alice/avatar.png' },
+  attachment: [
+    { type: 'Link', name: 'Mastodon', href: MASTODON, rel: ['me'] },
+    { type: 'Link', href: 'https://alice.example/?a=1&b="2"' },
+    { type: 'Note', name: 'Pronouns', content: 'they/them' },
+    { type: 'Link', name: 'Bad', href: 'javascript:alert(1)' }
+  ]
+});
+
+const unescape = (value: string) =>
+  value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+
+/** Mastodon's rule for a remote field: one <a> element whose text is exactly its href, over https. */
+function mastodonVerifiableLink(value: string): string | null {
+  const [, attributes = '', shown = ''] = /^<a ([^>]*)>([^<]*)<\/a>$/u.exec(value) ?? [];
+  const href = /href="([^"]*)"/u.exec(attributes)?.[1];
+  return href && href === shown && href.startsWith('https://') ? unescape(href) : null;
+}
+
+/** Mastodon's VerifyLinkService: an <a> or <link> with rel containing "me" whose href is the account's address. */
+function mastodonFindsLinkBack(html: string, accountUrl: string): boolean {
+  return [...html.matchAll(/<(?:a|link)\b([^>]*)>/giu)].some(([, attributes = '']) => {
+    const rel = /\brel="([^"]*)"/iu.exec(attributes)?.[1]?.toLowerCase().split(/\s+/u) ?? [];
+    const href = /\bhref="([^"]*)"/iu.exec(attributes)?.[1] ?? '';
+    return rel.includes('me') && unescape(href).toLowerCase() === accountUrl.toLowerCase();
+  });
+}
+
+describe('profile fields other servers read', () => {
+  test('each link and fact also comes as a PropertyValue Mastodon can show and verify', () => {
+    const input = actor();
+    const before = JSON.stringify(input);
+    const shown = presentActivityStreamsActor(input);
+    const fields = shown.attachment.filter((item: any) => item.type === 'PropertyValue');
+    expect(fields.map((field: any) => field.name)).toEqual(['Mastodon', 'alice.example', 'Pronouns']);
+    expect(mastodonVerifiableLink(fields[0].value)).toBe(MASTODON);
+    expect(mastodonVerifiableLink(fields[1].value)).toBe('https://alice.example/?a=1&b=%222%22');
+    expect(fields[2].value).toBe('they/them');
+    // The originals stay, and the stored profile is not edited.
+    expect(shown.attachment.slice(0, 4)).toEqual(input.attachment);
+    expect(shown['@context'].at(-1)).toEqual(expect.objectContaining({ value: 'schema:value' }));
+    expect(JSON.stringify(input)).toBe(before);
+  });
+
+  test('a single attachment works, and nothing is added twice or to a profile without fields', () => {
+    const one = presentProfileFields({ ...actor(), attachment: actor().attachment[0] });
+    expect(one.attachment).toHaveLength(2);
+    expect(presentProfileFields(one)).toBe(one);
+    const none = { id: 'https://pods.example/bob', type: 'Person' };
+    expect(presentProfileFields(none)).toBe(none);
+  });
+
+  test('a profile saved back with the copies loses them again', () => {
+    const titled = { ...actor(), attachment: [actor().attachment[0], actor().attachment[2]] };
+    const saved = normalizeActorMetadataAttachments(presentProfileFields(titled));
+    expect(saved.attachment.map((item: any) => item.type)).toEqual(['Link', 'Note']);
+  });
+});
+
+describe('the page at a profile address', () => {
+  const base = 'https://pods.example';
+  const request = (url: string, headers: Record<string, string> = {}, method = 'GET') => ({
+    method,
+    url,
+    headers: { host: 'pods.example', accept: 'text/html', ...headers }
+  });
+
+  test('is only for a request that asks for a web page and does not say who it is', () => {
+    expect(profilePageUsername(request('/alice'), base)).toBe('alice');
+    expect(profilePageUsername(request('/alice', {}, 'HEAD'), base)).toBe('alice');
+    expect(
+      profilePageUsername(
+        request('/alice', { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }),
+        base
+      )
+    ).toBe('alice');
+    for (const accept of [
+      '*/*',
+      '',
+      'application/activity+json',
+      'application/activity+json, text/html;q=0.1',
+      'application/ld+json; profile="https://www.w3.org/ns/activitystreams", text/html',
+      'text/turtle, text/html'
+    ]) {
+      expect(profilePageUsername(request('/alice', { accept }), base)).toBeNull();
+    }
+    expect(profilePageUsername(request('/alice', { authorization: 'Bearer x' }), base)).toBeNull();
+    expect(profilePageUsername(request('/alice', { signature: 'keyId="x"' }), base)).toBeNull();
+    expect(profilePageUsername(request('/alice', { host: 'other.example' }), base)).toBeNull();
+    expect(profilePageUsername(request('/alice', {}, 'POST'), base)).toBeNull();
+    for (const url of ['/', '/alice/data', '/.well-known', '/alice?page=1', '/%2e%2e', '//evil.example', '/alice%0d']) {
+      expect(profilePageUsername(request(url), base)).toBeNull();
+    }
+  });
+
+  test("links back the way Mastodon's check wants, and carries nothing a person wrote as markup", () => {
+    const html = renderProfilePage(actor(), 'https://pods.example/alice');
+    expect(mastodonFindsLinkBack(html, MASTODON)).toBe(true);
+    expect(mastodonFindsLinkBack(html, 'https://mastodon.example/@mallory')).toBe(false);
+    expect(html).toContain('@alice@pods.example');
+    expect(html).toContain('Photos &amp; films &amp;lt;b&amp;gt; Paris');
+    expect(html).not.toMatch(/<script|onclick|javascript:/iu);
+    expect(html.length).toBeLessThan(1024 * 1024);
+  });
+
+  async function serve(
+    read: (username: string, actorUri: string) => Promise<unknown>,
+    headers = {},
+    method = 'GET',
+    env = {}
+  ) {
+    let page: any;
+    const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      applyContentIsolationHeaders(req, res);
+      if (!page || !(await page(req, res))) {
+        res.statusCode = 404;
+        res.end('gateway');
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    page = createProfilePage({ baseUrl: origin, env, read });
+    try {
+      const response = await fetch(`${origin}/alice`, { method, headers: { accept: 'text/html', ...headers } });
+      return { status: response.status, headers: response.headers, body: await response.text(), origin };
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  }
+  const alice = async (_username: string, id: string) => ({ ...actor(), id });
+
+  test('is served without scripts, caching between people, or a search listing', async () => {
+    const { status, headers, body } = await serve(alice);
+    expect(status).toBe(200);
+    expect(headers.get('content-type')).toBe('text/html; charset=utf-8');
+    expect(headers.get('content-security-policy')).toContain("default-src 'none'");
+    expect(headers.get('vary')).toBe('Accept');
+    expect(headers.get('cache-control')).toContain('private');
+    expect(headers.get('x-robots-tag')).toBe('noindex');
+    expect(mastodonFindsLinkBack(body, MASTODON)).toBe(true);
+    const head = await serve(alice, {}, 'HEAD');
+    expect([head.status, head.body]).toEqual([200, '']);
+  });
+
+  test('leaves unknown, private, deleted and unreadable accounts, and data requests, to the gateway', async () => {
+    for (const read of [
+      async () => null,
+      async (_: string, id: string) => ({ id, type: 'Tombstone' }),
+      async () => ({ ...actor(), id: 'https://pods.example/someone-else' }),
+      async () => {
+        throw new Error('forbidden');
+      }
+    ]) {
+      expect((await serve(read)).body).toBe('gateway');
+    }
+    expect((await serve(alice, { accept: 'application/activity+json' })).body).toBe('gateway');
+    expect((await serve(alice, {}, 'GET', { APDM_PROFILE_PAGE: 'false' })).body).toBe('gateway');
+  });
+});

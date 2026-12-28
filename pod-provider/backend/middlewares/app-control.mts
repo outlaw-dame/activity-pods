@@ -281,6 +281,16 @@ const jsonBody = (body: unknown): unknown => {
 };
 
 // TODO use cache to improve performances
+/**
+ * The types an app's data grants let it use with `accessMode`: the default types, plus the classes each whole-registration
+ * grant covers.
+ *
+ * Those classes are the ones the owner approved, not whatever the app's shape says today: the app hosts its shape trees
+ * and shapes, so reading them live would let it widen its own access with no new consent. A grant approved since this
+ * change carries them (apods:grantedTypes, data-authorizations.generateFromAccessNeed). An older one falls back to the
+ * classes this Pod registered for the grant's data registration when the owner approved it (the type index), and only
+ * when the Pod holds none to the live shape, as before.
+ */
 const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner: unknown, accessMode: string) => {
   const dataAuthorizations = (await ctx.call('data-authorizations.getForApp', { appUri, podOwner })) as JsonRecord[];
 
@@ -289,17 +299,46 @@ const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner
     // Selected-instance permissions must never expand into a type-wide grant.
     if (isLegacyWholeRegistrationAuthorization(dataAuthorization) &&
         arrayOf(dataAuthorization['interop:accessMode']).includes(accessMode)) {
-      const shapeUri = await ctx.call('shape-trees.getShapeUri', {
-        resourceUri: dataAuthorization['interop:registeredShapeTree']
-      });
-      // Binary resources don't have a shape
-      if (shapeUri) {
-        types.push(...((await ctx.call('shacl.getTypes', { resourceUri: shapeUri })) as unknown[]));
-      }
+      types.push(...(await grantedTypesOf(ctx, dataAuthorization, podOwner)));
     }
   }
 
   return (await ctx.call('jsonld.parser.expandTypes', { types })) as unknown[];
+};
+
+const iriStrings = (value: unknown) =>
+  (arrayOf(value) as unknown[])
+    .map(v => (v && typeof v === 'object' ? ((v as JsonRecord)['@id'] ?? (v as JsonRecord).id) : v))
+    .filter((v): v is string => typeof v === 'string' && SAFE_IRI.test(v));
+
+/** The classes one data grant covers: see getAllowedTypes. */
+const grantedTypesOf = async (ctx: AppControlContext, dataAuthorization: JsonRecord, podOwner: unknown) => {
+  const pinned = iriStrings(dataAuthorization['apods:grantedTypes']);
+  if (pinned.length > 0) return pinned;
+
+  const [registrationUri] = iriStrings(dataAuthorization['interop:hasDataRegistration']);
+  if (registrationUri && typeof podOwner === 'string') {
+    const rows = arrayOf(
+      await ctx.call('triplestore.query', {
+        query: `PREFIX solid: <http://www.w3.org/ns/solid/terms#>
+SELECT DISTINCT ?class WHERE {
+  ?registration solid:instanceContainer <${registrationUri}> ;
+    solid:forClass ?class .
+}`,
+        accept: MIME_TYPES.JSON,
+        dataset: podOwner.replace(/\/+$/u, '').split('/').pop(),
+        webId: 'system'
+      })
+    ) as { class?: { value?: unknown } }[];
+    const registered = rows.map(row => row?.class?.value).filter((v): v is string => typeof v === 'string');
+    if (registered.length > 0) return registered;
+  }
+
+  const shapeUri = await ctx.call('shape-trees.getShapeUri', {
+    resourceUri: dataAuthorization['interop:registeredShapeTree']
+  });
+  // Binary resources don't have a shape
+  return shapeUri ? ((await ctx.call('shacl.getTypes', { resourceUri: shapeUri })) as unknown[]) : [];
 };
 
 /** The types an app may write: its grants' types and the default ones, but never an activity or an actor. */

@@ -32,6 +32,8 @@ type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { paren
 interface DataAuthorizationsServiceThis {
   actions: ScopedLookupService['actions'] & {
     getByAccessNeed: LocalAction;
+    shapeClasses: <T = string[]>(params: Record<string, unknown>, opts?: { parentCtx: DataAuthorizationsContext }) =>
+      Promise<T>;
     getContainerUri: LocalAction;
     list: LocalAction;
     getForApp: LocalAction;
@@ -80,6 +82,13 @@ export const DataAuthorizationsService = {
           podOwner
         });
 
+        // The classes the owner approves now. The app hosts its shape and can change it later; the Pod goes by
+        // these (middlewares/app-control.mts getAllowedTypes), so a wider shape needs a new approval.
+        const grantedTypes = await this.actions.shapeClasses(
+          { shapeTreeUri: accessNeed['interop:registeredShapeTree'] },
+          { parentCtx: ctx }
+        );
+
         const dataAuthorizationUri = await ctx.call('data-authorizations.post', {
           resource: {
             type: 'interop:DataAuthorization',
@@ -89,13 +98,24 @@ export const DataAuthorizationsService = {
             'interop:hasDataRegistration': dataRegistrationUri,
             'interop:accessMode': accessNeed['interop:accessMode'],
             'interop:scopeOfAuthorization': 'interop:All',
-            'interop:satisfiesAccessNeed': accessNeedUri
+            'interop:satisfiesAccessNeed': accessNeedUri,
+            ...(grantedTypes.length > 0 ? { 'apods:grantedTypes': grantedTypes } : {})
           },
           contentType: MIME_TYPES.JSON
         });
 
         return dataAuthorizationUri;
       }
+    },
+    /** The classes a shape tree's shape targets, as full IRIs: none for a shape tree without a shape (binaries). */
+    async shapeClasses(ctx: DataAuthorizationsContext) {
+      const { shapeTreeUri } = ctx.params as { shapeTreeUri?: unknown };
+      if (typeof shapeTreeUri !== 'string') return [];
+      const shapeUri = await ctx.call<string | undefined>('shape-trees.getShapeUri', { resourceUri: shapeTreeUri });
+      if (!shapeUri) return [];
+      return (arrayOf(await ctx.call('shacl.getTypes', { resourceUri: shapeUri })) as unknown[]).filter(
+        (type): type is string => typeof type === 'string'
+      );
     },
     // Get the DataAuthorization linked with an AccessNeed
     async getByAccessNeed(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {

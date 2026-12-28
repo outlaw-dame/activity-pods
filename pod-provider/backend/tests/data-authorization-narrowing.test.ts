@@ -192,3 +192,51 @@ describe('the access authorization of a group whose data grant was removed', () 
     expect(posted).toEqual([]);
   });
 });
+
+describe('removing one grant of an app on a data registration', () => {
+  function removeGrant(others: Record<string, unknown>[]) {
+    const removed: Record<string, any>[] = [];
+    const ctx = {
+      params: {},
+      meta: {},
+      call: jest.fn(async (name: string, args: any) => {
+        if (name === 'data-registrations.getByShapeTree') return existing['interop:hasDataRegistration'];
+        if (name === 'data-authorizations.getForApp') return others;
+        if (name === 'webacl.resource.removeRights') {
+          removed.push(args.rights);
+          return undefined;
+        }
+        if (name === 'data-grants.getByAccessNeed') return undefined;
+        throw Error('Unexpected service call ' + name);
+      })
+    };
+    return { removed, run: () => DataAuthorizationsService.hooks.after.delete(ctx, { oldData: existing }) };
+  }
+
+  test("keeps the modes the app's other grant on it still gives", async () => {
+    const f = removeGrant([
+      {
+        ...existing,
+        id: `${owner}/data/auth-other`,
+        'interop:satisfiesAccessNeed': 'https://app.example/needs/other',
+        'interop:accessMode': ['acl:Write']
+      }
+    ]);
+    await f.run();
+    expect(f.removed).toHaveLength(1);
+    expect(f.removed[0]?.user).toMatchObject({ read: true, write: false });
+    expect(f.removed[0]?.default?.user).toMatchObject({ read: true, write: false });
+  });
+
+  test('removes nothing when the other grant gives every mode', async () => {
+    const f = removeGrant([{ ...existing, id: `${owner}/data/auth-other` }]);
+    await f.run();
+    expect(f.removed).toEqual([]);
+  });
+
+  test('removes every mode when it was the only grant', async () => {
+    const f = removeGrant([]);
+    await f.run();
+    expect(f.removed[0]?.user).toMatchObject({ read: true, write: true });
+  });
+});

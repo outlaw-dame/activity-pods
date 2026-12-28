@@ -313,15 +313,33 @@ export const DataAuthorizationsService = {
         const podOwner = res.oldData['interop:dataOwner'];
         const appUri = res.oldData['interop:grantee'];
         const shapeTreeUri = res.oldData['interop:registeredShapeTree'];
-        const accessMode = arrayOf(res.oldData['interop:accessMode']);
 
         const containerUri = await ctx.call<string | null | undefined>('data-registrations.getByShapeTree', {
           shapeTreeUri,
           podOwner
         });
 
-        // In case of a migration, no container will be found so skip this part
+        // The modes the app's other grants on the same data registration still give stay: the WebACL triples are the
+        // same for each grant, so removing this grant's modes outright would take them from the others too (for
+        // example when an upgrade narrows one of two needs on one registration, narrowToAccessNeed).
+        const stillGranted = new Set<string>();
         if (containerUri) {
+          const others = arrayOf(await ctx.call('data-authorizations.getForApp', { appUri, podOwner })) as LdResource[];
+          for (const other of others) {
+            if (!other || other.id === res.oldData.id) continue;
+            if (
+              other['interop:hasDataRegistration'] !== containerUri &&
+              other['interop:registeredShapeTree'] !== shapeTreeUri
+            ) {
+              continue;
+            }
+            for (const mode of accessModes(other['interop:accessMode'])) stillGranted.add(mode);
+          }
+        }
+        const accessMode = accessModes(res.oldData['interop:accessMode']).filter(mode => !stillGranted.has(mode));
+
+        // In case of a migration, no container will be found so skip this part
+        if (containerUri && accessMode.length > 0) {
           // await ctx.call('type-registrations.unbindApp', {
           //   containerUri,
           //   appUri,

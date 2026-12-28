@@ -63,7 +63,7 @@ test('only what has an author, a file and its times is a story', () => {
 });
 
 describe('by person', () => {
-  const item = (over: Partial<StoryItem> & { view?: Record<string, unknown> } = {}): StoryItem => ({
+  const item = (over: Partial<Omit<StoryItem, 'view'>> & { view?: Record<string, unknown> } = {}): StoryItem => ({
     uri: null,
     did: DAN,
     address: `at://${DAN}/so.sprk.story.post/${newTid()}`,
@@ -105,7 +105,7 @@ function setup({ followers = [ALICE], links = {} as any, answers = {} as Record<
     put: jest.fn(async () => undefined),
     remove: jest.fn(async () => ['https://pds.example/old.jpg']),
     replace: jest.fn(async () => []),
-    liveOf: jest.fn(async (): Promise<any[]> => []),
+    liveOf: jest.fn(async (_of: any, _filter?: any): Promise<any[]> => []),
     sameAs: jest.fn(async (): Promise<any[]> => []),
     prune: jest.fn(async () => [])
   };

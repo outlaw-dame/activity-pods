@@ -13,7 +13,7 @@ import moleculer from 'moleculer';
 import { decryptWithKey } from '../lib/atproto-sync-secret.mts';
 import type { PoolLike } from './notifications-store.mts';
 import { assertSafeTarget, guardedAgent } from './oauth-http.mts';
-import { TRANSLATION_SERVICES, readTranslationSettings, translationError } from './translation.mts';
+import { readTranslationSettings, translationError } from './translation.mts';
 import type { TranslationFetch, TranslationServiceId, TranslationSettings } from './translation.mts';
 
 const { MoleculerError } = moleculer.Errors;

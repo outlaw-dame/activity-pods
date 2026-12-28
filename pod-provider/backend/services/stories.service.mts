@@ -753,24 +753,37 @@ const StoriesService = {
     async send(this: StoriesThis, row: StoryRow) {
       const { story, blob } = row;
       if (!blob) throw new Error('The story has no blob');
+      const store = this.requireStore();
       const flashes = flashesRecord(story, blob);
       if (flashes) {
         const session = await this.repo.session(story.author);
         if (session) await this.repo.put(session, FLASHES_STORY, story.id, flashes);
       }
-      let { mediaUrl } = row;
-      let targets: StoryTarget[] = [];
-      if (this.settings.externalDelivery && fitsPixelfed(story, blob))
-        targets = await this.storyServersOf(story.author);
+      let { mediaUrl, targets } = row;
+      if (!targets) {
+        const federates = this.settings.externalDelivery && fitsPixelfed(story, blob);
+        targets = federates ? await this.storyServersOf(story.author) : [];
+      }
       if (!mediaUrl) mediaUrl = await this.publicUrl(blob);
-      if (targets.length > 0) {
-        if (!mediaUrl) throw new Error('The story’s picture has no public address yet');
+      if (targets.length > 0 && !mediaUrl) throw new Error('The story’s picture has no public address yet');
+      // Finding the servers can take a while. A story taken down meanwhile goes to none of them.
+      const goes = await store.sending(story.id, targets);
+      if (!goes) {
+        // An earlier try can have reached some already.
+        targets = row.targets ?? [];
+        if (flashes) {
+          const session = await this.repo.session(story.author);
+          if (session) await this.repo.remove(session, FLASHES_STORY, story.id);
+        }
+      }
+      if (goes && targets.length > 0) {
         await this.deliver(
           addActivity(story, `${this.settings.baseUrl}${this.settings.serversPath}/${story.id}`, row.key),
           targets
         );
       }
-      await this.requireStore().sent(story.id, targets, mediaUrl);
+      // Taken down and finished with before this was done: the servers are told again, after the story itself.
+      if (!(await store.sent(story.id, targets, mediaUrl))) await this.deliver(deleteActivity(story), targets);
     },
 
     async takeDown(this: StoriesThis, row: StoryRow) {

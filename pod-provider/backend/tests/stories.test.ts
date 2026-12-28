@@ -356,7 +356,8 @@ describe('the Stories API', () => {
         begin: jest.fn(async () => true),
         ofFile: jest.fn(async () => null),
         publish: jest.fn(async () => true),
-        sent: jest.fn(async () => undefined),
+        sending: jest.fn(async () => true),
+        sent: jest.fn(async () => true),
         end: jest.fn(async () => true),
         takeBack: jest.fn(async () => undefined),
         endAll: jest.fn(async () => undefined),
@@ -542,6 +543,30 @@ describe('the Stories API', () => {
     expect(service.store.remove).toHaveBeenCalledWith(over.story.id, over.attempts);
   });
 
+  test('a story taken down while its servers are being found goes to none of them', async () => {
+    const { service, calls } = setup();
+    service.storyServersOf = jest.fn(async () => [
+      { actorUri: 'https://pixel.example/a', inboxUrl: 'https://pixel.example/i', targetDomain: 'pixel.example' }
+    ]);
+    service.deliver = jest.fn(async () => undefined);
+    service.store.sending.mockResolvedValueOnce(false);
+    await service.work(row());
+    expect(service.deliver).not.toHaveBeenCalled();
+    expect(service.repo.remove).toHaveBeenCalledWith(expect.anything(), 'blue.flashes.story.post', expect.any(String));
+    expect(service.store.sent).toHaveBeenLastCalledWith(expect.any(String), [], CDN);
+    // One that an earlier try can have reached is still told of the end.
+    const reached = { actorUri: 'https://p.example/a', inboxUrl: 'https://p.example/i', targetDomain: 'p.example' };
+    service.store.sending.mockResolvedValueOnce(false);
+    await service.work(row({ targets: [reached] }));
+    expect(service.deliver).not.toHaveBeenCalled();
+    expect(service.store.sent).toHaveBeenLastCalledWith(expect.any(String), [reached], CDN);
+    // Taken down in the moment it went out: the servers hear of that last.
+    service.store.sent.mockResolvedValueOnce(false);
+    await service.work(row());
+    expect(service.deliver.mock.calls.map(([activity]: any[]) => activity.type)).toEqual(['Add', 'Delete']);
+    expect(calls.some(({ action }) => action === 'ldp.resource.delete')).toBe(false);
+  });
+
   test('a step that fails is tried again and nothing is forgotten', async () => {
     const { service } = setup();
     service.repo.remove.mockRejectedValueOnce(new Error('down'));
@@ -662,9 +687,13 @@ describePg('the clock (Postgres)', () => {
     const [row] = await store.claim(10);
     expect(row).toMatchObject({ story: one, state: 'live', blob: blob(), attempts: 1, targets: null });
     expect(await claimed()).toEqual([]);
+    expect(await store.sending(one.id, [])).toBe(true);
     await store.sent(one.id, [], CDN);
     expect(await claimed()).toEqual([]);
     expect(await store.liveOf([ALICE])).toEqual([{ story: one, mediaUrl: CDN, mimeType: 'image/jpeg' }]);
+    // At rest, so taking it down starts at once.
+    await store.end(one.id, ALICE, false);
+    expect(await claimed()).toEqual([{ id: one.id, state: 'ending', keep: false }]);
   });
 
   test('after its day it is taken down with the copy kept; one whose posting never finished is cleaned up', async () => {
@@ -694,7 +723,12 @@ describePg('the clock (Postgres)', () => {
       inboxUrl: 'https://pixel.example/i',
       targetDomain: 'pixel.example'
     };
-    await store.sent(one.id, [target], CDN);
+    // Asking twice, or deleting the account, doesn't cut the sender's time short.
+    await store.end(one.id, ALICE, false);
+    await store.endAll(ALICE);
+    expect(await claimed()).toEqual([]);
+    expect(await store.sending(one.id, [target])).toBe(false);
+    expect(await store.sent(one.id, [target], CDN)).toBe(true);
     const [row] = await store.claim(10);
     expect(row).toMatchObject({ state: 'ending', targets: [target], keepCopy: false });
     await store.retry(one.id, row!.attempts);
@@ -705,6 +739,7 @@ describePg('the clock (Postgres)', () => {
     const one = story();
     await store.begin(one, 'key');
     await store.endAll(ALICE);
+    await pool.query('UPDATE pod_stories SET next_at = now()');
     const [first] = await store.claim(10);
     // The record came while the first try was at work: finishing that try doesn't drop the new one.
     await store.takeBack(one, 'key');

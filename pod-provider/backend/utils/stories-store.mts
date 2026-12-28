@@ -29,7 +29,7 @@ export interface StoryRow {
   key: string;
   blob: AtBlob | null;
   mediaUrl: string | null;
-  /** null until the story was sent to the fediverse (an empty list when no server there shows it). */
+  /** null until the story goes to the fediverse (an empty list when no server there shows it). Kept before it goes. */
   targets: StoryTarget[] | null;
   /** Whether the author's private copy stays once the story is down. */
   keepCopy: boolean;
@@ -45,6 +45,13 @@ export interface LiveStory {
 const SCHEMA_LOCK = 734_221_911;
 /** How long a claimed row is left alone: longer than one try at it can take. */
 const LEASE_SECONDS = 300;
+/**
+ * When a story that is taken down is worked on: now when it was at rest (up and sent, so next due at its end), else a
+ * minute from now at most. That leaves whoever is posting or sending it the time to finish, and to say so (`takeBack`,
+ * `sent`), which makes it due at once.
+ */
+const END_AT = `CASE WHEN next_at >= expires_at THEN now()
+                     ELSE GREATEST(now(), LEAST(next_at, now() + interval '1 minute')) END`;
 /** A story whose posting never finished (the server stopped) is cleaned up after this. */
 const POSTING_LIMIT_SECONDS = 600;
 
@@ -159,15 +166,30 @@ export class StoriesStore {
     );
   }
 
-  /** The story went to the fediverse: nothing more to do until it expires. */
-  async sent(id: string, targets: StoryTarget[], mediaUrl: string | null): Promise<void> {
-    await this.pool.query(
+  /**
+   * The story is about to go to these servers: kept first, so that whoever takes it down knows them. False when it was
+   * taken down meanwhile, and then it must not go.
+   */
+  async sending(id: string, targets: StoryTarget[]): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE pod_stories
+          SET targets = $2::jsonb, next_at = GREATEST(next_at, now() + interval '1 minute')
+        WHERE id = $1 AND state = 'live'`,
+      [id, JSON.stringify(targets)]
+    );
+    return rowCount === 1;
+  }
+
+  /** The story went to the fediverse: nothing more to do until it expires. False when its row is gone already. */
+  async sent(id: string, targets: StoryTarget[], mediaUrl: string | null): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
       `UPDATE pod_stories
           SET targets = $2::jsonb, media_url = $3, attempts = 0,
               next_at = CASE WHEN state = 'live' THEN expires_at ELSE now() END
         WHERE id = $1`,
       [id, JSON.stringify(targets), mediaUrl]
     );
+    return rowCount === 1;
   }
 
   /** Takes a story down as soon as possible. False when the author has no such story up. */
@@ -175,10 +197,7 @@ export class StoriesStore {
     const { rowCount } = await this.pool.query(
       `UPDATE pod_stories
           SET state = 'ending', keep_copy = keep_copy AND $3, attempts = attempts + 1,
-              -- One being sent right now is taken down once that is done (sent and retry set the time again), so that
-              -- the servers it went to are known.
-              next_at = CASE WHEN state = 'live' AND targets IS NULL
-                             THEN GREATEST(now(), LEAST(next_at, now() + interval '1 minute')) ELSE now() END
+              next_at = ${END_AT}
         WHERE id = $1 AND author = $2`,
       [id, author, keepCopy]
     );
@@ -188,7 +207,7 @@ export class StoriesStore {
   /** The account is being deleted: everything it has up comes down. */
   async endAll(author: string): Promise<void> {
     await this.pool.query(
-      `UPDATE pod_stories SET state = 'ending', attempts = attempts + 1, next_at = now() WHERE author = $1`,
+      `UPDATE pod_stories SET state = 'ending', attempts = attempts + 1, next_at = ${END_AT} WHERE author = $1`,
       [author]
     );
   }

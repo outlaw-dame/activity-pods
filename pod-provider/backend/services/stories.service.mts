@@ -82,6 +82,8 @@ const { MoleculerError } = moleculer.Errors;
 const TICK_MS = 15_000;
 const ROWS_PER_TICK = 10;
 const PRUNE_MS = 60 * 60 * 1000;
+/** How long a second request for the same file waits for the first: as long as a video can take to be made ready. */
+const POSTING_WAIT_MS = 170_000;
 const MAX_LIVE = 100;
 const MAX_PEOPLE = 100;
 const MAX_PAGE = 50;
@@ -129,6 +131,7 @@ interface StoriesThis {
   ticking: boolean;
   prunedAt: number;
   requireStore: () => StoriesStore;
+  postedAlready: (author: string, file: string) => Promise<LiveStory | null>;
   account: (ctx: ApiContext, reads?: boolean) => Promise<string>;
   systemOpts: (account: string) => CallOpts;
   container: (account: string, create: boolean) => Promise<string>;
@@ -301,7 +304,7 @@ const StoriesService = {
         if (!checked.ok) throw invalid(checked.reason);
         const file = await readableOwnFile(ctx, ctx.params.media, author);
         // An app that didn't get its answer sends the same file again: the story is up already.
-        const already = (await store.liveOf([author])).find(({ story }) => story.file === file);
+        const already = await this.postedAlready(author, file);
         if (already) return view(already);
         await enforceUserRateLimit(ctx, 'stories_post', author, this.logger);
         if ((await store.count(author)) >= MAX_LIVE) {
@@ -337,7 +340,12 @@ const StoriesService = {
           expiresAt: new Date(now + STORY_LIFETIME_MS).toISOString()
         };
 
-        await store.begin(story, crypto.randomBytes(32).toString('base64url'));
+        if (!(await store.begin(story, crypto.randomBytes(32).toString('base64url')))) {
+          // The same file came twice at once: this one waits for the other's answer.
+          const posted = await this.postedAlready(author, file);
+          if (posted) return view(posted);
+          throw new MoleculerError('This story could not be posted. Try again', 503, 'Unavailable');
+        }
         let blob: AtBlob;
         try {
           await this.broker.call(
@@ -398,7 +406,7 @@ const StoriesService = {
           .map(row => row.followed?.value)
           .filter((uri): uri is string => typeof uri === 'string' && uri !== account && !hidden.has(uri));
         const people = new Map<string, LiveStory[]>();
-        for (const live of await store.liveOf(authors)) {
+        for (const live of await store.liveOf(authors, MAX_PEOPLE)) {
           people.set(live.story.author, [...(people.get(live.story.author) ?? []), live]);
         }
         const newest = (items: LiveStory[]) => items[items.length - 1]!.story.createdAt;
@@ -552,6 +560,18 @@ const StoriesService = {
     requireStore(this: StoriesThis) {
       if (!this.store) throw new MoleculerError('Stories are not available on this provider', 503, 'Unavailable');
       return this.store;
+    },
+
+    /** The story that this file is already, once it is up; null when it isn't one, or its posting failed. */
+    async postedAlready(this: StoriesThis, author: string, file: string) {
+      const store = this.requireStore();
+      const end = Date.now() + POSTING_WAIT_MS;
+      for (;;) {
+        const found = await store.ofFile(author, file);
+        if (found !== 'posting') return found;
+        if (Date.now() >= end) throw new MoleculerError('This story is still being posted', 503, 'Unavailable');
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
     },
 
     async account(this: StoriesThis, ctx: ApiContext, reads = false) {

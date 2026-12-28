@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS pod_stories (
 );
 CREATE INDEX IF NOT EXISTS pod_stories_next ON pod_stories (next_at);
 CREATE INDEX IF NOT EXISTS pod_stories_author ON pod_stories (author, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS pod_stories_file ON pod_stories (author, (story->>'file')) WHERE state <> 'ending';
 CREATE TABLE IF NOT EXISTS pod_story_seen (
   account TEXT NOT NULL,
   author TEXT NOT NULL,
@@ -76,6 +77,18 @@ CREATE INDEX IF NOT EXISTS pod_story_seen_to ON pod_story_seen (seen_to);
 `;
 
 type Row = Record<string, unknown>;
+
+const LIVE_COLUMNS = `story, media_url, blob->>'mimeType' AS mime_type`;
+/** The most stories in one read; past it, the newest are kept. */
+const MAX_ROWS = 3000;
+
+function liveStoryOf(row: Row): LiveStory {
+  return {
+    story: row.story as Story,
+    mediaUrl: (row.media_url as string | null) ?? null,
+    mimeType: (row.mime_type as string | null) ?? null
+  };
+}
 
 function rowOf(row: Row): StoryRow {
   return {
@@ -111,12 +124,15 @@ export class StoriesStore {
     }
   }
 
-  async begin(story: Story, key: string): Promise<void> {
-    await this.pool.query(
+  /** False when this file is a story already, up or being posted: one file is one story at a time. */
+  async begin(story: Story, key: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
       `INSERT INTO pod_stories (id, author, state, story, key, created_at, expires_at, next_at)
-       VALUES ($1, $2, 'posting', $3::jsonb, $4, $5, $6, now() + make_interval(secs => ${POSTING_LIMIT_SECONDS}))`,
+       VALUES ($1, $2, 'posting', $3::jsonb, $4, $5, $6, now() + make_interval(secs => ${POSTING_LIMIT_SECONDS}))
+       ON CONFLICT (author, (story->>'file')) WHERE state <> 'ending' DO NOTHING`,
       [story.id, story.author, JSON.stringify(story), key, story.createdAt, story.expiresAt]
     );
+    return rowCount === 1;
   }
 
   /** The story is on ATProto: it is up, and next goes to the fediverse. False when it was taken back meanwhile. */
@@ -208,20 +224,31 @@ export class StoriesStore {
     return rows[0] ? rowOf(rows[0]) : null;
   }
 
-  /** The live stories of these authors, oldest first. */
-  async liveOf(authors: string[]): Promise<LiveStory[]> {
+  /** The story that this file is: up, still being posted, or null when it is neither. */
+  async ofFile(author: string, file: string): Promise<LiveStory | 'posting' | null> {
+    const { rows } = await this.pool.query(
+      `SELECT ${LIVE_COLUMNS}, state FROM pod_stories
+        WHERE author = $1 AND story->>'file' = $2 AND state <> 'ending' AND expires_at > now()`,
+      [author, file]
+    );
+    if (!rows[0]) return null;
+    return rows[0].state === 'posting' ? 'posting' : liveStoryOf(rows[0]);
+  }
+
+  /** The live stories of those of these authors who posted last, oldest story first. */
+  async liveOf(authors: string[], people = 100): Promise<LiveStory[]> {
     if (authors.length === 0) return [];
     const { rows } = await this.pool.query(
-      `SELECT story, media_url, blob->>'mimeType' AS mime_type FROM pod_stories
-        WHERE author = ANY($1::text[]) AND state = 'live' AND expires_at > now()
-        ORDER BY created_at LIMIT 1000`,
-      [authors]
+      `WITH up AS (
+         SELECT ${LIVE_COLUMNS}, author, created_at FROM pod_stories
+          WHERE author = ANY($1::text[]) AND state = 'live' AND expires_at > now()
+       ), latest AS (
+         SELECT author FROM up GROUP BY author ORDER BY max(created_at) DESC LIMIT $2
+       )
+       SELECT * FROM up WHERE author IN (SELECT author FROM latest) ORDER BY created_at DESC LIMIT ${MAX_ROWS}`,
+      [authors, people]
     );
-    return rows.map(row => ({
-      story: row.story as Story,
-      mediaUrl: (row.media_url as string | null) ?? null,
-      mimeType: (row.mime_type as string | null) ?? null
-    }));
+    return rows.map(liveStoryOf).reverse();
   }
 
   /** How many stories the author has up or on their way. */

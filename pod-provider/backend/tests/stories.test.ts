@@ -353,7 +353,8 @@ describe('the Stories API', () => {
       servers: { among: jest.fn(async (hosts: string[]) => new Set(hosts.filter(host => host !== 'masto.example'))) },
       store: {
         count: jest.fn(async () => 0),
-        begin: jest.fn(async () => undefined),
+        begin: jest.fn(async () => true),
+        ofFile: jest.fn(async () => null),
         publish: jest.fn(async () => true),
         sent: jest.fn(async () => undefined),
         end: jest.fn(async () => true),
@@ -405,12 +406,18 @@ describe('the Stories API', () => {
     expect(service.store.publish).toHaveBeenCalledWith(posted.id, blob(), null);
   });
 
-  test('sending the same file again answers with the story that is up', async () => {
+  test('the same file sent again gets the story that is up, also while the first is still being posted', async () => {
     const live = { story: story(), mediaUrl: CDN, mimeType: 'image/jpeg' };
-    const { service, run } = setup({ liveOf: { [ALICE]: [live] } });
-    const again = await run('post', { type: 'image', media: FILE, alt: 'Waves' }).answer;
-    expect(again.id).toBe(live.story.id);
+    const again = { type: 'image', media: FILE, alt: 'Waves' };
+    const { service, run } = setup();
+    service.store.ofFile.mockResolvedValueOnce('posting').mockResolvedValueOnce(live);
+    expect((await run('post', again).answer).id).toBe(live.story.id);
     expect(service.store.begin).not.toHaveBeenCalled();
+    // Both looked before either was there: only one of them posts.
+    service.store.begin.mockResolvedValueOnce(false);
+    service.store.ofFile.mockResolvedValueOnce(null).mockResolvedValueOnce(live);
+    expect((await run('post', again).answer).id).toBe(live.story.id);
+    expect(service.repo.put).not.toHaveBeenCalled();
   });
 
   test('a picture of another size, another account’s file and an app without the right are refused first', async () => {
@@ -669,6 +676,31 @@ describePg('the clock (Postgres)', () => {
     expect(row).toMatchObject({ state: 'ending', targets: [target], keepCopy: false });
     await store.retry(one.id, row!.attempts);
     expect(await claimed()).toEqual([]);
+  });
+
+  test('one file is one story until it comes down', async () => {
+    const [one, same] = [story(), story()];
+    expect(await Promise.all([store.begin(one, 'key'), store.begin(same, 'key')])).toEqual(
+      expect.arrayContaining([true, false])
+    );
+    expect(await store.ofFile(ALICE, FILE)).toBe('posting');
+    const [row] = (await pool.query('SELECT id FROM pod_stories')).rows;
+    await store.publish(String(row!.id), blob(), CDN);
+    expect(await store.ofFile(ALICE, FILE)).toMatchObject({ mediaUrl: CDN });
+    await store.end(String(row!.id), ALICE, false);
+    expect(await store.ofFile(ALICE, FILE)).toBeNull();
+    expect(await store.begin(story(), 'key')).toBe(true);
+  });
+
+  test('with more people than fit, those who posted last are the ones shown', async () => {
+    const early = story({ author: BOB, createdAt: new Date(Date.now() - 60_000).toISOString() });
+    const late = story();
+    for (const one of [late, early]) {
+      await store.begin(one, 'key');
+      await store.publish(one.id, blob(), CDN);
+    }
+    expect((await store.liveOf([ALICE, BOB])).map(live => live.story.author)).toEqual([BOB, ALICE]);
+    expect((await store.liveOf([ALICE, BOB], 1)).map(live => live.story.author)).toEqual([ALICE]);
   });
 
   test('what was seen only moves forward, and never past now', async () => {

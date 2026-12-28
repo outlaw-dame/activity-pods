@@ -507,7 +507,9 @@ const StoriesService = {
           'Cache-Control': 'private, max-age=3600',
           'Content-Disposition': 'inline'
         };
-        ctx.meta.$responseType = mimeType;
+        // Never the type an upload claimed for itself: a page served from here would run as the Pod's own.
+        const videoType = /^video\/[\w.+-]+$/u.test(mimeType) ? mimeType : 'application/octet-stream';
+        ctx.meta.$responseType = story.type === 'image' ? 'image/jpeg' : videoType;
         if (range === false) {
           ctx.meta.$statusCode = 416;
           ctx.meta.$responseHeaders = { ...headers, 'Content-Range': `bytes */${size}` };

@@ -582,6 +582,19 @@ describe('the Stories API', () => {
     });
   });
 
+  test('a picture is served as a picture, whatever its upload said it was', async () => {
+    const { service, run } = setup({
+      answers: {
+        'ldp.resource.get': { 'semapps:localPath': path.join(uploads, 'beach.jpg'), 'semapps:mimeType': 'text/html' }
+      }
+    });
+    const live = row();
+    service.store.live.mockResolvedValue(live);
+    const { ctx, answer } = run('media', { id: live.story.id });
+    (await answer).destroy();
+    expect(ctx.meta.$responseType).toBe('image/jpeg');
+  });
+
   test('an app that may post but not read what was posted gets no past stories', async () => {
     const { run } = setup({
       answers: {

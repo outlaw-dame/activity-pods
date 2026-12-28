@@ -1,4 +1,7 @@
-import { requireLegacyWholeRegistrationAuthorization } from '../utils/sai-v23-policy.mts';
+import {
+  isLegacyWholeRegistrationAuthorization,
+  requireLegacyWholeRegistrationAuthorization
+} from '../utils/sai-v23-policy.mts';
 import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
@@ -326,7 +329,9 @@ export const DataAuthorizationsService = {
         if (containerUri) {
           const others = arrayOf(await ctx.call('data-authorizations.getForApp', { appUri, podOwner })) as LdResource[];
           for (const other of others) {
-            if (!other || other.id === res.oldData.id) continue;
+            // Only whole-registration grants give container-wide rights; a selected-instance one (migration imports)
+            // covers single resources and justifies none of them.
+            if (!other || other.id === res.oldData.id || !isLegacyWholeRegistrationAuthorization(other)) continue;
             if (
               other['interop:hasDataRegistration'] !== containerUri &&
               other['interop:registeredShapeTree'] !== shapeTreeUri

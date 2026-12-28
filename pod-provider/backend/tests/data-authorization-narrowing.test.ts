@@ -235,6 +235,19 @@ describe('removing one grant of an app on a data registration', () => {
     expect(f.removed).toEqual([]);
   });
 
+  test("a selected-instance grant on it doesn't keep container-wide modes", async () => {
+    const f = removeGrant([
+      {
+        ...existing,
+        id: `${owner}/data/auth-selected`,
+        'interop:scopeOfAuthorization': 'interop:SelectedFromRegistry',
+        'interop:hasDataInstance': `${owner}/data/as/note/1`
+      }
+    ]);
+    await f.run();
+    expect(f.removed[0]?.user).toMatchObject({ read: true, write: true });
+  });
+
   test('removes every mode when it was the only grant', async () => {
     const f = removeGrant([]);
     await f.run();

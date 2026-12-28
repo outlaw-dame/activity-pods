@@ -21,7 +21,7 @@ export interface ProviderUsage {
     /** The last 30 days (UTC); a server from before they were kept leaves them out. */
     days?: ({ at: string; sent: number; received: number } | null)[];
     /** The parts of the totals above; null for a server that couldn't tell. */
-    sources?: { pods: UsageOfSource; federation: UsageOfSource | null };
+    sources?: { pods: UsageOfSource; federation: UsageOfSource | null; cdn?: UsageOfSource | null };
   } | null;
   storage: {
     measuredAt: string;

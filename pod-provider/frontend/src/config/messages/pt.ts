@@ -105,7 +105,7 @@ export default {
         since_total: '%{size} desde %{date}',
         top_pods: 'Maiores nas últimas 24 horas',
         bandwidth_scope:
-          'O tráfego do servidor de federação é de todos os Pods juntos, por isso os Pods acima mostram apenas o que este servidor transferiu.',
+          'O tráfego do servidor de federação e da CDN é de todos os Pods juntos, por isso os Pods acima mostram apenas o que este servidor transferiu.',
         storage_detail: 'Medido %{ago}. O disco de %{total} deste servidor está %{percent} cheio.',
         storage_scope:
           'A mídia da CDN é armazenada uma única vez, não importa quantos Pods a usem, por isso entra em "Todo o resto".',

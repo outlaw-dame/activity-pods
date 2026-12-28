@@ -7,7 +7,7 @@ import SurfaceCard from '../../layout/SurfaceCard';
 import { colors } from '../../config/tokens';
 import { dashboardApi } from './dashboardApi';
 import { chartPaths, formatBytes, formatShare, sumOfDays } from '../../utils/providerUsage';
-import type { History, PodUsage } from '../../utils/providerUsage';
+import type { History, PodUsage, UsageOfSource } from '../../utils/providerUsage';
 import { timeAgo } from '../../utils/timeAgo';
 
 const PURPLE = { chart: colors.chartPurple, line: colors.chartPurpleLine, text: colors.chartPurpleText };
@@ -273,6 +273,7 @@ const UsageCards = () => {
       levels: most > 0 ? [1, 0.5].map(at => ({ at, label: size(most * at) })) : []
     };
   };
+  const dayAndMonth = (part?: UsageOfSource | null) => (part ? [part.day, part.month] : null);
   const sizeOf = (value: number | null) => (value === null ? null : [value]);
   const days = bandwidth?.days;
   const month = days && sumOfDays(days);
@@ -322,15 +323,9 @@ const UsageCards = () => {
               <Sources
                 columns={[t('column_day'), t('column_month')]}
                 rows={[
-                  { name: t('source_pods'), values: [bandwidth.sources.pods.day, bandwidth.sources.pods.month] },
-                  {
-                    name: t('source_federation'),
-                    values: bandwidth.sources.federation && [
-                      bandwidth.sources.federation.day,
-                      bandwidth.sources.federation.month
-                    ]
-                  },
-                  { name: t('source_cdn'), values: null }
+                  { name: t('source_pods'), values: dayAndMonth(bandwidth.sources.pods) },
+                  { name: t('source_federation'), values: dayAndMonth(bandwidth.sources.federation) },
+                  { name: t('source_cdn'), values: dayAndMonth(bandwidth.sources.cdn) }
                 ]}
               />
             )}

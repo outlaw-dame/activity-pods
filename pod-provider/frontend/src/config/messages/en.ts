@@ -100,7 +100,7 @@ export default {
         since_total: '%{size} since %{date}',
         top_pods: 'Most in the last 24 hours',
         bandwidth_scope:
-          'What the federation server moves is for all Pods together, so the Pods above show only what this server moved.',
+          'What the federation server and the CDN move is for all Pods together, so the Pods above show only what this server moved.',
         storage_detail: "Measured %{ago}. This server's %{total} disk is %{percent} full.",
         storage_scope: 'Media for the CDN is stored once, however many Pods use it, so it is part of everything else.',
         storage_scope_uploads:

@@ -14,6 +14,7 @@
 import sanitizeHtml from 'sanitize-html';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hasActorType, normalizeLinkMetadata, normalizeNoteMetadata } from './actor-metadata.mts';
+import { orderAttachments } from './actor-attachment-order.mts';
 import { escapeHtml, isProfilePageEnabled, relMeAnchor } from './actor-profile-fields.mts';
 
 type JsonRecord = Record<string, unknown>;
@@ -150,7 +151,7 @@ export function createProfilePage({
       if (!actor || !hasActorType(actor)) return false;
       const { id, '@id': atId } = actor as JsonRecord;
       if ((id ?? atId) !== actorUri) return false;
-      html = renderProfilePage(actor as JsonRecord, actorUri);
+      html = renderProfilePage(orderAttachments(actor as JsonRecord), actorUri);
     } catch (error) {
       // A private or missing profile is an ordinary answer, and the gateway gives it.
       const code = Number((error as { code?: unknown } | null)?.code);

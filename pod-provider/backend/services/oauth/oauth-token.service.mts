@@ -308,7 +308,7 @@ export const OauthTokenService = {
       }
       // A sign-in from before the owner's password reset or change ends here, with every renewal of it.
       if (await oauthSignInEnded((action, params) => ctx.call(action, params), rotated.canonicalAccountId,
-        rotated.familyCreatedAt)) {
+        rotated.familyCreatedAt, { fresh: true })) {
         await ctx.call('oauth-refresh-session.revokeFamily', { familyId: rotated.familyId });
         throw new MoleculerError('The account signed every app out after this sign-in', 400, 'INVALID_GRANT');
       }

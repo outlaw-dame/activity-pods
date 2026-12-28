@@ -19,7 +19,7 @@ type Call = (action: string, params: Record<string, unknown>) => Promise<unknown
 
 /** A broker call that answers the fence query and records everything else. */
 function broker(fenceAtMs: number | null, extra: Record<string, (params: Record<string, unknown>) => unknown> = {}) {
-  const calls: Array<[string, Record<string, unknown>]> = [];
+  const calls: [string, Record<string, unknown>][] = [];
   const call: Call = async (action, params) => {
     calls.push([action, params]);
     if (action === 'triplestore.query') {
@@ -41,6 +41,19 @@ describe('the sign-in fence for ATProto OAuth', () => {
     expect(await oauthSignInEnded(call, WEBID, AFTER)).toBe(false);
     clearSignInFenceCache();
     expect(await oauthSignInEnded(broker(null).call, WEBID, BEFORE)).toBe(false);
+  });
+
+  test('a fresh read ignores a fence cached before the reset', async () => {
+    let fenceAtMs = 0;
+    const call: Call = async action => {
+      if (action !== 'triplestore.query') throw new Error(action);
+      return fenceAtMs ? [{ fencedAt: { value: new Date(fenceAtMs).toISOString() } }] : [];
+    };
+    expect(await oauthSignInEnded(call, WEBID, BEFORE)).toBe(false);
+    fenceAtMs = RESET_AT_MS;
+    // The cached answer is still the old one for a few seconds; an exchange reads the fence again.
+    expect(await oauthSignInEnded(call, WEBID, BEFORE)).toBe(false);
+    expect(await oauthSignInEnded(call, WEBID, BEFORE, { fresh: true })).toBe(true);
   });
 
   test('an unknown sign-in time or account counts as ended; a failed read is thrown', async () => {

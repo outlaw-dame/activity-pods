@@ -4,8 +4,9 @@
  * the OAuth issuer did not check the fence, so an app signed in with a stolen password kept renewing.
  *
  * A sign-in starts at the owner's approval: an authorization code's creation, kept through every renewal of the
- * refresh family it starts. An access token is judged by when it was issued. The fence is cached per WebID for a
- * few seconds, as middlewares/oidc-token-fence.mts does, because the token check runs on every app request.
+ * refresh family it starts. An access token is judged by when it was issued. For that check, which runs on every app
+ * request, the fence is cached per WebID for a few seconds, as middlewares/oidc-token-fence.mts does; an access token
+ * from before a reset then stops within those seconds and never comes back. Exchanges read it fresh.
  */
 import moleculer from 'moleculer';
 import { predatesFence, signInFenceAt } from './credential-fence.mts';
@@ -32,14 +33,20 @@ export function clearSignInFenceCache(): void {
   cache.clear();
 }
 
-/** Whether a sign-in started at signedInAtSeconds is at or before the fence (or its time is unknown). */
+/**
+ * Whether a sign-in started at signedInAtSeconds is at or before the fence (or its time is unknown).
+ * `fresh` reads the fence without the cache. Code exchanges and renewals use it: a token they issue gets a new
+ * issue time, so a stale cached answer there would outlive the reset for that token's whole lifetime.
+ */
 export async function oauthSignInEnded(
   call: TriplestoreCall,
   webId: string,
-  signedInAtSeconds: unknown
+  signedInAtSeconds: unknown,
+  { fresh = false }: { fresh?: boolean } = {}
 ): Promise<boolean> {
   if (typeof webId !== 'string' || webId.length === 0) return true;
-  return predatesFence(signedInAtSeconds, await cachedSignInFenceAt(call, webId));
+  const fenceAt = fresh ? await signInFenceAt(call, webId) : await cachedSignInFenceAt(call, webId);
+  return predatesFence(signedInAtSeconds, fenceAt);
 }
 
 /** Refuses the exchange of a sign-in that the owner's password reset or change ended. */
@@ -48,7 +55,7 @@ export async function requireOAuthSignInAfterFence(
   webId: string,
   signedInAtSeconds: unknown
 ): Promise<void> {
-  if (await oauthSignInEnded(call, webId, signedInAtSeconds)) {
+  if (await oauthSignInEnded(call, webId, signedInAtSeconds, { fresh: true })) {
     throw new MoleculerError('The account signed every app out after this sign-in', 400, 'INVALID_GRANT');
   }
 }

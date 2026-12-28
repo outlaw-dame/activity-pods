@@ -67,7 +67,7 @@
  * { curatorWebId, packUri, change } is emitted after every change (created, updated, members, member-answer,
  * deleted), and `starter-packs.verifiedMembers` { packUri } gives the members to publish.
  *
- * Owner API, under /api/dashboard/starter-packs (the signed-in owner, ctx.meta.webId):
+ * Owner API, under /api/dashboard/starter-packs (the signed-in owner, or an app that may post for them, see requireOwner):
  *   GET    /                      my packs
  *   POST   /                      create { name, description?, avatar?, banner?, topic?, language?, sensitive?,
  *                                  discoverable?, feeds?, members? }
@@ -93,6 +93,7 @@ import moleculer from 'moleculer';
 import { ActivitiesHandlerMixin, ACTIVITY_TYPES } from '@semapps/activitypub';
 import { ControlledContainerMixin, getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { POST_OUTBOX } from '../lib/app-outbox-rights.mts';
 import { idOf, isObject, isOnActorPod, isSparqlSafeIri, sameIri, sameOrigin, typesOf } from '../lib/actor-binding.mts';
 import {
   AS,
@@ -338,7 +339,7 @@ interface Methods {
   localOrigin(): string | null;
   isLocal(uri: string): boolean;
   podOwnerOf(uri: string): string | null;
-  requireWebId(ctx: StarterPacksContext): string;
+  requireOwner(ctx: StarterPacksContext): Promise<string>;
   rateLimit(ctx: StarterPacksContext, webId: string): Promise<void>;
   inputError(error: unknown): never;
   lockRedis(): Promise<LockRedis>;
@@ -1387,7 +1388,7 @@ export const StarterPacksService = {
 
     listMine: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         const uris = await this.listPackUris(ctx, webId);
         const packs = (await Promise.all(uris.map(uri => this.readPack(ctx, uri)))).filter(
           (pack): pack is StarterPack => Boolean(pack) && sameIri(pack!.curator, webId)
@@ -1400,7 +1401,7 @@ export const StarterPacksService = {
 
     getMine: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         const pack = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return { data: packForOwner(pack, await this.listMembers(ctx, pack)) };
       }
@@ -1415,7 +1416,7 @@ export const StarterPacksService = {
      */
     viewPack: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const viewer = this.requireWebId(ctx);
+        const viewer = await this.requireOwner(ctx);
         const uri = normalizePackAddress(ctx.params.uri, this.localOrigin());
         if (!uri) {
           throw httpError('uri must be the address of a starter pack', 400, 'VALIDATION_ERROR', { field: 'uri' });
@@ -1449,7 +1450,7 @@ export const StarterPacksService = {
 
     createPack: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         let metadata: Partial<StarterPackMetadata>;
         let actorUris: string[] = [];
         try {
@@ -1540,7 +1541,7 @@ export const StarterPacksService = {
 
     updatePack: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         let changes: Partial<StarterPackMetadata>;
         try {
           changes = prepareMetadata(ctx.params, webId, { partial: true, allowedExtra: ['id'] });
@@ -1592,7 +1593,7 @@ export const StarterPacksService = {
 
     removePack: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         await this.rateLimit(ctx, webId);
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
@@ -1642,7 +1643,7 @@ export const StarterPacksService = {
 
     addMembersToPack: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         let actorUris: string[];
         try {
           actorUris = normalizeActorUris(ctx.params, this.localOrigin());
@@ -1689,7 +1690,7 @@ export const StarterPacksService = {
 
     removeMembersFromPack: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         let actorUris: string[];
         try {
           actorUris = normalizeActorUris(ctx.params, this.localOrigin());
@@ -1747,7 +1748,7 @@ export const StarterPacksService = {
 
     featuringMe: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         const [authorizations, requests] = await Promise.all([
           this.findAuthorizations(ctx, webId),
           this.findRequests(ctx, webId)
@@ -1776,7 +1777,7 @@ export const StarterPacksService = {
 
     listRequests: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         const rows = this.consentRows(await this.findRequests(ctx, webId));
         const packUris = [...new Set(rows.map(row => row.pack).filter((uri): uri is string => Boolean(uri)))];
         const data = (
@@ -1801,7 +1802,7 @@ export const StarterPacksService = {
 
     acceptRequest: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         await this.rateLimit(ctx, webId);
         return this.memberAnswer(ctx, webId, ctx.params.packUri, 'accept');
       }
@@ -1809,7 +1810,7 @@ export const StarterPacksService = {
 
     declineRequest: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         await this.rateLimit(ctx, webId);
         return this.memberAnswer(ctx, webId, ctx.params.packUri, 'decline');
       }
@@ -1817,7 +1818,7 @@ export const StarterPacksService = {
 
     removeMe: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         await this.rateLimit(ctx, webId);
         const packUri = ctx.params.packUri;
         if (typeof packUri === 'string' && packUri.trim().startsWith('at://')) {
@@ -1865,7 +1866,7 @@ export const StarterPacksService = {
 
     getApproval: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         return { data: { approval: await this.approvalOf(ctx, webId) } };
       }
     },
@@ -1876,7 +1877,7 @@ export const StarterPacksService = {
      */
     setApproval: {
       async handler(this: Self, ctx: StarterPacksContext) {
-        const webId = this.requireWebId(ctx);
+        const webId = await this.requireOwner(ctx);
         const approval = ctx.params.approval;
         if (!(FEATURES_APPROVAL_VALUES as readonly unknown[]).includes(approval)) {
           throw httpError('approval must be automatic or manual', 400, 'VALIDATION_ERROR', { field: 'approval' });
@@ -2123,12 +2124,40 @@ export const StarterPacksService = {
       return username ? `${root}${username}` : null;
     },
 
-    requireWebId(this: Self, ctx: StarterPacksContext) {
-      const webId = ctx.meta.webId;
-      if (!webId || webId === 'anon' || webId === 'system' || !isSparqlSafeIri(webId) || !this.isLocal(webId)) {
+    /**
+     * The owner a call is for: the signed-in owner, or the person an app acts for (a Solid-OIDC token carries the
+     * app as webId and the person as impersonatedUser). A pack is published as its owner, and being in one is
+     * answered as them, so the app must be registered by that person and hold apods:PostOutbox; the refusal names
+     * the right. What follows runs as the owner, not as the app.
+     */
+    async requireOwner(this: Self, ctx: StarterPacksContext) {
+      const caller = ctx.meta.webId;
+      const impersonated = typeof ctx.meta.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
+      const owner = impersonated || caller;
+      if (!caller || caller === 'anon' || caller === 'system') throw httpError('Unauthorized', 401, 'UNAUTHORIZED');
+      if (!owner || !isSparqlSafeIri(owner) || !this.isLocal(owner)) {
         throw httpError('Unauthorized', 401, 'UNAUTHORIZED');
       }
-      return webId;
+      if (owner !== caller) {
+        const app = { appUri: caller, podOwner: owner };
+        let rights: unknown = [];
+        try {
+          if (await ctx.call('app-registrations.isRegistered', app)) {
+            rights = await ctx.call('access-authorizations.getSpecialRights', app);
+          }
+        } catch (error) {
+          this.logger.warn('[starter-packs] could not read the rights of an app', { error: (error as Error)?.message });
+          throw httpError('Could not check the application right now, try again later', 503, 'APP_RIGHTS_CHECK');
+        }
+        if (!Array.isArray(rights) || !rights.includes(POST_OUTBOX)) {
+          throw httpError('The application may not manage starter packs (apods:PostOutbox)', 403, 'FORBIDDEN', {
+            missingRight: POST_OUTBOX
+          });
+        }
+        ctx.meta.webId = owner;
+        ctx.meta.impersonatedUser = undefined;
+      }
+      return owner;
     },
 
     async rateLimit(this: Self, ctx: StarterPacksContext, webId: string) {

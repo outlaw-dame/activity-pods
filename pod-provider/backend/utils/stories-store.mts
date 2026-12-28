@@ -145,6 +145,20 @@ export class StoriesStore {
     return rowCount === 1;
   }
 
+  /**
+   * Posting didn't work out, or the story was taken down meanwhile: what was written of it comes down, copy included.
+   * The row is made again when the clock was already done with it, since the ATProto record can have come after that.
+   */
+  async takeBack(story: Story, key: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO pod_stories (id, author, state, story, key, keep_copy, created_at, expires_at, next_at)
+       VALUES ($1, $2, 'ending', $3::jsonb, $4, false, $5, $6, now())
+       ON CONFLICT (id) DO UPDATE SET state = 'ending', keep_copy = false,
+                                     attempts = pod_stories.attempts + 1, next_at = now()`,
+      [story.id, story.author, JSON.stringify(story), key, story.createdAt, story.expiresAt]
+    );
+  }
+
   /** The story went to the fediverse: nothing more to do until it expires. */
   async sent(id: string, targets: StoryTarget[], mediaUrl: string | null): Promise<void> {
     await this.pool.query(
@@ -160,7 +174,7 @@ export class StoriesStore {
   async end(id: string, author: string, keepCopy: boolean): Promise<boolean> {
     const { rowCount } = await this.pool.query(
       `UPDATE pod_stories
-          SET state = 'ending', keep_copy = keep_copy AND $3, attempts = 0,
+          SET state = 'ending', keep_copy = keep_copy AND $3, attempts = attempts + 1,
               -- One being sent right now is taken down once that is done (sent and retry set the time again), so that
               -- the servers it went to are known.
               next_at = CASE WHEN state = 'live' AND targets IS NULL
@@ -173,9 +187,10 @@ export class StoriesStore {
 
   /** The account is being deleted: everything it has up comes down. */
   async endAll(author: string): Promise<void> {
-    await this.pool.query(`UPDATE pod_stories SET state = 'ending', attempts = 0, next_at = now() WHERE author = $1`, [
-      author
-    ]);
+    await this.pool.query(
+      `UPDATE pod_stories SET state = 'ending', attempts = attempts + 1, next_at = now() WHERE author = $1`,
+      [author]
+    );
   }
 
   /**
@@ -211,8 +226,12 @@ export class StoriesStore {
     );
   }
 
-  async remove(id: string): Promise<void> {
-    await this.pool.query('DELETE FROM pod_stories WHERE id = $1', [id]);
+  /**
+   * The claimed row's story is down everywhere. When something was asked of it since the claim (each ask counts
+   * `attempts` up), the row stays for that.
+   */
+  async remove(id: string, attempts: number): Promise<void> {
+    await this.pool.query('DELETE FROM pod_stories WHERE id = $1 AND attempts = $2', [id, attempts]);
   }
 
   /** A live story by its id, for a server that has its key. */

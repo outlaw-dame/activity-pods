@@ -340,7 +340,8 @@ const StoriesService = {
           expiresAt: new Date(now + STORY_LIFETIME_MS).toISOString()
         };
 
-        if (!(await store.begin(story, crypto.randomBytes(32).toString('base64url')))) {
+        const key = crypto.randomBytes(32).toString('base64url');
+        if (!(await store.begin(story, key))) {
           // The same file came twice at once: this one waits for the other's answer.
           const posted = await this.postedAlready(author, file);
           if (posted) return view(posted);
@@ -363,12 +364,17 @@ const StoriesService = {
           await this.repo.put(session, SPARK_STORY, id, sparkRecord(story, blob));
         } catch (error) {
           // Whatever was written is taken back, now or by the clock. The file stays, so that the app can try again.
-          await store.end(id, author, false).catch(() => undefined);
+          await store.takeBack(story, key).catch(() => undefined);
           void this.tick();
           throw error;
         }
         const mediaUrl = await this.publicUrl(blob);
-        if (!(await store.publish(id, blob, mediaUrl))) throw notFound();
+        if (!(await store.publish(id, blob, mediaUrl))) {
+          // Taken down while it was being posted: the record written since then goes too.
+          await store.takeBack(story, key);
+          void this.tick();
+          throw notFound();
+        }
         // The rest needs nothing from the author, so it doesn't hold up the answer.
         void this.tick();
         ctx.meta.$statusCode = 201;
@@ -775,7 +781,7 @@ const StoriesService = {
       await this.deliver(deleteActivity(story), row.targets ?? []);
       // Without a blob it was never up: posting failed, and the app may try again with the same file.
       if (!row.keepCopy) await this.deleteCopy(story, row.blob === null);
-      await this.requireStore().remove(story.id);
+      await this.requireStore().remove(story.id, row.attempts);
     },
 
     async work(this: StoriesThis, row: StoryRow) {

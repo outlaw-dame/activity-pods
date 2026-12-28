@@ -358,6 +358,7 @@ describe('the Stories API', () => {
         publish: jest.fn(async () => true),
         sent: jest.fn(async () => undefined),
         end: jest.fn(async () => true),
+        takeBack: jest.fn(async () => undefined),
         endAll: jest.fn(async () => undefined),
         retry: jest.fn(async () => undefined),
         remove: jest.fn(async () => undefined),
@@ -438,7 +439,7 @@ describe('the Stories API', () => {
     const { service, calls, run } = setup();
     service.repo.put.mockRejectedValueOnce(Object.assign(new Error('not allowed'), { code: 422 }));
     await expect(run('post', { type: 'image', media: FILE, alt: 'x' }).answer).rejects.toMatchObject({ code: 422 });
-    expect(service.store.end).toHaveBeenCalledWith(expect.stringMatching(TID), ALICE, false);
+    expect(service.store.takeBack).toHaveBeenCalledWith(expect.objectContaining({ author: ALICE }), expect.any(String));
     expect(service.store.publish).not.toHaveBeenCalled();
     const failed = row({ state: 'ending', blob: null, keepCopy: false });
     await service.work(failed);
@@ -446,6 +447,13 @@ describe('the Stories API', () => {
       .filter(({ action }) => action === 'ldp.resource.delete')
       .map(({ params }) => params.resourceUri);
     expect(deleted).toEqual([failed.story.uri]);
+  });
+
+  test('a story taken down while it is being posted leaves nothing behind', async () => {
+    const { service, run } = setup();
+    service.store.publish.mockResolvedValueOnce(false);
+    await expect(run('post', { type: 'image', media: FILE, alt: 'x' }).answer).rejects.toMatchObject({ code: 404 });
+    expect(service.store.takeBack).toHaveBeenCalledTimes(1);
   });
 
   test('the row: people followed here, the newest first, without muted ones; what was opened is seen', async () => {
@@ -531,7 +539,7 @@ describe('the Stories API', () => {
     const { deliveryPlan } = calls.find(({ action }) => action === 'activitypub.outbox.enqueueDeliveryHandoff')!.params;
     expect(deliveryPlan.activity).toMatchObject({ type: 'Delete', object: { id: over.story.uri } });
     expect(calls.some(({ action }) => action === 'ldp.resource.delete')).toBe(false);
-    expect(service.store.remove).toHaveBeenCalledWith(over.story.id);
+    expect(service.store.remove).toHaveBeenCalledWith(over.story.id, over.attempts);
   });
 
   test('a step that fails is tried again and nothing is forgotten', async () => {
@@ -676,6 +684,22 @@ describePg('the clock (Postgres)', () => {
     expect(row).toMatchObject({ state: 'ending', targets: [target], keepCopy: false });
     await store.retry(one.id, row!.attempts);
     expect(await claimed()).toEqual([]);
+  });
+
+  test('taking a story back works after the clock has finished with it too', async () => {
+    const one = story();
+    await store.begin(one, 'key');
+    await store.endAll(ALICE);
+    const [first] = await store.claim(10);
+    // The record came while the first try was at work: finishing that try doesn't drop the new one.
+    await store.takeBack(one, 'key');
+    await store.remove(one.id, first!.attempts);
+    const [second] = await store.claim(10);
+    expect(second).toMatchObject({ state: 'ending', keepCopy: false });
+    await store.remove(one.id, second!.attempts);
+    expect(await claimed()).toEqual([]);
+    await store.takeBack(one, 'key');
+    expect(await claimed()).toEqual([{ id: one.id, state: 'ending', keep: false }]);
   });
 
   test('one file is one story until it comes down', async () => {

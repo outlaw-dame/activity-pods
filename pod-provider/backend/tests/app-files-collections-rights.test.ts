@@ -266,7 +266,8 @@ describe('files and collections an app can reach', () => {
     expect(s.wac.can(appA, COLLECTIONS, 'append')).toBe(true);
     expect(s.wac.can(appA, FILES, 'append')).toBe(true);
     expect(s.wac.can(appA, photo, 'write')).toBe(true);
-    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appA)).toBe(true);
+    // apods:ReadInbox gives nothing on the activities container (middlewares/app-control.mts reads them)
+    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appA) ?? false).toBe(false);
 
     // Making an authorization without apods:CreateCollection does not take it from the other one
     await approve(s, appA, ['apods:PostOutbox']);
@@ -274,7 +275,7 @@ describe('files and collections an app can reach', () => {
 
     await revoke(s, appA, ['apods:CreateCollection', 'apods:ReadInbox']);
     expect(s.wac.can(appA, COLLECTIONS, 'append')).toBe(false);
-    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appA)).toBe(false);
+    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appA) ?? false).toBe(false);
     // Still approved for something: it keeps its uploads
     expect(s.wac.can(appA, FILES, 'append')).toBe(true);
     expect(s.wac.can(appA, photo, 'write')).toBe(true);
@@ -400,5 +401,36 @@ describe('app groups', () => {
     );
     expect(podOwnerOfUri('https://host.example/pods/', 'https://host.example/other/alice')).toBe(null);
     expect(podOwnerOfUri(baseUrl, 'not a url')).toBe(null);
+  });
+});
+
+describe('activities an app can reach', () => {
+  test('apods:ReadInbox and apods:ReadOutbox give no read on the whole activities container', async () => {
+    const s = setup();
+    await approve(s, appA, ['apods:ReadInbox']);
+    await approve(s, appB, ['apods:ReadOutbox']);
+    expect(s.wac.can(appA, ACTIVITIES, 'read')).toBe(false);
+    expect(s.wac.can(appB, ACTIVITIES, 'read')).toBe(false);
+  });
+
+  test('the old read on every activity is taken off, unless a data grant on the container gives it', async () => {
+    const s = setup();
+    for (const app of [appA, appB]) {
+      s.wac.apply(ACTIVITIES, { default: { user: { uri: app, read: true } } }, true);
+      s.authorizations.push({ grantee: app, rights: ['apods:ReadInbox'] });
+    }
+    s.dataAuthorizations.push({ grantee: appB, registration: ACTIVITIES, modes: ['acl:Read'] });
+
+    await service.actions.reconcileAppRights(s.ctx({ podOwner: owner, appUri: appA }));
+    await service.actions.reconcileAppRights(s.ctx({ podOwner: owner, appUri: appB }));
+    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appA)).toBe(false);
+    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appB)).toBe(true);
+  });
+
+  test('an app left with only capability rights loses the old read too', async () => {
+    const s = setup();
+    s.wac.apply(ACTIVITIES, { default: { user: { uri: appA, read: true } } }, true);
+    await service.actions.reconcileAppRights(s.ctx({ podOwner: owner, appUri: appA }));
+    expect(s.wac.acl.get(`${ACTIVITIES}|d|read`)?.has(appA)).toBe(false);
   });
 });

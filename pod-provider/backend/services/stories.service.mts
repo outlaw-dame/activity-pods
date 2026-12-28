@@ -14,6 +14,8 @@
  * words already drawn on it: every app that shows stories takes that, so nothing has to be made for each of them. A
  * video of up to 60 seconds is made into an MP4 by the media pipeline. The file itself stays private.
  *
+ * One file is one story while it is up, so an app can safely send it again.
+ *
  * Posting writes the author's copy in their Pod, then the ATProto record, then answers; the other records and the
  * notices to fediverse servers follow. After 24 hours every one is taken down, with the public picture; the author's
  * copy stays for them. The clock is in Postgres (utils/stories-store.mts): each step is tried again until it is done,
@@ -299,6 +301,9 @@ const StoriesService = {
         const checked = checkStory(ctx.params);
         if (!checked.ok) throw invalid(checked.reason);
         const file = await readableOwnFile(ctx, ctx.params.media, author);
+        // An app that didn't get its answer sends the same file again: the story is up already.
+        const already = (await store.liveOf([author])).find(({ story }) => story.file === file);
+        if (already) return view(already);
         await enforceUserRateLimit(ctx, 'stories_post', author, this.logger);
         if ((await store.count(author)) >= MAX_LIVE) {
           throw new MoleculerError(`At most ${MAX_LIVE} stories can be up at once`, 429, 'TooManyStories');

@@ -405,6 +405,14 @@ describe('the Stories API', () => {
     expect(service.store.publish).toHaveBeenCalledWith(posted.id, blob(), null);
   });
 
+  test('sending the same file again answers with the story that is up', async () => {
+    const live = { story: story(), mediaUrl: CDN, mimeType: 'image/jpeg' };
+    const { service, run } = setup({ liveOf: { [ALICE]: [live] } });
+    const again = await run('post', { type: 'image', media: FILE, alt: 'Waves' }).answer;
+    expect(again.id).toBe(live.story.id);
+    expect(service.store.begin).not.toHaveBeenCalled();
+  });
+
   test('a picture of another size, another account’s file and an app without the right are refused first', async () => {
     const { service, run } = setup({
       answers: { 'app-registrations.isRegistered': true, 'access-authorizations.getSpecialRights': [] }

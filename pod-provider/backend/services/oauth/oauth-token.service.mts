@@ -5,6 +5,7 @@ import { SignJWT, importJWK, jwtVerify } from 'jose';
 import type { JWK } from 'jose';
 import { nowEpochSec, parseIntWithBounds, parseBoolean } from '../../utils/oauth-security.mts';
 import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
+import { oauthSignInEnded, requireOAuthSignInAfterFence } from '../../utils/oauth-sign-in-fence.mts';
 
 /** The parameters of the actions. */
 interface TokenParams {
@@ -52,10 +53,13 @@ interface CodeRecord {
   dpopJkt: string;
   codeChallenge: string;
   codeChallengeMethod: string;
+  createdAt?: number;
 }
 /** A rotated refresh token, as oauth-refresh-session.rotateRefreshToken returns it. */
 interface RotatedRefresh {
   refreshToken: string;
+  familyId: string;
+  familyCreatedAt?: number;
   did: string;
   canonicalAccountId: string;
   clientId: string;
@@ -201,6 +205,9 @@ export const OauthTokenService = {
             clientId:payload.client_id,scope:payload.scope,
             consentGrantId:grantId,oauthPgRevision:payload.oauth_pg_revision
           });
+          // A token issued at or before the owner's password reset or change is no longer good.
+          if(await oauthSignInEnded((action, params) => ctx.call(action, params),
+            String(payload.canonical_account_id||''), payload.iat))return {active:false};
           return {
             active: true,
             sub: payload.sub,
@@ -244,6 +251,10 @@ export const OauthTokenService = {
         throw new MoleculerError('PKCE verification failed', 400, 'PKCE_VERIFICATION_FAILED');
       }
 
+      // An approval from before the owner's password reset or change cannot start a sign-in after it.
+      await requireOAuthSignInAfterFence((action, params) => ctx.call(action, params), record.canonicalAccountId,
+        record.createdAt);
+
       const oauthPgRevision=await pgEpoch.current(ctx,record);
       // A code without the exact PG revision predates (or bypasses) the
       // recovery fence. Redeeming it cannot mint a new signed credential.
@@ -267,6 +278,8 @@ export const OauthTokenService = {
         scope: record.scope,
         consentGrantId:record.consentGrantId,
         ...(oauthPgRevision!==null?{oauthPgRevision}:{}),
+        ...(Number.isSafeInteger(record.createdAt)&&(record.createdAt as number)>0
+          ?{familyCreatedAt:record.createdAt}:{}),
         dpopJkt
       });
 
@@ -292,6 +305,12 @@ export const OauthTokenService = {
 
       if (rotated.clientId !== input.client_id) {
         throw new MoleculerError('refresh token client mismatch', 400, 'INVALID_GRANT');
+      }
+      // A sign-in from before the owner's password reset or change ends here, with every renewal of it.
+      if (await oauthSignInEnded((action, params) => ctx.call(action, params), rotated.canonicalAccountId,
+        rotated.familyCreatedAt, { fresh: true })) {
+        await ctx.call('oauth-refresh-session.revokeFamily', { familyId: rotated.familyId });
+        throw new MoleculerError('The account signed every app out after this sign-in', 400, 'INVALID_GRANT');
       }
 
       const token = await this.issueAccessToken({

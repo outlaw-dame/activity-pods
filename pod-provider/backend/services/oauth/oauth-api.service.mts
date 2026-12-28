@@ -502,19 +502,25 @@ export const OauthApiService = {
       );
     },
 
+    // RFC 7009: an app signs itself out by sending its refresh token as `token` (`refresh_token` is still taken).
+    // The answer is the same whether or not anything was revoked (section 2.2). A client_id that is sent must be
+    // the token's own, so one app cannot sign another out with a token it saw.
     async revoke(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const body = this.body(ctx);
-      if (!body.refresh_token) {
-        throw new MoleculerError('refresh_token is required', 400, 'INVALID_REQUEST');
+      const token = typeof body.token === 'string' && body.token ? body.token : body.refresh_token;
+      if (typeof token !== 'string' || !token) {
+        throw new MoleculerError('token is required', 400, 'INVALID_REQUEST');
       }
+      if (token.length < 10 || token.length > 4096) return { revoked: true };
 
       const info = await this.runSafely(() =>
-        ctx.call<{ familyId?: string } | null>('oauth-refresh-session.introspectRefreshToken', {
-          refreshToken: body.refresh_token
+        ctx.call<{ familyId?: string; clientId?: string } | null>('oauth-refresh-session.introspectRefreshToken', {
+          refreshToken: token
         })
       );
-      if (info && info.familyId) {
+      const clientId = typeof body.client_id === 'string' ? body.client_id : undefined;
+      if (info && info.familyId && (clientId === undefined || info.clientId === clientId)) {
         await this.runSafely(() =>
           ctx.call('oauth-refresh-session.revokeFamily', {
             familyId: info.familyId

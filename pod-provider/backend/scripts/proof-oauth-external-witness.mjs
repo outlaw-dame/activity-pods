@@ -354,6 +354,8 @@ async function mainTest(){
   };
   const pgCall=async(name,p)=>{
     if(name==='jwk.get')return {privateJwk,publicJwk};
+    // The account's sign-in fence (utils/oauth-sign-in-fence.mts): this proof raises none.
+    if(name==='triplestore.query')return [];
     if(name==='oauth-consent.get'){
       const r=await redis.get(consentKey);
       return r?JSON.parse(r):null;

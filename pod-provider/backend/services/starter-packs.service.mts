@@ -285,6 +285,7 @@ interface StarterPacksThis {
     consentSidecarUrl: string;
     consentSidecarToken: string;
     consentTimeoutMs: number;
+    originalsTimeoutMs: number;
     atprotoRecheckDelayMs: number;
     serverBlocksCacheMs: number;
     serverBlocksSweepMs: number;
@@ -411,7 +412,11 @@ interface Methods {
   ): Promise<{ curatorBlocks: boolean; blocksCurator: boolean }>;
   readRemotePack(uri: string): Promise<StarterPackView>;
   viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
-  originalsOf(actorUris: string[], mustKnow?: boolean): Promise<string[]>;
+  packAddresses(actorUris: string[]): Promise<string[]>;
+  originalOf(did: string): Promise<string | null>;
+  askOriginals(
+    accounts: string[]
+  ): Promise<{ originals: Record<string, unknown>; members: Record<string, unknown>; complete: boolean }>;
   checkConsent(actorUris: string[]): Promise<Map<string, true | string>>;
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
@@ -549,6 +554,8 @@ export const StarterPacksService = {
     consentSidecarUrl: sidecarBaseUrl(process.env, ['STARTER_PACKS_SIDECAR_URL', 'FOLLOWED_TAGS_SIDECAR_URL']),
     consentSidecarToken: process.env.SIDECAR_TOKEN || '',
     consentTimeoutMs: 15_000,
+    // Bridged accounts are looked up at their servers and at the bridge.
+    originalsTimeoutMs: 20_000,
     atprotoRecheckDelayMs: 2_000,
     // Domains the whole server blocks (the sidecar's moderation rules): read for every account added from elsewhere,
     // and checked every few minutes for new ones, whose accounts leave every pack. 0 turns the sweep off
@@ -1393,7 +1400,7 @@ export const StarterPacksService = {
         }
         await this.rateLimit(ctx, webId);
         await this.checkImages(ctx, webId, metadata!);
-        actorUris = await this.resolveLocalDids(ctx, await this.originalsOf(actorUris));
+        actorUris = await this.resolveLocalDids(ctx, await this.packAddresses(actorUris));
 
         // One creation at a time per curator, so that two cannot both pass the limit.
         return this.withLock(`curator:${webId}`, async () => {
@@ -1579,7 +1586,7 @@ export const StarterPacksService = {
           this.inputError(error);
         }
         await this.rateLimit(ctx, webId);
-        actorUris = await this.resolveLocalDids(ctx, await this.originalsOf(actorUris!));
+        actorUris = await this.resolveLocalDids(ctx, await this.packAddresses(actorUris!));
         const found = await this.resolveOwnPack(ctx, webId, ctx.params.id);
         return this.withPackLock(found.uri!, async () => {
           const pack = await this.packUnderLock(ctx, found.uri!);
@@ -1766,8 +1773,9 @@ export const StarterPacksService = {
           if (await this.revokeRemoteItem(ctx, curatorWebId, packUri, member, null)) return { left: true };
           // A fediverse account is in the pack as itself, and left as its bridged copy. When the copy cannot be looked
           // up now, the sidecar is told so and reports it again.
-          [member = memberDid] = await this.originalsOf([memberDid], true);
-          if (member === memberDid) return { left: false };
+          const own = await this.originalOf(memberDid);
+          if (!own) return { left: false };
+          member = own;
         }
         if (this.isLocal(member)) {
           // An account here: its own consent record goes too.
@@ -2871,41 +2879,59 @@ export const StarterPacksService = {
     },
 
     /**
-     * Someone's bridged copy on ATProto (Bridgy Fed) is the person's own ActivityPub account, so that they are asked
-     * and shown as themselves. The sidecar finds the copies; when it cannot just now, accounts stay as they are,
-     * or with `mustKnow` nothing is answered (503).
+     * The address each account goes into a pack by, from the sidecar: someone's bridged copy (Bridgy Fed) is the person's
+     * own account, asked and shown as themselves; someone whose server never answers pack requests is in it through
+     * their bridged account, when they have one. When the sidecar cannot look just now, accounts stay as they are.
      */
-    async originalsOf(this: Self, actorUris: string[], mustKnow = false) {
-      const dids = actorUris.filter(uri => isAtprotoMember(uri));
-      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
-      if (dids.length === 0 || !consentSidecarUrl || !consentSidecarToken) return actorUris;
-      let originals: Record<string, unknown> = {};
-      try {
-        const response = await fetch(`${consentSidecarUrl}/internal/starter-packs/originals`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
-          body: JSON.stringify({ accounts: dids }),
-          signal: AbortSignal.timeout(consentTimeoutMs)
-        });
-        if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
-        const body = (await response.json()) as { originals?: unknown; complete?: unknown } | null;
-        if (mustKnow && body?.complete !== true) throw new Error('not every account could be looked up');
-        if (body?.originals && typeof body.originals === 'object') originals = body.originals as typeof originals;
-      } catch (error) {
-        this.logger.warn('[starter-packs] could not look up bridged accounts', { error: (error as Error)?.message });
-        if (mustKnow) throw httpError('Could not look this account up right now', 503, 'STARTER_PACK_DID_LOOKUP');
+    async packAddresses(this: Self, actorUris: string[]) {
+      const elsewhere = actorUris.filter(uri => !this.isLocal(uri));
+      let addresses: Record<string, unknown> = {};
+      if (elsewhere.length > 0) {
+        try {
+          addresses = (await this.askOriginals(elsewhere)).members;
+        } catch (error) {
+          this.logger.warn('[starter-packs] could not look up bridged accounts', { error: (error as Error)?.message });
+        }
       }
       const out: string[] = [];
       for (const uri of actorUris) {
-        let own = uri;
+        let address = uri;
         try {
-          if (Object.hasOwn(originals, uri)) own = normalizeActorUri(originals[uri], this.localOrigin());
+          if (Object.hasOwn(addresses, uri)) address = normalizeActorUri(addresses[uri], this.localOrigin());
         } catch {
           // Not an address an account can have: the account stays as it is.
         }
-        if (!out.some(existing => sameIri(existing, own))) out.push(own);
+        if (!out.some(existing => sameIri(existing, address))) out.push(address);
       }
       return out;
+    },
+
+    /** The person's own account behind a bridged copy; null when it is none. Throws (503) when that is not known now. */
+    async originalOf(this: Self, did: string) {
+      try {
+        const { originals, complete } = await this.askOriginals([did]);
+        if (Object.hasOwn(originals, did)) return normalizeActorUri(originals[did], this.localOrigin());
+        if (!complete) throw new Error('not looked up');
+        return null;
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not look a bridged account up', { error: (error as Error)?.message });
+        throw httpError('Could not look this account up right now', 503, 'STARTER_PACK_DID_LOOKUP');
+      }
+    },
+
+    async askOriginals(this: Self, accounts: string[]) {
+      const { consentSidecarUrl, consentSidecarToken, originalsTimeoutMs } = this.settings;
+      if (!consentSidecarUrl || !consentSidecarToken) throw new Error('no sidecar token');
+      const response = await fetch(`${consentSidecarUrl}/internal/starter-packs/originals`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
+        body: JSON.stringify({ accounts }),
+        signal: AbortSignal.timeout(originalsTimeoutMs)
+      });
+      if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+      const body = (await response.json()) as Record<string, unknown> | null;
+      const named = (value: unknown) => (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+      return { originals: named(body?.originals), members: named(body?.members), complete: body?.complete === true };
     },
 
     /**

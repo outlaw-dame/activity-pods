@@ -559,6 +559,7 @@ interface HarnessOptions {
   remotePacks?: Record<string, unknown>;
   membership?: string | null;
   originals?: Record<string, string> | 'down';
+  packNames?: Record<string, string>;
 }
 
 // An entry of the service's `activities` (ActivitiesHandlerMixin): how an activity is matched and handled.
@@ -615,7 +616,9 @@ function harness({
   // What the sidecar answers about leaving a Bluesky pack (null: it cannot).
   membership = 'left',
   // Bridged copies the sidecar knows, with the person's own account ('down': it cannot look now).
-  originals = {}
+  originals = {},
+  // How a pack must name an account, where that is not the person's own account.
+  packNames = {}
 }: HarnessOptions = {}) {
   const membershipSent: { method?: string; auth?: string; body: any }[] = [];
   const remoteAsked: (string | null)[] = [];
@@ -670,12 +673,16 @@ function harness({
         expect(init.headers.authorization).toBe('Bearer token');
         if (originals === 'down') return { ok: false, status: 503, json: async () => ({}) };
         const { accounts } = JSON.parse(init.body) as { accounts: string[] };
+        // The sidecar takes at most 50 at a time.
+        if (accounts.length > 50) return { ok: false, status: 400, json: async () => ({}) };
         const known = originals;
+        const named: Record<string, string> = { ...originals, ...packNames };
         return {
           ok: true,
           status: 200,
           json: async () => ({
             originals: Object.fromEntries(accounts.filter(id => known[id]).map(id => [id, known[id]])),
+            members: Object.fromEntries(accounts.filter(id => named[id]).map(id => [id, named[id]])),
             complete: true
           })
         };
@@ -1465,6 +1472,15 @@ describe('starter packs service', () => {
     // Bridgy Fed's address of a Bluesky account is that account.
     const other = await harness().run('createPack', ALICE, { name: 'Q', members: [`https://bsky.brid.gy/ap/${BSKY}`] });
     expect(other.members).toEqual([{ actorUri: BSKY, result: 'accepted' }]);
+  });
+
+  test('someone whose server never answers pack requests is in it through their bridged account', async () => {
+    const h = harness({ packNames: { [REMOTE]: BSKY } });
+    const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    expect(members).toEqual([{ actorUri: BSKY, result: 'accepted' }]);
+    // Leaving on Bluesky then is that account itself.
+    const left = await h.run('leftOnAtproto', 'anon', { curatorWebId: ALICE, packUri: data.uri, memberDid: BSKY });
+    expect(left).toEqual({ left: true });
   });
 
   test('a bridged copy stays as it is when the sidecar cannot look, or names no usable account', async () => {

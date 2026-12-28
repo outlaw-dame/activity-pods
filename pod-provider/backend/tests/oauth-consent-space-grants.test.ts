@@ -25,8 +25,19 @@ describe('oauth consent: space grants in plain words', () => {
     expect(lines).toEqual([
       'Spaces of com.example.group, my own: read everything in them; create records in com.example.note',
       "Spaces of any type, anyone's: read my own records in them",
-      "Spaces of com.example.club, did:plc:abc's: read everything in them; write nothing (no collections named); update the spaces themselves",
+      "Spaces of com.example.club, did:plc:abc's: read everything in them; write nothing (no collections named); change their settings and who is in them",
       'Spaces of com.example.bare, my own: read everything in them; write nothing (no collections named)'
+    ]);
+  });
+
+  test('says member changes and other manage rights in plain words, and drops unknown ones', () => {
+    expect(
+      service().describeSpaceGrants(
+        'space:com.example.club?manage=create&manage=update&manage=delete&manage=x&manage=toString'
+      )
+    ).toEqual([
+      'Spaces of com.example.club, my own: read everything in them; write nothing (no collections named); ' +
+        'create new spaces, change their settings and who is in them, delete them'
     ]);
   });
 

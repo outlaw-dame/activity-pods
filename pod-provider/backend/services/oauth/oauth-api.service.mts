@@ -1024,8 +1024,14 @@ export const OauthApiService = {
               : `${writes.join(', ')} records in ${collections.includes('*') ? 'any collection' : collections.join(', ')}`
           );
         }
-        const manage = params.getAll('manage');
-        if (manage.length) parts.push(`${manage.join(', ')} the spaces themselves`);
+        // `manage=update` also adds and removes members (sidecar spaces/AtSpaceXrpc), so it is said in those words.
+        const manageWords: Record<string, string> = {
+          create: 'create new spaces',
+          update: 'change their settings and who is in them',
+          delete: 'delete them'
+        };
+        const manage = params.getAll('manage').filter(op => Object.hasOwn(manageWords, op));
+        if (manage.length) parts.push(manage.map(op => manageWords[op]).join(', '));
         lines.push(`Spaces of ${kind}, ${whose}: ${parts.length ? parts.join('; ') : 'nothing'}`);
       }
       return lines;

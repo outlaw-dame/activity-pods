@@ -352,7 +352,9 @@ export default {
       read: 'Read',
       append: 'Append',
       write: 'Write',
-      control: 'Control',
+      control: 'Share',
+      control_help:
+        'The app can share these with other people and change who can see them, including ones other apps made.',
       read_inbox: 'Read my inbox',
       read_outbox: 'Read my outbox',
       post_outbox: 'Post in my outbox',

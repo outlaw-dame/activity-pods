@@ -15,6 +15,7 @@ import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import ShieldIcon from '@mui/icons-material/Shield';
 import PersonAddIcon from '@mui/icons-material/PersonAdd';
 import FavoriteIcon from '@mui/icons-material/Favorite';
+import ShareIcon from '@mui/icons-material/Share';
 import { arrayOf } from '../../utils';
 import { accessNeedName } from '../../utils/accessNeedName';
 import useFetchShapeTree from '../../hooks/useFetchShapeTree';
@@ -181,7 +182,10 @@ const AccessNeedsList = ({
             </span>
           ),
           name: accessNeedName(accessRights, shapeTree, locale),
-          icon: hasAppend || hasWrite ? CreateNewFolderIcon : FolderIcon,
+          // Control lets the app change who can see this data, other apps' items included: said in plain words, as
+          // Bluesky keeps changing a space's members apart from writing in it.
+          help: hasControl ? translate('app.authorization.control_help') : undefined,
+          icon: hasControl ? ShareIcon : hasAppend || hasWrite ? CreateNewFolderIcon : FolderIcon,
           accessNeed
         };
       }

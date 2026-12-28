@@ -366,7 +366,9 @@ export default {
       read: 'Leer',
       append: 'Añadir',
       write: 'Escribir',
-      control: 'Controlar',
+      control: 'Compartir',
+      control_help:
+        'La aplicación puede compartirlos con otras personas y cambiar quién puede verlos, incluidos los que crearon otras aplicaciones.',
       read_inbox: 'Leer mi bandeja de entrada',
       read_outbox: 'Leer mi bandeja de salida',
       post_outbox: 'Publicar en mi bandeja de salida',

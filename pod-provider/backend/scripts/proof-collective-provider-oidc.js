@@ -14,7 +14,7 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveHostedScopedConsentHttp, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
-const appCredentials = require('./lib/proof-app-credentials.cjs');
+const appCredentials = require('./lib/proof-app-credentials.mts');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify, calculateJwkThumbprint } = require('jose');
 
 const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();

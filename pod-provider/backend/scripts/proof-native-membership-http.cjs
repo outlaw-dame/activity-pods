@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const appCredentials = require('./lib/proof-app-credentials.cjs');
+const appCredentials = require('./lib/proof-app-credentials.mts');
 const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
 const endpoint = base + '/.disposable-sai-membership/';
 const ns = 'http://www.w3.org/ns/solid/interop#';

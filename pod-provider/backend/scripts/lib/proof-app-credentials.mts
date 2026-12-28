@@ -1,22 +1,30 @@
-'use strict';
-
 // The e2e proof scripts sign an app in with a DPoP proof, so its ID token is bound to the app's key (cnf.jkt). The
 // Pod then accepts that token only with a fresh DPoP proof from that key for each request
 // (utils/solid-dpop-policy.mts), as a real app sends it. register() records such a token with its key pair; headers()
 // gives the Authorization (and DPoP) headers for any credential: a registered bound token gets "DPoP <token>" and a
 // proof for this method and URL, anything else stays "Bearer <token>" (an owner session, or a token the script means
-// to send without a proof).
-const crypto = require('crypto');
-const { SignJWT } = require('jose');
+// to send without a proof). The CommonJS proof scripts load it with require(), as they load other .mts helpers.
+import crypto from 'node:crypto';
+import { SignJWT } from 'jose';
+import type { CryptoKey, JWK, KeyObject } from 'jose';
 
-const boundKeys = new Map();
+interface AppKeyPair {
+  privateKey: CryptoKey | KeyObject;
+  publicJwk: JWK;
+}
 
-function register(token, keyPair) {
+const boundKeys = new Map<string, AppKeyPair>();
+
+export function register(token: string, keyPair: AppKeyPair): void {
   if (typeof token !== 'string' || !keyPair?.privateKey || !keyPair?.publicJwk) throw new Error('bound credential');
   boundKeys.set(token, keyPair);
 }
 
-async function headers(credential, method, url) {
+export async function headers(
+  credential: string | null | undefined,
+  method: string,
+  url: string
+): Promise<Record<string, string>> {
   if (!credential) return {};
   const keyPair = boundKeys.get(credential);
   if (!keyPair) return { authorization: 'Bearer ' + credential };
@@ -32,5 +40,3 @@ async function headers(credential, method, url) {
     .sign(keyPair.privateKey);
   return { authorization: 'DPoP ' + credential, DPoP: proof };
 }
-
-module.exports = { register, headers };

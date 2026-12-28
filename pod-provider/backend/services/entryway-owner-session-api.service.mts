@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { calculateJwkThumbprint, importJWK, SignJWT } from 'jose';
 import type { JWK } from 'jose';
 import moleculer from 'moleculer';
+import { solidDpopMode } from '../utils/solid-dpop-policy.mts';
 
 /** The access token claims the issue action checks. */
 interface OwnerSessionClaims {
@@ -215,7 +216,7 @@ export const EntrywayOwnerSessionApiService = {
         if (
           !this.settings.enabled ||
           !this.signingKey ||
-          process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED !== 'true' ||
+          solidDpopMode() === 'off' ||
           ctx.meta?.dpopVerified !== true
         ) {
           deny('ENTRYWAY_OWNER_SESSION_CONFIGURATION_INVALID', 503);

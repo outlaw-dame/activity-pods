@@ -274,6 +274,8 @@ export const InternalStreamingPrincipalApiService = {
           .catch(() => null);
         return normalizeResolvedPrincipal(session);
       }
+      // A stream brings no DPoP proof yet, so with proofs required of every app ("all") an app token is refused here.
+      // Proofs required only of bound tokens (the default) don't apply to streams until the sidecar forwards one.
       if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') return null;
       const payload = await ctx
         .call<{ azp?: unknown; webid?: unknown } | null>('jwk.verifyToken', { token })

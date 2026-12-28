@@ -187,6 +187,44 @@ describe('reads through the proxy', () => {
     ]);
   });
 
+  test('leaves an untyped node with content as its id, and keeps a bare reference', async () => {
+    const result = await read({
+      type: PAGE,
+      orderedItems: [
+        { type: CREATE, object: { id: 'https://remote.example/dm/1', content: 'private message' } },
+        { id: 'https://remote.example/n/2' },
+        { content: 'no id at all' }
+      ]
+    }).promise;
+    expect(result).toEqual({
+      type: PAGE,
+      orderedItems: [{ type: CREATE, object: 'https://remote.example/dm/1' }, { id: 'https://remote.example/n/2' }]
+    });
+  });
+
+  test('drops untyped nodes with content from a @graph', async () => {
+    const result = await read({
+      '@graph': [{ type: NOTE, id: 'a' }, { id: 'b', content: 'private' }, { id: 'c' }]
+    }).promise;
+    expect(result).toEqual({ '@graph': [{ type: NOTE, id: 'a' }, { id: 'c' }] });
+  });
+
+  test('past the depth limit, carried content is left as its id', async () => {
+    let doc: Record<string, unknown> = { id: 'https://remote.example/i/1', type: IMAGE, url: 'secret.png' };
+    for (let i = 0; i < 7; i++) doc = { type: ANNOUNCE, object: doc };
+    const result = JSON.stringify(await read(doc).promise);
+    expect(result).not.toContain('secret.png');
+    // The boost at the limit has no id of its own, so it is removed.
+    expect(result).not.toContain('https://remote.example/i/1');
+  });
+
+  test('past the depth limit, granted content is left as its id too', async () => {
+    let doc: Record<string, unknown> = { id: 'https://remote.example/n/1', type: NOTE, content: 'deep' };
+    for (let i = 0; i < 7; i++) doc = { type: ANNOUNCE, object: doc };
+    const result = JSON.stringify(await read(doc).promise);
+    expect(result).not.toContain('deep');
+  });
+
   test('refuses an answer too large to check', async () => {
     const orderedItems = Array.from({ length: 2001 }, (_, i) => ({ type: NOTE, id: 'n' + i }));
     await expect(read({ type: PAGE, orderedItems }).promise).rejects.toMatchObject(FORBIDDEN);

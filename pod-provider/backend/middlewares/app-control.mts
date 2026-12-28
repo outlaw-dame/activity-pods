@@ -255,9 +255,14 @@ const FRAME_TYPES = new Set<unknown>([
 const CARRIED = ['object', 'items', 'orderedItems', 'first'].flatMap(p => [p, 'as:' + p, AS_NS + p]);
 /** A read is refused rather than walked past this many nodes. */
 const MAX_PROXY_READ_NODES = 2000;
+/** Frames nested deeper than this (a boost of a boost of ...) carry only ids. */
+const MAX_PROXY_READ_DEPTH = 5;
 
 const nodeTypes = (node: JsonRecord) => arrayOf(node.type ?? node['@type']);
 const nodeId = (node: JsonRecord) => [node.id, node['@id']].find((v): v is string => typeof v === 'string' && v !== '');
+/** A node that only names something ({ id } or { '@id' }), with no content of its own. */
+const isBareReference = (node: JsonRecord) =>
+  nodeId(node) !== undefined && Object.keys(node).every(key => key === 'id' || key === '@id');
 
 /**
  * Keeps a read through the proxy, which is signed as the Pod owner, to what the app was granted (gap 4).
@@ -268,7 +273,8 @@ const nodeId = (node: JsonRecord) => [node.id, node['@id']].find((v): v is strin
  *  - a top-level content node of another type refuses the read;
  *  - content carried by a frame (an activity's object, a collection's items) of another type is replaced by
  *    its id, which the app can fetch again, signed and checked, or unsigned for what is public; a node with
- *    no id is removed. Untyped carried nodes (usually a bare reference) are left as they are.
+ *    no id is removed. An untyped node is kept only as a bare reference ({ id }), otherwise left as its id, and
+ *    frames nested past MAX_PROXY_READ_DEPTH carry only ids.
  * Changes the answer in place and returns it.
  */
 const limitProxyRead = async (
@@ -316,16 +322,27 @@ const limitProxyRead = async (
     if (types.length > 0 && types.every(t => FRAME_TYPES.has(t))) return { verdict: 'allowed' as const, frame };
     return { verdict: types.some(t => allowedTypes.includes(t)) ? ('allowed' as const) : ('refused' as const), frame };
   };
+  // Past the depth limit nothing is read further: carried nodes are left as their ids, so the limit bounds the work
+  // without letting anything through unchecked.
   const walkCarried = async (frame: JsonRecord, scope: Scope, depth: number): Promise<void> => {
-    if (depth > 4) return;
     for (const key of CARRIED) {
       if (!(key in frame)) continue;
       const value = frame[key];
       const list = Array.isArray(value) ? value : [value];
       const kept: unknown[] = [];
       for (const child of list) {
-        if (!child || typeof child !== 'object' || Array.isArray(child) || nodeTypes(child as JsonRecord).length === 0) {
+        if (typeof child === 'string') {
           kept.push(child);
+          continue;
+        }
+        if (!child || typeof child !== 'object' || Array.isArray(child)) continue;
+        // An untyped node is kept only as a bare reference: content with no type is not content the app may read.
+        if (depth >= MAX_PROXY_READ_DEPTH || nodeTypes(child as JsonRecord).length === 0) {
+          if (isBareReference(child as JsonRecord)) kept.push(child);
+          else {
+            const id = nodeId(child as JsonRecord);
+            if (id) kept.push(id);
+          }
           continue;
         }
         const childScope = scopeOf(child as JsonRecord, scope);
@@ -347,8 +364,10 @@ const limitProxyRead = async (
     const kept: unknown[] = [];
     let typed = 0;
     for (const node of doc['@graph'] as unknown[]) {
-      if (!node || typeof node !== 'object' || nodeTypes(node as JsonRecord).length === 0) {
-        kept.push(node);
+      if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+      // An untyped node stays only as a bare reference, as in walkCarried.
+      if (nodeTypes(node as JsonRecord).length === 0) {
+        if (isBareReference(node as JsonRecord)) kept.push(node);
         continue;
       }
       typed += 1;

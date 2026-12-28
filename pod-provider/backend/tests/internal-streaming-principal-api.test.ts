@@ -123,6 +123,50 @@ describe('internal-streaming-principal-api', () => {
     });
   });
 
+  test("an app token bound to a key needs the stream request's forwarded DPoP proof", async () => {
+    const JKT = 'A'.repeat(43);
+    const checked: Record<string, unknown>[] = [];
+    const app = (proofValid: boolean) => {
+      const base = answering({
+        'auth.jwt.decodeToken': { azp: APP, webid: ALICE },
+        'jwk.verifyToken': { azp: APP, webid: ALICE, cnf: { jkt: JKT } },
+        'app-registrations.isRegistered': true,
+        'access-authorizations.getSpecialRights': ['apods:ReadInbox']
+      });
+      return async (action: string, params: Record<string, unknown>) => {
+        if (action === 'solid-oidc.verifyForwardedDpop') {
+          checked.push(params);
+          return proofValid;
+        }
+        return base(action, params);
+      };
+    };
+    const forwarded = {
+      authorization: 'DPoP app-token',
+      dpop: 'proof',
+      method: 'POST',
+      url: 'https://sidecar.example/streaming/control'
+    };
+    const proven = { params: forwarded, meta: {}, call: app(true) };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), proven)).resolves.toEqual({
+      principal: ALICE,
+      auth_type: 'bearer'
+    });
+    expect(checked).toEqual([
+      { token: 'app-token', proof: 'proof', method: 'POST', url: 'https://sidecar.example/streaming/control' }
+    ]);
+    // A bad proof, or none forwarded at all, refuses the stream.
+    const bad = { params: forwarded, meta: {}, call: app(false) };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), bad)).rejects.toMatchObject({
+      code: 401
+    });
+    const missing = { params: { authorization: 'DPoP app-token' }, meta: {}, call: app(true) };
+    await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), missing)).rejects.toMatchObject({
+      code: 401
+    });
+    expect(checked).toHaveLength(2);
+  });
+
   test('resolves principal from the oauth session cookie', async () => {
     const service = createService();
     const ctx = {

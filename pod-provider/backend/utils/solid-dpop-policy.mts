@@ -34,3 +34,23 @@ export function solidDpopRequired(payload: unknown, env: NodeJS.ProcessEnv = pro
   const cnf = (payload as { cnf?: unknown } | null | undefined)?.cnf;
   return cnf !== undefined && cnf !== null;
 }
+
+/**
+ * The origins a stream request's DPoP proof may name (htu): the Pod's own, plus each https origin in
+ * APODS_STREAMING_PUBLIC_ORIGINS (comma-separated), where the sidecar serves streams on its own public address
+ * (FEP_3AB2_PUBLIC_BASE_URL there). Anything else in that variable is ignored.
+ */
+export function streamProofOrigins(baseUrl: string, env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const origins = new Set<string>();
+  for (const value of [baseUrl, ...String(env.APODS_STREAMING_PUBLIC_ORIGINS ?? '').split(',')]) {
+    const text = value.trim();
+    if (!text) continue;
+    try {
+      const url = new URL(text);
+      if (url.protocol === 'https:' && !url.username && !url.password) origins.add(url.origin);
+    } catch {
+      // Not a URL: ignored.
+    }
+  }
+  return origins;
+}

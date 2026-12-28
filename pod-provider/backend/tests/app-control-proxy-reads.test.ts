@@ -44,7 +44,15 @@ const read = (answer: unknown, options: Record<string, unknown> = {}) => {
     call: jest.fn<Promise<unknown>, ServiceCall>(async (name, args) => {
       if (name === 'app-registrations.isRegistered') return true;
       if (name === 'data-authorizations.getForApp') return [grant];
-      if (name === 'jsonld.parser.expandTypes') return [].concat(args.types ?? []);
+      if (name === 'jsonld.parser.expandTypes') {
+        // Resolves 'Post' through the contexts in order, the last mapping winning, as JSON-LD does.
+        const contexts = ([] as unknown[]).concat(args.context ?? []) as Record<string, string>[];
+        const post = contexts.reduce<string | undefined>(
+          (found, c) => (c && typeof c === 'object' && c.Post) || found,
+          undefined
+        );
+        return ([] as string[]).concat(args.types ?? []).map(t => (t === 'Post' && post ? post : t));
+      }
       throw Error('Unexpected service call ' + name);
     })
   };
@@ -153,6 +161,30 @@ describe('reads through the proxy', () => {
     ['only untyped nodes', [{ id: 'c' }]]
   ])('refuses a @graph with %s', async (_label, graph) => {
     await expect(read({ '@graph': graph }).promise).rejects.toMatchObject(FORBIDDEN);
+  });
+
+  test("reads an embedded node in its own context, which overrides the document's", async () => {
+    const doc = {
+      '@context': [{ Post: IMAGE }],
+      type: CREATE,
+      object: { '@context': { Post: NOTE }, id: 'https://remote.example/n/1', type: 'Post' }
+    };
+    await expect(read(JSON.parse(JSON.stringify(doc))).promise).resolves.toEqual(doc);
+  });
+
+  test('does not reuse an expansion from another context', async () => {
+    const result = await read({
+      '@context': [{ Post: IMAGE }],
+      type: PAGE,
+      orderedItems: [
+        { '@context': { Post: NOTE }, id: 'https://remote.example/n/1', type: 'Post' },
+        { id: 'https://remote.example/i/1', type: 'Post' }
+      ]
+    }).promise;
+    expect((result as { orderedItems: unknown[] }).orderedItems).toEqual([
+      { '@context': { Post: NOTE }, id: 'https://remote.example/n/1', type: 'Post' },
+      'https://remote.example/i/1'
+    ]);
   });
 
   test('refuses an answer too large to check', async () => {

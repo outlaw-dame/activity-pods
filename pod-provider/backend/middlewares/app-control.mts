@@ -280,31 +280,43 @@ const limitProxyRead = async (
     throw new E.ForbiddenError('The proxy only returns typed JSON-LD resources to applications');
   }
   const doc = result as JsonRecord;
-  const context = doc['@context'];
+  // A node's types are read in its effective context: the document's, then each embedded @context on the way down
+  // (a later context overrides an earlier one). Each distinct context gets a number, so the expansion cache tells
+  // the same type names apart when they mean different things.
+  interface Scope {
+    id: number;
+    context: unknown;
+  }
+  let scopes = 0;
+  const rootScope: Scope = { id: scopes++, context: doc['@context'] };
+  const scopeOf = (node: JsonRecord, parent: Scope): Scope =>
+    node !== doc && '@context' in node
+      ? { id: scopes++, context: [...arrayOf(parent.context), ...arrayOf(node['@context'])] }
+      : parent;
   const expanded = new Map<string, unknown[]>();
-  const expand = async (types: unknown[]) => {
-    const key = JSON.stringify(types);
+  const expand = async (types: unknown[], scope: Scope) => {
+    const key = scope.id + ' ' + JSON.stringify(types);
     let found = expanded.get(key);
     if (!found) {
-      found = (await ctx.call('jsonld.parser.expandTypes', { types, context })) as unknown[];
+      found = (await ctx.call('jsonld.parser.expandTypes', { types, context: scope.context })) as unknown[];
       expanded.set(key, found);
     }
     return found;
   };
   let visited = 0;
   // Frames are always allowed; content is allowed when one of its types is granted for reading.
-  const classify = async (node: JsonRecord) => {
+  const classify = async (node: JsonRecord, scope: Scope) => {
     visited += 1;
     if (visited > MAX_PROXY_READ_NODES) {
       throw new E.ForbiddenError('The resource fetched through the proxy is too large to check');
     }
-    const types = await expand(nodeTypes(node));
+    const types = await expand(nodeTypes(node), scope);
     // A node that also declares a frame type (a Note that says it is a Create) has its carried content checked too.
     const frame = types.some(t => FRAME_TYPES.has(t));
     if (types.length > 0 && types.every(t => FRAME_TYPES.has(t))) return { verdict: 'allowed' as const, frame };
     return { verdict: types.some(t => allowedTypes.includes(t)) ? ('allowed' as const) : ('refused' as const), frame };
   };
-  const walkCarried = async (frame: JsonRecord, depth: number): Promise<void> => {
+  const walkCarried = async (frame: JsonRecord, scope: Scope, depth: number): Promise<void> => {
     if (depth > 4) return;
     for (const key of CARRIED) {
       if (!(key in frame)) continue;
@@ -316,9 +328,10 @@ const limitProxyRead = async (
           kept.push(child);
           continue;
         }
-        const { verdict, frame: carries } = await classify(child as JsonRecord);
+        const childScope = scopeOf(child as JsonRecord, scope);
+        const { verdict, frame: carries } = await classify(child as JsonRecord, childScope);
         if (verdict === 'allowed') {
-          if (carries) await walkCarried(child as JsonRecord, depth + 1);
+          if (carries) await walkCarried(child as JsonRecord, childScope, depth + 1);
           kept.push(child);
         } else {
           const id = nodeId(child as JsonRecord);
@@ -339,9 +352,10 @@ const limitProxyRead = async (
         continue;
       }
       typed += 1;
-      const { verdict, frame } = await classify(node as JsonRecord);
+      const nodeScope = scopeOf(node as JsonRecord, rootScope);
+      const { verdict, frame } = await classify(node as JsonRecord, nodeScope);
       if (verdict === 'allowed') {
-        if (frame) await walkCarried(node as JsonRecord, 0);
+        if (frame) await walkCarried(node as JsonRecord, nodeScope, 0);
         kept.push(node);
       }
     }
@@ -355,13 +369,13 @@ const limitProxyRead = async (
   if (nodeTypes(doc).length === 0) {
     throw new E.ForbiddenError('The proxy only returns typed JSON-LD resources to applications');
   }
-  const { verdict, frame } = await classify(doc);
+  const { verdict, frame } = await classify(doc, rootScope);
   if (verdict === 'refused') {
     throw new E.ForbiddenError(
-      `The type of the resource being fetched (${(await expand(nodeTypes(doc))).join(', ')}) is not authorized`
+      `The type of the resource being fetched (${(await expand(nodeTypes(doc), rootScope)).join(', ')}) is not authorized`
     );
   }
-  if (frame) await walkCarried(doc, 0);
+  if (frame) await walkCarried(doc, rootScope, 0);
   return doc;
 };
 

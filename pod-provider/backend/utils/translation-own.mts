@@ -2,14 +2,15 @@
  * A person's own translation service (services/translation-api.service.mts): their key for DeepL or Proton Translate,
  * or the address of a LibreTranslate server, used for their translations instead of the provider's service.
  *
- * It is kept in Postgres beside the notifications, encrypted, and never answered by the API: an app can see which
- * service is set, replace it or remove it. The encryption key is derived from ATPROTO_SYNC_SECRET_KEY, which already
+ * New ones are not taken: whoever runs this provider could open them, so Paper keeps them on people's devices. Those set
+ * before that are in Postgres beside the notifications, encrypted, and never answered by the API: an app can see which
+ * service is set, and remove it. The encryption key is derived from ATPROTO_SYNC_SECRET_KEY, which already
  * guards the outside passwords people store here.
  */
 import crypto from 'crypto';
 import fetch from 'node-fetch';
 import moleculer from 'moleculer';
-import { decryptWithKey, encryptWithKey } from '../lib/atproto-sync-secret.mts';
+import { decryptWithKey } from '../lib/atproto-sync-secret.mts';
 import type { PoolLike } from './notifications-store.mts';
 import { assertSafeTarget, guardedAgent } from './oauth-http.mts';
 import { TRANSLATION_SERVICES, readTranslationSettings, translationError } from './translation.mts';
@@ -25,36 +26,10 @@ export interface OwnTranslation {
   url: string | null;
 }
 
-const MAX_KEY = 512;
-const MAX_URL = 2048;
 /** A translation of MAX_CHARACTERS is far smaller, in any script. */
 const MAX_ANSWER_BYTES = 2_000_000;
 
 const invalid = (message: string) => new MoleculerError(message, 400, 'INVALID_INPUT');
-
-/** What an app sent, checked; throws INVALID_INPUT. */
-export function readOwnTranslation({ service, key, url }: Record<string, unknown>): OwnTranslation {
-  if (typeof service !== 'string' || !Object.hasOwn(TRANSLATION_SERVICES, service)) {
-    throw invalid('service must be libretranslate, deepl or proton');
-  }
-  const trimmed = typeof key === 'string' ? key.trim() : '';
-  // It goes into a header: one word of visible ASCII.
-  if (trimmed && !/^[\x21-\x7e]+$/u.test(trimmed)) throw invalid('key must be one word without spaces');
-  if (trimmed.length > MAX_KEY) throw invalid('key is too long');
-  if (service !== 'libretranslate') {
-    if (!trimmed) throw invalid('key is required for this service');
-    return { service: service as TranslationServiceId, key: trimmed, url: null };
-  }
-  const address = typeof url === 'string' && url.length <= MAX_URL && URL.canParse(url.trim()) ? new URL(url.trim()) : null;
-  if (!address || address.protocol !== 'https:' || address.username || address.password) {
-    throw invalid('url must be the https address of a LibreTranslate server');
-  }
-  return {
-    service: 'libretranslate',
-    key: trimmed || null,
-    url: `${address.origin}${address.pathname}`.replace(/\/+$/u, '')
-  };
-}
 
 /** DeepL's keys for its free API end in ":fx"; its terms let DeepL keep those texts, so an app should say so. */
 export const isFreeDeepl = ({ service, key }: OwnTranslation) => service === 'deepl' && Boolean(key?.endsWith(':fx'));
@@ -123,11 +98,7 @@ export function ownTranslationError(error: unknown, service: TranslationServiceI
 export const ownTranslationKey = (master: Buffer): Buffer =>
   Buffer.from(crypto.hkdfSync('sha256', master, '', 'activitypods:translation-own-key:v1', 32));
 
-/** The account is sealed in, so a row copied to another account does not open there. */
-export const sealOwnTranslation = (key: Buffer, account: string, own: OwnTranslation): string =>
-  encryptWithKey(key, JSON.stringify({ account, ...own }));
-
-/** Null when it can't be opened: the provider's secret changed, or the row is not this account's. */
+/** The account is sealed in. Null when it can't be opened: the provider's secret changed, or the row is not this account's. */
 export function openOwnTranslation(key: Buffer, account: string, sealed: string): OwnTranslation | null {
   try {
     const { account: owner, ...own } = JSON.parse(decryptWithKey(key, sealed)) as OwnTranslation & { account: string };
@@ -185,15 +156,6 @@ export class OwnTranslationStore {
     const { rows } = await this.pool.query('SELECT service, sealed FROM pod_translation_own WHERE account = $1', [account]);
     const row = rows[0];
     return row ? { service: String(row.service) as TranslationServiceId, sealed: String(row.sealed) } : null;
-  }
-
-  async set(account: string, { service, sealed }: OwnTranslationRow): Promise<void> {
-    await this.ensureSchema();
-    await this.pool.query(
-      `INSERT INTO pod_translation_own (account, service, sealed) VALUES ($1, $2, $3)
-       ON CONFLICT (account) DO UPDATE SET service = $2, sealed = $3, updated_at = now()`,
-      [account, service, sealed]
-    );
   }
 
   async remove(account: string): Promise<void> {

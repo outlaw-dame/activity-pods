@@ -233,20 +233,11 @@ POST /api/translation
 texts and 20,000 characters. The app shows the service's name beside the translation, and cleans translated HTML as it
 cleans the original.
 
-People can use their own service instead, also when the provider has none: a DeepL or Proton key, or the https address of
-a LibreTranslate server. Their app sends it once (it is tried with the service before it is kept), and can then see which
-service is set, replace it or remove it, but never read the key:
-
-```
-PUT /api/translation/own      { "service": "deepl", "key": "…" }
-PUT /api/translation/own      { "service": "libretranslate", "url": "https://translate.example", "key": "…" }
-DELETE /api/translation/own
-```
-
-Keys are kept in Postgres (`NOTIFICATIONS_PG_URL` or `DATABASE_URL`; without it this is off), encrypted with a key derived
-from `ATPROTO_SYNC_SECRET_KEY`: after a change of that secret, people enter theirs again. The daily limits do not apply to
-them, and their translations are never shown to others. When their service fails, the provider's does not step in. The
-backend reaches a person's own LibreTranslate server only at a public address. `TRANSLATION_OWN_KEYS=false` turns this off.
+People's own keys (DeepL, Proton) and LibreTranslate servers are not taken here: whoever runs the provider could open them.
+Paper keeps them locked on people's devices, with a copy in the account's end-to-end encrypted vault, and asks the service
+from the device. A key set here before that is in Postgres (`NOTIFICATIONS_PG_URL` or `DATABASE_URL`), encrypted with a key
+derived from `ATPROTO_SYNC_SECRET_KEY`. It stays in use, for its account only, until that account removes it with
+`DELETE /api/translation/own`; the key itself is never answered. `TRANSLATION_OWN_KEYS=false` turns such keys off.
 
 LibreTranslate in Docker starts `LT_THREADS` processes (4 unless set), and each loads the models it uses: measured with
 1.11.0, about 120 MB for a process and 130 MB more for each direction it has translated. Each

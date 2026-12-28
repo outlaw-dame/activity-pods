@@ -37,6 +37,7 @@
  *   translation            600 / user / hour   (translate texts; characters have their own daily limits)
  *   translation_own_key     20 / user / hour   (set an own translation key, tried with its service)
  *   captions_make           40 / user / hour   (have captions made for a video or sound)
+ *   stories_post            60 / user / hour   (post a story)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -114,7 +115,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   translation: { windowSec: 3_600, max: 600 }, // 600 translation requests / user / hour
   translation_own_key: { windowSec: 3_600, max: 20 }, // 20 tries of an own translation key / user / hour
   // Captions (services/app-captions-api.service.mts): each request runs a speech model.
-  captions_make: { windowSec: 3_600, max: 40 } // 40 files / user / hour
+  captions_make: { windowSec: 3_600, max: 40 }, // 40 files / user / hour
+  // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.
+  stories_post: { windowSec: 3_600, max: 60 } // 60 stories / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

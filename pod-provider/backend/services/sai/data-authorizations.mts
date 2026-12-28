@@ -1,4 +1,7 @@
-import { requireLegacyWholeRegistrationAuthorization } from '../utils/sai-v23-policy.mts';
+import {
+  isLegacyWholeRegistrationAuthorization,
+  requireLegacyWholeRegistrationAuthorization
+} from '../utils/sai-v23-policy.mts';
 import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
@@ -32,6 +35,7 @@ type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { paren
 interface DataAuthorizationsServiceThis {
   actions: ScopedLookupService['actions'] & {
     getByAccessNeed: LocalAction;
+    narrowToAccessNeed: LocalAction;
     shapeClasses: <T = string[]>(params: Record<string, unknown>, opts?: { parentCtx: DataAuthorizationsContext }) =>
       Promise<T>;
     getContainerUri: LocalAction;
@@ -42,6 +46,18 @@ interface DataAuthorizationsServiceThis {
   };
   logger: { info: (message: string) => void };
 }
+
+const ACL = 'http://www.w3.org/ns/auth/acl#';
+/** Access modes in their short form (acl:Read), whichever form the JSON-LD gives them in. */
+const accessModes = (value: unknown) =>
+  [
+    ...new Set(
+      (arrayOf(value) as unknown[])
+        .map(mode => (mode && typeof mode === 'object' ? ((mode as LdResource)['@id'] ?? (mode as LdResource).id) : mode))
+        .filter((mode): mode is string => typeof mode === 'string')
+        .map(mode => (mode.startsWith(ACL) ? `acl:${mode.slice(ACL.length)}` : mode))
+    )
+  ];
 
 export const DataAuthorizationsService = {
   name: 'data-authorizations',
@@ -72,6 +88,12 @@ export const DataAuthorizationsService = {
       );
 
       if (dataAuthorization) {
+        const narrowed = await this.actions.narrowToAccessNeed<string | null | undefined>(
+          { dataAuthorization, accessNeedUri, podOwner, appUri },
+          { parentCtx: ctx }
+        );
+        // null: the need no longer asks for any mode the owner approved, so the grant is gone and nothing replaces it
+        if (narrowed !== undefined) return narrowed;
         this.logger.info(`Found data authorization ${dataAuthorization.id} linked with access need ${accessNeedUri}`);
         return dataAuthorization.id;
       } else {
@@ -106,6 +128,54 @@ export const DataAuthorizationsService = {
 
         return dataAuthorizationUri;
       }
+    },
+    /**
+     * When the app now asks, in an access need the owner already approved, for fewer access modes than they approved
+     * (an upgrade that needs less), replace the grant with one that has only the modes both allow, and return its URI.
+     * When it asks only for modes the owner did not approve, remove the grant and return null: the modes it no longer
+     * asks for go, and the new ones need a new approval. Otherwise return undefined, and the grant stays as it is: a
+     * need that asks for more is never applied without a new approval, since the grant keeps the modes the owner
+     * approved. The replacement keeps the classes the owner approved (apods:grantedTypes) and the same data
+     * registration.
+     */
+    async narrowToAccessNeed(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
+      const { dataAuthorization, accessNeedUri, podOwner, appUri } = ctx.params as DataAuthorizationsParams & {
+        dataAuthorization: LdResource;
+      };
+      const accessNeed = await ctx.call<LdResource>('ldp.remote.get', { resourceUri: accessNeedUri });
+      const approved = accessModes(dataAuthorization['interop:accessMode']);
+      const asked = new Set(accessModes(accessNeed?.['interop:accessMode']));
+      const kept = approved.filter(mode => asked.has(mode));
+      // Nothing to take away, or a need that names no mode at all (left as it is rather than read as "none")
+      if (kept.length === approved.length || asked.size === 0) return undefined;
+
+      if (kept.length === 0) {
+        this.logger.info(
+          `Data authorization ${dataAuthorization.id} removed: access need ${accessNeedUri} no longer asks for a mode the owner approved`
+        );
+        await this.actions.delete({ resourceUri: dataAuthorization.id, webId: podOwner }, { parentCtx: ctx });
+        return null;
+      }
+
+      this.logger.info(
+        `Data authorization ${dataAuthorization.id} narrowed to ${kept.join(', ')}: access need ${accessNeedUri} asks for less`
+      );
+      await this.actions.delete({ resourceUri: dataAuthorization.id, webId: podOwner }, { parentCtx: ctx });
+      const grantedTypes = arrayOf(dataAuthorization['apods:grantedTypes']);
+      return await ctx.call('data-authorizations.post', {
+        resource: {
+          type: 'interop:DataAuthorization',
+          'interop:dataOwner': podOwner,
+          'interop:grantee': appUri,
+          'interop:registeredShapeTree': dataAuthorization['interop:registeredShapeTree'],
+          'interop:hasDataRegistration': dataAuthorization['interop:hasDataRegistration'],
+          'interop:accessMode': kept,
+          'interop:scopeOfAuthorization': 'interop:All',
+          'interop:satisfiesAccessNeed': accessNeedUri,
+          ...(grantedTypes.length > 0 ? { 'apods:grantedTypes': grantedTypes } : {})
+        },
+        contentType: MIME_TYPES.JSON
+      });
     },
     /** The classes a shape tree's shape targets, as full IRIs: none for a shape tree without a shape (binaries). */
     async shapeClasses(ctx: DataAuthorizationsContext) {
@@ -246,15 +316,35 @@ export const DataAuthorizationsService = {
         const podOwner = res.oldData['interop:dataOwner'];
         const appUri = res.oldData['interop:grantee'];
         const shapeTreeUri = res.oldData['interop:registeredShapeTree'];
-        const accessMode = arrayOf(res.oldData['interop:accessMode']);
 
         const containerUri = await ctx.call<string | null | undefined>('data-registrations.getByShapeTree', {
           shapeTreeUri,
           podOwner
         });
 
-        // In case of a migration, no container will be found so skip this part
+        // The modes the app's other grants on the same data registration still give stay: the WebACL triples are the
+        // same for each grant, so removing this grant's modes outright would take them from the others too (for
+        // example when an upgrade narrows one of two needs on one registration, narrowToAccessNeed).
+        const stillGranted = new Set<string>();
         if (containerUri) {
+          const others = arrayOf(await ctx.call('data-authorizations.getForApp', { appUri, podOwner })) as LdResource[];
+          for (const other of others) {
+            // Only whole-registration grants give container-wide rights; a selected-instance one (migration imports)
+            // covers single resources and justifies none of them.
+            if (!other || other.id === res.oldData.id || !isLegacyWholeRegistrationAuthorization(other)) continue;
+            if (
+              other['interop:hasDataRegistration'] !== containerUri &&
+              other['interop:registeredShapeTree'] !== shapeTreeUri
+            ) {
+              continue;
+            }
+            for (const mode of accessModes(other['interop:accessMode'])) stillGranted.add(mode);
+          }
+        }
+        const accessMode = accessModes(res.oldData['interop:accessMode']).filter(mode => !stillGranted.has(mode));
+
+        // In case of a migration, no container will be found so skip this part
+        if (containerUri && accessMode.length > 0) {
           // await ctx.call('type-registrations.unbindApp', {
           //   containerUri,
           //   appUri,

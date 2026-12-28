@@ -305,6 +305,9 @@ export const AccessAuthorizationsService = {
     async generateFromAccessNeedGroups(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { accessNeedGroups, acceptedAccessNeeds, acceptedSpecialRights, podOwner, appUri } = ctx.params;
       const accessAuthorizationsUris: unknown[] = [];
+      // One answer per access need for the whole run: two groups can share a need, and once the first visit has
+      // removed its grant (data-authorizations.narrowToAccessNeed) the second must not read it as a new approval.
+      const dataAuthorizationOf = new Map<unknown, unknown>();
 
       for (const accessNeedGroupUri of arrayOf(accessNeedGroups)) {
         const accessNeedGroup = await ctx.call<LdResource>('ldp.remote.get', { resourceUri: accessNeedGroupUri });
@@ -314,9 +317,15 @@ export const AccessAuthorizationsService = {
         if (acceptedAccessNeeds) {
           for (const accessNeedUri of arrayOf(accessNeedGroup['interop:hasAccessNeed'])) {
             if (acceptedAccessNeeds.includes(accessNeedUri)) {
-              dataAuthorizationsUris.push(
-                await ctx.call('data-authorizations.generateFromAccessNeed', { accessNeedUri, podOwner, appUri })
-              );
+              // None when an upgrade's need no longer asks for any mode the owner approved
+              if (!dataAuthorizationOf.has(accessNeedUri)) {
+                dataAuthorizationOf.set(
+                  accessNeedUri,
+                  await ctx.call('data-authorizations.generateFromAccessNeed', { accessNeedUri, podOwner, appUri })
+                );
+              }
+              const dataAuthorizationUri = dataAuthorizationOf.get(accessNeedUri);
+              if (dataAuthorizationUri) dataAuthorizationsUris.push(dataAuthorizationUri);
             }
           }
         }

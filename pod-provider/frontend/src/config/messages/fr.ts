@@ -106,6 +106,10 @@ export default {
         top_pods: 'Les plus actifs ces dernières 24 heures',
         bandwidth_scope:
           'Le trafic du serveur de fédération et du CDN vaut pour tous les Pods à la fois : les Pods ci-dessus ne montrent que celui de ce serveur.',
+        bandwidth_scope_media:
+          'Le chiffre de chaque Pod réunit ce que ce serveur a transféré pour lui et ses propres médias sur le CDN. Un fichier publié par plusieurs Pods est réparti à parts égales entre eux. Le trafic du serveur de fédération vaut pour tous les Pods à la fois.',
+        media_remote: 'Médias venus d’autres serveurs',
+        media_other: 'Autres médias sur le CDN',
         storage_detail: 'Mesuré %{ago}. Le disque de %{total} de ce serveur est rempli à %{percent}.',
         storage_scope:
           "Un média du CDN n'est stocké qu'une fois, quel que soit le nombre de Pods qui l'utilisent : il compte dans tout le reste.",

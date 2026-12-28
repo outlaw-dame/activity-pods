@@ -102,11 +102,12 @@ interface PodRowsProps {
   title?: string;
   pods: PodUsage[];
   color: ChartColor;
-  other?: number;
+  /** What is no single Pod's, below them; a line of nothing is left out. */
+  others?: { name: string; bytes: number }[];
 }
 
 /** The Pods that use the most, each with its own small curve. */
-const PodRows = ({ title, pods, color, other }: PodRowsProps) => {
+const PodRows = ({ title, pods, color, others = [] }: PodRowsProps) => {
   const translate = useTranslate();
   const locale = useLocale();
   const row = (key: string, name: string, bytes: number, history?: History) => (
@@ -153,7 +154,7 @@ const PodRows = ({ title, pods, color, other }: PodRowsProps) => {
         </Typography>
       )}
       {pods.map(pod => row(pod.webId, pod.name, pod.bytes, pod.history))}
-      {other !== undefined && other > 0 && row('other', translate('app.dashboard.usage.everything_else'), other)}
+      {others.filter(({ bytes }) => bytes > 0).map(({ name, bytes }) => row(`other:${name}`, name, bytes))}
     </Box>
   );
 };
@@ -299,7 +300,7 @@ const UsageCards = () => {
         detail={
           bandwidth ? t('bandwidth_detail', { sent: size(sum('sent')), received: size(sum('received')) }) : undefined
         }
-        scope={t('bandwidth_scope')}
+        scope={t(bandwidth?.media ? 'bandwidth_scope_media' : 'bandwidth_scope')}
       >
         {bandwidth && (
           <>
@@ -329,7 +330,19 @@ const UsageCards = () => {
                 ]}
               />
             )}
-            <PodRows title={t('top_pods')} pods={bandwidth.pods} color={PURPLE} />
+            <PodRows
+              title={t('top_pods')}
+              pods={bandwidth.pods}
+              color={PURPLE}
+              others={
+                bandwidth.media
+                  ? [
+                      { name: t('media_remote'), bytes: bandwidth.media.remote },
+                      { name: t('media_other'), bytes: bandwidth.media.other }
+                    ]
+                  : undefined
+              }
+            />
           </>
         )}
       </UsageCard>
@@ -367,7 +380,12 @@ const UsageCards = () => {
                 { name: t('source_media'), values: sizeOf(storage.sources.media) }
               ]}
             />
-            <PodRows title={t('largest_pods')} pods={storage.pods} color={BLUE} other={storage.other} />
+            <PodRows
+              title={t('largest_pods')}
+              pods={storage.pods}
+              color={BLUE}
+              others={[{ name: t('everything_else'), bytes: storage.other }]}
+            />
           </>
         )}
       </UsageCard>

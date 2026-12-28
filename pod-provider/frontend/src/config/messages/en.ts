@@ -101,6 +101,10 @@ export default {
         top_pods: 'Most in the last 24 hours',
         bandwidth_scope:
           'What the federation server and the CDN move is for all Pods together, so the Pods above show only what this server moved.',
+        bandwidth_scope_media:
+          "Each Pod's number is what this server moved for it, plus its own media on the CDN. A file that several Pods posted is split evenly between them. What the federation server moves is for all Pods together.",
+        media_remote: 'Media from other servers',
+        media_other: 'Other media on the CDN',
         storage_detail: "Measured %{ago}. This server's %{total} disk is %{percent} full.",
         storage_scope: 'Media for the CDN is stored once, however many Pods use it, so it is part of everything else.',
         storage_scope_uploads:

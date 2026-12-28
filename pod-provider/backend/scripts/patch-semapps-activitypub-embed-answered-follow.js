@@ -20,6 +20,14 @@
 // followers-only posts. With this patch (default ON, kill switch APDM_EMBED_UNDONE_ACTIVITY=false) a delivered
 // Undo carries the activity it undoes, as Mastodon sends it, when that activity is this actor's own and is one of
 // those four types. Storage and side effects are unchanged here too.
+//
+// A QuoteRequest names the quoting post in `instrument`. The Pod posts it as that post's id, and the read-back keeps
+// it so. Friendica reads the quote only from an embedded post: it looks for an `instrument` of type Note, and with
+// none it fails the request with an error (Processor::processQuoteRequest passes it a null id). Mastodon sends the
+// quoting post embedded too. With this patch (default ON, kill switch APDM_EMBED_QUOTE_INSTRUMENT=false) a delivered
+// QuoteRequest carries the quoting post when that post is this actor's own, public, and quotes the request's
+// object. A followers-only or direct post is never embedded, because the quoted author is outside its audience.
+// Only ActivityStreams terms and the quote link are copied, under a context that defines them.
 const fs = require('fs');
 const {
   SEMAPPS_VERSION,
@@ -37,6 +45,8 @@ const ENV = 'APDM_EMBED_ANSWERED_FOLLOW';
 const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const UNDO_MARKER = 'APDM_EMBED_UNDONE_ACTIVITY_V1';
 const UNDO_ENV = 'APDM_EMBED_UNDONE_ACTIVITY';
+const QUOTE_MARKER = 'APDM_EMBED_QUOTE_INSTRUMENT_V1';
+const QUOTE_ENV = 'APDM_EMBED_QUOTE_INSTRUMENT';
 
 const PERSIST_BEFORE = `                    let { capability, ...activityToPersist } = activity;
 `;
@@ -94,6 +104,54 @@ const SIDE_EFFECTS_AFTER = `                    // TODO unprocess objects
                         this.logger.warn('[APDM] could not embed the undone activity ' + activity.object + ': ' + (e && e.message));
                     }
                 }
+                // ${QUOTE_MARKER}: deliver a QuoteRequest with the quoting post in it, as Mastodon sends it, when that
+                // post is this actor's own and public. Friendica reads the quote only from the embedded post.
+                if (process.env.${QUOTE_ENV} !== 'false' &&
+                    typeof activity.instrument === 'string' &&
+                    typeof this.settings.baseUri === 'string' &&
+                    activity.instrument.startsWith(this.settings.baseUri) &&
+                    arrayOf(getType(activity)).includes('QuoteRequest')) {
+                    try {
+                        const apdmIdOf = value => value && typeof value === 'object' ? value.id || value['@id'] : value;
+                        const apdmPost = await ctx.call('ldp.resource.get', {
+                            resourceUri: activity.instrument,
+                            accept: MIME_TYPES.JSON,
+                            webId: 'system'
+                        });
+                        const apdmAudience = arrayOf(apdmPost && apdmPost.to).concat(arrayOf(apdmPost && apdmPost.cc)).map(apdmIdOf);
+                        const apdmPublic = apdmAudience.some(value => value === 'https://www.w3.org/ns/activitystreams#Public' || value === 'as:Public' || value === 'Public');
+                        const apdmQuoted = apdmPost && ['quote', 'https://w3id.org/fep/044f#quote', 'quoteUrl', 'as:quoteUrl',
+                            'https://www.w3.org/ns/activitystreams#quoteUrl', 'quoteUri', 'fedibird:quoteUri', 'http://fedibird.com/ns#quoteUri',
+                            '_misskey_quote', 'misskey:_misskey_quote', 'https://misskey-hub.net/ns#_misskey_quote']
+                            .map(key => apdmIdOf(arrayOf(apdmPost[key])[0])).find(value => typeof value === 'string');
+                        if (apdmPost && typeof apdmPost === 'object' && !Array.isArray(apdmPost) &&
+                            apdmIdOf(apdmPost) === activity.instrument &&
+                            apdmIdOf(apdmPost.attributedTo) === actorUri &&
+                            apdmPublic &&
+                            apdmQuoted === apdmIdOf(activity.object)) {
+                            const apdmInstrument = { id: activity.instrument, type: getType(apdmPost) };
+                            for (const key of ['attributedTo', 'content', 'contentMap', 'name', 'summary', 'sensitive', 'published',
+                                'updated', 'to', 'cc', 'url', 'inReplyTo', 'attachment', 'tag']) {
+                                if (apdmPost[key] !== undefined) apdmInstrument[key] = apdmPost[key];
+                            }
+                            apdmInstrument.quote = apdmQuoted;
+                            apdmInstrument.quoteUri = apdmQuoted;
+                            apdmInstrument._misskey_quote = apdmQuoted;
+                            activity = {
+                                ...activity,
+                                '@context': arrayOf(activity['@context'] || 'https://www.w3.org/ns/activitystreams').concat([{
+                                    quote: { '@id': 'https://w3id.org/fep/044f#quote', '@type': '@id' },
+                                    quoteUri: { '@id': 'http://fedibird.com/ns#quoteUri', '@type': '@id' },
+                                    _misskey_quote: { '@id': 'https://misskey-hub.net/ns#_misskey_quote', '@type': '@id' }
+                                }]),
+                                instrument: apdmInstrument
+                            };
+                        }
+                    }
+                    catch (e) {
+                        this.logger.warn('[APDM] could not embed the quoting post ' + activity.instrument + ': ' + (e && e.message));
+                    }
+                }
 `;
 
 function patchOutbox(source) {
@@ -109,7 +167,11 @@ function patchOutbox(source) {
         throw new Error('Pinned outbox embed-answered-follow patch drifted');
       }
     }
-    if (countOccurrences(source, MARKER) !== 2 || countOccurrences(source, UNDO_MARKER) !== 1) {
+    if (
+      countOccurrences(source, MARKER) !== 2 ||
+      countOccurrences(source, UNDO_MARKER) !== 1 ||
+      countOccurrences(source, QUOTE_MARKER) !== 1
+    ) {
       throw new Error('Pinned outbox embed-answered-follow patch drifted');
     }
     assertModuleSyntax(source, `${LABEL} activitypub.outbox.post`);
@@ -132,7 +194,7 @@ function applyPatch() {
   const result = patchOutbox(original);
   writeIfChanged(file, original, result.source);
   process.stdout.write(
-    `${LABEL} ${result.changed ? 'patched' : 'verified'} answered Follow embedded in delivered Accept/Reject (default ON, ${ENV}=false opts out) and undone activity in delivered Undo (default ON, ${UNDO_ENV}=false opts out)\n`
+    `${LABEL} ${result.changed ? 'patched' : 'verified'} answered Follow embedded in delivered Accept/Reject (default ON, ${ENV}=false opts out) undone activity in delivered Undo (default ON, ${UNDO_ENV}=false opts out) and public quoting post in delivered QuoteRequest (default ON, ${QUOTE_ENV}=false opts out)\n`
   );
   return { file, changed: result.changed };
 }
@@ -146,6 +208,8 @@ module.exports = {
   OUTBOX_PATH,
   UNDO_MARKER,
   UNDO_ENV,
+  QUOTE_MARKER,
+  QUOTE_ENV,
   PERSIST_BEFORE,
   PERSIST_AFTER,
   SIDE_EFFECTS_BEFORE,

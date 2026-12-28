@@ -69,6 +69,16 @@ describe('which Pods an activity sent to the shared inbox is for', () => {
     expect(plan).toEqual({ candidateActors: [], includeSenderFollowers: false });
   });
 
+  test('a delete of the sender’s own post, addressed only to the public as Mastodon sends it, goes to their followers', () => {
+    const del = (object: unknown) =>
+      planSharedInboxRecipients({ type: 'Delete', actor: SENDER, to: [PUBLIC], object }, SENDER, SENDER_FOLLOWERS, ORIGIN);
+    expect(del({ id: 'https://remote.example/n/2#tombstone', type: 'Tombstone' }).includeSenderFollowers).toBe(true);
+    expect(del('https://remote.example/n/2').includeSenderFollowers).toBe(true);
+    // Someone else's post is not theirs to delete.
+    expect(del({ id: 'https://elsewhere.example/n/9', type: 'Tombstone' }).includeSenderFollowers).toBe(false);
+    expect(del(`${ORIGIN}/alice/data/post-1`)).toEqual({ candidateActors: [`${ORIGIN}/alice`], includeSenderFollowers: false });
+  });
+
   test('a mention or a direct message goes to the local actors it addresses, on the object too', () => {
     const plan = planSharedInboxRecipients(
       {

@@ -34,6 +34,7 @@ const stored: Record<string, Record<string, unknown>> = {
   [owner + '/outbox/note']: { type: 'Create', actor: owner, object: owner + '/data/note' },
   [owner + '/inbox/follow']: { type: 'Follow', actor: bob, object: owner },
   [owner + '/inbox/offer']: { type: 'Offer', actor: bob, object: owner },
+  [owner + '/inbox/quote-request']: { type: 'QuoteRequest', actor: bob, object: owner + '/data/note' },
   'https://provider.example/bob/outbox/like': { type: 'Like', actor: baseUrl + 'bob', object: owner }
 };
 
@@ -230,4 +231,42 @@ test("apods:Follow and apods:Interact alone open none of the owner's data", () =
   for (const right of ['apods:PostOutbox', 'apods:ReadInbox', 'apods:Followers', undefined]) {
     expect(rules.isOutboxCapabilityRight(right)).toBe(false);
   }
+});
+
+// The Pod answers quote requests itself (services/quote-authorization.service.mts), as the owner. That
+// answer passes; an app that sends the same answer without the right to post is still refused.
+describe('answers to quote requests', () => {
+  const answer = { type: 'Accept', object: owner + '/inbox/quote-request' };
+
+  test('an app without posting permission may not answer a quote request', async () => {
+    await refused(answer, []);
+    await refused(answer, ['apods:Follow', 'apods:Interact']);
+    await refused({ type: 'Reject', object: owner + '/inbox/quote-request' }, []);
+  });
+
+  test("the Pod's own answer, sent as the owner with no app token, passes", async () => {
+    const next = jest.fn(async () => 'posted');
+    const call = jest.fn(async () => {
+      throw Error('the owner is not checked');
+    });
+    const ctx = {
+      meta: { webId: owner, impersonatedUser: undefined } as Record<string, unknown>,
+      params: { collectionUri: owner + '/outbox', ...answer },
+      call
+    };
+    const middleware = AppControlMiddleware({ baseUrl, assertSafeTarget: async () => [] });
+    await expect(middleware.localAction(next, { name: 'activitypub.outbox.post' })(ctx)).resolves.toBe('posted');
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  test("'system' and anonymous callers are refused, as before", async () => {
+    for (const webId of ['system', 'anon']) {
+      const next = jest.fn(async () => 'posted');
+      const ctx = { meta: { webId }, params: { collectionUri: owner + '/outbox', ...answer }, call: jest.fn() };
+      const middleware = AppControlMiddleware({ baseUrl, assertSafeTarget: async () => [] });
+      await expect(middleware.localAction(next, { name: 'activitypub.outbox.post' })(ctx)).rejects.toBeTruthy();
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
 });

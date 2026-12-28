@@ -136,8 +136,17 @@ export function planSharedInboxRecipients(
     (senderFollowers !== null && addressed.includes(senderFollowers)) || addressed.includes(`${senderUri}/followers`);
   const type = typeof activity.type === 'string' ? activity.type : '';
   const aboutSelf = ACTOR_SELF_TYPES.has(type) && idOf(object) === senderUri;
+  // Mastodon addresses the Delete of a post to the public only, and sends it to each follower's server:
+  // without this, a post its author deleted stayed in the Pods that follow them. Only a Delete of an
+  // object on the sender's own server counts (no one can delete someone else's post).
+  const objectId = idOf(object);
+  const deletesOwnObject =
+    type === 'Delete' && objectId !== null && objectId !== senderUri && sameOrigin(objectId, new URL(senderUri).origin);
 
-  return { candidateActors: [...candidates], includeSenderFollowers: followersAddressed || aboutSelf };
+  return {
+    candidateActors: [...candidates],
+    includeSenderFollowers: followersAddressed || aboutSelf || deletesOwnObject
+  };
 }
 
 /**

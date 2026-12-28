@@ -2680,6 +2680,20 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     await expect(h2.run('viewPack', DAN, { uri: theirs })).rejects.toMatchObject({ code: 404 });
   });
 
+  test('someone is hidden when the viewer blocked their other account, whichever the pack names', async () => {
+    const other = { originals: { [BSKY2]: REMOTE } };
+    const seen = async (named: string, blocks: Partial<HarnessOptions>) => {
+      const h = harness({ ...other, ...blocks, remotePacks: { [AT_PACK]: atPack([named, BOB]) } });
+      return (await h.run('viewPack', DAN, { uri: AT_PACK })).data.members.map((m: ViewMember) => m.id);
+    };
+    expect(await seen(REMOTE, {})).toEqual([REMOTE, BOB]);
+    expect(await seen(REMOTE, { atBlocks: [[DAN, BSKY2, 'blocking']] })).toEqual([BOB]);
+    expect(await seen(BSKY2, {})).toEqual([BSKY2, BOB]);
+    expect(await seen(BSKY2, { blocks: [[DAN, REMOTE]] })).toEqual([BOB]);
+    // The sidecar not answering is not "no block".
+    await expect(seen(REMOTE, { originals: 'down' })).rejects.toMatchObject({ code: 503 });
+  });
+
   test('a curator the viewer blocks on Bluesky hides their pack', async () => {
     const h = harness({ atBlocks: [[DAN, BSKY, 'blocking']], remotePacks: { [AT_PACK]: atPack([BSKY2]) } });
     await expect(h.run('viewPack', DAN, { uri: AT_PACK })).rejects.toMatchObject({ code: 404 });

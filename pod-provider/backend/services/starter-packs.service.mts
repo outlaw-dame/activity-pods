@@ -426,6 +426,7 @@ interface Methods {
   ): Promise<{ curatorBlocks: boolean; blocksCurator: boolean }>;
   readRemotePack(uri: string): Promise<StarterPackView>;
   viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
+  directlyHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
   packAddresses(
     ctx: StarterPacksContext,
     curatorUri: string,
@@ -2764,12 +2765,48 @@ export const StarterPacksService = {
     },
 
     /**
-     * Accounts the viewer should not be shown, from their side: an ATProto block either way (block lists
+     * Accounts the viewer should not be shown. Someone on both networks is hidden when either of their accounts
+     * is: a bridged copy by the account it copies, an account elsewhere by the copy the bridge keeps for it. When
+     * the bridge itself cannot be asked, the address the pack uses still counts. Throws when a check cannot run.
+     */
+    async viewerHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
+      const hidden = await this.directlyHidden(ctx, viewerUri, ids);
+      const { consentSidecarUrl, consentSidecarToken } = this.settings;
+      if (!consentSidecarUrl || !consentSidecarToken) return hidden;
+      const shown = [...new Set(ids)].filter(id => !hidden.has(id) && (isAtprotoMember(id) || !this.isLocal(id)));
+      const batches: string[][] = [];
+      for (let i = 0; i < shown.length; i += ORIGINALS_BATCH) batches.push(shown.slice(i, i + ORIGINALS_BATCH));
+      const others = new Map<string, string>();
+      try {
+        for (const answer of await Promise.all(batches.map(batch => this.askOriginals(batch)))) {
+          if (answer.unknown.length > 0) {
+            this.logger.warn('[starter-packs] some bridged accounts could not be checked for a viewer', {
+              count: answer.unknown.length
+            });
+          }
+          for (const [id, other] of [...Object.entries(answer.originals), ...Object.entries(answer.copies)]) {
+            if (typeof other === 'string' && (isAtprotoMember(other) || isSparqlSafeIri(other))) others.set(id, other);
+          }
+        }
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not check bridged accounts for a viewer', {
+          error: (error as Error)?.message
+        });
+        throw httpError('Could not check this pack right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
+      }
+      if (others.size === 0) return hidden;
+      const hiddenOthers = await this.directlyHidden(ctx, viewerUri, [...others.values()]);
+      for (const [id, other] of others) if (hiddenOthers.has(other)) hidden.add(id);
+      return hidden;
+    },
+
+    /**
+     * The accounts among these that a block hides by the address given: an ATProto block either way (block lists
      * included, Bluesky accounts in batches), an ActivityPub block either way for accounts here, the viewer's own
      * block of an account elsewhere, and the viewer's and the server's domain blocks. Cached answers are fine for
      * a view (a block made just now applies once the cache turns over). Throws when a check cannot run.
      */
-    async viewerHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
+    async directlyHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
       const hidden = new Set<string>();
       const others = [...new Set(ids)].filter(id => !sameIri(id, viewerUri));
       const dids = others.filter(id => isAtprotoMember(id));

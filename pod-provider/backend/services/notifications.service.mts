@@ -50,6 +50,7 @@ import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.m
 import { alertDid, alertUri, ALERT_DELIVERIES, AlertsStore } from '../utils/alerts-store.mts';
 import { FollowRequestsStore, requestUri } from '../utils/follow-requests-store.mts';
 import type { AlertDelivery, AlertRow } from '../utils/alerts-store.mts';
+import { TiesStore } from '../utils/ties-store.mts';
 import { DECLARATION_COLLECTION, mayAlert, parseAllow, remoteAllow } from '../utils/alert-permission.mts';
 import type { AlertAllow } from '../utils/alert-permission.mts';
 import type { PushPolicy, PushSubscriptionRow } from '../utils/push-store.mts';
@@ -156,6 +157,7 @@ interface NotificationsServiceThis {
   store: NotificationsStore | null;
   pushStore: PushStore | null;
   alertsStore: AlertsStore | null;
+  tiesStore: TiesStore | null;
   followRequestsStore: FollowRequestsStore | null;
   isLocalActor: (uri: unknown) => boolean;
   followRequestAnswered: (activity: Record<string, unknown>, recipients: unknown[]) => Promise<void>;
@@ -186,6 +188,7 @@ interface NotificationsServiceThis {
   pushSender: typeof sendPush;
   pushCreated: (rows: CreatedNotification[]) => Promise<void>;
   announceCreated: (rows: CreatedNotification[]) => Promise<void>;
+  addTies: (rows: CreatedNotification[]) => Promise<void>;
   announce: (account: string, payload: Record<string, unknown>, id: string) => Promise<void>;
   pushFiltersFor: (account: string) => Promise<PushFilter[] | null>;
   appMayRead: (client: string, account: string) => Promise<boolean | null>;
@@ -255,6 +258,7 @@ const NotificationsService = {
     this.exclusionsCache = new Map();
     this.listMembersCache = new Map();
     this.alertsStore = null;
+    this.tiesStore = null;
     this.followRequestsStore = null;
     this.alertSettingsCache = new Map();
     this.alertCache = new Map();
@@ -335,8 +339,18 @@ const NotificationsService = {
         }
       }
       if (this.store) {
+        // Whom each account interacts with most, for its Stories.
+        const tiesStore = new TiesStore(pool);
+        try {
+          await tiesStore.ensureSchema();
+          this.tiesStore = tiesStore;
+        } catch (error) {
+          this.logger.error('[notifications] Close people for Stories unavailable', (error as Error).message);
+        }
+      }
+      if (this.store) {
         const prune = () =>
-          this.store!.prune(this.settings.retentionDays).catch(error =>
+          Promise.all([this.store!.prune(this.settings.retentionDays), this.tiesStore?.prune()]).catch(error =>
             this.logger.warn('[notifications] Retention cleanup failed', (error as Error).message)
           );
         this.pruneTimer = setInterval(prune, HOUR_MS);
@@ -864,11 +878,22 @@ const NotificationsService = {
         return out;
       }
     },
-    /** For Stories: everyone whose posts the account asked to hear about, [{ uri, did }]; nobody while alerts are off. */
-    alertSubjects: {
+    /**
+     * For Stories: `bells`, everyone whose posts the account asked to hear about, [{ uri, did }]; `close`, the people
+     * here it interacts with most; and `followedDids`, whom it follows on ATProto. A bell stays when its person is
+     * unfollowed, so the caller checks the follow.
+     */
+    storyPeople: {
       visibility: 'protected',
-      async handler(this: NotificationsServiceThis, ctx: { params: { account: string } }) {
-        return this.alertsStore ? this.alertsStore.subjects(ctx.params.account) : [];
+      async handler(this: NotificationsServiceThis, ctx: { params: { account: string } } & ApiContext) {
+        const { account } = ctx.params;
+        const [bells, close, did] = await Promise.all([
+          this.alertsStore?.subjects(account) ?? [],
+          this.tiesStore?.close(account) ?? [],
+          this.didOf(ctx, account)
+        ]);
+        const followed = did ? await this.followedDids(ctx, did) : null;
+        return { bells, close, followedDids: [...(followed ?? [])] };
       }
     },
     recordIntent: {
@@ -885,6 +910,7 @@ const NotificationsService = {
         if (created.length > 0) {
           void this.pushCreated(created);
           void this.announceCreated(created);
+          void this.addTies(created);
         }
         return result;
       }
@@ -966,6 +992,7 @@ const NotificationsService = {
         if (created.length > 0) {
           void this.pushCreated(created);
           void this.announceCreated(created);
+          void this.addTies(created);
         }
       }
     }
@@ -1033,6 +1060,16 @@ const NotificationsService = {
         } catch (error) {
           this.logger.warn('[notifications] Live word not sent', { account, error: (error as Error)?.message });
         }
+      }
+    },
+
+    /** Each notification that someone here caused counts for how close they are to its receiver. */
+    async addTies(this: NotificationsServiceThis, rows: CreatedNotification[]) {
+      for (const { actorUri, account, kind } of rows) {
+        if (!this.tiesStore || !actorUri || !this.isLocalActor(actorUri)) continue;
+        await this.tiesStore
+          .add(actorUri, account, kind)
+          .catch(error => this.logger.warn('[notifications] Interaction not counted', (error as Error).message));
       }
     },
 

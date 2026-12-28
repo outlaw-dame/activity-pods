@@ -1,10 +1,11 @@
 /**
- * Stories for the signed-in account and its apps: post one, see those of the people it has the bell on for and of
- * anyone here on their profile, take one down, and look back at its own. What a story is on each network is in lib/stories.mts.
+ * Stories for the signed-in account and its apps: post one, see those of the people it is close to
+ * or follows, and of anyone here on their profile, take one down, and look back at its own. What a story is on each network is in lib/stories.mts.
  *
  *   POST   /api/stories           { media, type, alt, text?, warning?, seconds?, width?, height? }  -> 201 the story
- *   GET    /api/stories           { own: [story], people: [{ account: { uri, did }, unseen, items: [story] }] }, live
- *                                 ones: `people` are those whose bell the account turned on
+ *   GET    /api/stories           ?people=close|following   live ones: { own: [story], people: [{ account: { uri,
+ *                                 did }, unseen, items: [story] }] }. `close` (the default) are those followed whose
+ *                                 bell the account turned on, or whom it interacts with most (utils/ties-store.mts)
  *   GET    /api/stories/account   ?uri= or ?did=        one person's, for their profile: { account, unseen, items }
  *   POST   /api/stories/seen      { author, to }        up to when the account has seen that person's stories
  *   GET    /api/stories/past      ?before=&limit=       the account's own that are down, newest first: { items, next }
@@ -71,7 +72,7 @@ import type { PoolLike } from '../utils/notifications-store.mts';
 import { readableOwnFile } from '../utils/own-file.mts';
 import { originOf } from '../utils/remote-media-links.mts';
 import { readRemoteFetchSettings, SidecarRemoteFetch } from '../utils/sidecar-remote-fetch.mts';
-import { StoriesStore, type LiveStory, type StoryRow, type StoryTarget } from '../utils/stories-store.mts';
+import { StoriesStore, type LiveStory, type People, type StoryRow, type StoryTarget } from '../utils/stories-store.mts';
 import { StoryRepo } from '../utils/story-atproto.mts';
 import { StoryServers } from '../utils/story-servers.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
@@ -98,10 +99,11 @@ interface CallOpts {
   meta?: Json;
 }
 type Call = <T = unknown>(action: string, params?: Json, opts?: CallOpts) => Promise<T>;
-/** Someone by their address and their ATProto identity, each null when it isn't known. */
-interface Person {
-  uri: string | null;
-  did: string | null;
+interface StoryPeople {
+  /** Each person by their address, their ATProto identity or both. */
+  bells: { uri: string | null; did: string | null }[];
+  close: string[];
+  followedDids: string[];
 }
 interface ApiContext {
   params: Json;
@@ -409,31 +411,50 @@ const StoriesService = {
       async handler(this: StoriesThis, ctx: ApiContext) {
         const store = this.requireStore();
         const account = await this.account(ctx);
-        const [own, subjects, hidden, seen] = await Promise.all([
-          store.liveOf({ uris: [account] }),
-          // The bell is the account's choice of who is in its Stories, and it needs a follow.
-          this.broker.call<Person[]>('notifications.alertSubjects', { account }),
+        const { people: wanted = 'close' } = ctx.params;
+        if (wanted !== 'close' && wanted !== 'following') throw invalid('people must be close or following');
+        const [own, rows, chosen, hidden, seen] = await Promise.all([
+          store.liveOf({ uris: [account], dids: [] }),
+          this.broker.call<{ followed?: { value?: string } }[]>(
+            'triplestore.query',
+            {
+              query: `SELECT DISTINCT ?followed WHERE {
+                <${account}/following> <${AS_NS}items> ?followed .
+                FILTER(STRSTARTS(STR(?followed), "${this.settings.baseUrl}/"))
+              }`,
+              accept: MIME_TYPES.JSON,
+              dataset: getDatasetFromUri(account),
+              webId: 'system'
+            },
+            this.systemOpts(account)
+          ),
+          this.broker.call<StoryPeople>('notifications.storyPeople', { account }),
           // Mutes and blocks; without them (Settings didn't answer) nobody is left out, as in the notification list.
           ctx
             .call<{ actorUris?: unknown; dids?: unknown }>('user-settings-api.notificationExclusions', {
               webId: account
             })
-            .then(answer => new Set([answer?.actorUris, answer?.dids].flatMap(ids => (Array.isArray(ids) ? ids : []))))
-            .catch(() => new Set<unknown>()),
+            .then(answer => [answer?.actorUris, answer?.dids].flatMap(ids => (Array.isArray(ids) ? ids : [])))
+            .then(ids => ids.filter((id): id is string => typeof id === 'string'))
+            .catch((): string[] => []),
           store.seen(account)
         ]);
-        const strings = (values: (string | null)[]) => values.filter(value => value !== null);
-        const live = await store.liveOf(
-          { uris: strings(subjects.map(({ uri }) => uri)), dids: strings(subjects.map(({ did }) => did)) },
-          MAX_PEOPLE
-        );
+        const known = (values: (string | null | undefined)[]) => values.filter(value => typeof value === 'string');
+        const followed: People = {
+          uris: known((Array.isArray(rows) ? rows : []).map(row => row.followed?.value)),
+          dids: chosen.followedDids
+        };
+        const close: People = {
+          uris: [...known(chosen.bells.map(({ uri }) => uri)), ...chosen.close],
+          dids: known(chosen.bells.map(({ did }) => did))
+        };
         const people = new Map<string, LiveStory[]>();
-        for (const one of live) {
-          const { author, did } = one.story;
-          if (author !== account && !hidden.has(author) && !hidden.has(did)) {
-            people.set(author, [...(people.get(author) ?? []), one]);
-          }
-        }
+        const live = await store.liveOf(wanted === 'following' ? followed : close, {
+          followed,
+          except: [account, ...hidden],
+          people: MAX_PEOPLE
+        });
+        for (const one of live) people.set(one.story.author, [...(people.get(one.story.author) ?? []), one]);
         const newest = (items: LiveStory[]) => items[items.length - 1]!.story.createdAt;
         return {
           own: own.map(view),
@@ -452,7 +473,7 @@ const StoriesService = {
         const uri = alertUri(ctx.params.uri);
         const did = alertDid(ctx.params.did);
         if (!uri && !did) throw invalid('uri or did is needed');
-        const items = await store.liveOf({ uris: uri ? [uri] : [], dids: did ? [did] : [] }, 1);
+        const items = await store.liveOf({ uris: uri ? [uri] : [], dids: did ? [did] : [] }, { people: 1 });
         const story = items[0]?.story;
         if (!story) return { account: null, unseen: false, items: [] };
         if (story.author !== account && (await this.blockBetween(account, story))) {

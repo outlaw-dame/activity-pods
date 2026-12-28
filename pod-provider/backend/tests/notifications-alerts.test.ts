@@ -21,6 +21,7 @@ const {
   pdsOf,
   remoteAllow
 } = require('../utils/alert-permission.mts');
+const { TiesStore } = require('../utils/ties-store.mts');
 const { AlertsStore, alertDid, alertUri, MAX_ALERTS } = require('../utils/alerts-store.mts');
 
 const ALICE = 'https://pod.example/alice';
@@ -170,6 +171,33 @@ describePg('alerts store (Postgres)', () => {
     expect(await store.subjects(ALICE)).toEqual([{ uri: BOB, did: DID }]);
     expect(await store.put(ALICE, { uri: null, did: DID }, { posts: false, replies: false })).toBe('removed');
     expect(await store.get(ALICE, BOB, null)).toBeNull();
+  });
+
+  test('close people: interactions on several days, not one busy one, and only one’s own', async () => {
+    const ties = new TiesStore(pool as any);
+    await pool!.query('DROP TABLE IF EXISTS pod_ties');
+    await ties.ensureSchema();
+    const [CAROL, DAVE] = ['https://pod.example/carol', 'https://pod.example/dave'];
+    const daysAgo = (days: number, person: string) =>
+      pool!.query('UPDATE pod_ties SET day = current_date - $1::int WHERE person = $2 AND day = current_date', [
+        days,
+        person
+      ]);
+    for (const days of [9, 4, 0]) {
+      await ties.add(ALICE, BOB, 'favourite');
+      await ties.add(ALICE, BOB, 'favourite');
+      await ties.add(ALICE, BOB, 'follow');
+      await daysAgo(days, BOB);
+    }
+    for (let i = 0; i < 20; i += 1) await ties.add(ALICE, CAROL, 'reply');
+    for (const days of [50, 40, 31]) {
+      await ties.add(ALICE, DAVE, 'direct');
+      await daysAgo(days, DAVE);
+    }
+    expect(await ties.close(ALICE)).toEqual([BOB]);
+    expect(await ties.close(BOB)).toEqual([]);
+    await ties.prune();
+    expect((await pool!.query('SELECT 1 FROM pod_ties WHERE person = $1', [DAVE])).rows).toEqual([]);
   });
 
   test('settings default to the list and to followers; seen never moves back', async () => {

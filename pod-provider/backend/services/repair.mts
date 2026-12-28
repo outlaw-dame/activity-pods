@@ -347,7 +347,8 @@ export const RepairService = {
     /**
      * Applies the current app rights on files and collections (services/sai/access-authorizations.mts) to every app
      * already installed on the given Pods ('*' for all): each app loses the old grants on the whole files and
-     * collections containers, and joins its groups for what it adds. An app registered or upgraded after this change
+     * collections containers, and the read on the whole activities container that apods:ReadInbox and
+     * apods:ReadOutbox gave, and joins its groups for what it adds. An app registered or upgraded after this change
      * gets them anyway; this is for those that were not.
      */
     async reconcileAppRights(this: RepairServiceThis, ctx: RepairContext) {

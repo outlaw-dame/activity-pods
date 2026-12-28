@@ -80,7 +80,10 @@ const call = (ctx: AccessAuthorizationsContext, action: string, params: Record<s
 /**
  * The WebACL rights of an app on the owner's Pod that come from the special rights of its authorizations.
  *
- *  - apods:ReadInbox / apods:ReadOutbox: read on the activities container (unchanged).
+ *  - apods:ReadInbox / apods:ReadOutbox: nothing here. The activities container holds both the activities the owner
+ *    sent and those they received, so a right on it gave each of the two read on both. The app reads the activities
+ *    of the collection its right covers through middlewares/app-control.mts (ldp.resource.get), and the collection
+ *    itself as before. An app approved under the old rule loses its read on the container here.
  *  - apods:UpdateWebId: write on the WebID (unchanged).
  *  - Files: the app joins its creator group for this Pod (utils/app-creator-rights.mts), which has append on the files
  *    container, to upload. Each upload is then readable and writable by that group only
@@ -98,15 +101,8 @@ const call = (ctx: AccessAuthorizationsContext, action: string, params: Record<s
  */
 async function grantContainerRights(ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, rights: string[]) {
   const [activitiesUri, collectionsUri, filesUri] = await containerUris(ctx, podOwner);
-  await removeLegacyContainerRights(ctx, podOwner, appUri, collectionsUri, filesUri);
+  await removeLegacyContainerRights(ctx, podOwner, appUri, activitiesUri, collectionsUri, filesUri);
 
-  if (rights.includes('apods:ReadInbox') || rights.includes('apods:ReadOutbox')) {
-    await call(ctx, 'webacl.resource.addRights', {
-      resourceUri: activitiesUri,
-      additionalRights: { default: { user: { uri: appUri, read: true } } },
-      webId: 'system'
-    });
-  }
   if (rights.includes('apods:UpdateWebId')) {
     await call(ctx, 'webacl.resource.addRights', {
       resourceUri: podOwner,
@@ -141,14 +137,6 @@ async function grantContainerRights(ctx: AccessAuthorizationsContext, podOwner: 
  * (reconcileContainerRights): the app's groups, and the rights its other authorizations still give.
  */
 async function revokeContainerRights(ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, rights: string[]) {
-  const [activitiesUri] = await containerUris(ctx, podOwner);
-  if (rights.includes('apods:ReadInbox') || rights.includes('apods:ReadOutbox')) {
-    await call(ctx, 'webacl.resource.removeRights', {
-      resourceUri: activitiesUri,
-      rights: { default: { user: { uri: appUri, read: true } } },
-      webId: 'system'
-    });
-  }
   if (rights.includes('apods:UpdateWebId')) {
     await call(ctx, 'webacl.resource.removeRights', {
       resourceUri: podOwner,
@@ -165,16 +153,23 @@ async function revokeContainerRights(ctx: AccessAuthorizationsContext, podOwner:
  * and goes otherwise.
  */
 async function removeLegacyContainerRights(
-  ctx: AccessAuthorizationsContext, podOwner: string, appUri: string, collectionsUri: string, filesUri: string
+  ctx: AccessAuthorizationsContext,
+  podOwner: string,
+  appUri: string,
+  activitiesUri: string,
+  collectionsUri: string,
+  filesUri: string
 ) {
   const dataAuthorizations = (arrayOf(await call(ctx, 'data-authorizations.getForApp', { appUri, podOwner })) as unknown[])
     .filter((a: unknown): a is LdResource => !!a && typeof a === 'object');
-  for (const resourceUri of [collectionsUri, filesUri]) {
-    const modes = new Set(
+  const modesOn = (resourceUri: string) =>
+    new Set(
       dataAuthorizations
         .filter((a: LdResource) => a['interop:hasDataRegistration'] === resourceUri)
         .flatMap((a: LdResource) => arrayOf(a['interop:accessMode']) as string[])
     );
+  for (const resourceUri of [collectionsUri, filesUri]) {
+    const modes = modesOn(resourceUri);
     const read = !modes.has('acl:Read');
     const write = !modes.has('acl:Write');
     if (!read && !write) continue;
@@ -184,6 +179,14 @@ async function removeLegacyContainerRights(
         user: { uri: appUri, write },
         default: { user: { uri: appUri, read, write } }
       },
+      webId: 'system'
+    });
+  }
+  // The read apods:ReadInbox and apods:ReadOutbox gave on every activity (grantContainerRights).
+  if (!modesOn(activitiesUri).has('acl:Read')) {
+    await call(ctx, 'webacl.resource.removeRights', {
+      resourceUri: activitiesUri,
+      rights: { default: { user: { uri: appUri, read: true } } },
       webId: 'system'
     });
   }
@@ -247,8 +250,8 @@ async function reconcileContainerRights(
     const rights: string[] = [...new Set(grants.flat())];
     await grantContainerRights(ctx, podOwner, appUri, rights);
   } else {
-    const [, collectionsUri, filesUri] = await containerUris(ctx, podOwner);
-    await removeLegacyContainerRights(ctx, podOwner, appUri, collectionsUri, filesUri);
+    const [activitiesUri, collectionsUri, filesUri] = await containerUris(ctx, podOwner);
+    await removeLegacyContainerRights(ctx, podOwner, appUri, activitiesUri, collectionsUri, filesUri);
     await leaveAppGroups(ctx, podOwner, appUri);
   }
 }

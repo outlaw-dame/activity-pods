@@ -239,7 +239,7 @@ async function dpopHeader(key: DpopKey | undefined): Promise<Record<string, stri
 async function redeem(
   { code, verifier, clientId }: Authorized,
   key?: DpopKey
-): Promise<{ status: number; webid?: unknown; refreshToken?: string }> {
+): Promise<{ status: number; webid?: unknown; refreshToken?: string; idTokenSeconds?: number }> {
   if (!code || !verifier || !clientId) throw new Error('no code to redeem');
   const response = await fetch(`${issuer}/token`, {
     method: 'POST',
@@ -253,10 +253,12 @@ async function redeem(
     })
   });
   const body = (await response.json()) as { id_token?: string; refresh_token?: string };
+  const claims = body.id_token ? decodeJwt(body.id_token) : undefined;
   return {
     status: response.status,
-    webid: body.id_token ? decodeJwt(body.id_token).webid : undefined,
-    refreshToken: body.refresh_token
+    webid: claims?.webid,
+    refreshToken: body.refresh_token,
+    idTokenSeconds: claims?.exp && claims.iat ? claims.exp - claims.iat : undefined
   };
 }
 
@@ -264,14 +266,20 @@ async function refresh(
   clientId: string,
   refreshToken: string,
   key?: DpopKey
-): Promise<{ status: number; error?: string; refreshToken?: string }> {
+): Promise<{ status: number; error?: string; refreshToken?: string; idTokenSeconds?: number }> {
   const response = await fetch(`${issuer}/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', ...(await dpopHeader(key)) },
     body: new URLSearchParams({ client_id: clientId, grant_type: 'refresh_token', refresh_token: refreshToken })
   });
-  const body = (await response.json()) as { error?: string; refresh_token?: string };
-  return { status: response.status, error: body.error, refreshToken: body.refresh_token };
+  const body = (await response.json()) as { error?: string; refresh_token?: string; id_token?: string };
+  const claims = body.id_token ? decodeJwt(body.id_token) : undefined;
+  return {
+    status: response.status,
+    error: body.error,
+    refreshToken: body.refresh_token,
+    idTokenSeconds: claims?.exp && claims.iat ? claims.exp - claims.iat : undefined
+  };
 }
 
 /** How long a refresh token was saved for, in seconds. */
@@ -342,6 +350,8 @@ try {
   // Without prompt=consent, offline_access is dropped: no refresh token.
   const plain = await redeem(await browser.authorize(APPROVED), key);
   out.plainRefreshToken = Boolean(plain.refreshToken);
+  // An app that can't renew keeps a year-long ID token, or it would be signed out every hour.
+  out.plainIdTokenSeconds = plain.idTokenSeconds;
   // Without a DPoP proof, no refresh token either: it would work for anyone who copied it.
   out.consentNoDpopRefreshToken = Boolean(
     (await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }))).refreshToken
@@ -355,6 +365,8 @@ try {
   out.refreshTokenSeconds = await refreshTokenLifetime(offline.refreshToken ?? '');
   const renewed = await refresh(APPROVED, offline.refreshToken ?? '', key);
   out.renewed = renewed.status;
+  // An app that renews gets an hour, from the code exchange and from every renewal.
+  out.idTokenSeconds = { signIn: offline.idTokenSeconds, renewed: renewed.idTokenSeconds };
   // A renewal right away keeps the same token, so an app that lost the answer can simply ask again.
   out.renewedKeepsFreshToken = renewed.refreshToken === offline.refreshToken;
   out.retriedRenewal = (await refresh(APPROVED, offline.refreshToken ?? '', key)).status;

@@ -13,6 +13,14 @@ interface JwkServiceThis {
   publicJwk: JWK;
 }
 
+/**
+ * Seconds past an ID token's expiry that it still counts, for clock drift between the Pod and an app's server. An app
+ * that renews gets a one-hour ID token (config/oidc.js) and renews when it thinks the hour is up; without this a
+ * request sent in its last second, or from a server whose clock runs a little slow, is refused and the app signed out.
+ * The same as the provider's own clockTolerance.
+ */
+export const TOKEN_CLOCK_TOLERANCE_SECONDS = 120;
+
 // See https://github.com/CommunitySolidServer/CommunitySolidServer/blob/15a929a87e4ce00c0ed266e296405c8e4a22d4a7/src/identity/configuration/CachedJwkGenerator.ts
 export const JwkService = {
   name: 'jwk',
@@ -58,7 +66,7 @@ export const JwkService = {
       const publicKey = await importJWK(this.publicJwk, this.settings.alg);
 
       try {
-        const { payload } = await jwtVerify(token, publicKey);
+        const { payload } = await jwtVerify(token, publicKey, { clockTolerance: TOKEN_CLOCK_TOLERANCE_SECONDS });
         return payload;
       } catch {
         // Return nothing. It will trigger a 401 error.

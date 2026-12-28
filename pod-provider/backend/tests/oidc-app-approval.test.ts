@@ -38,6 +38,8 @@ const EXPECTED_SIGN_IN_RUN = {
   // Renewals. Before: grant_types and offline_access were dropped and the grant lived 30 seconds, so no app could
   // renew a sign-in; prompt=consent was refused outright.
   plainRefreshToken: false,
+  // An app that can't renew keeps a year-long ID token; one that renews gets an hour.
+  plainIdTokenSeconds: 31536000,
   // A refresh token only for a code exchange with a DPoP proof, and bound to that key.
   consentNoDpopRefreshToken: false,
   consent: { prompted: true, refreshToken: true },
@@ -46,6 +48,7 @@ const EXPECTED_SIGN_IN_RUN = {
   // so a token renewed early expired unreplaced.
   refreshTokenSeconds: 1209600,
   renewed: 200,
+  idTokenSeconds: { signIn: 3600, renewed: 3600 },
   renewedKeepsFreshToken: true,
   retriedRenewal: 200,
   renewedLaterReplaces: true,
@@ -296,7 +299,19 @@ describe("an app's removal", () => {
     const config = require('../config/oidc.js');
     const { ttl } = config({ baseUrl: 'https://pod.example/', cookieSecret: 'x'.repeat(32) }, { alg: 'ES256' });
     expect(ttl.RefreshToken).toBe(REFRESH_TOKEN_SECONDS);
-    expect(APP_SIGNIN_FENCE_SECONDS).toBe(ttl.IdToken + REFRESH_TOKEN_SECONDS);
+    // The longest ID token (an app that can't renew) and the grant both last a year.
+    expect(APP_SIGNIN_FENCE_SECONDS).toBe(config.ID_TOKEN_SECONDS + REFRESH_TOKEN_SECONDS);
+    expect(ttl.IdToken({ oidc: { entities: {} } })).toBeLessThanOrEqual(config.ID_TOKEN_SECONDS);
+  });
+
+  test('an app that renews gets a one-hour ID token, one that cannot keeps a year', () => {
+    const config = require('../config/oidc.js');
+    const { ttl } = config({ baseUrl: 'https://pod.example/', cookieSecret: 'x'.repeat(32) }, { alg: 'ES256' });
+    // A refresh token comes with the ID token: the code exchange with offline_access, or a renewal.
+    expect(ttl.IdToken({ oidc: { entities: { RefreshToken: {} } } })).toBe(3600);
+    // No refresh token: apps made with SemApps' sign-in library keep only the ID token and never renew.
+    expect(ttl.IdToken({ oidc: { entities: {} } })).toBe(31536000);
+    expect(ttl.IdToken(undefined)).toBe(31536000);
   });
 });
 

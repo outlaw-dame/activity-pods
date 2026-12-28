@@ -151,8 +151,7 @@ const isMissing = (error: unknown) => (error as { code?: unknown } | null)?.code
 
 /** A story as apps get it: its file's address stays out, since only the author may read that. */
 function view({ story, mediaUrl, mimeType }: LiveStory) {
-  const { file: _file, ...rest } = story;
-  return { ...rest, media: mediaUrl ? { url: mediaUrl, type: mimeType } : null };
+  return { ...story, file: undefined, media: mediaUrl ? { url: mediaUrl, type: mimeType } : null };
 }
 
 /** The bytes a Range header asks for: from and to, both included; null for the whole file, false for none there. */

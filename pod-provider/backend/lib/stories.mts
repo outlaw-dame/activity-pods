@@ -70,10 +70,10 @@ export type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
 const characters = (value: string) => [...value].length;
 /** Text as people type it: no control characters but line breaks. */
 const cleanText = (value: unknown): string =>
-  // eslint-disable-next-line no-control-regex -- the control characters are what is taken out
   typeof value === 'string'
     ? value
         .replace(/\r\n?/gu, '\n')
+        // eslint-disable-next-line no-control-regex -- they are what is taken out
         .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/gu, ' ')
         .trim()
     : '';
@@ -346,14 +346,20 @@ export const STORY_CONTEXT = {
 };
 
 export function storyResource(story: Story): Record<string, unknown> {
-  const { id: _id, uri: _uri, author: _author, type, text, warning, ...rest } = story;
+  const { type, file, alt, text, warning, seconds, width, height, createdAt, expiresAt } = story;
   return {
     '@context': STORY_CONTEXT,
     type: STORY_TYPE,
     kind: type,
     ...(text ? { text } : {}),
     ...(warning ? { warning } : {}),
-    ...rest
+    file,
+    alt,
+    seconds,
+    width,
+    height,
+    createdAt,
+    expiresAt
   };
 }
 

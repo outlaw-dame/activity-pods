@@ -392,7 +392,7 @@ describe('the Stories API', () => {
     const posted = await answer;
     expect(ctx.meta.$statusCode).toBe(201);
     expect(posted).toMatchObject({ author: ALICE, type: 'image', alt: 'Waves', text: 'Low tide' });
-    expect(posted).not.toHaveProperty('file');
+    expect(JSON.stringify(posted)).not.toContain(FILE);
     expect(new Date(posted.expiresAt).getTime() - new Date(posted.createdAt).getTime()).toBe(86_400_000);
     const copy = calls.find(({ action }) => action === 'ldp.container.post')!.params;
     expect(copy).toMatchObject({ webId: 'system', forcedResourceUri: posted.uri, resource: { file: FILE } });

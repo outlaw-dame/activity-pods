@@ -1761,10 +1761,12 @@ export const StarterPacksService = {
         ) {
           throw httpError('send curatorWebId, packUri and memberDid', 400, 'VALIDATION_ERROR');
         }
-        const [member] = await this.resolveLocalDids(ctx, [memberDid]);
-        if (!isAtprotoMember(member)) {
+        const [member = memberDid] = await this.resolveLocalDids(ctx, [memberDid]);
+        if (member !== memberDid) {
           // An account here: its own consent record goes too.
-          const { data } = await this.memberAnswer(ctx, member, packUri, 'revoke');
+          const { data } = (await this.memberAnswer(ctx, member, packUri, 'revoke')) as {
+            data: { state: string | null };
+          };
           return { left: data.state !== null };
         }
         return { left: await this.revokeRemoteItem(ctx, curatorWebId, packUri, member, null) };

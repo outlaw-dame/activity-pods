@@ -103,7 +103,8 @@ describe('an approved access need the app now asks less of', () => {
   });
 
   test('an older grant without recorded classes is replaced without inventing them', async () => {
-    const { 'apods:grantedTypes': _types, ...older } = existing;
+    const older: Record<string, unknown> = { ...existing };
+    delete older['apods:grantedTypes'];
     const f = run(['acl:Read'], older);
     await f.result;
     expect(f.posted[0]).not.toHaveProperty('apods:grantedTypes');

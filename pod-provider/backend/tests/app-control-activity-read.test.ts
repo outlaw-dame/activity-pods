@@ -20,11 +20,11 @@ const baseUrl = 'https://provider.example/';
 const owner = baseUrl + 'alice';
 const other = baseUrl + 'bob';
 const app = 'https://app.example/client';
-const ACTIVITIES = `${owner}/data/as/activity`;
-const SENT = `${ACTIVITIES}/sent-dm`;
-const RECEIVED = `${ACTIVITIES}/received`;
-const NEITHER = `${ACTIVITIES}/accept`;
-const NOTE = `${owner}/data/as/object/note`;
+// As on this provider (resourcesWithContainerPath: false): resources are not named after their container.
+const SENT = `${owner}/data/0b1c`;
+const RECEIVED = `${owner}/data/7d2e`;
+const NEITHER = `${owner}/data/9f3a`;
+const NOTE = `${owner}/data/4c5d`;
 
 const outbox = new Set([SENT]);
 const inbox = new Set([RECEIVED]);
@@ -46,16 +46,17 @@ function read(resourceUri: string, options: ReadOptions = {}) {
     params: { resourceUri, ...(paramsWebId ? { webId: paramsWebId } : {}) } as Record<string, unknown>,
     call: jest.fn<Promise<unknown>, ServiceCall>(async (name, args) => {
       switch (name) {
-        case 'activitypub.activity.getContainerUri':
-          return `${args.webId}/data/as/activity`;
+        case 'triplestore.query': {
+          const holding = /as:items <([^>]+)>/u.exec(args.query)?.[1] ?? '';
+          return [
+            ...(outbox.has(holding) ? [{ collection: { value: `${owner}/outbox` } }] : []),
+            ...(inbox.has(holding) ? [{ collection: { value: `${owner}/inbox` } }] : [])
+          ];
+        }
         case 'app-registrations.isRegistered':
           return registered && args.appUri === app && args.podOwner === owner;
         case 'access-authorizations.getSpecialRights':
           return rights;
-        case 'activitypub.collection.includes':
-          if (args.collectionUri === `${owner}/outbox`) return outbox.has(args.itemUri);
-          if (args.collectionUri === `${owner}/inbox`) return inbox.has(args.itemUri);
-          return false;
         default:
           throw new Error(`Unexpected call ${name}`);
       }
@@ -95,19 +96,40 @@ describe("an app reading one of the owner's activities", () => {
     expect(await readsAs(SENT, { rights: ['apods:ReadOutbox'], registered: false })).toBe(app);
   });
 
-  test('resources outside the activities container, and other Pods, are left alone', async () => {
+  test("the collections are read once, as system, in the Pod's own dataset", async () => {
+    const { result, ctx } = read(SENT, { rights: ['apods:ReadOutbox'] });
+    await result;
+    const queries = ctx.call.mock.calls.filter(([name]) => name === 'triplestore.query');
+    expect(queries).toHaveLength(1);
+    const query = queries[0]?.[1];
+    expect(query).toMatchObject({ dataset: 'alice', webId: 'system' });
+    expect(query?.query).toContain(`<${owner}/outbox>`);
+    expect(query?.query).toContain(`<${owner}/inbox>`);
+  });
+
+  test('a resource in neither collection costs one query, and other Pods and remote URIs none of the rights', async () => {
     const { result, ctx } = read(NOTE, { rights: ['apods:ReadOutbox'] });
     await result;
     expect(ctx.params.webId).toBeUndefined();
-    expect(ctx.call).toHaveBeenCalledTimes(1); // the container lookup only
+    expect(ctx.call.mock.calls.map(([name]) => name)).toEqual(['triplestore.query']);
 
-    const bobs = read(`${other}/data/as/activity/x`, { rights: ['apods:ReadOutbox'] });
+    // Bob's outbox does not list it, and the app is not registered on Bob's Pod
+    const bobs = read(`${other}/data/1a2b`, { rights: ['apods:ReadOutbox'] });
     await bobs.result;
     expect(bobs.ctx.params.webId).toBeUndefined();
 
     const remote = read('https://remote.example/activities/1', { rights: ['apods:ReadInbox'] });
     await remote.result;
     expect(remote.ctx.call).not.toHaveBeenCalled();
+  });
+
+  test('a URI that cannot be written into a query as it is goes unread by the check', async () => {
+    for (const uri of [`${owner}/data/x> } ; DROP ALL ; { <a`, `${owner}/data/a b`, `${owner}/data/"x"`]) {
+      const { result, ctx } = read(uri, { rights: ['apods:ReadOutbox'] });
+      await result;
+      expect(ctx.call).not.toHaveBeenCalled();
+      expect(ctx.params.webId).toBeUndefined();
+    }
   });
 
   test('the owner, system, anonymous readers and calls made for someone else are not touched', async () => {
@@ -121,9 +143,5 @@ describe("an app reading one of the owner's activities", () => {
     await forOther.result;
     expect(forOther.ctx.call).not.toHaveBeenCalled();
     expect(forOther.ctx.params.webId).toBe('https://someone.example/me');
-  });
-
-  test('the container itself is not an activity', async () => {
-    expect(await readsAs(ACTIVITIES, { rights: ['apods:ReadOutbox'] })).toBe(app);
   });
 });

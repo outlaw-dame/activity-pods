@@ -55,10 +55,36 @@ const { Errors: E } = moleculerWeb as unknown as {
 const { MoleculerError } = moleculer.Errors;
 
 /** The special right that lets an app read the activities of each of the owner's collections. */
-const ACTIVITY_READ_RIGHTS: [right: string, collection: 'outbox' | 'inbox'][] = [
+type ActivityBox = 'outbox' | 'inbox';
+const ACTIVITY_READ_RIGHTS: [right: string, collection: ActivityBox][] = [
   ['apods:ReadOutbox', 'outbox'],
   ['apods:ReadInbox', 'inbox']
 ];
+/** An IRI that can be written between <> in a SPARQL query as it is. */
+const SAFE_IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
+
+/** Which of the owner's outbox and inbox list the resource, read in the owner's dataset. */
+const collectionsHolding = async (ctx: AppControlContext, podOwner: string, resourceUri: string) => {
+  const boxes = new Map(ACTIVITY_READ_RIGHTS.map(([, box]) => [urlJoin(podOwner, box), box]));
+  const rows = arrayOf(
+    await ctx.call('triplestore.query', {
+      query: `PREFIX as: <https://www.w3.org/ns/activitystreams#>
+SELECT DISTINCT ?collection WHERE {
+  VALUES ?collection { ${[...boxes.keys()].map(uri => `<${uri}>`).join(' ')} }
+  ?collection as:items <${resourceUri}> .
+}`,
+      accept: MIME_TYPES.JSON,
+      dataset: podOwner.replace(/\/+$/u, '').split('/').pop(),
+      webId: 'system'
+    })
+  ) as { collection?: { value?: unknown } }[];
+  const found = new Set<ActivityBox>();
+  for (const row of rows) {
+    const box = boxes.get(String(row?.collection?.value));
+    if (box) found.add(box);
+  }
+  return found;
+};
 
 const DEFAULT_ALLOWED_TYPES: unknown[] = [
   ...Object.values(FULL_ACTOR_TYPES),
@@ -724,12 +750,17 @@ export const AppControlMiddleware = ({
       };
     } else if (action.name === 'ldp.resource.get') {
       /*
-       * One activity of the owner, read by an app. The activities container holds both what the owner sent and what
-       * they received, so a right on the whole container would give apods:ReadInbox the owner's sent activities and
-       * apods:ReadOutbox the received ones. The app reads an activity as `system` only when it is in the collection
-       * its right covers: the outbox for apods:ReadOutbox, the inbox for apods:ReadInbox
-       * (services/sai/access-authorizations.mts grants nothing on the container for them). Any other activity is read
-       * with the app's own WebACL rights, as before: public ones, for example. WebAclMiddleware runs inside this one.
+       * One of the owner's activities, read by an app. The activities container holds both what the owner sent and
+       * what they received, so a right on the whole container would give apods:ReadInbox the owner's sent activities
+       * and apods:ReadOutbox the received ones. The app reads an activity as `system` only when it is in the
+       * collection its right covers: the outbox for apods:ReadOutbox, the inbox for apods:ReadInbox
+       * (services/sai/access-authorizations.mts grants nothing on the container for them). Anything else is read
+       * with the app's own WebACL rights, as before: public activities, for example. WebAclMiddleware runs inside
+       * this one.
+       *
+       * Resources are not named after their container on this provider (resourcesWithContainerPath: false), so
+       * membership is read from the collections themselves: one query, first, so that a read of anything that is in
+       * neither collection costs nothing more.
        */
       return async (ctx: AppControlContext) => {
         const caller = ctx.meta.webId;
@@ -740,32 +771,23 @@ export const AppControlMiddleware = ({
           caller === 'system' ||
           caller === 'anon' ||
           (ctx.params.webId !== undefined && ctx.params.webId !== caller) ||
-          !resourceUri.startsWith(baseUrl)
+          !resourceUri.startsWith(baseUrl) ||
+          !SAFE_IRI.test(resourceUri)
         ) {
           return next(ctx);
         }
         const podOwner = getWebIdFromUri(resourceUri);
         if (!podOwner || caller === podOwner || !resourceUri.startsWith(`${podOwner}/`)) return next(ctx);
 
-        const containerUri = await ctx.call('activitypub.activity.getContainerUri', { webId: podOwner });
-        if (typeof containerUri !== 'string' || !resourceUri.startsWith(`${containerUri.replace(/\/$/u, '')}/`)) {
-          return next(ctx);
-        }
+        const collections = await collectionsHolding(ctx, podOwner, resourceUri);
+        if (collections.size === 0) return next(ctx);
         if (!(await ctx.call('app-registrations.isRegistered', { appUri: caller, podOwner }))) return next(ctx);
 
         const specialRights = arrayOf(
           await ctx.call('access-authorizations.getSpecialRights', { appUri: caller, podOwner })
         ) as string[];
-        for (const [right, collection] of ACTIVITY_READ_RIGHTS) {
-          if (!specialRights.includes(right)) continue;
-          const included = await ctx.call('activitypub.collection.includes', {
-            collectionUri: urlJoin(podOwner, collection),
-            itemUri: resourceUri
-          });
-          if (included === true) {
-            ctx.params.webId = 'system';
-            break;
-          }
+        if (ACTIVITY_READ_RIGHTS.some(([right, collection]) => specialRights.includes(right) && collections.has(collection))) {
+          ctx.params.webId = 'system';
         }
         return next(ctx);
       };

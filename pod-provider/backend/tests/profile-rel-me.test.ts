@@ -133,17 +133,17 @@ describe('the page at a profile address', () => {
     method = 'GET',
     env = {}
   ) {
-    let page: any;
-    const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const server = http.createServer();
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const page = createProfilePage({ baseUrl: origin, env, read });
+    server.on('request', async (req: IncomingMessage, res: ServerResponse) => {
       applyContentIsolationHeaders(req, res);
       if (!page || !(await page(req, res))) {
         res.statusCode = 404;
         res.end('gateway');
       }
     });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
-    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    page = createProfilePage({ baseUrl: origin, env, read });
     try {
       const response = await fetch(`${origin}/alice`, { method, headers: { accept: 'text/html', ...headers } });
       return { status: response.status, headers: response.headers, body: await response.text(), origin };

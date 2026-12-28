@@ -32,6 +32,7 @@ type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { paren
 interface DataAuthorizationsServiceThis {
   actions: ScopedLookupService['actions'] & {
     getByAccessNeed: LocalAction;
+    narrowToAccessNeed: LocalAction;
     shapeClasses: <T = string[]>(params: Record<string, unknown>, opts?: { parentCtx: DataAuthorizationsContext }) =>
       Promise<T>;
     getContainerUri: LocalAction;
@@ -42,6 +43,18 @@ interface DataAuthorizationsServiceThis {
   };
   logger: { info: (message: string) => void };
 }
+
+const ACL = 'http://www.w3.org/ns/auth/acl#';
+/** Access modes in their short form (acl:Read), whichever form the JSON-LD gives them in. */
+const accessModes = (value: unknown) =>
+  [
+    ...new Set(
+      (arrayOf(value) as unknown[])
+        .map(mode => (mode && typeof mode === 'object' ? ((mode as LdResource)['@id'] ?? (mode as LdResource).id) : mode))
+        .filter((mode): mode is string => typeof mode === 'string')
+        .map(mode => (mode.startsWith(ACL) ? `acl:${mode.slice(ACL.length)}` : mode))
+    )
+  ];
 
 export const DataAuthorizationsService = {
   name: 'data-authorizations',
@@ -72,6 +85,11 @@ export const DataAuthorizationsService = {
       );
 
       if (dataAuthorization) {
+        const narrowed = await this.actions.narrowToAccessNeed<string | undefined>(
+          { dataAuthorization, accessNeedUri, podOwner, appUri },
+          { parentCtx: ctx }
+        );
+        if (narrowed) return narrowed;
         this.logger.info(`Found data authorization ${dataAuthorization.id} linked with access need ${accessNeedUri}`);
         return dataAuthorization.id;
       } else {
@@ -106,6 +124,44 @@ export const DataAuthorizationsService = {
 
         return dataAuthorizationUri;
       }
+    },
+    /**
+     * When the app now asks, in an access need the owner already approved, for fewer access modes than they approved
+     * (an upgrade that needs less), replace the grant with one that has only the modes both allow, and return its URI.
+     * Otherwise return nothing, and the grant stays as it is: a need that asks for more is never applied without a new
+     * approval, since the grant keeps the modes the owner approved. The replacement keeps the classes the owner
+     * approved (apods:grantedTypes) and the same data registration.
+     */
+    async narrowToAccessNeed(ctx: DataAuthorizationsContext) {
+      const { dataAuthorization, accessNeedUri, podOwner, appUri } = ctx.params as DataAuthorizationsParams & {
+        dataAuthorization: LdResource;
+      };
+      const accessNeed = await ctx.call<LdResource>('ldp.remote.get', { resourceUri: accessNeedUri });
+      const approved = accessModes(dataAuthorization['interop:accessMode']);
+      const asked = new Set(accessModes(accessNeed?.['interop:accessMode']));
+      const kept = approved.filter(mode => asked.has(mode));
+      // Nothing to take away, or a need that names no mode at all (left as it is rather than read as "none")
+      if (kept.length === approved.length || kept.length === 0) return undefined;
+
+      this.logger.info(
+        `Data authorization ${dataAuthorization.id} narrowed to ${kept.join(', ')}: access need ${accessNeedUri} asks for less`
+      );
+      await this.actions.delete({ resourceUri: dataAuthorization.id, webId: podOwner }, { parentCtx: ctx });
+      const grantedTypes = arrayOf(dataAuthorization['apods:grantedTypes']);
+      return await ctx.call('data-authorizations.post', {
+        resource: {
+          type: 'interop:DataAuthorization',
+          'interop:dataOwner': podOwner,
+          'interop:grantee': appUri,
+          'interop:registeredShapeTree': dataAuthorization['interop:registeredShapeTree'],
+          'interop:hasDataRegistration': dataAuthorization['interop:hasDataRegistration'],
+          'interop:accessMode': kept,
+          'interop:scopeOfAuthorization': 'interop:All',
+          'interop:satisfiesAccessNeed': accessNeedUri,
+          ...(grantedTypes.length > 0 ? { 'apods:grantedTypes': grantedTypes } : {})
+        },
+        contentType: MIME_TYPES.JSON
+      });
     },
     /** The classes a shape tree's shape targets, as full IRIs: none for a shape tree without a shape (binaries). */
     async shapeClasses(ctx: DataAuthorizationsContext) {

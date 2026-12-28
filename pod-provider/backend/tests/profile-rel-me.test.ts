@@ -1,7 +1,13 @@
 'use strict';
 
 const http: typeof import('node:http') = require('node:http');
-const { presentProfileFields, presentProfileUrl } = require('../utils/actor-profile-fields.mts');
+const {
+  presentProfileFields,
+  presentProfileUrl,
+  profileDocumentOf,
+  withoutPresentedProfile
+} = require('../utils/actor-profile-fields.mts');
+const { ActorMainKeyMiddleware } = require('../middlewares/actor-main-key.mts');
 const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
 const { normalizeActorMetadataAttachments } = require('../utils/actor-metadata.mts');
 const { applyContentIsolationHeaders } = require('../utils/app-shell.mts');
@@ -62,7 +68,11 @@ describe('profile fields other servers read', () => {
     expect(fields[2].value).toBe('they/them');
     // The originals stay, and the stored profile is not edited.
     expect(shown.attachment.slice(0, 4)).toEqual(input.attachment);
-    expect(shown['@context'].at(-1)).toEqual(expect.objectContaining({ value: 'schema:value' }));
+    // The terms alone, without a prefix that would change what the rest of the profile means.
+    expect(shown['@context'].at(-1)).toEqual({
+      PropertyValue: 'http://schema.org#PropertyValue',
+      value: 'http://schema.org#value'
+    });
     expect(JSON.stringify(input)).toBe(before);
   });
 
@@ -88,6 +98,73 @@ describe('profile fields other servers read', () => {
     const titled = { ...actor(), attachment: [actor().attachment[0], actor().attachment[2]] };
     const saved = normalizeActorMetadataAttachments(presentProfileFields(titled));
     expect(saved.attachment.map((item: any) => item.type)).toEqual(['Link', 'Note']);
+  });
+});
+
+describe('a profile read back from its public form', () => {
+  const DOCUMENT = 'https://pods.example/alice/data/9f16';
+  const stored = () => ({ ...actor(), url: DOCUMENT });
+
+  test('a link without a title is not shown twice on another ActivityPods server', () => {
+    const untitled = { ...actor(), attachment: [actor().attachment[1], actor().attachment[2]] };
+    const read = normalizeActorMetadataAttachments(presentProfileFields(untitled));
+    expect(read.attachment.map((item: any) => item.type)).toEqual(['Link', 'Note']);
+    // A field that is someone's own, with an address no link has, stays.
+    const own = { type: 'PropertyValue', name: 'Site', value: '<a href="https://other.example/">other</a>' };
+    const mixed = normalizeActorMetadataAttachments({ ...untitled, attachment: [...untitled.attachment, own] });
+    expect(mixed.attachment).toHaveLength(3);
+  });
+
+  test('fields already in that form are kept, and the others still get theirs', () => {
+    const old = { type: 'schema:PropertyValue', name: 'Team', 'http://schema.org#value': 'Blue' };
+    const shown = presentProfileFields({ ...actor(), attachment: [old, actor().attachment[2]] });
+    const fields = shown.attachment.filter((item: any) => item.type === 'PropertyValue');
+    expect(fields).toEqual([
+      { type: 'PropertyValue', name: 'Team', value: 'Blue' },
+      { type: 'PropertyValue', name: 'Pronouns', value: 'they/them' }
+    ]);
+    expect(presentProfileFields(shown)).toBe(shown);
+  });
+
+  test('the profile document stays reachable, on the same server only', () => {
+    const shown = presentProfileUrl(stored());
+    expect(profileDocumentOf(shown)).toBe(DOCUMENT);
+    expect(profileDocumentOf({ id: shown.id, 'foaf:isPrimaryTopicOf': DOCUMENT })).toBe(DOCUMENT);
+    expect(profileDocumentOf({ id: shown.id, 'foaf:isPrimaryTopicOf': 'https://evil.example/x' })).toBeNull();
+    expect(profileDocumentOf(stored())).toBeNull();
+    expect(profileDocumentOf(false)).toBeNull();
+  });
+
+  test('getProfile follows it, and leaves other actors to SemApps', async () => {
+    const next = jest.fn(async () => 'semapps');
+    const getProfile = ActorMainKeyMiddleware().localAction(next, { name: 'activitypub.actor.getProfile' });
+    const context = (read: unknown) => ({
+      params: { actorUri: 'https://pods.example/alice', webId: 'https://pods.example/bob' },
+      call: jest.fn(async (name: string) => (name === 'activitypub.actor.get' ? read : { 'vcard:given-name': 'Alice' }))
+    });
+    const ctx = context(presentProfileUrl(stored()));
+    expect(await getProfile(ctx)).toEqual({ 'vcard:given-name': 'Alice' });
+    expect(ctx.call).toHaveBeenLastCalledWith('ldp.resource.get', {
+      resourceUri: DOCUMENT,
+      accept: 'application/ld+json',
+      webId: 'https://pods.example/bob'
+    });
+    expect(await getProfile(context(stored()))).toBe('semapps');
+  });
+
+  test.each(['resource', 'body'])('saving it back as a %s stores only what was there', async kind => {
+    const next = jest.fn();
+    const put = ActorMainKeyMiddleware().localAction(next, { name: 'ldp.resource.put' });
+    const own = { type: 'PropertyValue', name: 'Team', value: 'Blue' };
+    const read = presentActivityStreamsActor({ ...stored(), attachment: [...actor().attachment, own] });
+    const params = kind === 'body' ? { body: JSON.stringify(read) } : { resource: read };
+    const ctx: any = { params, call: jest.fn(async () => stored()) };
+    await put(ctx);
+    const saved = kind === 'body' ? JSON.parse(ctx.params.body) : ctx.params.resource;
+    expect(saved.url).toBe(DOCUMENT);
+    expect(profileDocumentOf(saved)).toBeNull();
+    expect(saved.attachment.map((item: any) => item.type)).toEqual(['Link', 'Link', 'Note', 'Link', 'PropertyValue']);
+    expect(withoutPresentedProfile(saved)).toBe(saved);
   });
 });
 

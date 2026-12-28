@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { hasActorType } from '../utils/actor-metadata.mts';
 import { numberAttachments, orderAttachments } from '../utils/actor-attachment-order.mts';
+import { profileDocumentOf, withoutPresentedProfile } from '../utils/actor-profile-fields.mts';
 import { mainKeyIdFor, presentActivityStreamsActor, presentMainKey } from '../utils/activitypub-main-key.mts';
 
 interface RdfDataModel {
@@ -131,6 +132,23 @@ async function restoreKeyRefs(ctx: WriteContext, resource: JsonRecord): Promise<
   return restored;
 }
 
+/** A written profile without what is only shown to other servers, its links and facts numbered for the store. */
+async function asStored(ctx: WriteContext, written: JsonRecord): Promise<JsonRecord> {
+  if (!hasActorType(written)) return written;
+  let own = withoutPresentedProfile(written);
+  const actorUri = idOf(own);
+  if (actorUri && own.url !== undefined && idOf(own.url) === actorUri) {
+    const stored = (await ctx.call('ldp.resource.get', {
+      resourceUri: actorUri,
+      accept: 'application/ld+json',
+      webId: 'system'
+    })) as JsonRecord | null;
+    const url = idOf(stored?.url);
+    if (url?.startsWith(`${actorUri}/`)) own = { ...own, url };
+  }
+  return numberAttachments(own);
+}
+
 /**
  * Repairs a stored WebID that names the presented `<actor>#main-key` (saved by a profile page before the write
  * guard existed): swaps that triple for the actor's real key references. Returns true when it changed the store.
@@ -211,7 +229,7 @@ export const ActorMainKeyMiddleware = (options: { logger?: Logger } = {}) => {
           const params = ctx.params;
           if (params && params.resource && typeof params.resource === 'object' && !Array.isArray(params.resource)) {
             const restored = await restoreKeyRefs(ctx, params.resource as JsonRecord);
-            const numbered = hasActorType(restored) ? numberAttachments(restored) : restored;
+            const numbered = await asStored(ctx, restored);
             if (numbered !== params.resource) ctx.params = { ...params, resource: numbered };
             if (restored !== params.resource) {
               options.logger?.warn?.(
@@ -230,7 +248,7 @@ export const ActorMainKeyMiddleware = (options: { logger?: Logger } = {}) => {
             }
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               const restored = await restoreKeyRefs(ctx, parsed as JsonRecord);
-              const numbered = hasActorType(restored) ? numberAttachments(restored) : restored;
+              const numbered = await asStored(ctx, restored);
               if (numbered !== parsed) ctx.params = { ...params, body: JSON.stringify(numbered) };
             }
           }
@@ -260,6 +278,18 @@ export const ActorMainKeyMiddleware = (options: { logger?: Logger } = {}) => {
           } finally {
             repairing.delete(actorUri);
           }
+        };
+      }
+      if (action.name === 'activitypub.actor.getProfile') {
+        // SemApps follows the actor's `url` to the profile document. What other servers read names the profile's web
+        // page there, so the document is taken from where such an actor names it.
+        return async (rawCtx: unknown) => {
+          const ctx = rawCtx as WriteContext;
+          const { actorUri, webId } = (ctx.params ?? {}) as { actorUri?: unknown; webId?: unknown };
+          const actor = await ctx.call('activitypub.actor.get', { actorUri, webId });
+          const resourceUri = profileDocumentOf(actor);
+          if (!resourceUri) return next(rawCtx);
+          return ctx.call('ldp.resource.get', { resourceUri, accept: 'application/ld+json', webId });
         };
       }
       if (action.name !== 'ldp.api.get') return next;

@@ -241,6 +241,130 @@ const ACTOR_TYPES = new Set<unknown>(Object.values(FULL_ACTOR_TYPES));
 const includesActivityOrActor = (types: unknown[]) => types.some(t => ACTIVITY_AND_ACTOR_TYPES.has(t));
 const includesActor = (types: unknown[]) => types.some(t => ACTOR_TYPES.has(t));
 
+const AS_NS = 'https://www.w3.org/ns/activitystreams#';
+/**
+ * What a read through the proxy may return whatever the app was granted: actors, activities and collections
+ * frame content but are not content themselves. What they carry (an activity's object, a collection's items)
+ * is checked against the app's read grants as content of its own.
+ */
+const FRAME_TYPES = new Set<unknown>([
+  ...ACTIVITY_AND_ACTOR_TYPES,
+  ...['Collection', 'OrderedCollection', 'CollectionPage', 'OrderedCollectionPage'].map(t => AS_NS + t)
+]);
+/** The properties of a frame that carry content, in their compacted, prefixed and full forms. */
+const CARRIED = ['object', 'items', 'orderedItems', 'first'].flatMap(p => [p, 'as:' + p, AS_NS + p]);
+/** A read is refused rather than walked past this many nodes. */
+const MAX_PROXY_READ_NODES = 2000;
+
+const nodeTypes = (node: JsonRecord) => arrayOf(node.type ?? node['@type']);
+const nodeId = (node: JsonRecord) => [node.id, node['@id']].find((v): v is string => typeof v === 'string' && v !== '');
+
+/**
+ * Keeps a read through the proxy, which is signed as the Pod owner, to what the app was granted (gap 4).
+ * The owner's signature opens what remote servers show only to the owner, such as followers-only posts
+ * and direct messages, so every content node in the answer must be of a type the app may read:
+ *  - the answer itself (or, for a @graph, at least one of its nodes) must be typed: untyped or non-JSON-LD
+ *    answers are refused;
+ *  - a top-level content node of another type refuses the read;
+ *  - content carried by a frame (an activity's object, a collection's items) of another type is replaced by
+ *    its id, which the app can fetch again, signed and checked, or unsigned for what is public; a node with
+ *    no id is removed. Untyped carried nodes (usually a bare reference) are left as they are.
+ * Changes the answer in place and returns it.
+ */
+const limitProxyRead = async (
+  ctx: AppControlContext,
+  result: unknown,
+  allowedTypes: unknown[]
+): Promise<unknown> => {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+    throw new E.ForbiddenError('The proxy only returns typed JSON-LD resources to applications');
+  }
+  const doc = result as JsonRecord;
+  const context = doc['@context'];
+  const expanded = new Map<string, unknown[]>();
+  const expand = async (types: unknown[]) => {
+    const key = JSON.stringify(types);
+    let found = expanded.get(key);
+    if (!found) {
+      found = (await ctx.call('jsonld.parser.expandTypes', { types, context })) as unknown[];
+      expanded.set(key, found);
+    }
+    return found;
+  };
+  let visited = 0;
+  // Frames are always allowed; content is allowed when one of its types is granted for reading.
+  const classify = async (node: JsonRecord) => {
+    visited += 1;
+    if (visited > MAX_PROXY_READ_NODES) {
+      throw new E.ForbiddenError('The resource fetched through the proxy is too large to check');
+    }
+    const types = await expand(nodeTypes(node));
+    // A node that also declares a frame type (a Note that says it is a Create) has its carried content checked too.
+    const frame = types.some(t => FRAME_TYPES.has(t));
+    if (types.length > 0 && types.every(t => FRAME_TYPES.has(t))) return { verdict: 'allowed' as const, frame };
+    return { verdict: types.some(t => allowedTypes.includes(t)) ? ('allowed' as const) : ('refused' as const), frame };
+  };
+  const walkCarried = async (frame: JsonRecord, depth: number): Promise<void> => {
+    if (depth > 4) return;
+    for (const key of CARRIED) {
+      if (!(key in frame)) continue;
+      const value = frame[key];
+      const list = Array.isArray(value) ? value : [value];
+      const kept: unknown[] = [];
+      for (const child of list) {
+        if (!child || typeof child !== 'object' || Array.isArray(child) || nodeTypes(child as JsonRecord).length === 0) {
+          kept.push(child);
+          continue;
+        }
+        const { verdict, frame: carries } = await classify(child as JsonRecord);
+        if (verdict === 'allowed') {
+          if (carries) await walkCarried(child as JsonRecord, depth + 1);
+          kept.push(child);
+        } else {
+          const id = nodeId(child as JsonRecord);
+          if (id) kept.push(id);
+        }
+      }
+      frame[key] = Array.isArray(value) ? kept : kept.length > 0 ? kept[0] : nodeId(value as JsonRecord);
+      if (frame[key] === undefined) delete frame[key];
+    }
+  };
+
+  if (Array.isArray(doc['@graph'])) {
+    const kept: unknown[] = [];
+    let typed = 0;
+    for (const node of doc['@graph'] as unknown[]) {
+      if (!node || typeof node !== 'object' || nodeTypes(node as JsonRecord).length === 0) {
+        kept.push(node);
+        continue;
+      }
+      typed += 1;
+      const { verdict, frame } = await classify(node as JsonRecord);
+      if (verdict === 'allowed') {
+        if (frame) await walkCarried(node as JsonRecord, 0);
+        kept.push(node);
+      }
+    }
+    if (typed === 0 || !kept.some(node => node && typeof node === 'object' && nodeTypes(node as JsonRecord).length > 0)) {
+      throw new E.ForbiddenError("The resource fetched through the proxy holds nothing of a type the app may read");
+    }
+    doc['@graph'] = kept;
+    return doc;
+  }
+
+  if (nodeTypes(doc).length === 0) {
+    throw new E.ForbiddenError('The proxy only returns typed JSON-LD resources to applications');
+  }
+  const { verdict, frame } = await classify(doc);
+  if (verdict === 'refused') {
+    throw new E.ForbiddenError(
+      `The type of the resource being fetched (${(await expand(nodeTypes(doc))).join(', ')}) is not authorized`
+    );
+  }
+  if (frame) await walkCarried(doc, 0);
+  return doc;
+};
+
 /**
  * LDP container types. A PATCH may change a container's membership (ldp:contains), which the app framework's
  * pod-containers attach and detach do on remote containers; the remote server's own rules decide if the owner may.
@@ -414,15 +538,26 @@ const getWritableTypes = async (ctx: AppControlContext, appUri: unknown, podOwne
 
 export const AppControlMiddleware = ({
   baseUrl,
-  assertSafeTarget = defaultAssertSafeTarget
+  assertSafeTarget = defaultAssertSafeTarget,
+  proxyReadChecks = process.env.APODS_PROXY_READ_CHECKS !== 'false'
 }: {
   baseUrl: string;
   /** Injected in tests; resolves the host and refuses private, loopback and link-local addresses. */
   assertSafeTarget?: SafeTargetCheck;
+  /**
+   * Checks every content node a proxy read returns (limitProxyRead). On by default;
+   * APODS_PROXY_READ_CHECKS=false goes back to checking only the answer's own types (escape hatch only).
+   */
+  proxyReadChecks?: boolean;
 }) => ({
   name: 'AppControlMiddleware',
-  async started() {
+  async started(broker?: { logger?: { warn: (message: string) => void } }) {
     if (!baseUrl) throw new Error('The baseUrl config is missing for the AppControlMiddleware');
+    if (!proxyReadChecks) {
+      (broker?.logger || console).warn(
+        '[AppControl] APODS_PROXY_READ_CHECKS=false: content in proxy reads is NOT checked against app grants'
+      );
+    }
   },
   localAction: (next: ActionHandler, action: { name: string }) => {
     if (action.name === 'signature.proxy.api_query') {
@@ -538,6 +673,10 @@ export const AppControlMiddleware = ({
         ctx.meta.webId = appUri;
 
         // Check if the application has the right to read this type of data
+        if (result && method === 'GET' && proxyReadChecks) {
+          const allowedTypes = await getAllowedTypes(ctx, appUri, podOwner, 'acl:Read');
+          return limitProxyRead(ctx, result, allowedTypes);
+        }
         if (result && method === 'GET') {
           const allowedTypes = await getAllowedTypes(ctx, appUri, podOwner, 'acl:Read');
 

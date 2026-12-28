@@ -77,6 +77,8 @@ async function main(){
    let activeGrantId;
    const jwkCtx={call:async(name,args)=>{
      if(name==='jwk.get')return {privateJwk:issuerJwk,publicJwk:pubJwk};
+     // The account's sign-in fence (utils/oauth-sign-in-fence.mts): this proof raises none.
+     if(name==='triplestore.query')return [];
      if(name==='oauth-consent.get'){
        return oauthConsent.actions.get.handler.call(oauthState,{params:args});
      }

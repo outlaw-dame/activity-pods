@@ -202,6 +202,8 @@ async function main(){
     if(name==='oauth-refresh-session.rotateRefreshToken')
       return oauthRefresh.actions.rotateRefreshToken.handler.call(refreshState,{params:args,call:pgCall});
     if(name==='jwk.get')return {privateJwk,publicJwk};
+    // The account's sign-in fence (utils/oauth-sign-in-fence.mts): this proof raises none.
+    if(name==='triplestore.query')return [];
     throw Error('Unexpected OAuth service action '+name);
   };
   const pgCtx={call:pgCall};

@@ -98,6 +98,8 @@ async function main(){
  privateJwk.alg='ES256';publicJwk.alg='ES256';
  const issuerCtx={async call(name,args){
   if(name==='jwk.get')return {privateJwk,publicJwk};
+  // The account's sign-in fence (utils/oauth-sign-in-fence.mts): this proof raises none.
+  if(name==='triplestore.query')return [];
   if(name==='oauth-consent.get')return readGrant();
   assert.fail('Unexpected credential authority '+name);
  }};

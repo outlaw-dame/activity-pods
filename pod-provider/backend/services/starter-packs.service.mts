@@ -3333,7 +3333,7 @@ export const StarterPacksService = {
       now: string,
       created: CreatedRecords,
       publish: boolean,
-      unchecked: Set<string> = new Set()
+      unchecked = new Set<string>()
     ) {
       const results: AdditionResult[] = [];
       // Accounts elsewhere that may be added: asked about in one request.

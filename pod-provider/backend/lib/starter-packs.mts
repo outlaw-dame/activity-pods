@@ -707,11 +707,17 @@ export function publicItem(member: StarterPackMember): JsonObject {
 export function packDocument(
   pack: StarterPack,
   members: readonly StarterPackMember[],
-  { baseUrl = null, everyone = false }: { baseUrl?: string | null; everyone?: boolean } = {}
+  {
+    baseUrl = null,
+    everyone = false,
+    pageUrl = null
+  }: { baseUrl?: string | null; everyone?: boolean; pageUrl?: string | null } = {}
 ): JsonObject {
   const document = packToResource({ ...pack, updatedAt: lastUpdateOf(pack, members) }, { baseUrl });
   // ActivityPub readers get ActivityPub accounts only: an ATProto-only member is in the Bluesky copy.
   const accepted = members.filter(member => member.state === 'accepted' && !isAtprotoMember(member.actorUri));
+  // The page people open (Mastodon links to it); its id answers JSON.
+  if (pageUrl && pack.uri) document.url = `${pageUrl}?uri=${encodeURIComponent(pack.uri)}`;
   document.totalItems = accepted.length;
   const listed = everyone ? members : accepted;
   document.orderedItems = listed.map(member =>
@@ -1201,8 +1207,8 @@ export class StarterPackViewError extends Error {
 
 /**
  * The sidecar's answer for a pack elsewhere, checked again here (it is another service's output): a found pack
- * becomes a view, anything else a StarterPackViewError. A pack whose own address or curator does not match what
- * was asked for counts as unavailable.
+ * becomes a view, anything else a StarterPackViewError. A pack asked for by its page (https) comes back under its
+ * own address, which the sidecar read it from; one asked for by an at:// address must have that address.
  */
 export function viewFromRemoteResult(body: unknown, requested: string): StarterPackView {
   const result = (body && typeof body === 'object' ? body : {}) as JsonObject;
@@ -1215,7 +1221,15 @@ export function viewFromRemoteResult(body: unknown, requested: string): StarterP
   const source = pack.source === 'activitypub' || pack.source === 'atproto' ? pack.source : null;
   const curator = memberId(pack.curator);
   const name = text(pack.name, 300);
-  if (!source || pack.uri !== requested || !curator || !name) throw new StarterPackViewError('unavailable');
+  const uri = pack.uri === requested ? requested : normalizePackAddress(pack.uri, null);
+  // Only bsky.app has pages for Bluesky packs.
+  const byPage =
+    source === 'atproto'
+      ? requested.startsWith('https://bsky.app/')
+      : requested.startsWith('https://') && uri?.startsWith('https://') === true;
+  if (!source || !uri || (uri !== requested && !byPage) || !curator || !name) {
+    throw new StarterPackViewError('unavailable');
+  }
   const members: StarterPackView['members'] = [];
   const seen = new Set<string>();
   for (const entry of Array.isArray(pack.members) ? pack.members : []) {
@@ -1231,7 +1245,7 @@ export function viewFromRemoteResult(body: unknown, requested: string): StarterP
   const count = typeof pack.memberCount === 'number' && Number.isFinite(pack.memberCount) ? pack.memberCount : 0;
   return {
     source,
-    uri: requested,
+    uri,
     curator,
     name,
     description: text(pack.description),

@@ -86,7 +86,7 @@
  * Writes are rate-limited per user (bucket starter_pack_write).
  */
 
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
 import urlJoin from 'url-join';
 import moleculer from 'moleculer';
@@ -278,6 +278,9 @@ interface StarterPacksThis {
     distributedLock: boolean;
     lockTtlMs: number;
     lockWaitMs: number;
+    pageUrl: string | null;
+    internalRoutePath: string;
+    internalToken: string;
     consentSidecarUrl: string;
     consentSidecarToken: string;
     consentTimeoutMs: number;
@@ -465,6 +468,7 @@ interface Methods {
   featuredCollectionsUri(actorUri: string): string;
   ensureFeaturedCollections(ctx: StarterPacksContext, actorUri: string): Promise<string>;
   memberAnswer(ctx: StarterPacksContext, memberUri: string, packUri: unknown, event: MemberEvent): Promise<JsonObject>;
+  leaveAtprotoPack(webId: string, packUri: string, left: boolean): Promise<{ data: JsonObject }>;
   revokeMembershipsFor(ctx: StarterPacksContext, memberUri: string, curatorUri: string | null): Promise<number>;
   forgetCuratorPacks(ctx: StarterPacksContext, curatorUri: string, budget: { left: number }): Promise<number>;
 }
@@ -472,6 +476,21 @@ type Self = StarterPacksThis & Methods;
 
 const httpError = (message: string, code: number, type: string, data?: unknown) =>
   new MoleculerError(message, code, type, data);
+
+const sameSecret = (expected: string, given: string): boolean => {
+  const a = Buffer.from(expected);
+  const b = Buffer.from(given);
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+};
+
+/** An https address without a query (http on this machine only), or null. */
+export function packPageUrl(value: string | undefined): string | null {
+  if (!value || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  const isLocalhost = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalhost)) return null;
+  return `${url.origin}${url.pathname}`;
+}
 
 /** The pack URI a member answers about: an http(s) IRI that can be written in a query. */
 function requirePackUri(value: unknown): string {
@@ -516,6 +535,12 @@ export const StarterPacksService = {
     createOnFirstUse: true,
     routePath: '/api/dashboard/starter-packs',
     baseUrl: CONFIG.BASE_URL || null,
+    // The page that shows a pack to people, in the app: it gets the pack's address as ?uri= (the packs' `url`).
+    pageUrl: packPageUrl(process.env.POD_STARTER_PACK_PAGE_URL),
+    // Where the sidecar tells that someone left a pack on Bluesky.
+    internalRoutePath: '/api/internal/starter-packs',
+    internalToken:
+      process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     maxPacksPerCurator: Math.max(1, Number.parseInt(process.env.POD_STARTER_PACKS_MAX || '', 10) || 100),
     distributedLock: process.env.POD_STARTER_PACK_DISTRIBUTED_LOCK !== 'false',
     lockTtlMs: 30_000,
@@ -625,6 +650,23 @@ export const StarterPacksService = {
       },
       toBottom: false
     });
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'starter-packs-internal',
+        path: this.settings.internalRoutePath,
+        authorization: false,
+        authentication: false,
+        bodyParsers: { json: { strict: true, limit: '16kb' } },
+        onBeforeCall: (_ctx: unknown, _route: unknown, req: { headers: Record<string, string | undefined> }) => {
+          const given = /^Bearer\s+(\S+)$/iu.exec((req.headers.authorization || '').trim())?.[1];
+          if (!given || !sameSecret(this.settings.internalToken, given)) {
+            throw httpError('Unauthorized', 401, 'UNAUTHORIZED');
+          }
+        },
+        aliases: { 'POST /left': action('leftOnAtproto') }
+      },
+      toBottom: false
+    });
   },
 
   actions: {
@@ -662,7 +704,11 @@ export const StarterPacksService = {
         // Rights should already keep an undiscoverable pack from anyone else; this does not rely on them alone.
         if (!everyone && !pack.discoverable) throw httpError('Not found', 404, 'NOT_FOUND');
         const members = await this.listMembers(ctx, pack);
-        return packDocument(pack, members, { baseUrl: this.settings.baseUrl, everyone });
+        return packDocument(pack, members, {
+          baseUrl: this.settings.baseUrl,
+          everyone,
+          pageUrl: this.settings.pageUrl
+        });
       }
     },
     ...refuseDirectWrites(),
@@ -1315,15 +1361,20 @@ export const StarterPacksService = {
           // Each pack elsewhere is a read of its origin (the sidecar keeps it a few minutes).
           await enforceUserRateLimit(ctx, VIEW_RATE_LIMIT_BUCKET, viewer, this.logger);
           view = await this.readRemotePack(uri);
+          // A page elsewhere that names a pack here: that pack is seen at its own address, under its own rules.
+          if (this.isLocal(view.uri)) throw httpError('Not found', 404, 'NOT_FOUND');
         }
         const isCurator = sameIri(view.curator, viewer);
+        const viewerDid =
+          view.source === 'atproto' ? await this.localDidOf(ctx, viewer).catch((): null => null) : null;
+        const isMember = view.members.some(member => sameIri(member.id, viewer) || member.id === viewerDid);
         const hidden = await this.viewerHidden(ctx, viewer, [
           ...(isCurator ? [] : [view.curator]),
           ...view.members.map(member => member.id)
         ]);
         if (hidden.has(view.curator)) throw httpError('Not found', 404, 'NOT_FOUND');
         view.members = view.members.filter(member => !hidden.has(member.id));
-        return { data: { ...view, viewer: { isCurator } } };
+        return { data: { ...view, viewer: { isCurator, isMember } } };
       }
     },
 
@@ -1686,7 +1737,37 @@ export const StarterPacksService = {
       async handler(this: Self, ctx: StarterPacksContext) {
         const webId = this.requireWebId(ctx);
         await this.rateLimit(ctx, webId);
-        return this.memberAnswer(ctx, webId, ctx.params.packUri, 'revoke');
+        const packUri = ctx.params.packUri;
+        if (typeof packUri === 'string' && packUri.trim().startsWith('at://')) {
+          return this.leaveAtprotoPack(webId, packUri.trim(), ctx.params.undo !== true);
+        }
+        return this.memberAnswer(ctx, webId, packUri, 'revoke');
+      }
+    },
+
+    /**
+     * The sidecar saw an account leave one of our packs on Bluesky (its public app.bsky.graph.referencelistoptout):
+     * it leaves the pack here too, and so on every network.
+     */
+    leftOnAtproto: {
+      visibility: 'published',
+      async handler(this: Self, ctx: StarterPacksContext) {
+        const { curatorWebId, packUri, memberDid } = ctx.params;
+        if (
+          typeof curatorWebId !== 'string' ||
+          typeof packUri !== 'string' ||
+          !isAtprotoMember(memberDid) ||
+          ![curatorWebId, packUri].every(uri => isSparqlSafeIri(uri) && this.isLocal(uri))
+        ) {
+          throw httpError('send curatorWebId, packUri and memberDid', 400, 'VALIDATION_ERROR');
+        }
+        const [member] = await this.resolveLocalDids(ctx, [memberDid]);
+        if (!isAtprotoMember(member)) {
+          // An account here: its own consent record goes too.
+          const { data } = await this.memberAnswer(ctx, member, packUri, 'revoke');
+          return { left: data.state !== null };
+        }
+        return { left: await this.revokeRemoteItem(ctx, curatorWebId, packUri, member, null) };
       }
     },
 
@@ -2719,6 +2800,42 @@ export const StarterPacksService = {
     },
 
     /**
+     * Leaves a Bluesky starter pack, or (`left` false) comes back: the sidecar writes the opt-out Bluesky reads to
+     * the account's own repo, or takes it away. The record is public, like everything there.
+     */
+    async leaveAtprotoPack(this: Self, webId: string, packUri: string, left: boolean) {
+      if (!normalizePackAddress(packUri, null)) {
+        throw httpError('packUri must be the address of a starter pack', 400, 'VALIDATION_ERROR', { field: 'packUri' });
+      }
+      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
+      let state: unknown;
+      try {
+        if (!consentSidecarUrl || !consentSidecarToken) throw new Error('no sidecar token');
+        const response = await fetch(`${consentSidecarUrl}/internal/starter-packs/atproto/membership`, {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${consentSidecarToken}`,
+            'content-type': 'application/json',
+            accept: 'application/json'
+          },
+          body: JSON.stringify({ webId, packUri, left }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(consentTimeoutMs)
+        });
+        if (!response.ok) throw new Error(`the sidecar answered ${response.status}`);
+        state = ((await response.json()) as { state?: unknown } | null)?.state;
+      } catch (error) {
+        this.logger.warn('[starter-packs] could not leave a Bluesky pack', { error: (error as Error)?.message });
+        throw httpError('This could not be done right now, try again later', 503, 'STARTER_PACK_UNAVAILABLE');
+      }
+      if (state === 'absent') throw httpError('Not found', 404, 'NOT_FOUND');
+      if (state === 'skipped') {
+        throw httpError('This account is not on Bluesky, so it is in no pack there', 409, 'STARTER_PACK_NO_ATPROTO');
+      }
+      return { data: { packUri, state: left ? 'revoked' : null } };
+    },
+
+    /**
      * A DID that belongs to an account here is that account (its WebID): the account's own consent, approval
      * setting and blocks apply, and it cannot be in a pack twice. A lookup that fails adds nothing (503).
      */
@@ -3484,7 +3601,10 @@ export const StarterPacksService = {
       }
       if (!pack || !pack.discoverable) return [];
       const members = await this.listMembers(ctx, pack);
-      const document = packDocument(pack, members, { baseUrl: this.settings.baseUrl });
+      const document = packDocument(pack, members, {
+        baseUrl: this.settings.baseUrl,
+        pageUrl: this.settings.pageUrl
+      });
       const type = kind === 'add' ? 'Add' : 'Update';
       await this.postAs(ctx, curatorUri, build(type, document));
       if (kind === 'add') await this.sendFeatureRequests(ctx, curatorUri, packUri);

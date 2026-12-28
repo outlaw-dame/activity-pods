@@ -683,7 +683,7 @@ function harness({
           json: async () => ({
             originals: Object.fromEntries(accounts.filter(id => known[id]).map(id => [id, known[id]])),
             members: Object.fromEntries(accounts.filter(id => named[id]).map(id => [id, named[id]])),
-            complete: true
+            unknown: []
           })
         };
       }
@@ -1483,11 +1483,48 @@ describe('starter packs service', () => {
     expect(left).toEqual({ left: true });
   });
 
-  test('a bridged copy stays as it is when the sidecar cannot look, or names no usable account', async () => {
-    for (const originals of ['down' as const, { [BSKY]: 'http://plain.example/users/x' }]) {
-      const { members } = await harness({ originals }).run('createPack', ALICE, { name: 'P', members: [BSKY] });
-      expect(members).toEqual([{ actorUri: BSKY, result: 'accepted' }]);
+  test('nobody is added while it cannot be known whose copy they are; an unusable address changes nothing', async () => {
+    const create = (originals: Record<string, string> | 'down') =>
+      harness({ originals }).run('createPack', ALICE, { name: 'P', members: [BSKY] });
+    expect((await create('down')).members).toEqual([{ actorUri: BSKY, result: 'refused', reason: 'unavailable' }]);
+    expect((await create({ [BSKY]: 'http://plain.example/users/x' })).members).toEqual([
+      { actorUri: BSKY, result: 'accepted' }
+    ]);
+  });
+
+  test('a block or a blocked domain of either account of a person keeps both out', async () => {
+    const add = async (options: HarnessOptions, actorUri: string) =>
+      (await harness(options).run('createPack', ALICE, { name: 'P', members: [actorUri] })).members[0].result;
+    const silent = { originals: { [BSKY]: REMOTE }, packNames: { [BSKY]: BSKY, [REMOTE]: BSKY } };
+    const domain = new URL(REMOTE).hostname;
+    for (const given of [BSKY, REMOTE]) {
+      expect(await add(silent, given)).toBe('accepted');
+      expect(await add({ ...silent, blocks: [[ALICE, REMOTE]] }, given)).toBe('refused');
+      expect(await add({ ...silent, atBlocks: [[ALICE, BSKY, 'blocking']] }, given)).toBe('refused');
+      expect(await add({ ...silent, atBlocks: [[ALICE, BSKY, 'blockedBy']] }, given)).toBe('refused');
+      expect(await add({ ...silent, domainBlocks: [[ALICE, domain]] }, given)).toBe('refused');
+      expect(await add({ ...silent, serverBlocks: [domain] }, given)).toBe('refused');
     }
+  });
+
+  test('a later block of either account takes the person out', async () => {
+    const domain = new URL(REMOTE).hostname;
+    const states = async (h: ReturnType<typeof harness>, id: string) =>
+      (await h.run('getMine', ALICE, { id })).data.members
+        .filter((m: StarterPackMember) => m.state === 'accepted' && m.actorUri !== ALICE)
+        .map((m: StarterPackMember) => m.actorUri);
+    const domainBlocks: DomainBlock[] = [];
+    const h = harness({ originals: { [BSKY]: REMOTE }, packNames: { [BSKY]: BSKY }, domainBlocks });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY, BSKY2] });
+    expect(await h.run('removeBlockedAccount', 'system', { curatorUri: ALICE, actorUri: REMOTE })).toEqual({
+      removed: 1
+    });
+    expect(await states(h, data.id)).toEqual([BSKY2]);
+    await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [BSKY] });
+    expect(await states(h, data.id)).toHaveLength(2);
+    domainBlocks.push([ALICE, domain]);
+    expect(await h.run('removeDomainBlocked', 'system', { curatorUri: ALICE })).toEqual({ removed: 1 });
+    expect(await states(h, data.id)).toEqual([BSKY2]);
   });
 
   test('blocks either way, on both protocols, keep an account out', async () => {

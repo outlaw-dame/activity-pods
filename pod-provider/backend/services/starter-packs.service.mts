@@ -227,9 +227,11 @@ const ORIGINALS_BATCH = 50;
 interface OriginalsAnswer {
   /** The person's own account behind a copy. */
   originals: Record<string, unknown>;
+  /** The bridge's ATProto account for an account on the fediverse. */
+  copies: Record<string, unknown>;
   /** The address a pack should name, where that is another one. */
   members: Record<string, unknown>;
-  /** ATProto accounts that may be copies, which could not be looked up now. */
+  /** Accounts that may be, or have, a bridged one, which could not be looked up now. */
   unknown: string[];
 }
 /** user-settings-api's DOMAIN_BLOCKS_CHANGED_EVENT (named here so as not to load that service). */
@@ -430,6 +432,7 @@ interface Methods {
     actorUris: string[]
   ): Promise<{ addresses: string[]; unchecked: Set<string> }>;
   samePersonAmong(members: StarterPackMember[], actorUri: string): Promise<{ accounts: Set<string>; unknown: boolean }>;
+  copiesAmong(members: StarterPackMember[]): Promise<{ copies: Map<string, string>; unknown: boolean }>;
   originalsAmong(members: StarterPackMember[]): Promise<{ people: Map<string, string>; unknown: boolean }>;
   originalOf(did: string): Promise<string | null>;
   askOriginals(accounts: string[]): Promise<OriginalsAnswer>;
@@ -459,7 +462,8 @@ interface Methods {
     actorUris: string[],
     now: string,
     created: CreatedRecords,
-    publish: boolean
+    publish: boolean,
+    unchecked?: Set<string>
   ): Promise<AdditionResult[]>;
   findAuthorizations(ctx: StarterPacksContext, memberUri: string, packUri?: string): Promise<SparqlRow[]>;
   findRequests(ctx: StarterPacksContext, memberUri: string, packUri?: string): Promise<SparqlRow[]>;
@@ -810,6 +814,18 @@ export const StarterPacksService = {
           let removed = await this.removeFromCuratorPacks(ctx, accountUri, members =>
             this.atprotoBlockedSet(ctx, accountUri, members)
           );
+          // Accounts elsewhere, by the ATProto account the bridge keeps for them.
+          let unknown = false;
+          removed += await this.removeFromCuratorPacks(ctx, accountUri, async members => {
+            const known = await this.copiesAmong(members);
+            unknown ||= known.unknown;
+            const copies = members.flatMap(member => {
+              const did = known.copies.get(member.actorUri);
+              return did ? [{ ...member, actorUri: did }] : [];
+            });
+            const blocked = await this.atprotoBlockedSet(ctx, accountUri, copies);
+            return new Set([...known.copies].filter(([, did]) => blocked.has(did)).map(([uri]) => uri));
+          });
           // As a member: the packs of curators here that they are in (or asked to be in).
           const [authorizations, requests] = await Promise.all([
             this.findAuthorizations(ctx, accountUri),
@@ -829,6 +845,7 @@ export const StarterPacksService = {
             await this.memberAnswer(ctx, accountUri, packUri, 'revoke');
             removed += 1;
           }
+          if (unknown) throw new Error('some bridged accounts could not be looked up');
           return removed;
         };
         try {
@@ -2944,7 +2961,7 @@ export const StarterPacksService = {
     async packAddresses(this: Self, ctx: StarterPacksContext, curatorUri: string, actorUris: string[]) {
       const elsewhere = actorUris.filter(uri => !this.isLocal(uri));
       const unchecked = new Set<string>();
-      let answer: OriginalsAnswer = { originals: {}, members: {}, unknown: [] };
+      let answer: OriginalsAnswer = { originals: {}, copies: {}, members: {}, unknown: [] };
       if (elsewhere.length > 0) {
         try {
           answer = await this.askOriginals(elsewhere);
@@ -2963,14 +2980,15 @@ export const StarterPacksService = {
       const out: string[] = [];
       for (const uri of actorUris) {
         let address = usable(answer.members, uri) ?? uri;
-        const other = usable(answer.originals, uri) ?? (address === uri ? null : address);
+        const other = usable(answer.originals, uri) ?? usable(answer.copies, uri) ?? (address === uri ? null : address);
         if (other && !sameIri(other, curatorUri)) {
           for (const one of [uri, other]) {
             const blocks = await this.blockState(ctx, curatorUri, one, this.isLocal(one));
             if (blocks.curatorBlocks || blocks.blocksCurator) address = one;
           }
         }
-        if (answer.unknown.includes(uri)) unchecked.add(address);
+        // An account of their own is never held up by the bridge being down.
+        if (isAtprotoMember(uri) && answer.unknown.includes(uri)) unchecked.add(address);
         if (!out.some(existing => sameIri(existing, address))) out.push(address);
       }
       return { addresses: out, unchecked };
@@ -2991,6 +3009,21 @@ export const StarterPacksService = {
         accounts: new Set([...people].filter(([, own]) => sameIri(own, actorUri)).map(([did]) => did)),
         unknown
       };
+    },
+
+    /** The ATProto accounts the bridge keeps for the members elsewhere; `unknown` when some could not be looked up now. */
+    async copiesAmong(this: Self, members: StarterPackMember[]) {
+      const actors = members.map(m => m.actorUri).filter(uri => !isAtprotoMember(uri) && !this.isLocal(uri));
+      const copies = new Map<string, string>();
+      let unknown = false;
+      for (let i = 0; i < actors.length; i += ORIGINALS_BATCH) {
+        const answer = await this.askOriginals(actors.slice(i, i + ORIGINALS_BATCH));
+        if (answer.unknown.length > 0) unknown = true;
+        for (const [uri, did] of Object.entries(answer.copies)) {
+          if (typeof did === 'string' && isAtprotoMember(did)) copies.set(uri, did);
+        }
+      }
+      return { copies, unknown };
     },
 
     /** The people behind the bridged copies among these members; `unknown` when some could not be looked up now. */
@@ -3036,6 +3069,7 @@ export const StarterPacksService = {
       if (!Array.isArray(body?.unknown)) throw new Error('sidecar answered without what it could not look up');
       return {
         originals: named(body.originals),
+        copies: named(body.copies),
         members: named(body.members),
         unknown: body.unknown.filter((id): id is string => typeof id === 'string')
       };

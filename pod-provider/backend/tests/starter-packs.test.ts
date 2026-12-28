@@ -682,6 +682,9 @@ function harness({
           status: 200,
           json: async () => ({
             originals: Object.fromEntries(accounts.filter(id => known[id]).map(id => [id, known[id]])),
+            copies: Object.fromEntries(
+              Object.entries(known).flatMap(([did, uri]) => (accounts.includes(uri) ? [[uri, did]] : []))
+            ),
             members: Object.fromEntries(accounts.filter(id => named[id]).map(id => [id, named[id]])),
             unknown: []
           })
@@ -1519,6 +1522,19 @@ describe('starter packs service', () => {
     }
   });
 
+  test('a Bluesky block of the bridged account takes someone out who is in the pack as themselves', async () => {
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [];
+    const h = harness({ originals: { [BSKY]: REMOTE }, atBlocks });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE] });
+    expect(await h.run('recheckAtprotoMembers', 'system', { curatorUri: ALICE })).toEqual({ removed: 0 });
+    atBlocks.push([ALICE, BSKY, 'blocking']);
+    expect(await h.run('recheckAtprotoMembers', 'system', { curatorUri: ALICE })).toEqual({ removed: 1 });
+    expect((await h.run('addMembersToPack', ALICE, { id: data.id, actorUris: [REMOTE] })).members[0]).toMatchObject({
+      result: 'refused',
+      reason: 'blocked'
+    });
+  });
+
   test('a later block of either account takes the person out', async () => {
     const domain = new URL(REMOTE).hostname;
     const states = async (h: ReturnType<typeof harness>, id: string) =>
@@ -1585,7 +1601,7 @@ describe('starter packs service', () => {
   });
 
   test("a block made later takes the account out of the curator's packs", async () => {
-    const atBlocks: AtBlock[] = [];
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [];
     const h = harness({ atBlocks });
     const { data } = await h.run('createPack', ALICE, { name: 'P', members: [REMOTE, BSKY, BSKY2, BOB] });
     expect(h.itemOf(data.uri, REMOTE)).toBeDefined();
@@ -1613,7 +1629,7 @@ describe('starter packs service', () => {
 
   test('two accounts here: an ATProto block between their DIDs counts, when adding and later', async () => {
     const ALICE_DID = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
-    const atBlocks: AtBlock[] = [[CAROL, ALICE_DID, 'blocking']]; // Carol blocks Alice in a Bluesky app (or a block list)
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [[CAROL, ALICE_DID, 'blocking']]; // Carol blocks Alice in a Bluesky app (or a block list)
     const h = harness({ atBlocks, dids: { [ALICE]: ALICE_DID } });
     const { data, members } = await h.run('createPack', ALICE, { name: 'P', members: [BOB, CAROL] });
     const byActor = Object.fromEntries(members.map((m: AdditionResult) => [m.actorUri, m]));
@@ -1652,7 +1668,7 @@ describe('starter packs service', () => {
   });
 
   test('a recheck that cannot run, or finds the pack busy, runs again rather than keeping the account', async () => {
-    const atBlocks: AtBlock[] = [];
+    const atBlocks: NonNullable<HarnessOptions['atBlocks']> = [];
     const atPartial = new Set<string>();
     const h = harness({ atBlocks, atPartial });
     const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY] });

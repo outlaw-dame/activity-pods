@@ -8,6 +8,7 @@ import moleculerWeb from 'moleculer-web';
 import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
+import { solidDpopMode, solidDpopRequired, streamProofOrigins } from '../../utils/solid-dpop-policy.mts';
 import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
 import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 import {
@@ -35,6 +36,7 @@ interface TokenPayload {
   webid?: string;
   azp?: string;
   iat?: number;
+  cnf?: { jkt?: string };
 }
 /** The account a login is completed for, as the gateway's authentication sets it. */
 interface LoginUser {
@@ -92,7 +94,12 @@ interface SolidOidcServiceThis {
   oidc: OidcProvider | null;
   verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
   observeDpop: (req: OidcRequest, token: string, payload: TokenPayload, hook: DpopHook) => Promise<void>;
-  logger?: { info: (...args: unknown[]) => void; error?: (...args: unknown[]) => void };
+  logDpopRefusal: (req: OidcRequest, payload: TokenPayload, hook: DpopHook) => Promise<void>;
+  logger?: {
+    info: (...args: unknown[]) => void;
+    warn?: (...args: unknown[]) => void;
+    error?: (...args: unknown[]) => void;
+  };
   logServerError: (ctx: unknown, err: unknown) => void;
   appSignInFencedAt: (podOwner: string, appUri: string) => Promise<number | undefined>;
   idTokenPredatesRemoval: (payload: TokenPayload) => Promise<boolean>;
@@ -266,18 +273,20 @@ export const SolidOidcService = {
       if (token) {
         const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
         if (payload) {
-          if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') {
+          // A token bound to the app's key needs a valid proof from that key (utils/solid-dpop-policy.mts).
+          if (solidDpopRequired(payload)) {
             try {
               await this.verifyDpopRequest(req, token, payload);
               // Downstream high-value actions must distinguish a merely
               // DPoP-shaped claim from proof verified for this HTTP request.
               ctx.meta.dpopVerified = true;
             } catch (_error) {
+              await this.logDpopRefusal(req, payload, 'authenticate');
               ctx.meta.webId = 'anon';
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
           } else {
-            // Not enforced yet: note whether the app sent a valid proof, so enforcing can wait until every app does.
+            // An unbound token: note whether the app sent a valid proof anyway.
             await this.observeDpop(req, token, payload, 'authenticate');
           }
           let removedSince: boolean;
@@ -313,10 +322,12 @@ export const SolidOidcService = {
       if (token) {
         const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
         if (payload) {
-          if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') {
+          if (solidDpopRequired(payload)) {
             try {
               await this.verifyDpopRequest(req, token, payload);
+              ctx.meta.dpopVerified = true;
             } catch (_error) {
+              await this.logDpopRefusal(req, payload, 'authorize');
               ctx.meta.webId = 'anon';
               return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
             }
@@ -351,6 +362,57 @@ export const SolidOidcService = {
      * even if the app is registered again (utils/oidc-app-approval.mts). Called before the registration is deleted,
      * so a failure here stops the removal. Not published on the API gateway.
      */
+    /**
+     * Checks a DPoP proof that the sidecar forwards from a stream request (internal-streaming-principal-api): the proof
+     * must be signed by the key the app token is bound to, for the stream request's method and address, and not seen
+     * before. The address must be https on the Pod's own origin or one of APODS_STREAMING_PUBLIC_ORIGINS, without query
+     * or fragment, as a proof's htu is. True only for a valid proof; never throws. Not published on the API gateway.
+     */
+    verifyForwardedDpop: {
+      visibility: 'public',
+      params: {
+        token: { type: 'string', min: 1, max: 16384 },
+        proof: { type: 'string', min: 1, max: 8192 },
+        method: { type: 'string', min: 1, max: 16 },
+        url: { type: 'string', min: 1, max: 4096 }
+      },
+      async handler(
+        this: SolidOidcServiceThis,
+        ctx: {
+          params: { token: string; proof: string; method: string; url: string };
+          call: OidcContext['call'];
+        }
+      ) {
+        try {
+          const { token, proof, method, url } = ctx.params;
+          if (!this.dpopRedis) return false;
+          const target = new URL(url);
+          if (
+            target.search ||
+            target.hash ||
+            target.username ||
+            target.password ||
+            !streamProofOrigins(this.settings.baseUrl).has(target.origin)
+          )
+            return false;
+          const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+          if (!payload) return false;
+          await verifySolidDpop({
+            proof,
+            idToken: token,
+            verifiedToken: payload,
+            method: method.toUpperCase(),
+            targetUrl: target.toString(),
+            expectedIssuer: this.settings.baseUrl,
+            reserveReplay: async (key: string, ttl: number) =>
+              (await (this.dpopRedis as Redis).set('atproto:dpop:replay:' + key, '1', 'EX', ttl, 'NX')) === 'OK'
+          });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    },
     fenceAppSignIns: {
       visibility: 'public',
       params: { podOwner: { type: 'string', max: 2048 }, appUri: { type: 'string', max: 2048 } },
@@ -396,8 +458,8 @@ export const SolidOidcService = {
       return predatesRemoval(iat, await this.appSignInFencedAt(webid, azp));
     },
     /**
-     * While DPoP is not enforced (APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED), logs whether an app's request carried a valid
-     * proof: "[solid-oidc] DPoP proof (not enforced) app=<client id> hook=authenticate|authorize
+     * For a token that needs no proof (an unbound token; see utils/solid-dpop-policy.mts), logs whether an app's
+     * request carried a valid proof anyway: "[solid-oidc] DPoP proof (not enforced) app=<client id> hook=authenticate|authorize
      * outcome=valid|missing|invalid". Both hooks enforcement runs in are observed, since some routes (app registration,
      * resource authorizations) only pass through authorize. It checks at most one request a minute for each app and hook,
      * and logs each outcome once an hour, so enforcing can wait until every app that signs in sends one everywhere. It
@@ -420,6 +482,28 @@ export const SolidOidcService = {
           message: text(error.message, 500),
           stack: (error.stack ?? '').split('\n').slice(1, 8).join('\n')
         });
+      } catch {
+        // Logging must never change the answer.
+      }
+    },
+    /**
+     * Logs a request refused for a missing or invalid DPoP proof: "[solid-oidc] DPoP proof refused app=<client id>
+     * hook=authenticate|authorize reason=missing|invalid path=<path without query>", at most once a minute for each
+     * app, hook, reason and path, so an app path that sends no proof shows at once. Never logs a token or a proof, and
+     * never fails the request further.
+     */
+    async logDpopRefusal(this: SolidOidcServiceThis, req: OidcRequest, payload: TokenPayload, hook: DpopHook) {
+      try {
+        const app = typeof payload.azp === 'string' ? payload.azp.slice(0, 512) : 'unknown';
+        const reason = typeof req?.headers?.dpop === 'string' ? 'invalid' : 'missing';
+        const rawPath =
+          typeof req?.originalUrl === 'string' ? req.originalUrl : typeof req?.url === 'string' ? req.url : '';
+        const path = (rawPath.split(/[?#]/u)[0] ?? '').slice(0, 256);
+        const key = crypto.createHash('sha256').update(`${app}\0${hook}\0${reason}\0${path}`).digest('hex');
+        if ((await this.dpopRedis?.set(`solid-oidc:dpop-refused:${key}`, '1', 'EX', 60, 'NX')) !== 'OK') return;
+        this.logger?.warn?.(
+          `[solid-oidc] DPoP proof refused app=${JSON.stringify(app)} hook=${hook} reason=${reason} path=${JSON.stringify(path)} mode=${solidDpopMode()}`
+        );
       } catch {
         // Logging must never change the answer.
       }

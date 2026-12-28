@@ -1,5 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
+const appCredentials = require('./lib/proof-app-credentials.mts');
 const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
 const endpoint = base + '/.disposable-sai-membership/';
 const ns = 'http://www.w3.org/ns/solid/interop#';
@@ -39,7 +40,7 @@ async function findMembership(owner, query) {
 }
 async function request(token, body) {
   const response = await fetch(endpoint, { method: 'POST', redirect: 'manual',
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) },
+    headers: { 'content-type': 'application/json', ...(await appCredentials.headers(token, 'POST', endpoint)) },
     body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
   const text = await response.text();
   let data; try { data = JSON.parse(text); } catch { data = null; }
@@ -93,7 +94,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
   const target = base + '/.auth-agent/resource-authorizations';
   const submit = async (credential, body) => {
     const res = await fetch(target, { method: 'POST', redirect: 'manual',
-      headers: { 'content-type': 'application/json', ...(credential ? { authorization: 'Bearer ' + credential } : {}) },
+      headers: { 'content-type': 'application/json', ...(await appCredentials.headers(credential, 'POST', target)) },
       body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
     const txt = await res.text();
     let data; try { data = JSON.parse(txt); } catch { data = null; }
@@ -104,14 +105,14 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     const selectors={shapeTreeUri:e.shapeTreeUri,resourceUri:e.resourceUri,agent:app,...patch};
     for(const [key,value] of Object.entries(selectors))url.searchParams.set(key,value);
     const res=await fetch(url,{redirect:'manual',headers:{accept:'application/json',
-      ...(credential?{authorization:'Bearer '+credential}:{})},signal:AbortSignal.timeout(30000)});
+      ...(await appCredentials.headers(credential,'GET',url.href))},signal:AbortSignal.timeout(30000)});
     const text=await res.text();
     let data;try{data=JSON.parse(text);}catch{data=null;}
     return {status:res.status,data,cache:res.headers.get('cache-control')};
   };
   const get = async (resource, credential) => {
     const res = await fetch(resource, { redirect: 'manual', headers: { accept: 'application/ld+json',
-      ...(credential ? { authorization: 'Bearer ' + credential } : {}) }, signal: AbortSignal.timeout(30000) });
+      ...(await appCredentials.headers(credential, 'GET', resource)) }, signal: AbortSignal.timeout(30000) });
     await res.body?.cancel();
     return res.status;
   };
@@ -234,7 +235,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     const url=new URL(base+'/.auth-agent/scoped-grants');
     for(const [k,v] of Object.entries({agent:app,groupUri,...patch}))url.searchParams.set(k,v);
     const res=await fetch(url,{redirect:'manual',headers:{accept:'application/json',
-      ...(credential?{authorization:'Bearer '+credential}:{})},signal:AbortSignal.timeout(30000)});
+      ...(await appCredentials.headers(credential,'GET',url.href))},signal:AbortSignal.timeout(30000)});
     let data;try{data=await res.json();}catch{data=null;}
     return {status:res.status,data,cache:res.headers.get('cache-control')};
   };
@@ -290,7 +291,7 @@ async function proveHostedScopedConsentHttp({scoped,ownerToken,appToken,app}) {
   const post=async(route,credential,body)=>{
     const res=await fetch(base+'/.auth-agent/scoped-consent/'+route,{
       method:'POST',redirect:'manual',headers:{'content-type':'application/json',
-        ...(credential?{authorization:'Bearer '+credential}:{})},
+        ...(await appCredentials.headers(credential,'POST',base+'/.auth-agent/scoped-consent/'+route))},
       body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});
     let data;try{data=await res.json();}catch{data=null;}
     return {status:res.status,data,cache:res.headers.get('cache-control')};

@@ -103,9 +103,9 @@ export function appSignInFenceKey(podOwner: string, appUri: string): string {
 export const REFRESH_TOKEN_SECONDS = 14 * 86400;
 
 /**
- * How long a removal time is kept: as long as anything issued before it could still work. That is a year for an ID
- * token (ttl.IdToken) and for a sign-in's grant (ttl.Grant), which every renewal looks up, plus the lifetime of the
- * last renewal token issued under that grant.
+ * How long a removal time is kept: as long as anything issued before it could still work. That is a year for the
+ * ID token of an app that can't renew (ttl.IdToken; an app that can gets an hour) and for a sign-in's grant
+ * (ttl.Grant), which every renewal looks up, plus the lifetime of the last renewal token issued under that grant.
  */
 export const APP_SIGNIN_FENCE_SECONDS = 31536000 + REFRESH_TOKEN_SECONDS;
 

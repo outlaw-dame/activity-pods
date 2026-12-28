@@ -1,6 +1,7 @@
 export {};
 
 const { numberAttachments, orderAttachments } = require('../utils/actor-attachment-order.mts');
+const { ActorMetadataMiddleware } = require('../middlewares/actor-metadata.mts');
 const { ActorMainKeyMiddleware } = require('../middlewares/actor-main-key.mts');
 
 const ID = 'https://pods.example/alice';
@@ -38,6 +39,15 @@ describe('the order of the links on a profile', () => {
     const sent = JSON.parse((await read(JSON.stringify(shuffled(resource)), 'application/activity+json')) as string);
     expect(namesOf(sent)).toEqual(['c', 'a', 'b', 'c', 'a', 'b']);
     expect(JSON.stringify(sent)).not.toContain('position');
+  });
+
+  test('is kept where the entries are rebuilt, as in an edit sent to followers', async () => {
+    const { resource } = await write({ resource: actor(['c', 'a', 'b']) });
+    const rebuilt = (await ActorMetadataMiddleware().localAction(async () => shuffled(resource), {
+      name: 'activitypub.actor.get'
+    })({ params: {}, call: async () => null })) as any;
+    expect(namesOf(rebuilt)).toEqual(['c', 'a', 'b']);
+    expect(JSON.stringify(rebuilt)).not.toContain('position');
   });
 
   test('leaves alone what has no numbers, other resources, and what is not a profile', async () => {

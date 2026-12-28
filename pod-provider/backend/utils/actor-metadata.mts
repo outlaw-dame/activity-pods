@@ -10,6 +10,8 @@
  *   - value: value / http://schema.org#value / https://schema.org/value
  */
 
+import { orderAttachments } from './actor-attachment-order.mts';
+
 type JsonRecord = Record<string, unknown>;
 
 export interface NoteMetadata {
@@ -193,8 +195,10 @@ export const normalizeLegacyPropertyValue = (item: unknown): NoteMetadata | null
  * @param {object} actorObject
  * @returns {object}
  */
-export const normalizeActorMetadataAttachments = <T,>(actorObject: T): T | JsonRecord => {
-  if (!hasActorType(actorObject)) return actorObject;
+export const normalizeActorMetadataAttachments = <T,>(stored: T): T | JsonRecord => {
+  if (!hasActorType(stored)) return stored;
+  // Entries are rebuilt below from the fields they are known to have, so their order has to be applied before.
+  const actorObject = orderAttachments(stored);
   const raw = (actorObject as JsonRecord).attachment;
   if (raw == null) return actorObject;
 

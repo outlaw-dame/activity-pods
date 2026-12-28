@@ -1,7 +1,7 @@
 /** What the provider's Bandwidth and Storage cards show: the totals, their history, and the Pods that use the most. */
 import type { Traffic, TrafficDay, TrafficHour } from '../utils/pod-traffic.mts';
 import type { Storage } from '../utils/pod-storage.mts';
-import type { CdnTraffic } from '../utils/cdn-traffic.mts';
+import type { CdnUsage } from '../utils/cdn-owners.mts';
 import type { FederationTraffic, TrafficPeriod } from '../utils/usage-sources.mts';
 
 const TOP_PODS = 5;
@@ -20,7 +20,8 @@ export interface UsageOfSource {
 export interface ProviderUsage {
   /** null when nothing was measured yet, or it couldn't be read. */
   bandwidth: {
-    /** `total`, `averagePerHour` and `pods` are about these hours. `pods` is this server's part alone. */
+    /** `total`, `averagePerHour` and `pods` are about these hours. `pods` is this server's part and, with `media`,
+     *  each Pod's own media on the CDN. */
     hours: (TrafficHour | null)[];
     total: number;
     averagePerHour: number;
@@ -28,6 +29,8 @@ export interface ProviderUsage {
     days: (TrafficDay | null)[];
     /** The parts, in the last 24 hours and 30 days; null for one that couldn't tell. */
     sources: { pods: UsageOfSource; federation: UsageOfSource | null; cdn: UsageOfSource | null };
+    /** What the CDN served in these hours that is no current Pod's own; null when it couldn't be told whose it was. */
+    media: { remote: number; other: number } | null;
   } | null;
   storage:
     | (Pick<Storage, 'measuredAt' | 'used' | 'total' | 'repositories' | 'bytes' | 'sources' | 'days'> & {
@@ -63,7 +66,7 @@ export async function describeUsage(
   accounts: Map<string, string>,
   traffic: Traffic | null,
   storage: Storage | null,
-  { federation = null, cdn = null }: { federation?: FederationTraffic | null; cdn?: CdnTraffic | null } = {},
+  { federation = null, cdn = null }: { federation?: FederationTraffic | null; cdn?: CdnUsage | null } = {},
   now = Date.now()
 ): Promise<ProviderUsage> {
   const top = (sizes: Iterable<[string, number]>) =>
@@ -81,7 +84,6 @@ export async function describeUsage(
   let bandwidth: ProviderUsage['bandwidth'] = null;
   if (traffic) {
     const { hours, total, averagePerHour, pods, days } = traffic;
-    const sums = [...pods].map(([name, row]): [string, number] => [name, row.reduce((sum, bytes) => sum + bytes, 0)]);
     let allHours: Periods = federation ? together(hours, federation.hours) : hours;
     let allDays: Periods = federation ? together(days, federation.days) : days;
     const served = cdn && { hours: within(cdn.hours, allHours), days: within(cdn.days, allDays) };
@@ -97,16 +99,46 @@ export async function describeUsage(
       return part && since ? Math.round(sumOf(part.hours) / Math.max(1, (now - Date.parse(since)) / HOUR_MS)) : 0;
     };
     const sources = { pods: { day: total, month: sumOf(days) }, federation: usageOf(federation), cdn: usageOf(served) };
+
+    // Each Pod's row: what this server moved for it, and its media on the CDN in the hours that are counted.
+    const rows = new Map([...pods].map(([name, row]) => [name, [...row]]));
+    let media: { remote: number; other: number } | null = null;
+    if (cdn?.files && served) {
+      const indexOf = new Map(served.hours.map((hour, index) => [hour?.at, index]));
+      let ofPods = 0;
+      let remote = 0;
+      for (const file of cdn.files) {
+        // Several Pods with the same file share it: it is one file on the CDN.
+        const owners = file.pods.filter(name => accounts.has(name));
+        file.hours.forEach((bytes, hour) => {
+          const index = indexOf.get(cdn.hours[hour]?.at);
+          if (index === undefined || bytes === 0) return;
+          if (owners.length > 0) ofPods += bytes;
+          else if (file.remote) remote += bytes;
+          for (const name of owners) {
+            const row = rows.get(name) ?? hours.map(() => 0);
+            row[index] = (row[index] ?? 0) + bytes / owners.length;
+            rows.set(name, row);
+          }
+        });
+      }
+      media = { remote, other: Math.max(0, sumOf(served.hours) - ofPods - remote) };
+    }
+    const sums = [...rows].map(([name, row]): [string, number] => [
+      name,
+      Math.round(row.reduce((sum, bytes) => sum + bytes, 0))
+    ]);
     bandwidth = {
       hours: allHours,
       total: total + (sources.federation?.day ?? 0) + (sources.cdn?.day ?? 0),
       averagePerHour: averagePerHour + averageOf(federation) + averageOf(served),
       days: allDays,
       sources,
+      media,
       pods: top(sums).map(entry =>
         describe(
           entry,
-          (pods.get(entry[0]) as number[]).map((bytes, index) => (hours[index] ? bytes : null))
+          (rows.get(entry[0]) as number[]).map((bytes, index) => (allHours[index] ? Math.round(bytes) : null))
         )
       )
     };

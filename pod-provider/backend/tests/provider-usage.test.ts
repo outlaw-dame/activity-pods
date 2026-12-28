@@ -17,7 +17,8 @@ const {
 } = require('../utils/pod-traffic.mts');
 const { measureStorage, podNameOf, readStorage, saveStorageReading } = require('../utils/pod-storage.mts');
 const { describeUsage } = require('../lib/provider-usage.mts');
-const { keepingCdnTraffic, readCdnSettings, readCdnTraffic } = require('../utils/cdn-traffic.mts');
+const { findOwners } = require('../utils/cdn-owners.mts');
+const { keepingForMinutes, readCdnFiles, readCdnSettings, readCdnTraffic } = require('../utils/cdn-traffic.mts');
 const { readDatabaseSizes, readFederationTraffic, readStoredMedia } = require('../utils/usage-sources.mts');
 const { measuresHere } = require('../services/pod-storage.service.mts');
 const { UserSettingsApiService } = require('../services/dashboard/user-settings-api.service.mts');
@@ -450,6 +451,100 @@ test('adds what the CDN served, only for the hours and days in which the rest wa
   expect(later.bandwidth.sources.cdn.day).toBe(100);
 });
 
+test("adds each Pod's own media on the CDN, and says what is no Pod's", async () => {
+  const at = (hoursAgo: number, sent: number) => ({
+    at: new Date(NOW - hoursAgo * HOUR).toISOString(),
+    sent,
+    received: 0
+  });
+  const traffic = {
+    hours: [null, at(1, 0), at(0, 10)],
+    total: 10,
+    averagePerHour: 5,
+    days: [null, at(0, 10)],
+    pods: new Map([['alice', [0, 4, 6]]])
+  };
+  const accounts = new Map([
+    ['alice', 'https://pod.example/alice'],
+    ['bob', 'https://pod.example/bob']
+  ]);
+  const file = (hours: number[], pods: string[], remote = false) => ({ sha256: 'x', hours, pods, remote });
+  const cdn = {
+    hours: [at(2, 9000), at(1, 500), at(0, 500)],
+    days: [at(24, 9000), at(0, 1000)],
+    files: [
+      file([9000, 100, 0], ['alice']),
+      file([0, 0, 301], ['alice', 'bob']),
+      // Bob posted a picture that also came in from another server: it is Bob's.
+      file([0, 50, 0], ['bob'], true),
+      file([0, 200, 0], [], true),
+      file([0, 20, 0], ['deleted'])
+    ]
+  };
+  const { bandwidth } = await describeUsage(accounts, traffic, null, { cdn }, NOW);
+  expect(bandwidth.pods.map(({ name, bytes, history }: any) => [name, bytes, history])).toEqual([
+    ['alice', 261, [null, 104, 157]],
+    ['bob', 201, [null, 50, 151]]
+  ]);
+  expect(bandwidth.media).toEqual({ remote: 200, other: 1000 - 100 - 301 - 50 - 200 });
+  expect(traffic.pods.get('alice')).toEqual([0, 4, 6]);
+
+  // Whose they are isn't known: the totals stand, and the Pods' numbers are this server's part.
+  const unknown = await describeUsage(accounts, traffic, null, { cdn: { ...cdn, files: null } }, NOW);
+  expect(unknown.bandwidth.media).toBeNull();
+  expect(unknown.bandwidth.total).toBe(1010);
+  expect(unknown.bandwidth.pods.map(({ name, bytes }: any) => [name, bytes])).toEqual([['alice', 10]]);
+});
+
+test('asks the media service and the federation server whose files they are, 1,000 at a time', async () => {
+  const id = (index: number) => index.toString(16).padStart(64, '0');
+  const files = [
+    { sha256: null, hours: [1] },
+    ...Array.from({ length: 1001 }, (_, index) => ({ sha256: id(index), hours: [1] }))
+  ];
+  const servers = {
+    origin: 'https://pod.example',
+    media: { baseUrl: 'http://media', token: 'm' },
+    federation: { baseUrl: 'http://federation', token: 'f' }
+  };
+  const calls: string[] = [];
+  const fetchImpl = async (url: string, init: { headers: Record<string, string>; body: string }) => {
+    const body = JSON.parse(init.body);
+    calls.push(`${url} ${init.headers.authorization} ${body.sha256.length} ${body.origin}`);
+    const answer = url.startsWith('http://media')
+      ? {
+          owners: {
+            [id(0)]: { sources: ['https://pod.example/alice/files/1'], remote: false },
+            [id(1)]: { sources: [], remote: true }
+          }
+        }
+      : { holders: { [id(0)]: ['https://pod.example/alice', 'https://pod.example/bob'], unasked: ['https://x/y'] } };
+    return { ok: true, status: 200, json: async () => answer };
+  };
+  const owned = await findOwners(files, servers, fetchImpl);
+  expect(calls.sort()).toEqual([
+    'http://federation/internal/admin/blob-holders Bearer f 1 undefined',
+    'http://federation/internal/admin/blob-holders Bearer f 1000 undefined',
+    'http://media/internal/media/owners Bearer m 1 https://pod.example',
+    'http://media/internal/media/owners Bearer m 1000 https://pod.example'
+  ]);
+  expect(owned.slice(0, 4).map(({ pods, remote }: any) => [pods, remote])).toEqual([
+    [[], false],
+    [['alice', 'bob'], false],
+    [[], true],
+    [[], false]
+  ]);
+
+  // One server silent: its files would read as nobody's.
+  const silent = async (url: string, init: any) =>
+    url.includes('blob-holders') ? { ok: false, status: 503, json: async () => ({}) } : fetchImpl(url, init);
+  const error = await findOwners(files, servers, silent).then(
+    () => null,
+    (problem: Error) => problem.message
+  );
+  expect(error).toBe('/internal/admin/blob-holders answered 503');
+});
+
 describe('the CDN', () => {
   const now = Date.parse('2026-12-28T04:30:00Z');
   const cloudflare = (answer: unknown, zones = [{ id: 'z1', name: 'example.org' }]) => {
@@ -505,6 +600,44 @@ describe('the CDN', () => {
     expect(calls[1]?.headers.authorization).toBe('Bearer secret');
   });
 
+  test('reads which files were served, every size and format of one together', async () => {
+    const A = 'a'.repeat(64);
+    const B = 'b'.repeat(64);
+    const at = (hour: string, clientRequestPath: string, bytes: number) =>
+      group({ datetimeHour: `2026-12-28T${hour}:00:00Z`, clientRequestPath }, bytes);
+    const { calls, fetchImpl } = cloudflare({
+      data: {
+        viewer: {
+          zones: [
+            {
+              files: [
+                at('04', `/${A}/dash/media_0.m4s`, 100),
+                at('04', `/${A}-thumb.webp`, 10),
+                at('03', `/media/${A}.webp`, 1),
+                at('04', `/${B}.mp4`, 7),
+                at('04', '/robots.txt', 3),
+                at('04', `/${A}f.webp`, 2)
+              ]
+            }
+          ]
+        }
+      }
+    });
+    const files = await readCdnFiles({ ...settings, fetchImpl });
+    const last = (file: { sha256: string | null; hours: number[] }) => [file.sha256, ...file.hours.slice(-2)];
+    expect(files.map(last)).toEqual([
+      [A, 1, 110],
+      [B, 0, 7],
+      [null, 0, 5]
+    ]);
+    expect(calls[1]?.body.variables.hours.datetime_geq).toBe('2026-12-27T05:00:00.000Z');
+    expect(
+      await failure(
+        readCdnFiles({ ...settings, fetchImpl: cloudflare({ data: { viewer: { zones: [{}] } } }).fetchImpl })
+      )
+    ).toBe('unexpected answer from Cloudflare');
+  });
+
   test('is an error when Cloudflare refuses or leaves something out, never a zero', async () => {
     const asked = (answer: unknown, zones?: { id: string; name: string }[]) =>
       failure(readCdnTraffic({ ...settings, fetchImpl: cloudflare(answer, zones).fetchImpl }));
@@ -536,7 +669,7 @@ describe('the CDN', () => {
     let time = 0;
     let asked = 0;
     let fails = false;
-    const current = keepingCdnTraffic(
+    const current = keepingForMinutes(
       async () => {
         asked += 1;
         if (fails) throw new Error('down');

@@ -101,6 +101,10 @@ export default {
         top_pods: '過去24時間の上位',
         bandwidth_scope:
           '連合サーバーとCDNの通信量はすべてのPodの合計なので、上のPodにはこのサーバーの通信量だけが表示されます。',
+        bandwidth_scope_media:
+          '各Podの数値は、このサーバーがそのPodのために転送した量と、CDN上のそのPod自身のメディアの合計です。複数のPodが投稿した同じファイルは均等に分けます。連合サーバーの通信量はすべてのPodの合計です。',
+        media_remote: '他のサーバーのメディア',
+        media_other: 'CDN上のその他のメディア',
         storage_detail: '%{ago}に計測。このサーバーの%{total}のディスクは%{percent}使用されています。',
         storage_scope:
           'CDN用のメディアは、いくつのPodが使っていても1回だけ保存されるため、「その他すべて」に含まれます。',

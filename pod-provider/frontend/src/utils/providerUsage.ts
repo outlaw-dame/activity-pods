@@ -22,6 +22,8 @@ export interface ProviderUsage {
     days?: ({ at: string; sent: number; received: number } | null)[];
     /** The parts of the totals above; null for a server that couldn't tell. */
     sources?: { pods: UsageOfSource; federation: UsageOfSource | null; cdn?: UsageOfSource | null };
+    /** Media on the CDN that is no Pod's own, in the last 24 hours; without it the Pods' numbers leave out the CDN. */
+    media?: { remote: number; other: number } | null;
   } | null;
   storage: {
     measuredAt: string;

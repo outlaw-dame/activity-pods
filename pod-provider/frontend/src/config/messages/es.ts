@@ -106,6 +106,10 @@ export default {
         top_pods: 'Los que más movieron en las últimas 24 horas',
         bandwidth_scope:
           'Lo que mueven el servidor de federación y el CDN es de todos los Pods juntos, así que los Pods de arriba solo muestran lo que movió este servidor.',
+        bandwidth_scope_media:
+          'La cifra de cada Pod suma lo que este servidor movió para él y sus propios archivos multimedia en el CDN. Un archivo publicado por varios Pods se reparte a partes iguales entre ellos. Lo que mueve el servidor de federación es de todos los Pods juntos.',
+        media_remote: 'Multimedia de otros servidores',
+        media_other: 'Otros archivos multimedia en el CDN',
         storage_detail: 'Medido %{ago}. El disco de %{total} de este servidor está lleno al %{percent}.',
         storage_scope:
           'El contenido multimedia del CDN se guarda una sola vez, lo usen los Pods que lo usen, así que cuenta en todo lo demás.',

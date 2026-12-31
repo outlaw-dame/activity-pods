@@ -123,6 +123,29 @@ describe('internal-streaming-principal-api', () => {
     });
   });
 
+  test('a Pod-signed token that is not an app ID token (scope, client_id or purpose) names nobody', async () => {
+    for (const extra of [
+      { scope: 'atproto' },
+      { scp: ['atproto'] },
+      { client_id: APP },
+      { purpose: 'owner-session' }
+    ]) {
+      const ctx = {
+        params: { authorization: 'Bearer other-token' },
+        meta: {},
+        call: answering({
+          'auth.jwt.decodeToken': { azp: APP, webid: ALICE, ...extra },
+          'jwk.verifyToken': { azp: APP, webid: ALICE, ...extra },
+          'app-registrations.isRegistered': true,
+          'access-authorizations.getSpecialRights': ['apods:ReadInbox']
+        })
+      };
+      await expect(serviceDefinition.actions.resolvePrincipal.call(createService(), ctx)).rejects.toMatchObject({
+        code: 401
+      });
+    }
+  });
+
   test("an app token bound to a key needs the stream request's forwarded DPoP proof", async () => {
     const JKT = 'A'.repeat(43);
     const checked: Record<string, unknown>[] = [];

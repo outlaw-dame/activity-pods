@@ -150,3 +150,25 @@ describe.each(['authenticate', 'authorize'] as const)('%s', hook => {
     await expect(call(hook, bound, { authorization: 'DPoP token' }).result).resolves.toMatchObject({ azp: APP });
   });
 });
+
+// The Pod's key also signs ATProto OAuth access tokens and owner-session proofs; jwk.verifyToken accepts them,
+// so the Solid sign-in takes only the shape of an ID token issued to an app (utils/solid-id-token.mts).
+describe.each(['authenticate', 'authorize'] as const)('%s takes only an app ID token', hook => {
+  test.each([
+    [
+      'an ATProto access token',
+      { sub: 'did:plc:abc', scope: 'atproto transition:generic', client_id: APP, cnf: { jkt: JKT } }
+    ],
+    ['a token whose scope claims permissions', { ...unbound, scope: 'openid webid write:moderation' }],
+    ['a token with an scp list', { ...unbound, scp: ['read:trust'] }],
+    ['an owner-session proof', { webid: 'https://pods.example/alice', purpose: 'owner-session', app_client_id: APP }],
+    ['a token naming no app', { webid: 'https://pods.example/alice' }],
+    ['a token naming no person', { azp: APP }]
+  ])('refuses %s', async (_label, payload) => {
+    const { call } = gateway({ verify: async () => undefined });
+    const { ctx, result } = call(hook, payload, { authorization: 'Bearer token' });
+    await expect(result).rejects.toMatchObject({ code: 401 });
+    expect(ctx.meta.webId).toBe('anon');
+    expect(ctx.meta.tokenPayload).toBeUndefined();
+  });
+});

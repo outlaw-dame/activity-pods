@@ -157,11 +157,12 @@ jobs:
           const fs = require('node:fs');
           // Inspect the exact APK installed database used by the scanner, not
           // a package-description command whose output differs across APK versions.
-          const records = fs.readFileSync('/lib/apk/db/installed','utf8').split(/\r?\n\r?\n/);
-          const sqlite = records.filter(record=>record.split(/\r?\n/).includes('P:sqlite-libs'));
+          const nl = String.fromCharCode(10);
+          const cr = String.fromCharCode(13);
+          const records = fs.readFileSync('/lib/apk/db/installed','utf8').replaceAll(cr,'').split(nl + nl).map(record=>record.split(nl));
+          const sqlite = records.filter(record=>record.includes('P:sqlite-libs'));
           assert.equal(sqlite.length,1);
-          const version = sqlite[0].split(/\r?\n/).find(line=>line.startsWith('V:'))?.slice(2);
-          assert(version,'sqlite-libs version missing');
+          const version = sqlite[0].find(line=>line.startsWith('V:'))?.slice(2);
           const order = execFileSync('apk',['version','-t',version,'3.54.1-r2'],{encoding:'utf8'}).trim();
           assert(['=','>'].includes(order),'sqlite-libs fixed minimum not installed: '+version);
           console.log('sqlite-libs='+version);
@@ -193,7 +194,7 @@ jobs:
           (async () => {
             assert.equal(pm2('./package.json').version,'7.1.4');
             assert.equal(pm2('js-yaml/package.json').version,'4.3.3');
-            assert.deepEqual(pm2('js-yaml').load('apps:\n  - name: synthetic\n'),{apps:[{name:'synthetic'}]});
+            assert.deepEqual(pm2('js-yaml').load(['apps:','  - name: synthetic',''].join(nl)),{apps:[{name:'synthetic'}]});
             await smoke('backend',require);
             await smoke('supervisor',pm2);
             await smoke('supervisor-js-api',api);

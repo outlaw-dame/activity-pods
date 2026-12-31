@@ -7,14 +7,19 @@ const CONFIG = require('../../config/config.js') as { BASE_URL: string };
 
 /** A WebFinger resource (JRD), as the upstream get action answers. */
 interface WebfingerResponse {
+  subject?: unknown;
+  aliases?: unknown;
   links?: unknown;
 }
 /** The parts of a Moleculer Context the hook uses. */
 interface WebfingerContext {
+  params?: { resource?: unknown };
+  locals?: { subject?: string };
   call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
 }
 /** The parts of the service the hook uses. */
 interface WebfingerServiceThis {
+  settings?: { domainName?: string | null };
   logger: { debug: (message: string) => void };
 }
 
@@ -23,12 +28,31 @@ export const ProviderWebfingerService = {
   settings: {
     baseUrl: CONFIG.BASE_URL
   },
+  // Addresses on a domain of a person's own (services/fediverse-address.service.mts): the upstream action knows this
+  // server's domain only, so the question is put to it in those terms, and the answer names the present address.
+  //
   // FEP-3B86 §3 — append Activity Intent link templates to every WebFinger
   // response without forking the upstream @semapps/webfinger action.
   hooks: {
+    before: {
+      async get(this: WebfingerServiceThis, ctx: WebfingerContext) {
+        const resource = ctx.params?.resource;
+        const host = this.settings?.domainName;
+        if (typeof resource !== 'string' || !resource.startsWith('acct:') || !host) return;
+        const own = (await ctx.call('fediverse-address.forWebfinger', { resource, host }).catch(error => {
+          // The addresses of this server go on working without that service.
+          this.logger.debug(`Own addresses unavailable: ${(error as Error).message}`);
+          return null;
+        })) as { resource: string; subject: string } | null;
+        if (!own) return;
+        ctx.params = { ...ctx.params, resource: own.resource };
+        ctx.locals = { ...ctx.locals, subject: own.subject };
+      }
+    },
     after: {
       async get(this: WebfingerServiceThis, ctx: WebfingerContext, res: WebfingerResponse | null | undefined) {
         if (!res || !Array.isArray(res.links)) return res;
+        if (ctx.locals?.subject) res.subject = ctx.locals.subject;
         try {
           const intentLinks = await ctx.call('fep-3b86-activity-intents.getLinks', {});
           if (Array.isArray(intentLinks) && intentLinks.length > 0) {

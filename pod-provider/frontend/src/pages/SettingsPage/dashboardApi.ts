@@ -179,6 +179,17 @@ export const dashboardApi = {
   changeAtprotoHandle: (handle: string) =>
     apiReq('/api/atproto-handle', { method: 'POST', body: JSON.stringify({ handle }) }),
 
+  // The fediverse address, the same way (backend: services/fediverse-address.service.mts).
+  getFediverseAddress: () => apiReq('/api/fediverse-address'),
+
+  checkFediverseAddress: (domain: string) =>
+    apiReq('/api/fediverse-address/check', { method: 'POST', body: JSON.stringify({ domain }) }),
+
+  changeFediverseAddress: (domain: string) =>
+    apiReq('/api/fediverse-address', { method: 'POST', body: JSON.stringify({ domain }) }),
+
+  resetFediverseAddress: () => apiReq('/api/fediverse-address', { method: 'DELETE' }),
+
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>
     apiReq('/api/mastodon-import', {

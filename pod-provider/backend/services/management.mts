@@ -227,6 +227,15 @@ export const ManagementService = {
             );
         }
 
+        // Their domains, if they used one for their fediverse address.
+        if (this.broker.registry.hasService('fediverse-address')) {
+          await ctx
+            .call('fediverse-address.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(`[management] own domains not cleared for a deleted account: ${(error as Error)?.message}`)
+            );
+        }
+
         // Delete uploads.
         const uploadsPath = path.join('./uploads/', username);
         await fs.promises.rm(uploadsPath, { recursive: true, force: true });

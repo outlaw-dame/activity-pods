@@ -593,3 +593,23 @@ export function moderationSummaryMail({ period, filters, mutes, blocks }: Modera
     }
   };
 }
+
+/** Tells an owner that their domain has stopped leading to their account, so other servers show the server's address. */
+export function fediverseAddressLostMail(address: string, now: string): MailTexts {
+  return {
+    title: {
+      en: 'Your fediverse address has changed back',
+      fr: 'Votre adresse dans le fédivers est redevenue la précédente',
+      es: 'Tu dirección del fediverso ha vuelto a ser la anterior',
+      pt: 'Seu endereço no fediverso voltou a ser o anterior',
+      ja: 'Fediverseのアドレスが元に戻りました'
+    },
+    content: {
+      en: `The domain of @${address} has not led to your account for three days, so people now see @${now} again. Your followers and posts are all still there. To use your domain again, repair its redirect and choose it once more under Settings.`,
+      fr: `Le domaine de @${address} ne mène plus à votre compte depuis trois jours : votre adresse est donc de nouveau @${now}. Vos abonné·es et vos publications sont toujours là. Pour réutiliser votre domaine, réparez sa redirection et choisissez-le à nouveau dans les paramètres.`,
+      es: `El dominio de @${address} lleva tres días sin dirigir a tu cuenta, así que tu dirección vuelve a ser @${now}. Tus seguidores y publicaciones siguen ahí. Para volver a usar tu dominio, repara su redirección y elígelo de nuevo en los ajustes.`,
+      pt: `O domínio de @${address} não leva à sua conta há três dias, então seu endereço voltou a ser @${now}. Seus seguidores e publicações continuam lá. Para usar seu domínio de novo, conserte o redirecionamento e escolha-o outra vez nas configurações.`,
+      ja: `@${address}のドメインが3日間あなたのアカウントにつながらなかったため、アドレスは@${now}に戻りました。フォロワーと投稿はそのままです。もう一度ドメインを使うには、リダイレクトを直してから、設定で選び直してください。`
+    }
+  };
+}

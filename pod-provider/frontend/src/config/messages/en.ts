@@ -321,8 +321,10 @@ export default {
       export: 'Export all my data',
       delete: 'Delete my Pod',
       developer_mode: 'Developer mode',
+      own_domain: 'Your own domain',
+      own_domain_description: 'Use a domain you own in Bluesky and on the fediverse',
       atproto_identity: 'ATProto identity',
-      atproto_identity_description: 'Your handle, the keys of your DID and the recent changes to it',
+      atproto_identity_description: 'The keys of your DID and the recent changes to it',
       move_account_here: 'Move an account here',
       move_account_here_description: 'Bring over a Bluesky account, or your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
@@ -552,35 +554,47 @@ export default {
       export_failed: 'The export failed: %{error}',
       profile_metadata_verification_summary: '%{verified} of %{total} links verified'
     },
-    handle: {
-      title: 'Your handle',
+    own_domain: {
+      title: 'Your own domain',
       intro:
-        'Bluesky and other ATProto apps show this name. You can use a domain you own instead. Your followers, your posts and your fediverse address stay the same.',
+        'If you own a domain, people can find you by it. Your followers, posts and data stay as they are, and the names this server gave you go on working.',
       domain: 'Your domain',
       check: 'Check domain',
       copy: 'Copy',
       copied: 'Copied',
-      add_record: 'Add this record where you manage the domain, then come back here.',
+      handle: {
+        title: 'On Bluesky and other ATProto apps',
+        intro: 'Your handle. The domain needs one DNS record.'
+      },
+      fediverse: {
+        title: 'On Mastodon and the rest of the fediverse',
+        intro:
+          'Your address. The domain needs a website that sends one path to this server. Some servers go on showing the address of this server.'
+      },
+      add_record: 'Add this record where you manage the domain.',
       record_name: 'Name (some providers want only the part before your domain)',
       record_type: 'Type',
       record_value: 'Value',
-      looking: 'We look for it every few seconds. A new record can take a few minutes, sometimes longer.',
-      no_dns: 'No access to the DNS? Put a file on the site instead',
+      no_dns: 'No access to the DNS? Put a file on the website instead',
       file_address: 'Address of the file',
       file_content: 'Content of the file',
-      ready: '%{domain} points to your account. You can use it now.',
-      use: 'Use %{domain}',
-      go_back: 'Go back to %{handle}',
-      changed: 'Your handle is now @%{handle}. Apps can take a few minutes to show it.',
+      add_redirect: 'Add this redirect to your website, and have it keep what follows the question mark.',
+      redirect_from: 'From',
+      redirect_to: 'To',
+      looking: 'We look again every few seconds. A change can take a few minutes, sometimes longer.',
+      ready: '%{domain} leads to your account.',
+      use: 'Use @%{name}',
+      go_back: 'Go back to @%{name}',
+      changed: 'Your name here is now @%{name}. Others can take a while to show it.',
       pending:
-        'The change to @%{handle} has not gone through yet, because the identity directory does not answer. We keep trying, and your handle stays as it is until then.',
-      failed: 'Your handle was not changed: %{error}',
+        'The change to @%{name} has not gone through yet, because the identity directory does not answer. We keep trying, and your name stays as it is until then.',
+      failed: 'Nothing was changed: %{error}',
       problem: {
-        invalid: '%{domain} can’t be used as a handle.',
-        not_found: '%{domain} doesn’t point to your account yet.',
-        another_account: '%{domain} points to another account. Replace its record with this one.',
+        invalid: '%{domain} can’t be used.',
+        not_found: '%{domain} doesn’t lead to your account yet.',
+        another_account: '%{domain} leads to another account. Replace what is there with this.',
         several_records: '%{domain} has records for more than one account. Keep only this one.',
-        unreachable: 'We can’t check %{domain} right now. We keep trying.'
+        unreachable: 'We can’t reach %{domain} right now. We keep trying.'
       }
     },
     atproto_identity: {

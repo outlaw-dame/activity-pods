@@ -20,7 +20,7 @@ function postinstallScripts(): string[] {
     .map(command => command.trim())
     .filter(Boolean)
     .map(command => {
-      const match = /^node (scripts\/[\w./-]+\.js)$/.exec(command);
+      const match = /^node (scripts\/[\w./-]+\.m?[jt]s)$/.exec(command);
       if (!match) throw new Error(`Unexpected postinstall command: ${command}`);
       return match[1]!;
     });
@@ -56,7 +56,7 @@ describe('production backend image and the postinstall patch chain', () => {
   test('every patch script under scripts/ is in the postinstall chain', () => {
     const patchScripts = fs
       .readdirSync(path.join(backend, 'scripts'))
-      .filter(name => /^patch-.*\.js$/.test(name))
+      .filter(name => /^patch-.*\.(?:js|mts)$/.test(name))
       .map(name => `scripts/${name}`)
       .sort();
     expect(patchScripts.length).toBeGreaterThan(0);

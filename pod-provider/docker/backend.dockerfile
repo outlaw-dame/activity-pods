@@ -55,6 +55,7 @@ ADD backend/scripts/patch-semapps-activitypub-embed-answered-follow.js /app/back
 ADD backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js /app/backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js
 ADD backend/scripts/patch-semapps-activitypub-keep-object-audience.js /app/backend/scripts/patch-semapps-activitypub-keep-object-audience.js
 ADD backend/scripts/patch-semapps-middlewares-content-type-params.js /app/backend/scripts/patch-semapps-middlewares-content-type-params.js
+ADD backend/scripts/patch-semapps-middlewares-accept-params.mts /app/backend/scripts/patch-semapps-middlewares-accept-params.mts
 ADD backend/scripts/patch-node-fetch-user-agent.js /app/backend/scripts/patch-node-fetch-user-agent.js
 ADD backend/scripts/patch-semapps-solid-webhook-keep-channel.js /app/backend/scripts/patch-semapps-solid-webhook-keep-channel.js
 ADD backend/scripts/patch-domutils-v3-names.js /app/backend/scripts/patch-domutils-v3-names.js

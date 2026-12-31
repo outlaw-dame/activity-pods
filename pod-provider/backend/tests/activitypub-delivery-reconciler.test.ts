@@ -32,13 +32,20 @@ function createServiceContext(overrides = {}) {
     findLocalAccountsByWebIds: service.methods.findLocalAccountsByWebIds,
     listAccountPage: service.methods.listAccountPage,
     listOutboxActivityPage: service.methods.listOutboxActivityPage,
+    runReconciliation: service.methods.runReconciliation,
     acquireDistributedLease: jest.fn(async (): Promise<string | null> => 'lease-token'),
+    renewDistributedLease: jest.fn(async () => true),
     releaseDistributedLease: jest.fn(async () => true),
     getAccountCursor: jest.fn(async () => accountCursor),
-    setAccountCursor: jest.fn(async (next: unknown) => {
+    setAccountCursor: jest.fn(async (next: unknown, _token: string) => {
       accountCursor = next;
+      return true;
     }),
     reconciliationRunning: false,
+    reconciliationStopping: false,
+    reconciliationTask: null,
+    reconciliationTimer: null,
+    reconciliationStartTimer: null,
     reconciliationStats: {
       runs: 0,
       accountsScanned: 0,
@@ -48,6 +55,9 @@ function createServiceContext(overrides = {}) {
       accountOffset: 0,
       accountCursor: null,
       distributedLockSkips: 0,
+      leaseRenewals: 0,
+      leaseLosses: 0,
+      interruptedRuns: 0,
       lastRunStartedAt: null,
       lastRunCompletedAt: null,
       lastError: null
@@ -324,7 +334,7 @@ describe('APDM Phase 4 delivery reconciliation', () => {
 
     expect(context.listAccountPage).toHaveBeenCalledWith(expect.anything(), { cursor: null, limit: 2 });
     expect(context.reconcileAccount).toHaveBeenCalledTimes(2);
-    expect(context.setAccountCursor).toHaveBeenCalledWith('urn:AuthAccount:002');
+    expect(context.setAccountCursor).toHaveBeenCalledWith('urn:AuthAccount:002', 'lease-token');
     expect(context.releaseDistributedLease).toHaveBeenCalledWith('lease-token');
     expect(result).toEqual({
       accountsScanned: 2,
@@ -353,9 +363,148 @@ describe('APDM Phase 4 delivery reconciliation', () => {
 
     expect(context.listAccountPage).toHaveBeenNthCalledWith(1, ctx, { cursor: 'urn:AuthAccount:010', limit: 2 });
     expect(context.listAccountPage).toHaveBeenNthCalledWith(2, ctx, { cursor: null, limit: 2 });
-    expect(context.setAccountCursor).toHaveBeenCalledWith(null);
+    expect(context.setAccountCursor).toHaveBeenCalledWith(null, 'lease-token');
     expect(context.releaseDistributedLease).toHaveBeenCalledWith('lease-token');
     expect(result.nextAccountOffset).toBe(0);
     expect(result.nextAccountCursor).toBeNull();
   });
+  test('overlapping admission is refused while the first lease acquisition is pending', async () => {
+    const context = createServiceContext();
+    let resolveLease!: (value: string | null) => void;
+    context.acquireDistributedLease = jest.fn(() => new Promise<string | null>(resolve => { resolveLease = resolve; }));
+    const first = service.actions.run.handler.call(context, { call: jest.fn() });
+    await expect(service.actions.run.handler.call(context, { call: jest.fn() })).resolves.toEqual({
+      skipped: true, reason: 'reconciliation already running'
+    });
+    expect(context.acquireDistributedLease).toHaveBeenCalledTimes(1);
+    resolveLease(null);
+    await first;
+    expect(context.reconciliationRunning).toBe(false);
+    expect(context.reconciliationTask).toBeNull();
+  });
+
+  test('a failed token-fenced checkpoint cannot report successful progress', async () => {
+    const context = createServiceContext({ accountBatchSize: 1 });
+    context.listAccountPage = jest.fn(async () => ({
+      accounts: [{ '@id': 'urn:AuthAccount:001', webId: 'https://pods.example/alice', username: 'alice' }],
+      nextCursor: 'urn:AuthAccount:001'
+    }));
+    context.reconcileAccount = jest.fn(async () => ({ activitiesScanned: 1, handoffsRequeued: 1, failures: 0 }));
+    context.setAccountCursor.mockResolvedValueOnce(false);
+    await expect(service.actions.run.handler.call(context, { call: jest.fn() })).rejects.toThrow('lease lost before cursor checkpoint');
+    expect(context.releaseDistributedLease).toHaveBeenCalledWith('lease-token');
+    expect(context.reconciliationStats.leaseLosses).toBe(1);
+    expect(context.reconciliationStats.lastRunCompletedAt).toBeNull();
+    expect(context.reconciliationStats.accountCursor).toBeNull();
+  });
+
+  test('stop closes admission and waits for the actual admitted account before release and Redis quit', async () => {
+    const context = {
+      ...createServiceContext({ accountBatchSize: 1 }),
+      reconciliationRedis: { quit: jest.fn(async () => 'OK'), disconnect: jest.fn() }
+    };
+    context.listAccountPage = jest.fn(async () => ({
+      accounts: [{ '@id': 'urn:AuthAccount:001', webId: 'https://pods.example/alice', username: 'alice' }],
+      nextCursor: 'urn:AuthAccount:001'
+    }));
+    let enter!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    context.reconcileAccount = jest.fn(async (_ctx, _account, canContinue) => {
+      enter();
+      await pending;
+      expect(canContinue()).toBe(false);
+      return { activitiesScanned: 1, handoffsRequeued: 0, failures: 0 };
+    });
+    const run = service.actions.run.handler.call(context, { call: jest.fn() });
+    await entered;
+    const redis = context.reconciliationRedis;
+    const stopped = service.stopped.call(context);
+    expect(context.reconciliationStopping).toBe(true);
+    expect(context.releaseDistributedLease).not.toHaveBeenCalled();
+    expect(redis.quit).not.toHaveBeenCalled();
+    await expect(service.actions.run.handler.call(context, { call: jest.fn() })).resolves.toEqual({
+      skipped: true, reason: 'reconciliation stopping'
+    });
+    finish();
+    await expect(run).resolves.toEqual({ skipped: true, reason: 'reconciliation stopping before cursor checkpoint' });
+    await stopped;
+    expect(context.setAccountCursor).not.toHaveBeenCalled();
+    expect(context.releaseDistributedLease).toHaveBeenCalledTimes(1);
+    expect(redis.quit).toHaveBeenCalledTimes(1);
+    expect(context.releaseDistributedLease.mock.invocationCallOrder[0]!).toBeLessThan(redis.quit.mock.invocationCallOrder[0]!);
+    expect(context.reconciliationStats.interruptedRuns).toBe(1);
+  });
+
+  test('a renewal failure closes work admission and prevents checkpointing', async () => {
+    jest.useFakeTimers();
+    try {
+      const context = createServiceContext({ accountBatchSize: 1 });
+      context.listAccountPage = jest.fn(async () => ({
+        accounts: [{ '@id': 'urn:AuthAccount:001', webId: 'https://pods.example/alice', username: 'alice' }],
+        nextCursor: 'urn:AuthAccount:001'
+      }));
+      context.renewDistributedLease.mockRejectedValueOnce(new Error('fixture unavailable'));
+      let enter!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      context.reconcileAccount = jest.fn(async (_ctx, _account, canContinue) => {
+        enter();
+        await pending;
+        expect(canContinue()).toBe(false);
+        return { activitiesScanned: 1, handoffsRequeued: 0, failures: 0 };
+      });
+      const run = service.actions.run.handler.call(context, { call: jest.fn() });
+      const rejection = expect(run).rejects.toThrow('lease lost before cursor checkpoint');
+      await entered;
+      await jest.advanceTimersByTimeAsync(40000);
+      expect(context.renewDistributedLease).toHaveBeenCalledWith('lease-token');
+      expect(context.reconciliationStats.leaseLosses).toBe(1);
+      finish();
+      await rejection;
+      expect(context.setAccountCursor).not.toHaveBeenCalled();
+      expect(context.releaseDistributedLease).toHaveBeenCalledWith('lease-token');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('unexpected concurrent worker failure drains already-admitted siblings before release', async () => {
+    const context = createServiceContext({ accountBatchSize: 2, concurrency: 2 });
+    context.listAccountPage = jest.fn(async () => ({
+      accounts: [
+        { '@id': 'urn:AuthAccount:001', webId: 'https://pods.example/alice', username: 'alice' },
+        { '@id': 'urn:AuthAccount:002', webId: 'https://pods.example/bob', username: 'bob' }
+      ],
+      nextCursor: 'urn:AuthAccount:002'
+    }));
+    let rejectFirst!: (error: Error) => void;
+    const first = new Promise<never>((_resolve, reject) => { rejectFirst = reject; });
+    let enterSecond!: () => void;
+    const secondEntered = new Promise<void>(resolve => { enterSecond = resolve; });
+    let finishSecond!: () => void;
+    const second = new Promise<void>(resolve => { finishSecond = resolve; });
+    context.reconcileAccount = jest.fn(async (_ctx, account, canContinue) => {
+      if (account.username === 'alice') return first;
+      enterSecond();
+      await second;
+      expect(canContinue()).toBe(false);
+      return { activitiesScanned: 1, handoffsRequeued: 0, failures: 0 };
+    });
+    const run = service.actions.run.handler.call(context, { call: jest.fn() });
+    const rejection = expect(run).rejects.toThrow('fixture worker failed');
+    await secondEntered;
+    rejectFirst(new Error('fixture worker failed'));
+    // Let the failed worker settle, leaving its admitted sibling blocked.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(context.releaseDistributedLease).not.toHaveBeenCalled();
+    finishSecond();
+    await rejection;
+    expect(context.setAccountCursor).not.toHaveBeenCalled();
+    expect(context.releaseDistributedLease).toHaveBeenCalledTimes(1);
+  });
+
 });

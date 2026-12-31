@@ -450,7 +450,9 @@ export async function observeRoutedManagedRootScope(ctx: Context, input: {
     // Check current exact scope+root/Create+direct ACL+absence of an explicit
     // reply policy in one actual store read, not an earlier success snapshot.
     const epoch = await scopeEpoch(ctx, ids, directPublicRead(owner) + '\n' +
-      exactObjects(term(owner), term(AS + 'inbox'), [term(routedInboxUri)]) + '\n' +
+      // ActivityStreams context compacts inbox from the LDP predicate, not as:inbox.
+      exactObjects(term(owner), term('http://www.w3.org/ns/ldp#inbox'), [term(routedInboxUri)]) + '\n' +
+      'FILTER NOT EXISTS { ' + term(owner) + ' ' + term(AS + 'inbox') + ' ?nonCanonicalInbox . }\n' +
       term(owner) + ' a ' + term(AS + 'Person') + ' . ' +
       'FILTER NOT EXISTS { ' + term(owner) + ' a ?otherType . VALUES ?otherType { ' +
       ['Group', 'Service', 'Application', 'Organization'].map(t => term(AS + t)).join(' ') + ' } }\n' +

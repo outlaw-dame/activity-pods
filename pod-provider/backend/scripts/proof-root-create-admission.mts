@@ -313,6 +313,7 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
     purpose: new jsigs.purposes.AssertionProofPurpose(),
     documentLoader: async () => { throw Error('fixture must not crawl remote'); } }) as Resource;
   let beforeObservationRead: (() => Promise<unknown>) | undefined;
+  const observationTrace: unknown[] = [];
   const readOnly = context(broker, async (action, params, run) => {
     assert.ok(run);
     assert.ok(!['triplestore.update', 'keys.container.get', 'ldp.remote.store', 'ldp.remote.get'].includes(action),
@@ -321,19 +322,49 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
         params.query.startsWith('SELECT ?epoch') && params.query.includes('http://joinmastodon.org/ns#canReply')) {
       await beforeObservationRead?.();
     }
-    return run();
+    try {
+      const result = await run();
+      if (action === 'ldp.resource.get' || action === 'auth.account.findByWebId') {
+        const r = result as Resource | null;
+        observationTrace.push({ action, resourceUri: params?.resourceUri, rawKeys: r && Object.keys(r),
+          id: r?.id, type: r?.type, inbox: r?.inbox, attributedTo: r?.attributedTo, inReplyTo: r?.inReplyTo,
+          webId: r?.webId, username: r?.username, group: r?.group });
+      } else observationTrace.push({ action, rows: Array.isArray(result) ? result.length : undefined });
+      return result;
+    } catch (error) {
+      observationTrace.push({ action, code: (error as { code?: unknown }).code });
+      throw error;
+    }
   });
   const observation = { routedInboxUri: actorUri + '/inbox', transportActorUri: remote, activity: candidate, baseUrl };
   const observe = (params = observation) => observeRoutedManagedRootScope(readOnly, params);
+  // Real SemApps AS compaction maps inbox to LDP; prove actual stored term,
+  // not a synthetic AS alias before checking the same-snapshot scope query.
+  const persistedInbox = await select('SELECT ?inbox WHERE { <' + actorUri +
+    '> <http://www.w3.org/ns/ldp#inbox> ?inbox . }');
+  assert.equal(persistedInbox.length, 1);
+  assert.equal((persistedInbox[0] as { inbox?: { value?: unknown } })?.inbox?.value, actorUri + '/inbox');
+  assert.equal((await select('SELECT ?inbox WHERE { <' + actorUri + '> <' + AS + 'inbox> ?inbox . }')).length, 0);
   const expectedObservation = { ownerUri: actorUri, rootUri, rootCreateUri: activityUri, historyUri: ids.history,
     parentUri: rootUri, activityUri: remoteCreate, objectUri: remotePost, authorUri: remote, epoch: fresh.epoch };
-  assert.deepEqual(await observe(), expectedObservation);
+  const observed = await observe();
+  // On failure only, disclose the disposable public shape/step counts; never proof material.
+  assert.deepEqual(observed, expectedObservation, JSON.stringify({
+    trace: observationTrace, candidate: { id: candidate.id, type: candidate.type, actor: candidate.actor,
+      context: candidate.context, to: candidate.to, object: candidate.object,
+      proof: { type: (candidate.proof as Resource)?.type, cryptosuite: (candidate.proof as Resource)?.cryptosuite,
+        proofPurpose: (candidate.proof as Resource)?.proofPurpose, verificationMethod: (candidate.proof as Resource)?.verificationMethod } }
+  }));
   assert.equal(await observe({ ...observation, routedInboxUri: baseUrl + 'inbox' }), null);
   assert.equal(await observe({ ...observation, routedInboxUri: actorUri + '/foreign/inbox' }), null);
   assert.equal(await observe({ ...observation, transportActorUri: remote + '/other' }), null);
   assert.equal(await observe({ ...observation, activity: { ...candidate, context: ids.history + '/wrong' } }), null);
   assert.equal(await observe({ ...observation, activity: { ...candidate, object: { ...(candidate.object as Resource), inReplyTo: rootUri + '/invented' } } }), null);
-  display('routed observation exact local inbox owner, current root Create, immediate parent and epoch; no shared/foreign/context claim');
+  const nonCanonicalInbox = '<' + actorUri + '> <' + AS + 'inbox> <' + actorUri + '/foreign/inbox> .';
+  await insert(nonCanonicalInbox);
+  assert.equal(await observe(), null, 'ambiguous noncanonical AS inbox alias cannot grant scope');
+  await remove(nonCanonicalInbox);
+  display('routed observation exact persisted LDP inbox owner, current root Create, immediate parent and epoch; no shared/foreign/context claim');
   const policyTriple = '<' + rootUri + '> <http://joinmastodon.org/ns#canReply> <' + AS + 'Public> .';
   await insert(policyTriple);
   assert.equal(await observe(), null, 'explicit reply policy awaits existing approval qualification, not bypassed');

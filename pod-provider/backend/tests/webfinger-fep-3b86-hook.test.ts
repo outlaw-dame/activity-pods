@@ -83,3 +83,39 @@ describe('webfinger FEP-3B86 hook', () => {
     expect(out.links).toHaveLength(1);
   });
 });
+
+describe('webfinger, asked about an address', () => {
+  const ask = async (resource: string, account: object | null, own: object | null = null) => {
+    const ctx: any = {
+      params: { resource },
+      call: jest.fn(async (action: string) => (action === 'auth.account.findByWebId' ? account : own))
+    };
+    await webfinger.hooks.before.get.call(
+      { settings: { domainName: 'pod.example' }, logger: { debug: jest.fn() } },
+      ctx
+    );
+    return ctx;
+  };
+
+  it('answers for an account by its permanent address, with the name it has now', async () => {
+    const alice = { username: 'alice' };
+    const plain = await ask('https://pod.example/alice', alice);
+    expect(plain.params.resource).toBe('acct:alice@pod.example');
+    const named = await ask('https://pod.example/alice', alice, {
+      resource: 'acct:alice@pod.example',
+      subject: 'acct:alice@alice.com'
+    });
+    expect(named.params.resource).toBe('acct:alice@pod.example');
+    expect(named.locals.subject).toBe('acct:alice@alice.com');
+  });
+
+  it('says nothing about other servers, unknown addresses and deleted accounts', async () => {
+    for (const [resource, account] of [
+      ['https://pod.example.evil/alice', { username: 'alice' }],
+      ['https://pod.example/nobody', null],
+      ['https://pod.example/alice', { username: 'alice', deletedAt: '2026-01-01T00:00:00Z' }]
+    ] as [string, object | null][]) {
+      expect((await ask(resource, account)).params.resource).toBe(resource);
+    }
+  });
+});

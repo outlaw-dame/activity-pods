@@ -95,6 +95,7 @@ interface Methods {
   dropPictures(ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed): Promise<void>;
   checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
   usedElsewhere(ctx: FeedsContext, owner: string, url: string, feedUri: string): Promise<boolean>;
+  checkRecord(ctx: FeedsContext, owner: string, id: unknown, publishedAs: string): Promise<void>;
   saveShown(ctx: FeedsContext, owner: string, feed: CustomFeed, save: () => Promise<unknown>): Promise<void>;
   closePicture(ctx: FeedsContext, owner: string, url: string): Promise<void>;
   hidePictures(ctx: FeedsContext, owner: string, feed: CustomFeed): Promise<void>;
@@ -103,6 +104,10 @@ interface Methods {
 }
 type Self = FeedsThis & Methods;
 
+const notThisFeed = () =>
+  new MoleculerError("publishedAs must be this feed's own record in your ATProto repo", 400, 'VALIDATION_ERROR', {
+    field: 'publishedAs'
+  });
 const notFound = () => new MoleculerError('This feed does not exist', 404, 'NOT_FOUND');
 const valueOf = (row: SparqlRow, name: string): string => row[name]?.value ?? '';
 
@@ -186,6 +191,8 @@ export const CustomFeedsService = {
       async handler(this: Self, ctx: FeedsContext) {
         const owner = this.requireOwner(ctx);
         const fields = this.fieldsFrom(ctx.params, owner, false) as FeedFields;
+        // Its record is named after the feed, which has no name for it yet.
+        if (fields.publishedAs) throw notThisFeed();
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
         return this.withOwnerLock(owner, async () => {
           // In the lock: another change could delete the file between this look and the save.
@@ -209,18 +216,16 @@ export const CustomFeedsService = {
             createdAt: now,
             updatedAt: now
           };
-          await this.saveShown(ctx, owner, feed, () =>
-            ctx.call(
-              'ldp.container.post',
-              {
-                containerUri,
-                resource: feedToResource({ ...feed, uri: null }),
-                contentType: MIME_TYPES.JSON,
-                webId: 'system',
-                forcedResourceUri: feed.uri
-              },
-              opts
-            )
+          await ctx.call(
+            'ldp.container.post',
+            {
+              containerUri,
+              resource: feedToResource({ ...feed, uri: null }),
+              contentType: MIME_TYPES.JSON,
+              webId: 'system',
+              forcedResourceUri: feed.uri
+            },
+            opts
           );
           await this.tellTags(ctx, owner, feeds, [...feeds, feed]);
           return { data: feedView(feed) };
@@ -234,6 +239,7 @@ export const CustomFeedsService = {
         const { id, ...changes } = ctx.params;
         const fields = this.fieldsFrom(changes, owner, true);
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
+        if (fields.publishedAs) await this.checkRecord(ctx, owner, id, fields.publishedAs);
         return this.withOwnerLock(owner, async () => {
           // In the lock: another change could delete the file between this look and the save.
           await this.checkPictures(ctx, owner, fields);
@@ -320,6 +326,16 @@ export const CustomFeedsService = {
       } catch (error) {
         if (!(error instanceof FeedInputError)) throw error;
         throw new MoleculerError(error.message, 400, 'VALIDATION_ERROR', { field: error.field });
+      }
+    },
+
+    /** A feed is published as a record of its own, in its owner's ATProto repo: never as another feed, or someone else's. */
+    async checkRecord(this: Self, ctx: FeedsContext, owner: string, id: unknown, publishedAs: string) {
+      const binding = await ctx.call<{ atprotoDid?: unknown } | null>('identitybindings.getByCanonicalAccountId', {
+        canonicalAccountId: owner
+      });
+      if (!binding?.atprotoDid || publishedAs !== `at://${binding.atprotoDid}/app.bsky.feed.generator/${id}`) {
+        throw notThisFeed();
       }
     },
 

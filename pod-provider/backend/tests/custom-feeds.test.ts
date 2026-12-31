@@ -40,6 +40,8 @@ function pod(files: Record<string, Record<string, unknown>> = {}) {
       throw new Error('Store unavailable');
     }
     switch (action) {
+      case 'identitybindings.getByCanonicalAccountId':
+        return { atprotoDid: DID };
       case 'webacl.resource.hasRights':
         return { read: open.has(params.resourceUri) };
       case 'rate-limiter.check':
@@ -291,21 +293,16 @@ describe('custom-feeds service', () => {
       await expect(act('picture', { id: made.id, kind: 'rules' })).rejects.toMatchObject({ code: 404 });
 
       // While it is published, anyone may read them; not one of another feed that shows it, once it isn't.
-      const publishedAs = `at://${DID}/app.bsky.feed.generator/3k`;
+      const publishedAs = `at://${DID}/app.bsky.feed.generator/${made.id}`;
       expect([made.publishedAs, open.size]).toEqual([null, 0]);
       // One that can't be published leaves its pictures private, but for one that anyone could read before.
       open.add(at('a.webp'));
       for (const failing of [
         { action: 'webacl.resource.addRights', uri: at('b.png') },
-        { action: 'ldp.resource.put', uri: undefined },
-        { action: 'ldp.container.post', uri: undefined }
+        { action: 'ldp.resource.put', uri: undefined }
       ]) {
         Object.assign(broken, failing);
-        const change =
-          failing.action === 'ldp.container.post'
-            ? act('createFeed', { ...feed, avatar: at('a.webp'), banner: at('b.png'), publishedAs })
-            : act('updateFeed', { id: made.id, publishedAs });
-        await expect(change).rejects.toThrow('unavailable');
+        await expect(act('updateFeed', { id: made.id, publishedAs })).rejects.toThrow('unavailable');
         expect([...open]).toEqual([at('a.webp')]);
       }
       Object.assign(broken, { action: undefined, uri: undefined });
@@ -313,11 +310,18 @@ describe('custom-feeds service', () => {
       expect((await act('updateFeed', { id: made.id, publishedAs })).data.publishedAs).toBe(publishedAs);
       expect((await act('getMine', { id: made.id })).data.publishedAs).toBe(publishedAs);
       expect([...open]).toEqual([at('a.webp'), at('b.png')]);
-      const { data: also } = await act('createFeed', { ...feed, avatar: at('b.png'), publishedAs });
+      const { data: also } = await act('createFeed', { ...feed, avatar: at('b.png') });
+      await act('updateFeed', { id: also.id, publishedAs: `at://${DID}/app.bsky.feed.generator/${also.id}` });
       await act('updateFeed', { id: made.id, publishedAs: null });
       expect([...open]).toEqual([at('b.png')]);
       await act('removeFeed', { id: also.id });
-      for (const wrong of [`at://${DID}/app.bsky.feed.post/3k`, 'https://a.example', 7]) {
+      // Only as its own record: never as someone else's feed, or another of the same account.
+      const others = [
+        `at://did:plc:other/app.bsky.feed.generator/${made.id}`,
+        `at://${DID}/app.bsky.feed.generator/3k`
+      ];
+      await expect(act('createFeed', { ...feed, publishedAs })).rejects.toMatchObject({ code: 400 });
+      for (const wrong of [...others, `at://${DID}/app.bsky.feed.post/${made.id}`, 'https://a.example', 7]) {
         await expect(act('updateFeed', { id: made.id, publishedAs: wrong })).rejects.toMatchObject({ code: 400 });
       }
 

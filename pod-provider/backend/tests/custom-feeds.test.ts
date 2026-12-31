@@ -31,6 +31,7 @@ const word = (value: string) => ({ type: 'word', value });
 function pod(files: Record<string, Record<string, unknown>> = {}) {
   const store = new Map<string, Record<string, unknown>>();
   const told: unknown[] = [];
+  const open = new Set<string>();
   const call = jest.fn(async (action: string, params: Record<string, any>): Promise<unknown> => {
     switch (action) {
       case 'rate-limiter.check':
@@ -63,9 +64,14 @@ function pod(files: Record<string, Record<string, unknown>> = {}) {
           onHome: { value: String(r.feedOnHome) },
           ...(r.icon ? { icon: { value: r.icon } } : {}),
           ...(r.image ? { image: { value: r.image } } : {}),
+          ...(r.publishedAs ? { as: { value: r.publishedAs } } : {}),
           published: { value: r.published },
           updated: { value: r.updated }
         }));
+      case 'webacl.resource.addRights':
+        return open.add(params.resourceUri);
+      case 'webacl.resource.removeRights':
+        return open.delete(params.resourceUri);
       case 'user-settings-api.syncFollowedTags':
         told.push(params);
         return undefined;
@@ -82,7 +88,7 @@ function pod(files: Record<string, Record<string, unknown>> = {}) {
   };
   const act = (action: string, params: Record<string, unknown> = {}, webId = ALICE, meta = {}) =>
     definition.actions[action].handler.call(service, { params, meta: Object.assign(meta, { webId }), call });
-  return { store, told, act, service };
+  return { store, told, act, service, open };
 }
 
 describe('feed rules', () => {
@@ -257,7 +263,7 @@ describe('custom-feeds service', () => {
       [at('c.svg')]: file('c.svg', 'image/svg+xml'),
       [at('d.png')]: file('d.png', 'image/png', '/etc/hostname')
     };
-    const { act, service } = pod(files);
+    const { act, service, open } = pod(files);
     service.settings.uploadsRoot = root;
     try {
       const feed = { name: 'Games', include: [word('NieR')] };
@@ -275,6 +281,20 @@ describe('custom-feeds service', () => {
       expect(Buffer.concat(await picture.toArray()).toString()).toBe('a.webp');
       expect(meta).toMatchObject({ $responseType: 'image/webp', $responseHeaders: { 'Content-Length': '6' } });
       await expect(act('picture', { id: made.id, kind: 'rules' })).rejects.toMatchObject({ code: 404 });
+
+      // While it is published, anyone may read them; not one of another feed that shows it, once it isn't.
+      const publishedAs = `at://${DID}/app.bsky.feed.generator/3k`;
+      expect([made.publishedAs, open.size]).toEqual([null, 0]);
+      expect((await act('updateFeed', { id: made.id, publishedAs })).data.publishedAs).toBe(publishedAs);
+      expect((await act('getMine', { id: made.id })).data.publishedAs).toBe(publishedAs);
+      expect([...open]).toEqual([at('a.webp'), at('b.png')]);
+      const { data: also } = await act('createFeed', { ...feed, avatar: at('b.png'), publishedAs });
+      await act('updateFeed', { id: made.id, publishedAs: null });
+      expect([...open]).toEqual([at('b.png')]);
+      await act('removeFeed', { id: also.id });
+      for (const wrong of [`at://${DID}/app.bsky.feed.post/3k`, 'https://a.example', 7]) {
+        await expect(act('updateFeed', { id: made.id, publishedAs: wrong })).rejects.toMatchObject({ code: 400 });
+      }
 
       // One stays when the other goes, and both when something else changes.
       await act('updateFeed', { id: made.id, name: 'JRPGs' });

@@ -1,6 +1,6 @@
 /**
  * ATProto record writes for the signed-in account's own apps: POST /api/atproto/records (create),
- * POST /api/atproto/records/update (posts only) and POST /api/atproto/records/delete. A post's pictures and video come
+ * POST /api/atproto/records/update (posts and feeds only) and POST /api/atproto/records/delete. A post's pictures and video come
  * first, through POST /api/atproto/records/media.
  *
  * An app signs in to the Pod with Solid-OIDC and holds no ATProto credential, yet a reply, like or repost of a
@@ -13,12 +13,12 @@
  *  - the account itself (its own Pod session), or
  *  - an app the account registered that holds `apods:PostOutbox`: an ATProto post, like or repost is as public as
  *    an outbox post, so it takes the same right. The account is the token's `webid`, never one the app names.
- * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost and app.bsky.graph.follow
- * records, in the account's own repo (the DID the mint returns), with a `$type` that matches the collection. A follow
+ * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost, app.bsky.graph.follow and
+ * app.bsky.feed.generator (a feed the account publishes; the sidecar checks it against its lexicon) records, in the account's own repo (the DID the mint returns), with a `$type` that matches the collection. A follow
  * is the same right as an ActivityPub Follow through /api/followable (the same acting-account check): it is how an
  * app follows an account that has only a Bluesky identity. The sidecar turns it into one canonical follow, so an
  * account on both networks is followed once, not twice. A follow's subject must be a DID, never the account's own.
- * Only a post can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
+ * Only a post or feed can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
  * fediverse version with it, and refuses the edit where AT_POST_EDITING=false.
  *
  * Media: `{ url }` names a file on the account's own Pod (one the app uploaded there). The answer is the blob to put in
@@ -26,6 +26,8 @@
  * location or other metadata, within Bluesky's limits, and a GIF as a video with presentation "gif". The pipeline reads
  * the file from the Pod itself, so nothing passes through the app. An address outside the account's Pod is refused:
  * the file is read with the server's own rights, so another account's private file must never be named here.
+ *
+ * With `avatar: true` the file becomes a feed's avatar: a PNG or JPEG, as its lexicon takes nothing else.
  *
  * A video's captions come as their text, `{ vtt }` in place of `{ url }`: WebVTT of at most 20,000 bytes, which is the
  * most Bluesky takes. The answer is `{ blob }`.
@@ -44,9 +46,10 @@ export const WRITABLE_COLLECTIONS = new Set([
   'app.bsky.feed.post',
   'app.bsky.feed.like',
   'app.bsky.feed.repost',
-  'app.bsky.graph.follow'
+  'app.bsky.graph.follow',
+  'app.bsky.feed.generator'
 ]);
-const EDITABLE_COLLECTION = 'app.bsky.feed.post';
+const EDITABLE_COLLECTIONS = new Set(['app.bsky.feed.post', 'app.bsky.feed.generator']);
 const FOLLOW_SUBJECT = /^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253}(%3A[0-9]{1,5})?)$/u;
 const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
 const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
@@ -196,7 +199,13 @@ const AppAtprotoRecordsApiService = {
         if (vtt !== undefined && (typeof vtt !== 'string' || ctx.params.url !== undefined)) {
           throw new MoleculerError('Name a file with url, or give captions with vtt', 400, 'InvalidRequest');
         }
-        const media = vtt === undefined ? { url: await readableOwnFile(ctx, ctx.params.url, account) } : { vtt };
+        const media =
+          vtt === undefined
+            ? {
+                url: await readableOwnFile(ctx, ctx.params.url, account),
+                ...(ctx.params.avatar === true ? { avatar: true } : {})
+              }
+            : { vtt };
         if (!this.settings.token) throw new MoleculerError('ATProto writes are unavailable', 503, 'Unavailable');
         const response = await fetch(new URL('/api/internal/atproto/media', this.settings.upstream), {
           method: 'POST',
@@ -217,16 +226,20 @@ const AppAtprotoRecordsApiService = {
     update: {
       async handler(this: ServiceThis, ctx: ApiContext) {
         const { collection, rkey } = validateTarget(ctx.params);
-        if (collection !== EDITABLE_COLLECTION) {
-          throw new MoleculerError('Only posts can be updated', 400, 'InvalidRequest');
+        if (!EDITABLE_COLLECTIONS.has(collection)) {
+          throw new MoleculerError('Only posts and feeds can be updated', 400, 'InvalidRequest');
         }
         const record = validateRecord(collection, ctx.params.record);
         const account = await this.resolveWriter(ctx);
         const session = await this.mintSession(account);
-        // A post that is gone answers a plain 404. One deleted after this look isn't brought back either: for a post,
+        // A record that is gone answers a plain 404. A post deleted after this look isn't brought back either: for a post,
         // the sidecar's putRecord commits an update, which the repository refuses when the record isn't there.
         if (!(await this.recordExists(session.did, collection, rkey))) {
-          throw new MoleculerError('There is no such post', 404, 'RecordNotFound');
+          throw new MoleculerError(
+            collection === 'app.bsky.feed.post' ? 'There is no such post' : 'There is no such feed',
+            404,
+            'RecordNotFound'
+          );
         }
         return relay(
           ctx,

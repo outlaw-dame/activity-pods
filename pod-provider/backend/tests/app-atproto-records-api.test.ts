@@ -82,7 +82,8 @@ describe('validateTarget and validateRecord', () => {
       'app.bsky.feed.post',
       'app.bsky.feed.like',
       'app.bsky.feed.repost',
-      'app.bsky.graph.follow'
+      'app.bsky.graph.follow',
+      'app.bsky.feed.generator'
     ]) {
       expect(validateTarget({ collection, rkey: '3lbbbbbbbbbb2' })).toEqual({ collection, rkey: '3lbbbbbbbbbb2' });
     }
@@ -285,7 +286,17 @@ describe('update', () => {
     expect([...gone.calls, ...down.calls].some(url => url.includes('putRecord'))).toBe(false);
   });
 
-  test('changes posts only', async () => {
+  test('changes a published feed too', async () => {
+    const record = { $type: 'app.bsky.feed.generator', did: 'did:web:feeds.example', displayName: 'Games' };
+    const params = { collection: 'app.bsky.feed.generator', rkey: 'f1', record };
+    const { bodies, answer } = update(params, new Response('{}'));
+    await answer;
+    expect(bodies[1]).toEqual({ repo: 'did:plc:alice', ...params });
+    const gone = update(params, new Response(JSON.stringify({ error: 'RecordNotFound' }), { status: 404 }));
+    await expect(gone.answer).rejects.toThrow('no such feed');
+  });
+
+  test('changes nothing else', async () => {
     const { calls, answer } = update(
       { collection: 'app.bsky.feed.like', rkey: 'l1', record: { $type: 'app.bsky.feed.like' } },
       new Response('{}')

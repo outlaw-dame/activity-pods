@@ -12,7 +12,8 @@
  *    changing a feed at once each keep their change and nobody passes the limit.
  *
  *  - A feed's own picture and banner are image files the owner put on the Pod. They stay private: only the owner gets
- *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind. One that a feed no longer has is deleted, unless
+ *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind. While the feed is published (publishedAs), anyone
+ *    may read them, as they see them with the feed; its rules stay private here. One that a feed no longer has is deleted, unless
  *    something else on the Pod names the file.
  *
  * Which posts a feed has is worked out by the app that shows it, from the rules.
@@ -31,6 +32,7 @@ import {
   FEEDS_SERVICE,
   FEED_ON_HOME,
   FEED_PICTURES,
+  FEED_PUBLISHED_AS,
   FEED_RULES,
   FEED_TYPE,
   FeedInputError,
@@ -92,6 +94,9 @@ interface Methods {
   pictureFile(ctx: FeedsContext, owner: string, url: string): Promise<{ path: string; mimeType: string } | null>;
   dropPictures(ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed): Promise<void>;
   checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
+  usedElsewhere(ctx: FeedsContext, owner: string, url: string, feedUri: string): Promise<boolean>;
+  showPictures(ctx: FeedsContext, owner: string, feed: CustomFeed): Promise<void>;
+  hidePictures(ctx: FeedsContext, owner: string, feed: CustomFeed): Promise<void>;
   ownFeed(ctx: FeedsContext, owner: string, id: unknown): Promise<CustomFeed>;
   tellTags(ctx: FeedsContext, owner: string, before: CustomFeed[], after: CustomFeed[]): Promise<void>;
 }
@@ -203,6 +208,7 @@ export const CustomFeedsService = {
             createdAt: now,
             updatedAt: now
           };
+          if (feed.publishedAs) await this.showPictures(ctx, owner, feed);
           await ctx.call(
             'ldp.container.post',
             {
@@ -232,12 +238,14 @@ export const CustomFeedsService = {
           const feeds = await this.readFeeds(ctx, owner);
           const old = await this.ownFeed(ctx, owner, id);
           const feed: CustomFeed = { ...old, ...fields, updatedAt: new Date().toISOString() };
+          if (feed.publishedAs) await this.showPictures(ctx, owner, feed);
           await ctx.call(
             'ldp.resource.put',
             { resource: feedToResource(feed), contentType: MIME_TYPES.JSON, webId: 'system' },
             this.systemOpts(owner)
           );
           await this.dropPictures(ctx, owner, old, feed);
+          if (old.publishedAs && !feed.publishedAs) await this.hidePictures(ctx, owner, feed);
           await this.tellTags(
             ctx,
             owner,
@@ -355,21 +363,59 @@ export const CustomFeedsService = {
       for (const url of new Set([old.avatar, old.banner])) {
         if (!url || url === now?.avatar || url === now?.banner) continue;
         try {
-          const usedElsewhere = await ctx.call<unknown>(
-            'triplestore.query',
-            {
-              query: fileUsedElsewhereQuery(url, old.uri!),
-              accept: MIME_TYPES.JSON,
-              dataset: getDatasetFromUri(owner),
-              webId: 'system'
-            },
-            opts
-          );
-          if (usedElsewhere === false) {
+          if (!(await this.usedElsewhere(ctx, owner, url, old.uri!))) {
             await ctx.call('ldp.resource.delete', { resourceUri: validateOwnFile(url, owner), webId: 'system' }, opts);
           }
         } catch (error) {
           this.logger.warn('[custom-feeds] an old picture stays on the Pod', { error: (error as Error).message });
+        }
+      }
+    },
+
+    /** Whether anything on the Pod but this feed names the file. An answer that isn't a plain no counts as a yes. */
+    async usedElsewhere(this: Self, ctx: FeedsContext, owner: string, url: string, feedUri: string) {
+      const answer = await ctx.call<unknown>(
+        'triplestore.query',
+        {
+          query: fileUsedElsewhereQuery(url, feedUri),
+          accept: MIME_TYPES.JSON,
+          dataset: getDatasetFromUri(owner),
+          webId: 'system'
+        },
+        this.systemOpts(owner)
+      );
+      return answer !== false;
+    },
+
+    /** A published feed's pictures can be read by anyone. Before the save, so that one that fails publishes nothing. */
+    async showPictures(this: Self, ctx: FeedsContext, owner: string, feed: CustomFeed) {
+      for (const url of new Set([feed.avatar, feed.banner])) {
+        if (!url) continue;
+        await ctx.call(
+          'webacl.resource.addRights',
+          {
+            resourceUri: validateOwnFile(url, owner),
+            additionalRights: { anon: { read: true } },
+            webId: 'system'
+          },
+          this.systemOpts(owner)
+        );
+      }
+    },
+
+    /** After a feed stops being published: private again, but not a file that something else shows. Never fails the change. */
+    async hidePictures(this: Self, ctx: FeedsContext, owner: string, feed: CustomFeed) {
+      for (const url of new Set([feed.avatar, feed.banner])) {
+        if (!url) continue;
+        try {
+          if (await this.usedElsewhere(ctx, owner, url, feed.uri!)) continue;
+          await ctx.call(
+            'webacl.resource.removeRights',
+            { resourceUri: validateOwnFile(url, owner), rights: { anon: { read: true } }, webId: 'system' },
+            this.systemOpts(owner)
+          );
+        } catch (error) {
+          this.logger.warn('[custom-feeds] a picture can still be read by anyone', { error: (error as Error).message });
         }
       }
     },
@@ -412,7 +458,7 @@ export const CustomFeedsService = {
         'triplestore.query',
         {
           query: `# custom-feeds:list
-            SELECT ?feed ?name ?summary ?rules ?onHome ?icon ?image ?published ?updated WHERE {
+            SELECT ?feed ?name ?summary ?rules ?onHome ?icon ?image ?as ?published ?updated WHERE {
               ?feed a <${FEED_TYPE}> ;
                 <${AS}name> ?name ;
                 <${FEED_RULES}> ?rules ;
@@ -421,6 +467,7 @@ export const CustomFeedsService = {
               OPTIONAL { ?feed <${FEED_ON_HOME}> ?onHome . }
               OPTIONAL { ?feed <${AS}icon> ?icon . }
               OPTIONAL { ?feed <${AS}image> ?image . }
+              OPTIONAL { ?feed <${FEED_PUBLISHED_AS}> ?as . }
               OPTIONAL { ?feed <${AS}updated> ?updated . }
               FILTER(STRSTARTS(STR(?feed), ${JSON.stringify(containerUri)}))
             }`,
@@ -448,6 +495,7 @@ export const CustomFeedsService = {
           onHome: valueOf(row, 'onHome') === 'true',
           avatar: valueOf(row, 'icon') || null,
           banner: valueOf(row, 'image') || null,
+          publishedAs: valueOf(row, 'as') || null,
           ...rules,
           createdAt,
           updatedAt: valueOf(row, 'updated') || createdAt

@@ -97,6 +97,7 @@ import { POST_OUTBOX } from '../lib/app-outbox-rights.mts';
 import { idOf, isObject, isOnActorPod, isSparqlSafeIri, sameIri, sameOrigin, typesOf } from '../lib/actor-binding.mts';
 import {
   AS,
+  AS_PUBLIC,
   AUTHORIZATIONS_SERVICE,
   FEATURED_COLLECTIONS_PATH,
   FEATURED_COLLECTIONS_PREDICATE,
@@ -186,6 +187,10 @@ import type { LockRedis } from '../utils/redis-lock.mts';
 const { MoleculerError } = moleculer.Errors;
 const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as { BASE_URL?: string };
+const rdf = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as {
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  namedNode: (value: string) => unknown;
+};
 
 // middlewares/trust-evaluator.mts is read with require(), as before (the curator's domain blocklists).
 const { findActorDomainBlock } = require('../middlewares/trust-evaluator.mts') as {
@@ -281,7 +286,7 @@ interface AdditionResult {
 }
 /** What an addition made, so that it can be undone if a later step fails. */
 interface CreatedRecords {
-  items: string[];
+  items: { uri: string; actorUri: string }[];
   authorizations: string[];
   requests: string[];
 }
@@ -325,7 +330,10 @@ interface StarterPacksThis {
   knownCollections: Set<string>;
   atprotoRechecks: Map<string, ReturnType<typeof setTimeout>>;
   retryTimers: Set<ReturnType<typeof setTimeout>>;
-  announcements: Map<string, { kind: Announcement; curatorUri: string; timer: ReturnType<typeof setTimeout> }>;
+  announcements: Map<
+    string,
+    { kind: Announcement; curatorUri: string; tell: string[]; timer: ReturnType<typeof setTimeout> }
+  >;
   answersInFlight: Set<string>;
   atprotoSyncs: Map<string, ReturnType<typeof setTimeout>>;
   serverBlocks: { domains: Set<string>; at: number } | null;
@@ -350,16 +358,19 @@ interface Methods {
     curatorWebId: string,
     packUri: string,
     change: string,
-    announcement?: Announcement | null
+    announcement?: Announcement | null,
+    tell?: string[]
   ): void;
-  queueAnnouncement(curatorUri: string, packUri: string, kind: Announcement): void;
+  accountsElsewhere(members: readonly StarterPackMember[]): string[];
+  queueAnnouncement(curatorUri: string, packUri: string, kind: Announcement, tell?: string[]): void;
   queueAction(action: string, params: Record<string, unknown>): void;
   postAs(ctx: StarterPacksContext, actorUri: string, activity: JsonObject): Promise<void>;
   sendPackActivities(
     ctx: StarterPacksContext,
     curatorUri: string,
     packUri: string,
-    kind: Announcement
+    kind: Announcement,
+    tell?: string[]
   ): Promise<string[]>;
   sendFeatureRequests(ctx: StarterPacksContext, curatorUri: string, packUri: string, only?: string[]): Promise<number>;
   fetchRemote(ctx: StarterPacksContext, uri: string, asWebId: string): Promise<unknown>;
@@ -483,7 +494,9 @@ interface Methods {
     now: string,
     requestId?: string | null
   ): Promise<string>;
+  deleteItem(ctx: StarterPacksContext, itemUri: string, actorUri: string): Promise<void>;
   deleteResource(ctx: StarterPacksContext, resourceUri: string): Promise<void>;
+  announceProfile(ctx: StarterPacksContext, actorUri: string): Promise<void>;
   deleteMemberSide(ctx: StarterPacksContext, memberUri: string, packUri: string, known?: string | null): Promise<void>;
   rollback(ctx: StarterPacksContext, created: CreatedRecords): Promise<void>;
   setAnonRead(ctx: StarterPacksContext, resourceUri: string, readable: boolean): Promise<void>;
@@ -1167,7 +1180,7 @@ export const StarterPacksService = {
     // ----- over ActivityPub (FEP-7aa9) --------------------------------------------------------------------------
 
     /**
-     * Tells the curator's followers about a pack (Add, Update, or Remove and Delete), from the curator's outbox.
+     * Tells the curator's followers, and the accounts elsewhere in it, about a pack (Add, Update, or Remove and Delete), from the curator's outbox.
      * What is sent follows the pack as it is when this runs: an Add or Update only for a pack that is there and
      * discoverable, a Remove only for one that is gone or private. An Add also sends the FeatureRequests still owed
      * (a private pack's accounts elsewhere are asked once it is public). Retried when it fails; a user's change never
@@ -1179,17 +1192,19 @@ export const StarterPacksService = {
         curatorUri: { type: 'string', min: 1 },
         packUri: { type: 'string', min: 1 },
         kind: { type: 'enum', values: ['add', 'update', 'remove'] },
+        tell: { type: 'array', items: 'string', optional: true },
         attempt: { type: 'number', optional: true }
       },
       async handler(this: Self, ctx: StarterPacksContext) {
         const curatorUri = ctx.params.curatorUri as string;
         const packUri = ctx.params.packUri as string;
         const kind = ctx.params.kind as Announcement;
+        const tell = (ctx.params.tell as string[] | undefined) ?? [];
         const attempt = Number(ctx.params.attempt) || 0;
         if (!this.settings.federation || !this.isLocal(curatorUri) || !isSparqlSafeIri(packUri)) return { sent: [] };
         if (!isOnActorPod(packUri, curatorUri)) return { sent: [] };
         try {
-          return { sent: await this.sendPackActivities(ctx, curatorUri, packUri, kind) };
+          return { sent: await this.sendPackActivities(ctx, curatorUri, packUri, kind, tell) };
         } catch (error) {
           this.logger.warn('[starter-packs] announcing a pack will run again', {
             packUri,
@@ -1197,7 +1212,7 @@ export const StarterPacksService = {
             attempt,
             error: (error as Error)?.message
           });
-          this.scheduleRetry(`${PACKS_SERVICE}.announcePack`, { curatorUri, packUri, kind }, attempt + 1);
+          this.scheduleRetry(`${PACKS_SERVICE}.announcePack`, { curatorUri, packUri, kind, tell }, attempt + 1);
           return { sent: [], retry: true };
         }
       }
@@ -1571,7 +1586,8 @@ export const StarterPacksService = {
               error: (error as Error)?.message
             });
             // Made private: other servers are told now, whatever is left to repair here.
-            if (wasDiscoverable && !pack.discoverable) this.emitChanged(ctx, webId, pack.uri!, 'updated', 'remove');
+            if (wasDiscoverable && !pack.discoverable)
+              this.emitChanged(ctx, webId, pack.uri!, 'updated', 'remove', this.accountsElsewhere(members));
             throw httpError(VISIBILITY_WARNING.message, 503, VISIBILITY_WARNING.code, { retryable: true });
           }
           // Followers are told: a pack made public is added, one made private removed, any other change updated.
@@ -1585,7 +1601,14 @@ export const StarterPacksService = {
             : wasDiscoverable || named
               ? 'remove'
               : null;
-          this.emitChanged(ctx, webId, pack.uri!, 'updated', announcement);
+          this.emitChanged(
+            ctx,
+            webId,
+            pack.uri!,
+            'updated',
+            announcement,
+            announcement === 'remove' ? this.accountsElsewhere(members) : []
+          );
           return { data: packForOwner(pack, members) };
         });
       }
@@ -1627,7 +1650,7 @@ export const StarterPacksService = {
               );
             }
             if (member.itemUri) {
-              await this.deleteResource(ctx, member.itemUri).catch(error =>
+              await this.deleteItem(ctx, member.itemUri, member.actorUri).catch(error =>
                 this.logger.warn('[starter-packs] could not delete an item of a deleted pack', {
                   packUri: pack.uri,
                   error: (error as Error)?.message
@@ -1635,7 +1658,14 @@ export const StarterPacksService = {
               );
             }
           }
-          this.emitChanged(ctx, webId, pack.uri!, 'deleted', pack.discoverable ? 'remove' : null);
+          this.emitChanged(
+            ctx,
+            webId,
+            pack.uri!,
+            'deleted',
+            pack.discoverable ? 'remove' : null,
+            this.accountsElsewhere(members)
+          );
           return { deleted: true, id: packIdOf(pack.uri!) };
         });
       }
@@ -1724,7 +1754,7 @@ export const StarterPacksService = {
           });
           for (const member of removed) {
             // The item first: a failure in between leaves the member unfeatured, never featured without consent.
-            if (member.itemUri) await this.deleteResource(ctx, member.itemUri);
+            if (member.itemUri) await this.deleteItem(ctx, member.itemUri, member.actorUri);
             if (this.isLocal(member.actorUri)) {
               await this.deleteMemberSide(ctx, member.actorUri, pack.uri!, member.featureAuthorization).catch(error =>
                 this.logger.warn('[starter-packs] could not delete the record of a removed member', {
@@ -1737,7 +1767,14 @@ export const StarterPacksService = {
           if (removed.length > 0) {
             members = members.filter(member => !removed.includes(member));
             const anyAccepted = removed.some(member => member.state === 'accepted');
-            this.emitChanged(ctx, webId, pack.uri!, 'members', anyAccepted ? 'update' : null);
+            this.emitChanged(
+              ctx,
+              webId,
+              pack.uri!,
+              'members',
+              anyAccepted ? 'update' : null,
+              this.accountsElsewhere(removed)
+            );
           }
           return { data: packForOwner(pack, members), members: results };
         });
@@ -2231,7 +2268,8 @@ export const StarterPacksService = {
       curatorWebId: string,
       packUri: string,
       change: string,
-      announcement?: Announcement | null
+      announcement?: Announcement | null,
+      tell: string[] = []
     ) {
       const payload = { curatorWebId, packUri, change };
       try {
@@ -2248,8 +2286,17 @@ export const StarterPacksService = {
             : change === 'members' || change === 'member-answer'
               ? 'update'
               : null;
-      if (kind) this.queueAnnouncement(curatorWebId, packUri, kind);
+      if (kind) this.queueAnnouncement(curatorWebId, packUri, kind, tell);
       this.queueAtprotoSync(curatorWebId, packUri);
+    },
+
+    /** The members on other ActivityPub servers whose place in the pack is public (accepted). */
+    accountsElsewhere(this: Self, members: readonly StarterPackMember[]) {
+      return members
+        .filter(
+          member => member.state === 'accepted' && !this.isLocal(member.actorUri) && !isAtprotoMember(member.actorUri)
+        )
+        .map(member => member.actorUri);
     },
 
     /** The pack's ATProto form is written again a moment after its last change (several changes: one sync). */
@@ -2297,11 +2344,13 @@ export const StarterPacksService = {
     /**
      * Sends a pack's announcement a moment later (several changes of one pack go out as one): the latest kind
      * wins, except that an Update does not replace an Add still waiting (the Add carries the pack as it is then).
-     * The announcement itself checks the pack again when it runs.
+     * The announcement itself checks the pack again when it runs. `tell`: accounts elsewhere that are no longer in
+     * the pack then, told as well as the followers.
      */
-    queueAnnouncement(this: Self, curatorUri: string, packUri: string, kind: Announcement) {
+    queueAnnouncement(this: Self, curatorUri: string, packUri: string, kind: Announcement, tell: string[] = []) {
       if (!this.settings.federation) return;
       const waiting = this.announcements.get(packUri);
+      const told = [...new Set([...(waiting?.tell ?? []), ...tell])].slice(0, MEMBERS_MAX);
       if (waiting) clearTimeout(waiting.timer);
       // An Update never replaces a waiting Add or Remove: both say more (Remove: a pack made private stays
       // private whatever changed in it since, and nothing about it may be lost).
@@ -2309,10 +2358,15 @@ export const StarterPacksService = {
         kind === 'update' && (waiting?.kind === 'add' || waiting?.kind === 'remove') ? waiting.kind : kind;
       const timer = setTimeout(() => {
         this.announcements.delete(packUri);
-        this.queueAction(`${PACKS_SERVICE}.announcePack`, { curatorUri, packUri, kind: next });
+        this.queueAction(`${PACKS_SERVICE}.announcePack`, {
+          curatorUri,
+          packUri,
+          kind: next,
+          ...(told.length > 0 ? { tell: told } : {})
+        });
       }, this.settings.announceDelayMs);
       (timer as { unref?: () => void }).unref?.();
-      this.announcements.set(packUri, { kind: next, curatorUri, timer });
+      this.announcements.set(packUri, { kind: next, curatorUri, tell: told, timer });
     },
 
     /** Runs an action apart from the request (it retries itself when it fails). */
@@ -3221,7 +3275,7 @@ export const StarterPacksService = {
                 going.some(uri => sameIri(uri, member.actorUri))
             );
             for (const member of removed) {
-              if (member.itemUri) await this.deleteResource(ctx, member.itemUri);
+              if (member.itemUri) await this.deleteItem(ctx, member.itemUri, member.actorUri);
               if (this.isLocal(member.actorUri)) {
                 await this.deleteMemberSide(ctx, member.actorUri, packUri, member.featureAuthorization).catch(error =>
                   this.logger.warn('[starter-packs] could not delete the record of a blocked member', {
@@ -3434,7 +3488,7 @@ export const StarterPacksService = {
           created.requests.push(await this.createRequest(ctx, pack.curator, actorUri, pack.uri!, now));
         }
         member.itemUri = await this.createItem(ctx, pack, member);
-        created.items.push(member.itemUri);
+        created.items.push({ uri: member.itemUri, actorUri: member.actorUri });
         if (publish && member.state === 'accepted') await this.setMemberPublic(ctx, member, true);
         members.push(member);
         results.push({ actorUri, result: member.state === 'accepted' ? 'accepted' : 'pending' });
@@ -3585,6 +3639,28 @@ export const StarterPacksService = {
       return uri;
     },
 
+    /**
+     * Deletes a member's item. `ldp.resource.delete` first reads the resource in the provider's own JSON-LD context,
+     * where `did` is a prefix, and that read throws for an item naming a did: account ("Absolute IRI confused with
+     * prefix"). So the account's address is taken off such an item first; an item without one is no member.
+     */
+    async deleteItem(this: Self, ctx: StarterPacksContext, itemUri: string, actorUri: string) {
+      if (isAtprotoMember(actorUri)) {
+        await ctx.call(
+          'ldp.resource.patch',
+          {
+            resourceUri: itemUri,
+            triplesToRemove: [
+              rdf.quad(rdf.namedNode(itemUri), rdf.namedNode(FEATURED_OBJECT), rdf.namedNode(actorUri))
+            ],
+            webId: 'system'
+          },
+          this.systemOpts(itemUri)
+        );
+      }
+      await this.deleteResource(ctx, itemUri);
+    },
+
     async deleteResource(this: Self, ctx: StarterPacksContext, resourceUri: string) {
       try {
         await ctx.call('ldp.resource.delete', { resourceUri, webId: 'system' }, this.systemOpts(resourceUri));
@@ -3615,7 +3691,12 @@ export const StarterPacksService = {
     },
 
     async rollback(this: Self, ctx: StarterPacksContext, created: CreatedRecords) {
-      for (const uri of [...created.items, ...created.authorizations, ...created.requests]) {
+      for (const { uri, actorUri } of created.items) {
+        await this.deleteItem(ctx, uri, actorUri).catch(error =>
+          this.logger.warn('[starter-packs] could not undo a record', { uri, error: (error as Error)?.message })
+        );
+      }
+      for (const uri of [...created.authorizations, ...created.requests]) {
         await this.deleteResource(ctx, uri).catch(error =>
           this.logger.warn('[starter-packs] could not undo a record', { uri, error: (error as Error)?.message })
         );
@@ -3847,12 +3928,33 @@ export const StarterPacksService = {
       );
     },
 
+    /**
+     * Asks other servers to read the curator's profile again. featuredCollections is put on it with their first
+     * public pack, and a server that keeps an older copy of the profile (Mastodon does, for up to a week) ignores
+     * the Add and, later, the Remove: the deleted pack would stay there. The object is the profile's address, so
+     * that the profile is read as it is now.
+     */
+    async announceProfile(this: Self, ctx: StarterPacksContext, actorUri: string) {
+      const actor = await ctx.call<JsonObject>('activitypub.actor.get', { actorUri }, this.systemOpts(actorUri));
+      const followers = idOf(actor?.followers);
+      await this.postAs(ctx, actorUri, {
+        '@context': 'https://www.w3.org/ns/activitystreams',
+        id: `${actorUri}#update-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+        type: 'Update',
+        actor: actorUri,
+        object: actorUri,
+        ...(followers ? { to: followers } : {}),
+        cc: AS_PUBLIC
+      });
+    },
+
     async sendPackActivities(
       this: Self,
       ctx: StarterPacksContext,
       curatorUri: string,
       packUri: string,
-      kind: Announcement
+      kind: Announcement,
+      tell: string[] = []
     ) {
       const pack = await this.readPack(ctx, packUri);
       if (pack && !sameIri(pack.curator, curatorUri)) return [];
@@ -3864,8 +3966,11 @@ export const StarterPacksService = {
       const followersUri = idOf(actor?.followers);
       const featuredCollectionsUri = this.featuredCollectionsUri(curatorUri);
       const stamp = `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+      // The members' servers keep a copy of the pack too, whether or not anyone there follows the curator.
+      let members: StarterPackMember[] = [];
       const build = (type: 'Add' | 'Update' | 'Remove' | 'Delete', document: JsonObject | null = null) =>
         packActivity({
+          alsoTo: [...new Set([...tell, ...this.accountsElsewhere(members)])],
           type,
           id: `${packUri}#${type.toLowerCase()}-${stamp}`,
           curatorUri,
@@ -3882,12 +3987,20 @@ export const StarterPacksService = {
         return ['Remove', 'Delete'];
       }
       if (!pack || !pack.discoverable) return [];
-      const members = await this.listMembers(ctx, pack);
+      members = await this.listMembers(ctx, pack);
       const document = packDocument(pack, members, {
         baseUrl: this.settings.baseUrl,
         pageUrl: this.settings.pageUrl
       });
       const type = kind === 'add' ? 'Add' : 'Update';
+      if (kind === 'add') {
+        await this.announceProfile(ctx, curatorUri).catch(error =>
+          this.logger.warn('[starter-packs] could not announce the profile of a curator', {
+            packUri,
+            error: (error as Error)?.message
+          })
+        );
+      }
       await this.postAs(ctx, curatorUri, build(type, document));
       if (kind === 'add') await this.sendFeatureRequests(ctx, curatorUri, packUri);
       return [type];

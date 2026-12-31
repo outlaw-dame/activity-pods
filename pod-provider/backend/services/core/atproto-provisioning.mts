@@ -12,6 +12,8 @@ import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
 import paperReleaseMode from '../../utils/paper-release-mode.mts';
 
 const { MoleculerError } = moleculer.Errors;
+/** The one in lib/atproto-move-in.mts, checked by its type: this file's runtime imports are kept to a few. */
+const MOVING_IN_STATUS: typeof import('../../lib/atproto-move-in.mts').MOVING_IN_STATUS = 'moving-in';
 
 /**
  * The production lock on new ATProto identities. Outside production it is open (development and tests). In production
@@ -140,6 +142,18 @@ interface ProvisioningContext {
   params: ProvisionParams;
   call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: CallOptions) => Promise<T>;
 }
+/** The parameters of atproto-provisioning.prepareMoveIn. */
+interface PrepareMoveInParams {
+  canonicalAccountId: string;
+  webId: string;
+  did: string;
+  keepHandle?: string;
+  requestedHandle?: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+}
+/** The parts of a Moleculer Context the move-in actions use. */
+type MoveInContext<P> = { params: P } & Pick<ProvisioningContext, 'call'>;
 /** The parts of a Moleculer Context the methods use. */
 type CallContext = Pick<ProvisioningContext, 'call'>;
 /** The service's settings. */
@@ -195,6 +209,7 @@ interface ProvisioningServiceThis {
   _buildKeyMeta: (webId: string) => { dataset: string; webId: string };
   _signingCallMeta: () => CallOptions;
   _isUnprovisionedManagedBinding: (binding: Binding | null | undefined) => boolean;
+  _generateAtprotoKeys: (ctx: CallContext, webId: string) => Promise<{ commitKeyRef: string; rotationKeyRef: string }>;
   _isRecoverablePlcProvisioningBinding: (binding: Binding | null | undefined, didMethod: DidMethod) => boolean;
   _writeProvisionalAtprotoBinding: (ctx: CallContext, input: ProvisionalBindingInput) => Promise<void>;
   _completePendingPlcProvisioning: (
@@ -208,10 +223,14 @@ interface ProvisioningServiceThis {
   _effectiveHandleDomain: () => string;
   _assertHandleSpecCompliant: (handle: unknown) => void;
   _assertHandleSafeForEnvironment: (handle: string) => void;
+  _provenOwnHandle: (ctx: Pick<MoveInContext<unknown>, 'call'>, ownHandle: string, did: string) => Promise<string>;
   _assertHandleSafeForPlcSubmission: (handle: string) => void;
   _assertPdsSafeForPlcSubmission: (pdsEndpoint: string) => void;
   createPlcDid: (ctx: CallContext, input: PlcDidInput) => Promise<string>;
-  createDidWeb: (ctx: CallContext, input: { canonicalAccountId: string; webId: string; handle: string }) => Promise<string>;
+  createDidWeb: (
+    ctx: CallContext,
+    input: { canonicalAccountId: string; webId: string; handle: string }
+  ) => Promise<string>;
   _requiresVerifiedManagedRepo: () => boolean;
   _trustedManagedRepositoryProof: (
     ctx: CallContext,
@@ -242,8 +261,7 @@ export const AtprotoProvisioningService = {
     // Allow mock-mode DID creation (sha256-derived did:plc, did:web with
     // dev-only TLDs). MUST be false in production environments where DIDs
     // need to be resolvable on plc.directory or via real DNS+HTTPS.
-    allowMockAtprotoIdentity:
-      allowMockAtprotoIdentity(),
+    allowMockAtprotoIdentity: allowMockAtprotoIdentity(),
     // On by default; APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false is the escape hatch.
     plcSubmissionEnabled: plcSubmissionEnabled()
   },
@@ -294,6 +312,15 @@ export const AtprotoProvisioningService = {
         const existing = await ctx.call<Binding | null | undefined>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId
         });
+
+        if (existing?.status === MOVING_IN_STATUS) {
+          throw new MoleculerError(
+            'This account is moving in with an identity of its own',
+            409,
+            'ATPROTO_MOVE_IN_PROGRESS',
+            { canonicalAccountId }
+          );
+        }
 
         if (existing && force && didMethod === 'plc' && this.settings.plcSubmissionEnabled) {
           throw new MoleculerError(
@@ -381,39 +408,7 @@ export const AtprotoProvisioningService = {
           };
         }
 
-        const keyMeta = this._buildKeyMeta(webId);
-
-        const commitKey = await ctx.call<GeneratedKey | null | undefined>(
-          'keys.generateSecp256k1Key',
-          {
-            webId,
-            attachToWebId: false,
-            publishKey: false
-          },
-          { meta: keyMeta }
-        );
-
-        const rotationKey = await ctx.call<GeneratedKey | null | undefined>(
-          'keys.generateSecp256k1Key',
-          {
-            webId,
-            attachToWebId: false,
-            publishKey: false
-          },
-          { meta: keyMeta }
-        );
-
-        if (!commitKey?.keyRef || !rotationKey?.keyRef) {
-          throw new MoleculerError('AT key generation failed to return key refs', 500, 'ATPROTO_KEY_GENERATION_FAILED');
-        }
-
-        if (commitKey.keyRef === rotationKey.keyRef) {
-          throw new MoleculerError(
-            'Commit signing key and rotation key must be distinct',
-            500,
-            'ATPROTO_KEY_COLLISION'
-          );
-        }
+        const { commitKeyRef, rotationKeyRef } = await this._generateAtprotoKeys(ctx, webId);
 
         const atprotoHandle = await this.resolveHandle({
           usernameHint: requestedHandle,
@@ -438,8 +433,8 @@ export const AtprotoProvisioningService = {
             activityPubHandle,
             atprotoHandle,
             localPdsUrl,
-            commitKeyRef: commitKey.keyRef,
-            rotationKeyRef: rotationKey.keyRef
+            commitKeyRef,
+            rotationKeyRef
           });
         }
 
@@ -449,8 +444,8 @@ export const AtprotoProvisioningService = {
                 canonicalAccountId,
                 webId,
                 handle: atprotoHandle,
-                commitKeyRef: commitKey.keyRef,
-                rotationKeyRef: rotationKey.keyRef,
+                commitKeyRef,
+                rotationKeyRef,
                 pdsEndpoint: localPdsUrl
               })
             : await this.createDidWeb(ctx, {
@@ -469,8 +464,8 @@ export const AtprotoProvisioningService = {
           atprotoSource: 'local',
           atprotoManaged: true,
           atprotoPdsUrl: localPdsUrl,
-          atSigningKeyRef: commitKey.keyRef,
-          atRotationKeyRef: rotationKey.keyRef,
+          atSigningKeyRef: commitKeyRef,
+          atRotationKeyRef: rotationKeyRef,
           status: 'active'
         });
 
@@ -500,6 +495,143 @@ export const AtprotoProvisioningService = {
           createdAt: binding.createdAt || new Date().toISOString()
         };
       }
+    },
+
+    /**
+     * First step of an account that moves here with its DID (lib/atproto-move-in.mts): keys of its own, a handle and an
+     * empty repository, all under a DID that still names the old server. Nothing is announced and no DID is made.
+     *
+     * The caller must have proven that the person controls `did`; nothing here checks it. `keepHandle` is a handle the
+     * person brings (their own domain, which has to name `did` now); without it the account gets a name of this server.
+     * Repeating the call for the same DID goes on where it stopped.
+     */
+    prepareMoveIn: {
+      params: {
+        canonicalAccountId: 'string|min:1',
+        webId: 'string|min:1',
+        did: { type: 'string', min: 1, max: 2048 },
+        keepHandle: { type: 'string', optional: true },
+        requestedHandle: { type: 'string', optional: true },
+        activityPubActorId: { type: 'string', optional: true },
+        activityPubHandle: { type: 'string', optional: true }
+      },
+      async handler(this: ProvisioningServiceThis, ctx: MoveInContext<PrepareMoveInParams>) {
+        if (!atprotoProvisioningReleased()) {
+          throw new MoleculerError(
+            'Managed ATProto repository creation is not released for new accounts',
+            503,
+            'ATPROTO_PDS_REPOSITORY_NOT_READY',
+            { retryable: false }
+          );
+        }
+        const { canonicalAccountId, webId, did, keepHandle, requestedHandle } = ctx.params;
+        if (canonicalAccountId !== webId) {
+          throw new MoleculerError(
+            'Current AT provisioning path requires canonicalAccountId to equal webId',
+            400,
+            'CANONICAL_ACCOUNT_ID_WEBID_MISMATCH'
+          );
+        }
+        if (!/^did:plc:[a-z2-7]{24}$/.test(did)) {
+          throw new MoleculerError('Only a did:plc account can move in', 400, 'ATPROTO_MOVE_IN_DID_UNSUPPORTED');
+        }
+        const existing = await ctx.call<Binding | null | undefined>('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId
+        });
+        const resuming = existing?.status === MOVING_IN_STATUS && existing.atprotoDid === did;
+        if (!resuming) {
+          if (existing && !this._isUnprovisionedManagedBinding(existing)) {
+            throw new MoleculerError(
+              'This account already has an ATProto identity',
+              409,
+              'ATPROTO_IDENTITY_ALREADY_PROVISIONED',
+              { canonicalAccountId }
+            );
+          }
+          const holder = await ctx.call<Binding | null | undefined>('identitybindings.getByDid', { atprotoDid: did });
+          if (holder && holder.webId !== webId) {
+            throw new MoleculerError('This identity already has an account here', 409, 'ATPROTO_DID_ALREADY_HOSTED');
+          }
+          const localPdsUrl = this._resolveLocalPdsUrl(webId);
+          if (!localPdsUrl) {
+            throw new MoleculerError(
+              'Unable to derive local PDS URL for Pod-bound AT identity',
+              500,
+              'ATPROTO_LOCAL_PDS_URL_UNRESOLVED'
+            );
+          }
+          const atprotoHandle = keepHandle
+            ? await this._provenOwnHandle(ctx, keepHandle, did)
+            : await this.resolveHandle({ usernameHint: requestedHandle, canonicalAccountId, webId });
+          const named = await ctx.call<Binding | null | undefined>('identitybindings.getByHandle', { atprotoHandle });
+          if (named && named.webId !== webId) {
+            throw new MoleculerError('This handle belongs to another account here', 409, 'ATPROTO_HANDLE_TAKEN');
+          }
+          const { commitKeyRef, rotationKeyRef } = await this._generateAtprotoKeys(ctx, webId);
+          await ctx.call('identitybindings.upsert', {
+            canonicalAccountId,
+            webId,
+            activityPubActorId: ctx.params.activityPubActorId,
+            activityPubHandle: ctx.params.activityPubHandle,
+            atprotoDid: did,
+            atprotoHandle,
+            atprotoSource: 'local',
+            atprotoManaged: true,
+            atprotoPdsUrl: localPdsUrl,
+            atSigningKeyRef: commitKeyRef,
+            atRotationKeyRef: rotationKeyRef,
+            status: MOVING_IN_STATUS
+          });
+        }
+        await callRepo(this.broker, ctx, 'beginImport', { did, canonicalAccountId });
+        const binding = await ctx.call<Binding>('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
+        return { did, handle: binding.atprotoHandle, atprotoPdsUrl: binding.atprotoPdsUrl, movingIn: true };
+      }
+    },
+
+    /** The handle this server gives the account, from its username. It stays theirs while they use a domain of their own. */
+    serverHandle: {
+      params: { webId: 'string|min:1' },
+      async handler(this: ProvisioningServiceThis, ctx: { params: { webId: string } }) {
+        const { webId } = ctx.params;
+        return this.resolveHandle({ canonicalAccountId: webId, webId });
+      }
+    },
+
+    /**
+     * Last step: once the DID names this server and this account's key here, announce the account and make it active.
+     * Refused before that, so an account is never live in two places by our doing. Safe to repeat.
+     */
+    completeMoveIn: {
+      params: { canonicalAccountId: 'string|min:1' },
+      async handler(this: ProvisioningServiceThis, ctx: MoveInContext<{ canonicalAccountId: string }>) {
+        const { canonicalAccountId } = ctx.params;
+        const binding = await ctx.call<Binding | null | undefined>('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId
+        });
+        const did = binding?.atprotoDid;
+        if (!binding || !did || (binding.status !== MOVING_IN_STATUS && binding.status !== 'active')) {
+          throw new MoleculerError('This account is not moving in', 409, 'ATPROTO_NOT_MOVING_IN');
+        }
+        if (binding.status === MOVING_IN_STATUS) {
+          await ctx.call('atproto-plc-identity.assertNamesThisServer', { canonicalAccountId, did });
+          const handle = binding.atprotoHandle;
+          const head = await callRepo<RepoHeadResult>(this.broker, ctx, 'activateRepo', {
+            did,
+            ...(handle ? { handle } : {})
+          });
+          // One write: the account is active only together with the repository head it was activated at.
+          await ctx.call('identitybindings.upsert', {
+            canonicalAccountId,
+            webId: binding.webId,
+            status: 'active',
+            repoInitialized: true,
+            repoRootCid: head.cid,
+            repoRev: head.rev
+          });
+        }
+        return { did, handle: binding.atprotoHandle, active: true };
+      }
     }
   },
 
@@ -511,6 +643,28 @@ export const AtprotoProvisioningService = {
         dataset,
         webId
       };
+    },
+
+    /** A commit key and a rotation key for the account, kept by the key service. */
+    async _generateAtprotoKeys(this: ProvisioningServiceThis, ctx: CallContext, webId: string) {
+      const keyMeta = this._buildKeyMeta(webId);
+      const generate = () =>
+        ctx.call<GeneratedKey | null | undefined>(
+          'keys.generateSecp256k1Key',
+          { webId, attachToWebId: false, publishKey: false },
+          { meta: keyMeta }
+        );
+      const commitKey = await generate();
+      const rotationKey = await generate();
+
+      if (!commitKey?.keyRef || !rotationKey?.keyRef) {
+        throw new MoleculerError('AT key generation failed to return key refs', 500, 'ATPROTO_KEY_GENERATION_FAILED');
+      }
+
+      if (commitKey.keyRef === rotationKey.keyRef) {
+        throw new MoleculerError('Commit signing key and rotation key must be distinct', 500, 'ATPROTO_KEY_COLLISION');
+      }
+      return { commitKeyRef: commitKey.keyRef, rotationKeyRef: rotationKey.keyRef };
     },
 
     _signingCallMeta(this: ProvisioningServiceThis) {
@@ -527,17 +681,17 @@ export const AtprotoProvisioningService = {
     _isUnprovisionedManagedBinding(binding: Binding | null | undefined) {
       return Boolean(
         binding &&
-          binding.atprotoSource !== 'external' &&
-          binding.atprotoManaged !== false &&
-          !binding.atprotoDid &&
-          !binding.atprotoHandle &&
-          !binding.atSigningKeyRef &&
-          !binding.atRotationKeyRef &&
-          !binding.repoInitialized &&
-          !binding.repoProjectionFence &&
-          // A suspended or deactivated account is not given a new identity.
-          binding.status !== 'suspended' &&
-          binding.status !== 'deactivated'
+        binding.atprotoSource !== 'external' &&
+        binding.atprotoManaged !== false &&
+        !binding.atprotoDid &&
+        !binding.atprotoHandle &&
+        !binding.atSigningKeyRef &&
+        !binding.atRotationKeyRef &&
+        !binding.repoInitialized &&
+        !binding.repoProjectionFence &&
+        // A suspended or deactivated account is not given a new identity.
+        binding.status !== 'suspended' &&
+        binding.status !== 'deactivated'
       );
     },
 
@@ -548,12 +702,12 @@ export const AtprotoProvisioningService = {
     ) {
       return Boolean(
         didMethod === 'plc' &&
-          this.settings.plcSubmissionEnabled &&
-          binding &&
-          !binding.atprotoDid &&
-          binding.atprotoHandle &&
-          binding.atSigningKeyRef &&
-          binding.atRotationKeyRef
+        this.settings.plcSubmissionEnabled &&
+        binding &&
+        !binding.atprotoDid &&
+        binding.atprotoHandle &&
+        binding.atSigningKeyRef &&
+        binding.atRotationKeyRef
       );
     },
 
@@ -674,6 +828,31 @@ export const AtprotoProvisioningService = {
       } catch {
         return '';
       }
+    },
+
+    /**
+     * A handle on the person's own domain. The rule that names made here stay under this server's own domain is about
+     * names we give out; this one is theirs, and their domain vouches for it.
+     */
+    async _provenOwnHandle(
+      this: ProvisioningServiceThis,
+      ctx: Pick<MoveInContext<unknown>, 'call'>,
+      ownHandle: string,
+      did: string
+    ) {
+      const { handle, problem } = await ctx.call<{ handle: string; problem: string | null }>(
+        'atproto-handle.problemOf',
+        { handle: ownHandle, did }
+      );
+      if (problem) {
+        throw new MoleculerError(
+          problem === 'invalid' ? 'This name cannot be a handle' : 'The domain does not name this account right now',
+          problem === 'unreachable' ? 503 : 409,
+          'ATPROTO_HANDLE_NOT_PROVEN',
+          { problem, retryable: problem === 'unreachable' }
+        );
+      }
+      return handle;
     },
 
     async resolveHandle(
@@ -917,8 +1096,10 @@ export const AtprotoProvisioningService = {
       // never reaches here (the release lock refuses first); a released one
       // (hosted staging) uses the real per-Pod repository service, whose
       // genesis is signed and read back with verifyRepoCar.
-      return (process.env.NODE_ENV === 'production' && !atprotoProvisioningReleased()) ||
-        process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true';
+      return (
+        (process.env.NODE_ENV === 'production' && !atprotoProvisioningReleased()) ||
+        process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true'
+      );
     },
 
     async _trustedManagedRepositoryProof(
@@ -931,10 +1112,13 @@ export const AtprotoProvisioningService = {
       // production env toggle may NEVER register it or unlock a fake PDS.
       // Only the disposable integration suite can exercise this contract.
       const capability = process.env.APODS_ATPROTO_MANAGED_REPO_CAPABILITY;
-      if (process.env.NODE_ENV !== 'test' ||
-          process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
-          process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO !== 'true' ||
-          typeof capability !== 'string' || capability.length < 32) {
+      if (
+        process.env.NODE_ENV !== 'test' ||
+        process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
+        process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO !== 'true' ||
+        typeof capability !== 'string' ||
+        capability.length < 32
+      ) {
         throw new MoleculerError(
           'Verified managed repository authority has not been released',
           503,
@@ -947,9 +1131,13 @@ export const AtprotoProvisioningService = {
         // Only this exact provider action receives the one-purpose secret.
         // The receiving adapter creates fresh broker contexts for its
         // signing/PLC calls and never forwards the capability downstream.
-        evidence = await ctx.call(action, { canonicalAccountId, did, handle }, {
-          meta: { providerRepoCapability: capability }
-        });
+        evidence = await ctx.call(
+          action,
+          { canonicalAccountId, did, handle },
+          {
+            meta: { providerRepoCapability: capability }
+          }
+        );
       } catch {
         throw new MoleculerError(
           'Signed managed repository authority is unavailable',
@@ -959,7 +1147,8 @@ export const AtprotoProvisioningService = {
       }
       try {
         return requireVerifiedManagedRepoProof({
-          canonicalAccountId, did,
+          canonicalAccountId,
+          did,
           expectedPdsOrigin: this._resolveLocalPdsUrl(canonicalAccountId),
           proof: evidence
         });
@@ -972,7 +1161,11 @@ export const AtprotoProvisioningService = {
       }
     },
 
-    async initializeRepoState(this: ProvisioningServiceThis, ctx: CallContext, { canonicalAccountId, did, handle }: RepoIdentity) {
+    async initializeRepoState(
+      this: ProvisioningServiceThis,
+      ctx: CallContext,
+      { canonicalAccountId, did, handle }: RepoIdentity
+    ) {
       // Fail before any helper, provider RPC, RDF write or optional test flag.
       // Open only where the release lock is (hosted staging); production stays locked.
       if (!atprotoProvisioningReleased()) {
@@ -984,20 +1177,29 @@ export const AtprotoProvisioningService = {
         );
       }
       if (this._requiresVerifiedManagedRepo()) {
-        const proof = await this._trustedManagedRepositoryProof(
-          ctx, 'atproto-managed-repository.bootstrapAndVerify',
-          { canonicalAccountId, did, handle }
-        );
+        const proof = await this._trustedManagedRepositoryProof(ctx, 'atproto-managed-repository.bootstrapAndVerify', {
+          canonicalAccountId,
+          did,
+          handle
+        });
         // This is ONLY a disposable integration path. The protected
         // generation-CAS PG->Jena writer, not this legacy upsert, must
         // commit the final production readiness projection.
         await ctx.call('identitybindings.upsertRepoBootstrap', {
-          canonicalAccountId, did, handle,
-          repoInitialized: true, rootCid: proof.rootCid, rev: proof.rev
+          canonicalAccountId,
+          did,
+          handle,
+          repoInitialized: true,
+          rootCid: proof.rootCid,
+          rev: proof.rev
         });
         return {
-          ok: true, canonicalAccountId, did, handle,
-          rootCid: proof.rootCid, rev: proof.rev
+          ok: true,
+          canonicalAccountId,
+          did,
+          handle,
+          rootCid: proof.rootCid,
+          rev: proof.rev
         };
       }
 
@@ -1048,16 +1250,20 @@ export const AtprotoProvisioningService = {
       // Reject missing and fixture-only repository evidence before treating
       // the binding as ready. Preserve the verification path for pre-existing
       // accounts with actual repository metadata; migrations are separate.
-      const placeholderRepo = !binding?.repoInitialized ||
-        !binding?.repoRootCid || !binding?.repoRev ||
+      const placeholderRepo =
+        !binding?.repoInitialized ||
+        !binding?.repoRootCid ||
+        !binding?.repoRev ||
         binding.repoRootCid === 'bafyreigenesisplaceholder' ||
         binding.repoRev === '0';
       if (this._requiresVerifiedManagedRepo()) {
-        if (placeholderRepo ||
-            binding.webId !== canonicalAccountId ||
-            binding.activityPubActorId !== canonicalAccountId ||
-            binding.atprotoSource !== 'local' ||
-            binding.atprotoManaged !== true) {
+        if (
+          placeholderRepo ||
+          binding.webId !== canonicalAccountId ||
+          binding.activityPubActorId !== canonicalAccountId ||
+          binding.atprotoSource !== 'local' ||
+          binding.atprotoManaged !== true
+        ) {
           throw new MoleculerError(
             'A complete locally managed signed repository is required',
             503,
@@ -1067,15 +1273,16 @@ export const AtprotoProvisioningService = {
         // Re-read the cryptographically verified PG head after the binding
         // write. Do not confuse matching metadata with an authoritative
         // signed commit, current DID key, outbox and provider identity.
-        const proof = await this._trustedManagedRepositoryProof(
-          ctx, 'atproto-managed-repository.verifyReady', {
-            canonicalAccountId, did: binding.atprotoDid,
-            handle: binding.atprotoHandle
-          }
-        );
-        if (proof.rootCid !== binding.repoRootCid ||
-            proof.rev !== binding.repoRev ||
-            proof.pdsOrigin !== binding.atprotoPdsUrl) {
+        const proof = await this._trustedManagedRepositoryProof(ctx, 'atproto-managed-repository.verifyReady', {
+          canonicalAccountId,
+          did: binding.atprotoDid,
+          handle: binding.atprotoHandle
+        });
+        if (
+          proof.rootCid !== binding.repoRootCid ||
+          proof.rev !== binding.repoRev ||
+          proof.pdsOrigin !== binding.atprotoPdsUrl
+        ) {
           throw new MoleculerError(
             'Protected identity binding differs from the signed repository',
             503,

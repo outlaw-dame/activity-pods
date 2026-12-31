@@ -126,7 +126,7 @@ function describe(scope: string): string[] {
     return [
       identity.attr === '*'
         ? 'Change my ATProto identity, including moving my account to another server'
-        : 'Change my handle (this Pod does not let apps do this)'
+        : 'Change my handle, to a domain that names my account or back to the name this Pod gave me'
     ];
   }
   if (AccountPermission.fromString(scope) || scope === 'transition:email') {

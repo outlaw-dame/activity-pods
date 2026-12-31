@@ -5,6 +5,7 @@ import { as, sec } from '@semapps/ontologies';
 import { buildDeliveryPlanV1 } from '../utils/activitypub-delivery-planner.mts';
 import { sanitizeDeliveryActivity } from '../utils/activitypub-delivery-plan.mts';
 import { toFederationWireActivity } from '../utils/activitypub-federation-wire.mts';
+import { isQuietPost, quietOutboxContext, quietOutboxService } from './quiet-outbox-post.mts';
 import {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,
@@ -526,6 +527,10 @@ export function createOutboxPostHandler(
   return async function postWithRemoteDeliveryStrategy(this: OutboxServiceThis, ctx: OutboxContext) {
     const mode = normalizeRemoteDeliveryMode(this.settings.remoteDeliveryMode);
     if (mode === 'external') assertExternalDeliveryConfiguration(this.settings);
+
+    if (isQuietPost(ctx)) {
+      return nativePostHandler.call(quietOutboxService(this), quietOutboxContext(createPrivacySafeOutboxContext(ctx)));
+    }
 
     const privacySafeCtx = createPrivacySafeOutboxContext(ctx, { persistBlindSnapshot: mode === 'external' });
     if (mode === 'native' && typeof this.createJob !== 'function') return nativePostHandler.call(this, privacySafeCtx);

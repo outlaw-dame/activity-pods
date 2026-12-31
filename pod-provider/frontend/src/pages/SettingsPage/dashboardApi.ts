@@ -170,6 +170,35 @@ export const dashboardApi = {
 
   listAtprotoIdentityNotices: () => apiReq('/api/atproto-identity/notices'),
 
+  // The ATProto handle: this server's name or a domain of one's own (backend: services/core/atproto-handle.service.mts).
+  getAtprotoHandle: () => apiReq('/api/atproto-handle'),
+
+  checkAtprotoHandle: (handle: string) =>
+    apiReq('/api/atproto-handle/check', { method: 'POST', body: JSON.stringify({ handle }) }),
+
+  changeAtprotoHandle: (handle: string) =>
+    apiReq('/api/atproto-handle', { method: 'POST', body: JSON.stringify({ handle }) }),
+
+  // The fediverse address, the same way (backend: services/fediverse-address.service.mts).
+  getFediverseAddress: () => apiReq('/api/fediverse-address'),
+
+  checkFediverseAddress: (domain: string) =>
+    apiReq('/api/fediverse-address/check', { method: 'POST', body: JSON.stringify({ domain }) }),
+
+  changeFediverseAddress: (domain: string) =>
+    apiReq('/api/fediverse-address', { method: 'POST', body: JSON.stringify({ domain }) }),
+
+  resetFediverseAddress: () => apiReq('/api/fediverse-address', { method: 'DELETE' }),
+
+  // Posts of an old fediverse account (backend: services/old-posts.service.mts)
+  getOldPostImports: () => apiReq('/api/old-posts'),
+
+  startOldPostImport: (account: string) =>
+    apiReq('/api/old-posts', { method: 'POST', body: JSON.stringify({ account }) }),
+
+  stopOldPostImport: (account: string) =>
+    apiReq('/api/old-posts/stop', { method: 'POST', body: JSON.stringify({ account }) }),
+
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>
     apiReq('/api/mastodon-import', {

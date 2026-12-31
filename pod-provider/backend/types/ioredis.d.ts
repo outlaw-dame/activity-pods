@@ -32,6 +32,9 @@ declare module 'ioredis' {
     getdel(key: string): Promise<string | null>;
     eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
     scard(key: string): Promise<number>;
+    sadd(key: string, ...members: string[]): Promise<number>;
+    srem(key: string, ...members: string[]): Promise<number>;
+    smembers(key: string): Promise<string[]>;
     set(key: string, value: string, ...args: (string | number)[]): Promise<string | null>;
     exists(...keys: string[]): Promise<number>;
     scan(cursor: string | number, ...args: (string | number)[]): Promise<[string, string[]]>;

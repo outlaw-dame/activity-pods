@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { retryWithBackoff } from '../utils/backoff.mts';
+import { resolveStoredRootCreate } from '../middlewares/lazy-post-collections.mts';
 
 const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as {
@@ -363,16 +364,19 @@ export const ActivityPubConversationContextService = {
       const contextCollectionUri = `${rootObjectUri}/context`;
       const historyCollectionUri = `${rootObjectUri}/context/history`;
       let created = false;
+      let needsRootCreate = false;
       if (this.settings.lazyCollections) {
         const exists = await this.collectionExists(ctx, contextCollectionUri, dataset);
         if (!exists) {
           if (!materialize) return;
           await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
           created = true;
+          needsRootCreate = true;
         } else if (activityUri && !(await this.collectionExists(ctx, historyCollectionUri, dataset))) {
           // A conversation left without its history (an earlier attempt stopped halfway) gets it now.
           await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
           await this.attachHistoryPointer(ctx, { contextCollectionUri, historyCollectionUri, dataset });
+          needsRootCreate = true;
         }
       } else {
         await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
@@ -403,6 +407,29 @@ export const ActivityPubConversationContextService = {
           actorUri: ownerUri,
           dataset
         });
+      }
+      // Capture the same original, persisted root Create exposed by a lazy
+      // history GET. A transient lookup failure must not strand the root:
+      // recheck missing membership during later admitted reply processing.
+      // A bounded owner/outbox query checks existing history membership
+      // before fetching the Create; a committed root needs no GET or write.
+      if (needsRootCreate || (this.settings.lazyCollections && materialize && !isRootPost && activityUri)) {
+        const rootCreateUri = await resolveStoredRootCreate(ctx, {
+          rootUri: rootObjectUri,
+          ownerUri,
+          dataset,
+          webId: ownerUri,
+          baseUrl: CONFIG.BASE_URL,
+          onlyIfMissingFromHistory: true
+        }).catch(() => null);
+        if (rootCreateUri && rootCreateUri !== activityUri) {
+          await this.addCollectionItem(ctx, {
+            collectionUri: historyCollectionUri,
+            itemUri: rootCreateUri,
+            actorUri: ownerUri,
+            dataset
+          });
+        }
       }
       if (activityUri) {
         await this.addCollectionItem(ctx, {

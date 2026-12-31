@@ -53,6 +53,7 @@ export const APP_PAGES = new Set([
   'invite',
   'location',
   'login',
+  'move-in',
   'network',
   'profile',
   'r',

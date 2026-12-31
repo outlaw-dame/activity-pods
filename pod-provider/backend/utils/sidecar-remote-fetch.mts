@@ -36,6 +36,34 @@ export type RemoteFetchResult =
       headers: { 'content-type': string };
     };
 
+/**
+ * Inactive managed-conversation proof reader. Actor and verification-method
+ * identities determine the document URL; arbitrary URLs and a generic cache
+ * bypass are not accepted. The existing authenticated sidecar route must
+ * explicitly qualify this request shape before any production caller is added.
+ */
+export interface ManagedAssertionRead {
+  actorUri: string;
+  verificationMethodUri?: string;
+}
+export interface ManagedAssertionDocument {
+  body: Record<string, unknown>;
+  finalUrl: string;
+  cached: false;
+}
+const MAX_ASSERTION_BYTES = 256 * 1024;
+function exactHttpsIdentity(value: unknown, fragment = false): URL | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    return url.href === value && url.protocol === 'https:' && !url.username && !url.password &&
+      !url.search && (fragment || !url.hash) ? url : null;
+  } catch { return null; }
+}
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
 const isMode = (value: unknown): value is RemoteFetchMode => typeof value === 'string' && MODES.has(value);
 
 export const readRemoteFetchSettings = (env: NodeJS.ProcessEnv = process.env): RemoteFetchSettings => {
@@ -75,6 +103,64 @@ export class SidecarRemoteFetch {
     this.token = token;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
+  }
+
+  /**
+   * Internal, currently unused; rejects old route responses, cache hits,
+   * changed URLs and malformed/oversized documents. No fallback to direct
+   * network reads or to a stale ordinary response. The actual JCS verification
+   * and current owner-root admission check remain distinct later steps.
+   * @param {ManagedAssertionRead} input - Exact remote actor and optional verification-method identity.
+   * @returns {Promise<ManagedAssertionDocument | null>} Fresh document provenance, or null on any refusal.
+   */
+  async fetchManagedAssertionDocument(input: ManagedAssertionRead): Promise<ManagedAssertionDocument | null> {
+    try {
+      if (!this.endpoint || !this.token || !input || !record(input) || !Object.hasOwn(input, 'actorUri') ||
+        !Object.keys(input).every(key => key === 'actorUri' || key === 'verificationMethodUri')) return null;
+      const actor = exactHttpsIdentity(input.actorUri);
+      const verificationMethod = input.verificationMethodUri === undefined ? null : exactHttpsIdentity(input.verificationMethodUri, true);
+      if (!actor || (input.verificationMethodUri !== undefined && (!verificationMethod || verificationMethod.origin !== actor.origin))) return null;
+      const url = new URL(verificationMethod?.href ?? actor.href);
+      url.hash = '';
+      const selector = { actorUri: actor.href, verificationMethodUri: verificationMethod?.href ?? null };
+      const response = await this.fetchImpl(this.endpoint, {
+        method: 'POST', redirect: 'error',
+        headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: url.href, accept: 'application/activity+json', managedAssertionRead: selector
+        }),
+        signal: AbortSignal.timeout(this.timeoutMs)
+      });
+      if (response.status !== 200 || !response.ok || response.redirected) return null;
+      // Bound the actual body before JSON parsing, including responses without
+      // content-length. No raw payload, key data or token appears in logs.
+      const reader = response.body?.getReader();
+      if (!reader) return null;
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      try {
+        for (;;) {
+          // eslint-disable-next-line no-await-in-loop -- a stream has sequential chunks.
+          const read = await reader.read();
+          if (read.done) break;
+          bytes += read.value.byteLength;
+          if (bytes > MAX_ASSERTION_BYTES) {
+            // eslint-disable-next-line no-await-in-loop -- close the capped stream.
+            await reader.cancel(); return null;
+          }
+          chunks.push(read.value);
+        }
+      } finally { reader.releaseLock(); }
+      const payload = record(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes))));
+      const returnedSelector = record(payload?.managedAssertionRead);
+      const body = record(payload?.body);
+      if (!payload || !body || Object.hasOwn(payload, 'text') || payload.cached !== false || payload.finalUrl !== url.href ||
+        !returnedSelector || Object.keys(returnedSelector).length !== 2 ||
+        returnedSelector.actorUri !== selector.actorUri || returnedSelector.verificationMethodUri !== selector.verificationMethodUri ||
+        typeof payload.contentType !== 'string' ||
+        !['application/activity+json', 'application/ld+json'].includes(payload.contentType.split(';')[0]!.trim().toLowerCase())) return null;
+      return { body, finalUrl: url.href, cached: false };
+    } catch { return null; }
   }
 
   /**

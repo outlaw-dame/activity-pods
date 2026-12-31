@@ -120,6 +120,12 @@ export class SqliteRepoStorage extends ReadableBlockstore implements RepoStorage
   }
 }
 
+/**
+ * The index status of an account that is moving in: its repository is being filled and nothing about it has gone on the
+ * firehose. Everyone but this service sees it as `deactivated`.
+ */
+export const IMPORTING_STATUS = 'importing';
+
 /** An open Pod file. */
 export interface RepoHandle {
   did: string;
@@ -135,8 +141,11 @@ export interface RepoStore {
   readonly backend: string;
   /** Whether the DID has a repository file. */
   exists(did: string): boolean;
-  /** Create the DID's directory, `pod.json` and an empty, migrated file (idempotent). */
-  create(did: string, canonicalAccountId: string): PodFileInfo;
+  /**
+   * Create the DID's directory, `pod.json` and an empty, migrated file (idempotent). `status` is the index status a new
+   * entry gets (default `active`); an existing entry keeps its own.
+   */
+  create(did: string, canonicalAccountId: string, status?: string): PodFileInfo;
   /** Run `fn` with the DID's open file; throws RepoNotFound when there is none. */
   use<T>(did: string, fn: (handle: RepoHandle) => Promise<T> | T): Promise<T>;
   /**
@@ -273,7 +282,7 @@ export class SqliteRepoStore implements RepoStore {
     return this.open.size;
   }
 
-  create(did: string, canonicalAccountId: string): PodFileInfo {
+  create(did: string, canonicalAccountId: string, status = 'active'): PodFileInfo {
     this.assertOpen();
     const dir = repoDirFor(this.dir, did);
     if (this.deleting.has(did)) throw repoError('Repository is being deleted', 503, 'RepoBusy', { retryable: true });
@@ -296,10 +305,10 @@ export class SqliteRepoStore implements RepoStore {
     }
     this.shardDb
       .prepare(
-        `INSERT INTO repo (did, vshard, canonical_account_id, status, created_at) VALUES (?, ?, ?, 'active', ?)
+        `INSERT INTO repo (did, vshard, canonical_account_id, status, created_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (did) DO NOTHING`
       )
-      .run(did, vshardOf(did), canonicalAccountId, new Date(this.now()).toISOString());
+      .run(did, vshardOf(did), canonicalAccountId, status, new Date(this.now()).toISOString());
     this.shardDb.prepare('DELETE FROM deleted_repo WHERE did = ?').run(did);
     return this.acquire(did, true).handle.info;
   }
@@ -360,16 +369,19 @@ export class SqliteRepoStore implements RepoStore {
       if (existed) {
         // Remembered first, so the `#account deleted` event (sequenced by the outbox drainer) is never lost. A retry
         // that could not read the file keeps what an earlier attempt remembered.
-        this.shardDb
-          .prepare(
-            `INSERT INTO deleted_repo (did, canonical_account_id, last_rev, last_commit_cid, deleted_at) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (did) DO UPDATE SET
-               canonical_account_id = COALESCE(excluded.canonical_account_id, deleted_repo.canonical_account_id),
-               last_rev = COALESCE(excluded.last_rev, deleted_repo.last_rev),
-               last_commit_cid = COALESCE(excluded.last_commit_cid, deleted_repo.last_commit_cid),
-               deleted_at = excluded.deleted_at`
-          )
-          .run(did, canonicalAccountId, lastRev, lastCid, new Date(this.now()).toISOString());
+        // Except for an account that was still moving in: it lives on at its old server, and nothing was announced here.
+        if (this.indexEntry(did)?.status !== IMPORTING_STATUS) {
+          this.shardDb
+            .prepare(
+              `INSERT INTO deleted_repo (did, canonical_account_id, last_rev, last_commit_cid, deleted_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (did) DO UPDATE SET
+                 canonical_account_id = COALESCE(excluded.canonical_account_id, deleted_repo.canonical_account_id),
+                 last_rev = COALESCE(excluded.last_rev, deleted_repo.last_rev),
+                 last_commit_cid = COALESCE(excluded.last_commit_cid, deleted_repo.last_commit_cid),
+                 deleted_at = excluded.deleted_at`
+            )
+            .run(did, canonicalAccountId, lastRev, lastCid, new Date(this.now()).toISOString());
+        }
         await fs.promises.rm(dir, { recursive: true, force: true });
       }
       this.shardDb.prepare('DELETE FROM repo WHERE did = ?').run(did);

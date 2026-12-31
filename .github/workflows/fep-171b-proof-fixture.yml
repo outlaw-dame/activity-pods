@@ -1,0 +1,27 @@
+name: FEP-171b proof fixture
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/qualification/fep-171b-proof/**'
+      - '.github/workflows/fep-171b-proof-fixture.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: pod-provider/qualification/fep-171b-proof
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: pod-provider/qualification/fep-171b-proof/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test

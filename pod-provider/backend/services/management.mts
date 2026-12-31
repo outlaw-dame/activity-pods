@@ -180,6 +180,11 @@ export const ManagementService = {
           }
         }
 
+        // An account that was still moving in was never announced, so nothing else tells the blob store to forget it.
+        if (this.broker.registry.hasService('atproto-move-in')) {
+          await ctx.call('atproto-move-in.forget', { canonicalAccountId: account.webId });
+        }
+
         // Delete the Pod's ATProto repository first: if its shard is unavailable the deletion stops here, before
         // anything else changed, and can be retried.
         await deleteAccountRepo(this.broker, this.broker, account.webId);
@@ -219,6 +224,24 @@ export const ManagementService = {
               this.logger.warn(
                 `[management] translation key not cleared for a deleted account: ${(error as Error)?.message}`
               )
+            );
+        }
+
+        // Their domains, if they used one for their fediverse address.
+        if (this.broker.registry.hasService('fediverse-address')) {
+          await ctx
+            .call('fediverse-address.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(`[management] own domains not cleared for a deleted account: ${(error as Error)?.message}`)
+            );
+        }
+
+        // Where bringing in their old posts stands.
+        if (this.broker.registry.hasService('old-posts')) {
+          await ctx
+            .call('old-posts.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(`[management] old posts not cleared for a deleted account: ${(error as Error)?.message}`)
             );
         }
 

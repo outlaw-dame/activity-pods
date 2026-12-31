@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<!DOCTYPE Configure PUBLIC "-//Jetty//Configure//EN" "http://www.eclipse.org/jetty/configure_9_3.dtd">
+<!-- Disposable mirror-proof configuration only. Preserve Fuseki 3.17's
+  stock HTTP settings, and explicitly add Jetty's JVM shutdown hook and bounded
+  grace. The stock image does not load this configuration; this is not a
+  deployment change or a claim of stock-image graceful shutdown. -->
+<Configure id="Fuseki" class="org.eclipse.jetty.server.Server">
+  <Set name="stopAtShutdown">true</Set>
+  <Set name="stopTimeout">20000</Set>
+  <Call name="addConnector">
+    <Arg>
+      <New id="httpConnector" class="org.eclipse.jetty.server.ServerConnector">
+        <Arg name="server"><Ref refid="Fuseki" /></Arg>
+        <Arg name="factories">
+          <Array type="org.eclipse.jetty.server.ConnectionFactory">
+            <Item>
+              <New class="org.eclipse.jetty.server.HttpConnectionFactory">
+                <Arg name="config">
+                  <New id="httpConfig" class="org.eclipse.jetty.server.HttpConfiguration">
+                    <Set name="outputBufferSize">5242880</Set>
+                    <Set name="requestHeaderSize">524288</Set>
+                    <Set name="sendServerVersion">false</Set>
+                  </New>
+                </Arg>
+              </New>
+            </Item>
+          </Array>
+        </Arg>
+        <Set name="port"><Property name="jetty.port" default="3030" /></Set>
+      </New>
+    </Arg>
+  </Call>
+</Configure>

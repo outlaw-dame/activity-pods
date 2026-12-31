@@ -36,6 +36,7 @@ import {
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
 import { SPACE_MAC_PROFILES, SpaceMacRequestError, spaceMacHeaders } from '../lib/atproto-space-mac.mts';
 import type { SpaceMacCommit, SpaceMacProfile } from '../lib/atproto-space-mac.mts';
+import { MOVING_IN_STATUS } from '../lib/atproto-move-in.mts';
 import { validatePlcAuditLog } from '../lib/atproto-plc-log.mts';
 import type { PlcLogState } from '../lib/atproto-plc-log.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
@@ -52,6 +53,10 @@ import {
   signRsaSignature2017
 } from '../lib/ld-signature.mts';
 import type { DocumentLoader } from '../lib/ld-signature.mts';
+import { signStoredPublicRootCreateProof } from '../lib/activitypub-stored-create-proof.mts';
+import type { StoredPublicCreateProofResult } from '../lib/activitypub-stored-create-proof.mts';
+import { qualifyRootCreateAdmission, readRootCreateAdmission } from '../lib/activitypub-root-admission-receipt.mts';
+import type { RootAdmissionResult } from '../lib/activitypub-root-admission-receipt.mts';
 
 // dotenv-flow is CommonJS. None of the modules imported above reads the environment when it loads; the settings
 // below do, so .env* is loaded before them.
@@ -911,7 +916,9 @@ export const SigningService = {
 
         const { canonicalAccountId, did, unsignedCommitBytesBase64, rev } = ctx.params;
 
-        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        // An account that is moving in has its imported repository signed with its key here before it is active.
+        if (binding.status !== MOVING_IN_STATUS) this._assertBindingStatus(binding, 'active');
         if (!binding.atSigningKeyRef) {
           throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
             canonicalAccountId
@@ -1910,6 +1917,43 @@ export const SigningService = {
       }
 
       return { ok: true, account, actor };
+    },
+
+    /**
+     * Inactive stored-public-Create JCS proof qualification. This is a local
+     * method, not a Moleculer action or route, and has no delivering caller.
+     * Never accept an arbitrary activity or private key from the sidecar.
+     */
+    async _signStoredPublicRootCreateProof(
+      this: SigningThis, ctx: SigningContext, actorUri: string, rootUri: string, activityUri: string
+    ): Promise<StoredPublicCreateProofResult> {
+      const authority = await this._validateLocalActor(ctx, actorUri);
+      if (!authority.ok) return { ok: false, error: 'NOT_AUTHORIZED', retryable: authority.retryable === true };
+      return signStoredPublicRootCreateProof(ctx, {
+        actorUri, rootUri, activityUri, account: authority.account, baseUrl: process.env.SEMAPPS_HOME_URL
+      });
+    },
+
+    /** Inactive local receipt qualification; never an action or admission emitter. */
+    async _qualifyRootCreateAdmission(
+      this: SigningThis, ctx: SigningContext, actorUri: string, rootUri: string, activityUri: string
+    ): Promise<RootAdmissionResult> {
+      const authority = await this._validateLocalActor(ctx, actorUri);
+      if (!authority.ok) return { ok: false, error: 'NOT_AUTHORIZED', retryable: authority.retryable === true };
+      return qualifyRootCreateAdmission(ctx, {
+        actorUri, rootUri, activityUri, account: authority.account, baseUrl: process.env.SEMAPPS_HOME_URL
+      });
+    },
+
+    /** Historical receipt read, still owner-account scoped; no delivery permission. */
+    async _readRootCreateAdmission(
+      this: SigningThis, ctx: SigningContext, actorUri: string, rootUri: string, activityUri: string
+    ) {
+      const authority = await this._validateLocalActor(ctx, actorUri);
+      if (!authority.ok) return null;
+      return readRootCreateAdmission(ctx, {
+        actorUri, rootUri, activityUri, account: authority.account, baseUrl: process.env.SEMAPPS_HOME_URL
+      });
     },
 
     /**

@@ -322,10 +322,12 @@ export default {
       export: 'すべてのデータを書き出す',
       delete: 'Podを削除',
       developer_mode: '開発者モード',
+      own_domain: '自分のドメイン',
+      own_domain_description: '自分のドメインをBlueskyやFediverseで使う',
       atproto_identity: 'ATProtoアイデンティティ',
       atproto_identity_description: 'DIDの鍵と最近の変更',
       move_account_here: 'ここにアカウントを引っ越す',
-      move_account_here_description: '別のFediverseアカウントからフォロワーを移します',
+      move_account_here_description: 'Blueskyのアカウント、または別のFediverseアカウントのフォロワーを移します',
       mastodon_import: 'Mastodonから読み込む',
       mastodon_import_description:
         '書き出したCSVから、フォロー、ブロック、ミュート、ブロックしたドメインを読み込みます',
@@ -553,6 +555,49 @@ export default {
       export_failed: '書き出しに失敗しました: %{error}',
       profile_metadata_verification_summary: '%{total}件中%{verified}件のリンクを確認済み'
     },
+    own_domain: {
+      title: '自分のドメイン',
+      intro:
+        '自分のドメインがあれば、それであなたを見つけてもらえます。フォロワー、投稿、データはそのままで、このサーバーの名前も引き続き使えます。',
+      domain: '自分のドメイン',
+      check: 'ドメインを確認',
+      copy: 'コピー',
+      copied: 'コピーしました',
+      handle: {
+        title: 'BlueskyなどのATProtoアプリ',
+        intro: 'あなたのハンドルです。ドメインにDNSレコードが1つ必要です。'
+      },
+      fediverse: {
+        title: 'MastodonなどのFediverse',
+        intro:
+          'あなたのアドレスです。1つのパスをこのサーバーに転送するサイトがドメインに必要です。このサーバーのアドレスを表示し続けるサーバーもあります。'
+      },
+      add_record: 'ドメインの管理画面でこのレコードを追加してください。',
+      record_name: '名前（ドメインより前の部分だけを入力するサービスもあります）',
+      record_type: '種類',
+      record_value: '値',
+      no_dns: 'DNSを変更できない場合は、サイトにファイルを置いてください',
+      file_address: 'ファイルのアドレス',
+      file_content: 'ファイルの内容',
+      add_redirect: 'サイトにこのリダイレクトを追加し、「?」以降をそのまま引き継ぐようにしてください。',
+      redirect_from: '転送元',
+      redirect_to: '転送先',
+      looking: '数秒ごとに確認しています。変更の反映には数分、場合によってはそれ以上かかります。',
+      ready: '%{domain}はあなたのアカウントにつながっています。',
+      use: '@%{name}を使う',
+      go_back: '@%{name}に戻す',
+      changed: 'ここでの名前は@%{name}になりました。ほかの人に表示されるまで少しかかることがあります。',
+      pending:
+        'IDのディレクトリが応答しないため、@%{name}への変更はまだ完了していません。引き続き試みます。それまで名前は変わりません。',
+      failed: '何も変更されませんでした: %{error}',
+      problem: {
+        invalid: '%{domain}は使えません。',
+        not_found: '%{domain}はまだあなたのアカウントにつながっていません。',
+        another_account: '%{domain}は別のアカウントにつながっています。今の設定をこれに置き換えてください。',
+        several_records: '%{domain}には複数のアカウントのレコードがあります。これだけを残してください。',
+        unreachable: '今は%{domain}に接続できません。引き続き確認します。'
+      }
+    },
     atproto_identity: {
       title: 'ATProtoアイデンティティ',
       intro:
@@ -577,7 +622,89 @@ export default {
       signed_by_other: '別のキーで署名',
       notices: '通知'
     },
+    move_in: {
+      title: 'Blueskyのアカウントを引っ越す',
+      subtitle: 'ID、フォロワー、投稿はそのまま残ります。ほかのATProtoサーバーのアカウントも引っ越せます。',
+      point_new_pod: 'あなたのアカウントをもとに、新しいPodをここに作ります。',
+      point_email:
+        '最後に、古いサーバーからコードがメールで届きます。先に、そのサーバーでメールアドレスが確認済みで、受信できることを確かめてください。',
+      point_old:
+        '引っ越しは古いサーバーのページで承認するため、そこでのパスワードが私たちに見えることはありません。古いアカウントは停止されるだけで、削除されません。',
+      handle: '現在のハンドル',
+      handle_help: '例：you.bsky.social',
+      continue: 'サーバーに進む',
+      start_fresh: '新しいアカウントを作成する',
+      bring_link: 'Blueskyのアカウントをお持ちですか？ここに引っ越せます',
+      bringing: '@%{handle}をここに引っ越します',
+      keeps_handle: 'ハンドルは変わりません。',
+      new_handle: 'ハンドルは、このサーバーでの新しいユーザー名になります。フォロワーはそのままです。',
+      confirm_email_first:
+        '古いサーバーで、メールアドレスが確認されていません。先に確認しないと、引っ越しを完了するコードが届きません。',
+      card_title: 'ATProtoのアカウント（Blueskyなど）',
+      card_none:
+        'このPodには独自のATProto IDがあります。別のATProtoアカウントを引っ越すには、ログアウトして、登録時に「Blueskyのアカウントを引っ越す」を選んでください。アカウントごとに1つのPodができます。',
+      card_names: '%{old}は%{handle}になります',
+      sign_in_again: '%{server}にもう一度ログイン',
+      sign_in_again_unnamed: '古いサーバーにもう一度ログイン',
+      copying:
+        '投稿、画像、設定をコピーしています。このページを閉じてもかまいません。古いアカウントはまだ何も変わりません。',
+      finishing: 'IDをここに移しています。通常は1〜2分で終わります。',
+      copied: 'コピー済み：記録%{records}件、画像と動画%{media}件。',
+      needs_code: 'すべてコピーしました。完了するには、%{server}からメールで届くコードをここに入力します。',
+      no_way_back: 'コードを入力すると、IDがここに移り、古いアカウントは停止されます。簡単には元に戻せません。',
+      media_missing: 'まだコピーできていない画像や動画が%{count}件あります。',
+      send_code: 'コードをメールで受け取る',
+      send_code_again: '新しいコードを送る',
+      code: 'メールに書かれたコード',
+      finish: '引っ越しを完了する',
+      stop: '引っ越しをやめる',
+      stopped: '引っ越しをやめました。古いアカウントはこれまでどおり使えます。',
+      go_on: '引っ越しを続ける',
+      done: 'アカウントはここに移りました。新しい名前は@%{handle}です。',
+      done_apps:
+        'アプリにもう一度ログインしてください。ホスティングプロバイダーは「カスタム」を選び、%{server}と入力します。',
+      done_keys: '以前に追加した鍵も含めて、IDの鍵を見る',
+      old_off: '%{server}の古いアカウントは停止されています。',
+      old_on: '%{server}の古いアカウントはまだ有効です。',
+      turn_off_old: 'それでも古いアカウントを停止する',
+      problem: {
+        sign_in_again: '古いサーバーでのログインが切れました。続けるには、もう一度ログインしてください。',
+        permission_missing:
+          '引っ越しには、古いサーバーが確認するすべての許可が必要です。もう一度ログインして承認してください。',
+        old_server_unavailable: '古いサーバーが応答していません。引き続き試します。',
+        old_server_refused: '古いサーバーが引っ越しの手順を拒否しました。',
+        code_wrong: 'コードが間違っているか、期限が切れています。新しいコードを受け取ってください。',
+        identity_changed: 'その間にIDが変更されました。新しいコードを受け取ってください。',
+        repository_unusable: '古いサーバーにある投稿のコピーを読み取れませんでした。',
+        unknown_handle: 'このハンドルのアカウントはありません。つづりを確認してください。',
+        not_approved: 'サーバーで引っ越しが承認されませんでした。',
+        start_again: 'このログインは終了しました。最初からやり直してください。',
+        already_here: 'このアカウントのPodはすでにここにあります。そちらにログインしてください。',
+        another_account: '別のアカウントでログインしました。引っ越し中のアカウントを使ってください。',
+        too_many_tries: '試行回数が多すぎます。しばらく待ってからやり直してください。',
+        off: '現在、ここへの引っ越しは受け付けていません。',
+        busy: '引っ越しの処理中です。少し待ってからやり直してください。',
+        failed_here: 'ここで問題が発生しました。数分後にやり直してください。'
+      }
+    },
+    old_posts: {
+      title: '以前の投稿を取り込む',
+      intro:
+        '以前のアカウントの公開投稿を、元の日付のままこのプロフィールに追加できます。通知は送られません。画像と動画も 1 件 40 MB までコピーされます。それより大きいものは以前のサーバーに残ります。アンケートは取り込まれません。',
+      start: '投稿を取り込む',
+      again: 'ほかの投稿を探す',
+      stop: '停止',
+      reading: '以前の投稿を読み込んでいます: これまでに %{found} 件。',
+      adding: '投稿を追加しています: %{found} 件中 %{added} 件。このページは閉じてもかまいません。',
+      done: '完了: %{found} 件中 %{added} 件を取り込みました。',
+      stopped: '停止しました。%{added} 件を取り込みました。',
+      failed: '完了できませんでした。%{added} 件を取り込みました。もう一度開始できます。',
+      left_out: '%{count} 件は取り込まれませんでした（アンケート、空の投稿、追加できなかった投稿）。',
+      not_proven:
+        '以前のアカウントに、まだこのアカウントが登録されていません。以前のサーバーでこのアカウントに引っ越すか、自分の別アカウントとして追加してから、もう一度お試しください。'
+    },
     fediverse_move: {
+      section: 'Fediverseのアカウント（Mastodonなど）',
       title: 'ここにアカウントを引っ越す',
       intro:
         '別のFediverseアカウント（Mastodonなど）から引っ越すには、まず下で古いアカウントをこのアカウントのエイリアスとして追加します。次に、古いサーバーでアカウントの引っ越し設定（「別のアカウントに引っ越す」）を開き、このアカウントを入力して「フォロワーを引き継ぐ」を押します。フォロワーは自動的にこのアカウントをフォローします。',
@@ -874,6 +1001,7 @@ export default {
       home: 'ようこそ - %{appName}',
       login: 'サインイン - %{appName}',
       signup: 'アカウントを作成 - %{appName}',
+      move_in: '登録：アカウントを引っ越す - %{appName}',
       applications: 'マイアプリ - %{appName}',
       settings: '設定 - %{appName}',
       network: 'マイネットワーク - %{appName}',

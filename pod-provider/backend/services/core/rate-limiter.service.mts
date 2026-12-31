@@ -102,6 +102,12 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   atproto_plc_submit: { windowSec: 3_600, max: 10 }, // 10 submissions / user / hour
   // Each one reads the DID's audit log from the PLC directory, which rate-limits this provider as a whole.
   atproto_identity_status: { windowSec: 3_600, max: 120 }, // 120 identity status reads / user / hour
+  // Handles on a domain of one's own (services/core/atproto-handle.service.mts). The page looks again by itself.
+  atproto_handle_check: { windowSec: 3_600, max: 400 }, // 400 looks at a domain / user / hour
+  atproto_handle_change: { windowSec: 3_600, max: 10 }, // 10 handle changes / user / hour
+  // The same for the fediverse address (services/fediverse-address.service.mts). A change writes to every follower.
+  fediverse_address_check: { windowSec: 3_600, max: 400 }, // 400 looks at a domain / user / hour
+  fediverse_address_change: { windowSec: 86_400, max: 10 }, // 10 address changes / user / day
   // Starter packs (services/starter-packs.service.mts): each write rewrites a pack and may write in members' Pods.
   starter_pack_write: { windowSec: 3_600, max: 300 }, // 300 starter pack changes / user / hour
   // Feature requests from one server to one account: a server cannot fill an account's requests or its fetches.
@@ -120,7 +126,12 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Reports (lib/moderation-reports.mts): each is a case for the moderators, and may go to another server.
   report_create: { windowSec: 3_600, max: 30 }, // 30 reports / user / hour
   // Private feeds (services/custom-feeds.service.mts): each change writes one feed.
-  custom_feed_write: { windowSec: 3_600, max: 300 } // 300 feed changes / user / hour
+  custom_feed_write: { windowSec: 3_600, max: 300 }, // 300 feed changes / user / hour
+  // Old fediverse posts (services/old-posts.service.mts): each start reads the old account's whole outbox again.
+  old_posts_start: { windowSec: 86_400, max: 20 }, // 20 starts / user / day
+  // Accounts that move here (services/core/atproto-move-in.service.mts): a start asks servers of someone's choosing.
+  move_in_start: { windowSec: 3_600, max: 30 }, // 30 sign-ins at old servers started / address / hour
+  move_in_step: { windowSec: 3_600, max: 60 } // 60 steps of a move / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

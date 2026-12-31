@@ -1230,10 +1230,10 @@ export function viewFromRemoteResult(body: unknown, requested: string): StarterP
   const curator = memberId(pack.curator);
   const name = text(pack.name, 300);
   const uri = pack.uri === requested ? requested : normalizePackAddress(pack.uri, null);
-  // Only bsky.app has pages for Bluesky packs.
+  // Only bsky.app has pages for Bluesky packs, with short links at go.bsky.app.
   const byPage =
     source === 'atproto'
-      ? requested.startsWith('https://bsky.app/')
+      ? /^https:\/\/(?:go\.)?bsky\.app\//u.test(requested)
       : requested.startsWith('https://') && uri?.startsWith('https://') === true;
   if (!source || !uri || (uri !== requested && !byPage) || !curator || !name) {
     throw new StarterPackViewError('unavailable');

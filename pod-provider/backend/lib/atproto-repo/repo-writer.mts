@@ -17,6 +17,9 @@
  * A crash before step 4 commits leaves nothing behind; after it, the commit and its outbox row are both there.
  *
  * Account events (`emitIdentity`, `setAccountStatus`) go through the same outbox, so a DID's frames keep their order.
+ * An account that moves here from another server (`beginImport`, `importRepo`, `activateRepo`) is filled quietly: it has
+ * the index status `importing`, takes no writes and puts nothing on the firehose until it is activated. Its records came
+ * with it, so they are never sequenced as new ones: activation announces the repository as a whole, with a `#sync`.
  * The sync reads of Phase 3 are here too: `listRepos` and `getRepoStatus` (shard index) and `getRecordProof` (the
  * reference PDS's `sync.getRecord` CAR: signed commit, MST path nodes, record block).
  */
@@ -27,15 +30,25 @@ import { verifySignature } from '@atproto/crypto';
 import type { Keypair } from '@atproto/crypto';
 import { decode, encode } from '@atproto/lex-cbor';
 import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
-import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
+import { cidForCbor, enumBlobRefs, getBlobCid, getBlobCidString, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
-import { def, getRecords, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
+import { def, getRecords, Repo, signCommit, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
 import { readRepoStar, readSpaceMetaStar, writeRepoStar, writeSpaceMetaStar } from '@atproto/space';
 import type { RecordWriteOp } from '@atproto/repo';
 import { isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
 import { assertRepoDid, repoError } from './repo-paths.mts';
 import { ACCOUNT_STATUSES } from './sequencer.mts';
-import { SqliteRepoStorage } from './sqlite-repo-store.mts';
+import {
+  clearRepository,
+  copyStaged,
+  decodeRecord,
+  DEFAULT_MAX_IMPORT_BYTES,
+  dropStaging,
+  readStagedCommit,
+  stageCar,
+  walkStaged
+} from './repo-import.mts';
+import { IMPORTING_STATUS, SqliteRepoStorage } from './sqlite-repo-store.mts';
 import type { RepoHead, RepoStore } from './sqlite-repo-store.mts';
 import type { Database } from './repo-schema.mts';
 import {
@@ -73,6 +86,8 @@ const ONE_PER_SUBJECT = new Set([
   'app.bsky.feed.like',
   'app.bsky.feed.repost'
 ]);
+/** How far ahead of this clock another server's revision may be and still count. */
+const MAX_REV_SKEW_MS = 5 * 60 * 1000;
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Signs commits with the DID's commit key, which only the signing service holds. */
@@ -157,6 +172,9 @@ export interface RepoWriterOptions {
   /** Whether this process owns the DID's vshard; a DID of another shard is refused with 503. */
   ownsDid?: (did: string) => boolean;
   maxConcurrentStreams?: number;
+  /** Repositories taken in at once (default 2) and bytes of one, at most (default 1 GiB). */
+  maxConcurrentImports?: number;
+  maxImportBytes?: number;
   streamPageSize?: number;
   streamMaxMs?: number;
   now?: () => number;
@@ -345,6 +363,9 @@ export class RepoWriter {
   private readonly faultInjection?: (stage: FaultStage) => void;
   private readonly didKeys = new Map<string, string>();
   private openStreams = 0;
+  private readonly maxConcurrentImports: number;
+  private readonly maxImportBytes: number;
+  private openImports = 0;
   /** Set after construction by the service, once the drainer exists. */
   events: WriterEvents;
 
@@ -354,6 +375,8 @@ export class RepoWriter {
     this.ownsDid = options.ownsDid ?? (() => true);
     this.maxConcurrentStreams = options.maxConcurrentStreams ?? 32;
     this.streamPageSize = options.streamPageSize ?? 500;
+    this.maxConcurrentImports = options.maxConcurrentImports ?? 2;
+    this.maxImportBytes = options.maxImportBytes ?? DEFAULT_MAX_IMPORT_BYTES;
     this.streamMaxMs = options.streamMaxMs ?? 10 * 60 * 1000;
     this.now = options.now ?? Date.now;
     this.faultInjection = options.faultInjection;
@@ -412,6 +435,7 @@ export class RepoWriter {
       invalid('canonicalAccountId is required');
     }
     const created = await this.mutex.run(did, async () => {
+      this.assertNotImporting(did);
       this.store.create(did, input.canonicalAccountId);
       return this.store.use(did, async handle => {
         const existing = handle.storage.head();
@@ -495,6 +519,7 @@ export class RepoWriter {
           const replay = this.readReceipt(handle.db, key, hash);
           if (replay) return replay;
         }
+        this.assertNotImporting(did);
         const head = handle.storage.head();
         if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
         if (input.swapCommit !== undefined && input.swapCommit !== head.cid) {
@@ -605,6 +630,232 @@ export class RepoWriter {
         return result;
       })
     );
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Moving in from another server
+  // ---------------------------------------------------------------------------------------------------------------
+
+  private assertNotImporting(did: string) {
+    if (this.store.indexEntry(did)?.status === IMPORTING_STATUS) {
+      throw repoError('The account is still moving in', 409, 'AccountDeactivated');
+    }
+  }
+
+  /**
+   * Make room for an account that moves here with its DID: a file with no commit yet, announced to nobody. Idempotent.
+   * An account that is active here is refused. One that left (deactivated) keeps what it has until `importRepo`.
+   */
+  async beginImport(input: { did: string; canonicalAccountId: string }) {
+    const did = this.checkDid(input?.did);
+    if (typeof input.canonicalAccountId !== 'string' || !input.canonicalAccountId) {
+      invalid('canonicalAccountId is required');
+    }
+    return this.mutex.run(did, async () => {
+      this.assertImportable(did);
+      const left = this.store.indexEntry(did);
+      if (left?.status === IMPORTING_STATUS && left.canonicalAccountId !== input.canonicalAccountId) {
+        // From a sign-up that failed: nothing in it was ever announced.
+        await this.store.delete(did);
+        this.didKeys.delete(did);
+      }
+      this.store.create(did, input.canonicalAccountId, IMPORTING_STATUS);
+      // An account that comes back has an entry already, which create() leaves alone.
+      this.store.setIndexStatus(did, IMPORTING_STATUS);
+      return { did, importing: true };
+    });
+  }
+
+  private assertImportable(did: string) {
+    const status = this.store.indexEntry(did)?.status;
+    if (status === undefined || status === IMPORTING_STATUS || status === 'deactivated') return;
+    if (status === 'active') throw repoError('The account is already active here', 409, 'RepoAlreadyExists');
+    throw repoError(`The account is ${status}`, 403, 'AccountUnavailable');
+  }
+
+  /**
+   * com.atproto.repo.importRepo: make the CAR's repository this account's own (repo-import.mts). The whole repository is
+   * checked first; only then does it replace what an earlier import left. Every record is kept as it is, under a new
+   * commit signed with the account's key here, whose revision is after the old server's. `signingKey` (a did:key) is the
+   * key the old server signs with; when it is given, the CAR's commit must verify against it.
+   *
+   * An import that stops half-way leaves a repository without a head, which cannot be activated: import it again.
+   */
+  async importRepo(input: { did: string; car: AsyncIterable<Uint8Array>; signingKey?: string }) {
+    const did = this.checkDid(input?.did);
+    if (this.openImports >= this.maxConcurrentImports) {
+      throw repoError('Too many repository imports in progress', 503, 'RepoBusy', { retryable: true });
+    }
+    this.openImports += 1;
+    try {
+      return await this.mutex.run(did, () =>
+        this.store.use(did, async handle => {
+          this.assertImportable(did);
+          const { db } = handle;
+          try {
+            const root = await stageCar(db, input.car, this.maxImportBytes);
+            const source = readStagedCommit(db, root);
+            if (source.did !== did) invalid('The repository belongs to another account');
+            if (
+              input.signingKey !== undefined &&
+              !(await verifyCommitSig(source.commit as unknown as Parameters<typeof verifyCommitSig>[0], input.signingKey))
+            ) {
+              invalid('The signature of the repository does not verify');
+            }
+            for await (const step of walkStaged(db, source.data)) if (step.kind === 'record') decodeRecord(step);
+
+            const rev = this.nextRev(source.rev, handle.storage.head()?.rev);
+            const commit = await this.signedCommit(did, handle.info.canonicalAccountId, source.data, rev);
+            const time = new Date(this.now()).toISOString();
+            this.store.setIndexStatus(did, IMPORTING_STATUS);
+            db.prepare('DELETE FROM repo_root WHERE did = ?').run(did);
+            await clearRepository(db);
+            const records = await copyStaged(db, {
+              did,
+              data: source.data,
+              rev,
+              time,
+              // Records from Bluesky's first months name their pictures the old way ({cid, mimeType}), or with no size.
+              blobCids: record =>
+                Array.from(enumBlobRefs(record, { allowLegacy: true, strict: false }), blob => getBlobCidString(blob))
+            });
+            db.transaction(() => {
+              this.insertBlocks(db, commit.blocks, rev);
+              db.prepare('INSERT INTO repo_root (did, cid, data_cid, rev, indexed_at) VALUES (?, ?, ?, ?, ?)').run(
+                did,
+                commit.cid.toString(),
+                source.data.toString(),
+                rev,
+                time
+              );
+            }).immediate();
+            return { did, cid: commit.cid.toString(), rev, records };
+          } finally {
+            dropStaging(db);
+          }
+        })
+      );
+    } finally {
+      this.openImports -= 1;
+    }
+  }
+
+  /** A revision after each of `earlier`. One from a clock far ahead is passed over: relays refused it as well. */
+  private nextRev(...earlier: (string | null | undefined)[]): string {
+    let latest: string | undefined;
+    const limit = (this.now() + MAX_REV_SKEW_MS) * 1000;
+    for (const rev of earlier) {
+      if (!rev || !isValidTid(rev) || new TID(rev).timestamp() > limit) continue;
+      if (!latest || rev > latest) latest = rev;
+    }
+    return TID.nextStr(latest);
+  }
+
+  /** A signed commit over an existing tree. */
+  private async signedCommit(did: string, canonicalAccountId: string, data: Cid, rev: string) {
+    const keypair = await this.keypairFor(did, canonicalAccountId);
+    const commit = await signCommit({ did, version: 3, data, rev, prev: null } as Parameters<typeof signCommit>[0], keypair);
+    const blocks = new BlockMap();
+    const cid = await blocks.add(commit as unknown as LexValue);
+    return { cid, blocks };
+  }
+
+  /**
+   * com.atproto.server.activateAccount for an account that moved in: a fresh commit over the imported tree (its revision
+   * is after anything the old server signed meanwhile), then `#identity`, `#account` and a `#sync` at that commit, from
+   * which relays and AppViews read the repository again. Nothing is announced as a new record. An account that was only
+   * deactivated comes back the same way; for an active one nothing happens.
+   *
+   * Call it once the DID document names this server and this server's key: until then relays refuse these events.
+   */
+  async activateRepo(input: { did: string; handle?: string }) {
+    const did = this.checkDid(input?.did);
+    if (input.handle !== undefined && (typeof input.handle !== 'string' || !input.handle)) {
+      invalid('handle must be a string');
+    }
+    return this.mutex.run(did, () =>
+      this.store.use(did, async handle => {
+        const { db } = handle;
+        const head = handle.storage.head();
+        if (this.store.indexEntry(did)?.status === 'active') {
+          if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+          return { did, activated: false, cid: head.cid, rev: head.rev };
+        }
+        this.assertImportable(did);
+        if (!head) throw repoError('The repository has not been imported yet', 409, 'RepoNotFound');
+        const data = parseCid(head.dataCid);
+        // Left behind when the process stopped during an import.
+        dropStaging(db);
+        // The key may have been read before the move: ask for it again.
+        this.forgetKey(did);
+        const rev = this.nextRev(head.rev);
+        const commit = await this.signedCommit(did, handle.info.canonicalAccountId, data, rev);
+        const cid = commit.cid.toString();
+        const carBytes = await blocksToCarFile(commit.cid, commit.blocks);
+        const time = new Date(this.now()).toISOString();
+        const identity: Record<string, LexValue> = { did, time };
+        if (input.handle) identity.handle = input.handle.toLowerCase();
+        this.store.markPending(did);
+        db.transaction(() => {
+          const swapped = db
+            .prepare('UPDATE repo_root SET cid = ?, rev = ?, indexed_at = ? WHERE did = ? AND cid = ?')
+            .run(cid, rev, time, did, head.cid);
+          if (swapped.changes !== 1) throw repoError('Repository head moved during the commit', 409, 'InvalidSwap');
+          this.insertBlocks(db, commit.blocks, rev);
+          db.prepare('DELETE FROM repo_block WHERE cid = ?').run(head.cid);
+          this.insertOutbox(db, '#identity', rev, null, identity, { did });
+          this.insertOutbox(db, '#account', rev, null, { did, time, active: true }, { did });
+          this.insertOutbox(db, '#sync', rev, cid, { did, rev, blocks: carBytes, time }, { did, rev, commit: cid });
+        }).immediate();
+        // After the events are safely queued: a crash in between announces the account once more, never not at all.
+        this.store.setIndexStatus(did, 'active');
+        this.committed(did);
+        return { did, activated: true, cid, rev };
+      })
+    );
+  }
+
+  /** The repository's part of com.atproto.server.checkAccountStatus. */
+  async getImportState(input: { did: string }) {
+    const did = this.checkDid(input?.did);
+    const entry = this.store.indexEntry(did);
+    if (!entry) throw repoError('Repository not found', 404, 'RepoNotFound');
+    return this.store.use(did, handle => {
+      const head = handle.storage.head();
+      const count = (sql: string) => (handle.db.prepare(sql).get() as { n: number }).n;
+      return {
+        did,
+        activated: entry.status === 'active',
+        importing: entry.status === IMPORTING_STATUS,
+        repoCommit: head?.cid ?? null,
+        repoRev: head?.rev ?? null,
+        // Before a head there may be parts of an import that stopped: they count for nothing.
+        repoBlocks: head ? count('SELECT count(*) AS n FROM repo_block') : 0,
+        indexedRecords: head ? count('SELECT count(*) AS n FROM record') : 0,
+        expectedBlobs: head ? count('SELECT count(DISTINCT blob_cid) AS n FROM record_blob') : 0
+      };
+    });
+  }
+
+  /** The blobs the records name, each with every record naming it, by CID after `cursor` (for a move here). */
+  async listRecordBlobs(input: { did: string; limit?: number; cursor?: string }) {
+    const did = this.checkDid(input?.did);
+    const limit = Math.min(1000, Math.max(1, Math.floor(Number(input.limit ?? 500)) || 500));
+    if (input.cursor !== undefined && (typeof input.cursor !== 'string' || input.cursor.length > 200)) {
+      invalid('Invalid cursor');
+    }
+    return this.store.use(did, handle => {
+      if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
+      const rows = handle.db
+        .prepare(
+          `SELECT blob_cid, json_group_array(record_uri) AS record_uris FROM record_blob
+           WHERE blob_cid > ? GROUP BY blob_cid ORDER BY blob_cid LIMIT ?`
+        )
+        .all(input.cursor ?? '', limit) as { blob_cid: string; record_uris: string }[];
+      const blobs = rows.map(row => ({ cid: row.blob_cid, recordUris: (JSON.parse(row.record_uris) as string[]).sort() }));
+      const last = rows[rows.length - 1];
+      return rows.length === limit && last ? { blobs, cursor: last.blob_cid } : { blobs };
+    });
   }
 
   private readReceipt(db: Database, key: string, hash: string): ApplyWritesResult | null {
@@ -1549,6 +1800,8 @@ export class RepoWriter {
     return this.mutex.run(did, () =>
       this.store.use(did, handle => {
         const head = handle.storage.head();
+        // Its identity is announced when it is activated.
+        if (this.store.indexEntry(did)?.status === IMPORTING_STATUS) return { did, queued: null };
         if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
         const time = new Date(this.now()).toISOString();
         const body: Record<string, LexValue> = { did, time };
@@ -1576,6 +1829,8 @@ export class RepoWriter {
     }
     return this.mutex.run(did, () =>
       this.store.use(did, handle => {
+        // Only activateRepo ends a move in.
+        this.assertNotImporting(did);
         const head = handle.storage.head();
         if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
         const time = new Date(this.now()).toISOString();
@@ -1611,7 +1866,7 @@ export class RepoWriter {
     const entries = this.store.listIndex({ limit, after: input.cursor || undefined });
     const repos: ListedRepo[] = [];
     for (const entry of entries) {
-      if (!this.ownsDid(entry.did)) continue;
+      if (!this.ownsDid(entry.did) || entry.status === IMPORTING_STATUS) continue;
       let head: RepoHead | null = null;
       try {
         head = await this.store.use(entry.did, handle => handle.storage.head());

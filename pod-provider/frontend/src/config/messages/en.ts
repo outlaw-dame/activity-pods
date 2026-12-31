@@ -321,10 +321,12 @@ export default {
       export: 'Export all my data',
       delete: 'Delete my Pod',
       developer_mode: 'Developer mode',
+      own_domain: 'Your own domain',
+      own_domain_description: 'Use a domain you own in Bluesky and on the fediverse',
       atproto_identity: 'ATProto identity',
       atproto_identity_description: 'The keys of your DID and the recent changes to it',
       move_account_here: 'Move an account here',
-      move_account_here_description: 'Bring your followers from another Fediverse account',
+      move_account_here_description: 'Bring over a Bluesky account, or your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
       mastodon_import_description: 'Follows, blocks, mutes and blocked domains from CSV exports',
       moderation: 'Moderation',
@@ -552,6 +554,49 @@ export default {
       export_failed: 'The export failed: %{error}',
       profile_metadata_verification_summary: '%{verified} of %{total} links verified'
     },
+    own_domain: {
+      title: 'Your own domain',
+      intro:
+        'If you own a domain, people can find you by it. Your followers, posts and data stay as they are, and the names this server gave you go on working.',
+      domain: 'Your domain',
+      check: 'Check domain',
+      copy: 'Copy',
+      copied: 'Copied',
+      handle: {
+        title: 'On Bluesky and other ATProto apps',
+        intro: 'Your handle. The domain needs one DNS record.'
+      },
+      fediverse: {
+        title: 'On Mastodon and the rest of the fediverse',
+        intro:
+          'Your address. The domain needs a website that sends one path to this server. Some servers go on showing the address of this server.'
+      },
+      add_record: 'Add this record where you manage the domain.',
+      record_name: 'Name (some providers want only the part before your domain)',
+      record_type: 'Type',
+      record_value: 'Value',
+      no_dns: 'No access to the DNS? Put a file on the website instead',
+      file_address: 'Address of the file',
+      file_content: 'Content of the file',
+      add_redirect: 'Add this redirect to your website, and have it keep what follows the question mark.',
+      redirect_from: 'From',
+      redirect_to: 'To',
+      looking: 'We look again every few seconds. A change can take a few minutes, sometimes longer.',
+      ready: '%{domain} leads to your account.',
+      use: 'Use @%{name}',
+      go_back: 'Go back to @%{name}',
+      changed: 'Your name here is now @%{name}. Others can take a while to show it.',
+      pending:
+        'The change to @%{name} has not gone through yet, because the identity directory does not answer. We keep trying, and your name stays as it is until then.',
+      failed: 'Nothing was changed: %{error}',
+      problem: {
+        invalid: '%{domain} can’t be used.',
+        not_found: '%{domain} doesn’t lead to your account yet.',
+        another_account: '%{domain} leads to another account. Replace what is there with this.',
+        several_records: '%{domain} has records for more than one account. Keep only this one.',
+        unreachable: 'We can’t reach %{domain} right now. We keep trying.'
+      }
+    },
     atproto_identity: {
       title: 'ATProto identity',
       intro:
@@ -576,7 +621,89 @@ export default {
       signed_by_other: 'Signed by another key',
       notices: 'Notices'
     },
+    move_in: {
+      title: 'Bring your Bluesky account',
+      subtitle: 'It keeps its identity, followers and posts. Accounts on other ATProto servers can move too.',
+      point_new_pod: 'You get a new Pod here, built around your account.',
+      point_email:
+        'To finish, your old server mails you a code. Check first that its email address for you is confirmed and that you can open that mailbox.',
+      point_old:
+        'You approve the move on your old server’s own page, so we never see your password there. Your old account is only turned off, not deleted.',
+      handle: 'Your current handle',
+      handle_help: 'For example you.bsky.social',
+      continue: 'Continue at your server',
+      start_fresh: 'Create a new account instead',
+      bring_link: 'Have a Bluesky account? Bring it here',
+      bringing: 'Bringing @%{handle} here',
+      keeps_handle: 'Your handle stays the same.',
+      new_handle: 'Your handle will be your new username on this server. Your followers stay.',
+      confirm_email_first:
+        'Your old server says your email address is not confirmed. Confirm it there first, or the code that finishes the move cannot reach you.',
+      card_title: 'ATProto accounts, such as Bluesky',
+      card_none:
+        'This Pod has its own ATProto identity. To bring another ATProto account, log out and choose “Bring your Bluesky account” when you sign up: each account gets a Pod of its own.',
+      card_names: '%{old} becomes %{handle}',
+      sign_in_again: 'Sign in at %{server} again',
+      sign_in_again_unnamed: 'Sign in at your old server again',
+      copying:
+        'Your posts, pictures and settings are being copied. You can close this page. Nothing changes for your old account yet.',
+      finishing: 'Your identity is moving here. This usually takes a minute or two.',
+      copied: 'Copied so far: %{records} records, %{media} pictures and videos.',
+      needs_code: 'Everything is copied. To finish, %{server} mails you a code, and you enter it here.',
+      no_way_back:
+        'Entering the code moves your identity here and turns your old account off. That cannot simply be undone.',
+      media_missing: '%{count} pictures or videos could not be copied so far.',
+      send_code: 'Mail me the code',
+      send_code_again: 'Send a new code',
+      code: 'Code from the email',
+      finish: 'Finish the move',
+      stop: 'Call off the move',
+      stopped: 'You called off the move. Your old account works as before.',
+      go_on: 'Go on with the move',
+      done: 'Your account lives here now, as @%{handle}.',
+      done_apps: 'Sign in to your apps again. As hosting provider, choose Custom and enter %{server}.',
+      done_keys: 'See the keys of your identity, including any you added before',
+      old_off: 'Your old account at %{server} is turned off.',
+      old_on: 'Your old account at %{server} is still on.',
+      turn_off_old: 'Turn off the old account anyway',
+      problem: {
+        sign_in_again: 'Your sign-in at the old server has ended. Sign in there again to go on.',
+        permission_missing:
+          'The move needs all the permissions your old server asks about. Sign in there again and approve them.',
+        old_server_unavailable: 'Your old server is not answering right now. We will keep trying.',
+        old_server_refused: 'Your old server refused a step of the move.',
+        code_wrong: 'That code is wrong or no longer valid. Ask for a new one.',
+        identity_changed: 'Your identity changed in the meantime. Ask for a new code.',
+        repository_unusable: 'Your old server’s copy of your posts could not be read.',
+        unknown_handle: 'No account has this handle. Check the spelling.',
+        not_approved: 'The move was not approved at your server.',
+        start_again: 'This sign-in has ended. Please start again.',
+        already_here: 'This account already has a Pod here. Log in to it instead.',
+        another_account: 'You signed in with another account. Use the one that is moving.',
+        too_many_tries: 'Too many tries. Wait a while, then try again.',
+        off: 'Accounts cannot move in here right now.',
+        busy: 'The move is busy. Try again in a moment.',
+        failed_here: 'Something went wrong here. Try again in a few minutes.'
+      }
+    },
+    old_posts: {
+      title: 'Bring in your old posts',
+      intro:
+        'Your public posts from an old account can be added to this profile, each on its own date. Nobody is notified. Pictures and videos are copied too, up to 40 MB each; larger ones stay on the old server. Polls are left out.',
+      start: 'Bring in posts',
+      again: 'Look for more posts',
+      stop: 'Stop',
+      reading: 'Reading your old posts: %{found} found so far.',
+      adding: 'Adding your posts: %{added} of %{found}. You can close this page.',
+      done: 'Done: %{added} of %{found} posts are here.',
+      stopped: 'Stopped. %{added} posts are here.',
+      failed: 'It could not be finished. %{added} posts are here, and you can start it again.',
+      left_out: '%{count} posts were left out: polls, empty posts, or ones that could not be added.',
+      not_proven:
+        'Your old account does not name this one yet. On the old server, move to this account or add it as another account of yours, then try again.'
+    },
     fediverse_move: {
+      section: 'Fediverse accounts, such as Mastodon',
       title: 'Move an account here',
       intro:
         'To move from another Fediverse account (for example on Mastodon), first add that old account below as an alias of this one. Then, on your old server, open the account migration settings ("Move to a different account"), enter this account and press "Move followers". Your followers will then follow this account automatically.',
@@ -875,6 +1002,7 @@ export default {
       home: 'Welcome - %{appName}',
       login: 'Login - %{appName}',
       signup: 'Sign up - %{appName}',
+      move_in: 'Sign up - bring your account - %{appName}',
       applications: 'My applications - %{appName}',
       settings: 'Settings - %{appName}',
       network: 'My network - %{appName}',

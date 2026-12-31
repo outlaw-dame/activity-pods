@@ -193,6 +193,11 @@ const CACHE_MAX_DIDS_PER_OWNER = 2000;
 const LINK_CACHE_MAX = 5000;
 const BLOCK_EVENTS = new Set(['block.created', 'block.deleted']);
 const LIST_BLOCK_EVENTS = new Set(['listblock.created', 'listblock.deleted']);
+/**
+ * Accounts checked at once for one owner. The sidecar reads at most 16 other servers' records at a time and answers
+ * "not blocked" for what it had no room to read (AtRemoteRepoReader), so this stays well below that.
+ */
+const RELATIONSHIPS_CONCURRENCY = 10;
 const MAX_NOTICE_OWNERS = 500;
 
 function positiveInteger(raw: string | undefined, fallback: number) {
@@ -326,12 +331,17 @@ export const AtprotoBlockEnforcementService = {
           complete?: boolean;
         };
         const answers: Record<string, Relationship> = {};
-        for (const did of [...new Set(dids)]) {
-          answers[did] = await this.relationshipOf(ctx, ownerUri, did, {
-            fresh: fresh === true,
-            complete: complete === true
-          });
-        }
+        // An answer not cached yet may take the sidecar a read of that account's own server (up to 3 s).
+        const waiting = [...new Set(dids)];
+        const work = async () => {
+          for (let did = waiting.shift(); did !== undefined; did = waiting.shift()) {
+            answers[did] = await this.relationshipOf(ctx, ownerUri, did, {
+              fresh: fresh === true,
+              complete: complete === true
+            });
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(RELATIONSHIPS_CONCURRENCY, waiting.length) }, work));
         return answers;
       }
     },

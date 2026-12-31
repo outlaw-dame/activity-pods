@@ -33,6 +33,7 @@ import InvitePage from './pages/InvitePage/InvitePage';
 import IntentPage from './pages/IntentPage/IntentPage';
 import ApplicationsPage from './pages/ApplicationsPage/ApplicationsPage';
 import LoginPage from './pages/LoginPage';
+import MoveInPage from './pages/MoveInPage';
 import NetworkPage from './pages/NetworkPage/NetworkPage';
 import NetworkActorPage from './pages/NetworkPage/NetworkActorPage';
 import NetworkRequestPage from './pages/NetworkPage/NetworkRequestPage';
@@ -46,6 +47,7 @@ import PrivateProfilePage from './pages/SettingsPage/ProfilesPage/PrivateProfile
 import ModerationPage from './pages/SettingsPage/ModerationPage';
 import ModerationListsPage from './pages/SettingsPage/ModerationListsPage';
 import AccountMovePage from './pages/SettingsPage/AccountMovePage';
+import DomainPage from './pages/SettingsPage/DomainPage';
 import IdentityPage from './pages/SettingsPage/IdentityPage';
 import MastodonImportPage from './pages/SettingsPage/MastodonImportPage';
 import AppPermissionsPage from './pages/SettingsPage/AppPermissionsPage';
@@ -105,6 +107,7 @@ const App = () => {
             <Route path="/u/:id" element={<UserPage />} />
             <Route path="/r" element={<RedirectPage />} />
             <Route path="/reset-password" element={<Navigate to="/login?reset_password=1" replace />} />
+            <Route path="/move-in" element={<MoveInPage />} />
             <Route path="/initialize" element={<ProfileCreatePage />} />
             <Route path="/authorize" element={<AuthorizePage />} />
             <Route path="/invite/:capability" element={<InvitePage />} />
@@ -143,6 +146,7 @@ const App = () => {
               <Route path="export" element={<SettingsExportPage />} />
               <Route path="delete" element={<SettingsDeletePage />} />
               <Route path="move" element={<AccountMovePage />} />
+              <Route path="domain" element={<DomainPage />} />
               <Route path="identity" element={<IdentityPage />} />
               <Route path="import" element={<MastodonImportPage />} />
               <Route path="moderation" element={<ModerationListsPage />} />

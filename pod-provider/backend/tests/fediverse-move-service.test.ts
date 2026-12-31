@@ -918,7 +918,8 @@ describe('fediverse-move: outbound Move', () => {
   });
 
   test('status reports aliases, movedTo and the next allowed move', async () => {
-    const lastMove = '2026-12-01T00:00:00.000Z';
+    // Within the time in which another move has to wait, whenever this runs.
+    const lastMove = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const { service, ctx } = setup({ actor: localActor(ALICE, { alsoKnownAs: OLD }), lastMove });
     await expect(runAction(service, 'getStatus', ctx, {})).resolves.toEqual({
       actorUri: ALICE,

@@ -37,6 +37,9 @@ export async function proveManagedForeignAdmission(broker:Broker,{owner,dataset,
       FILTER NOT EXISTS { <${saved.history}> <${AS}#items> <${saved.addId}> . } } LIMIT 2`);
     assert.equal(rows.length,1);assert.equal(rows[0]!.raw!.value,saved.raw);assert.equal(rows[0]!.sha!.value,saved.sha);
     assert.equal(digest(rows[0]!.raw!.value),saved.sha);assert.equal(JSON.stringify(JSON.parse(saved.raw).object),saved.innerRaw);
+    const historical=JSON.parse(saved.innerRaw);
+    assert.deepEqual([historical.actor,historical.context,historical.object.attributedTo,historical.object.inReplyTo],
+      [{id:author},{id:saved.history},{id:author},{id:saved.history.replace(/\/context\/managed-history$/u,'')}]);
     assert.equal((await query(`SELECT ?x WHERE { <${saved.remoteObject}> ?p ?x . } LIMIT 1`)).length,0);
     const viewer={meta:{webId:'anon'},call:native.call};
     const page=await readDisposableManagedHistoryPage(viewer,saved.history,baseUrl,{limit:3});
@@ -87,9 +90,14 @@ export async function proveManagedForeignAdmission(broker:Broker,{owner,dataset,
   });
   await new Promise<void>(resolve=>bridge.listen(0,'127.0.0.1',resolve));
   const reader=new SidecarRemoteFetch({endpoint:'http://127.0.0.1:'+(bridge.address() as AddressInfo).port+'/internal/ap/fetch',token,timeoutMs:5000});
-  const signed=(name:string,object=name,content='Genuine original remote reply')=>remote.signDoc({'@context':[AS,DI],id:author+'/create/'+name,
-    type:'Create',actor:author,to:'as:Public',context:ids.managedHistory,object:{id:author+'/note/'+object,type:'Note',attributedTo:author,
-      to:'as:Public',inReplyTo:ids.root,content}});
+  // Real signatures for both admitted reference representations. The first
+  // exercises the object-ref loader and scoped removal; second remains plain.
+  const signed=(name:string,object=name,content='Genuine original remote reply')=>{
+    const ref=(uri:string)=>name==='first'?{id:uri}:uri;
+    return remote.signDoc({'@context':[AS,DI],id:author+'/create/'+name,
+      type:'Create',actor:ref(author),to:'as:Public',context:ref(ids.managedHistory),object:{id:author+'/note/'+object,type:'Note',attributedTo:ref(author),
+        to:'as:Public',inReplyTo:ref(ids.root),content}});
+  };
   const request=(map:Json)=>({routedInboxUri:owner+'/inbox',transportActorUri:author,rawBody:JSON.stringify(map),normalizedBody:JSON.stringify({...map,to:PUBLIC,
     object:{...map.object as Json,to:PUBLIC}}),baseUrl});
   const inner=signed('first');assert.ok(remote.verifies(inner));
@@ -102,6 +110,9 @@ export async function proveManagedForeignAdmission(broker:Broker,{owner,dataset,
   }};
   try{
     assert.equal(await qualifyDisposableManagedForeignCreate(observed,{...original,transportActorUri:author+'-forged'},reader),null);
+    const {proof:_oldProof,...unsignedInner}=inner;void _oldProof;
+    const broad=remote.signDoc({...unsignedInner,actor:{id:author,name:'Not a single reference'}});
+    assert.equal(await qualifyDisposableManagedForeignCreate(observed,request(broad),reader),null);
     assert.equal(await qualifyDisposableManagedForeignCreate(observed,{...original,rawBody:original.rawBody.replace('Genuine','Forged'),normalizedBody:original.normalizedBody.replace('Genuine','Forged')},reader),null);
     current={...actorDoc,assertionMethod:[]};
     assert.equal(await qualifyDisposableManagedForeignCreate(observed,original,reader),null);
@@ -151,6 +162,14 @@ export async function proveManagedForeignAdmission(broker:Broker,{owner,dataset,
     assert.deepEqual(firstPage?.orderedItems,[ids.rootAddId]);assert.ok(firstPage?.next);
     assert.deepEqual((await readDisposableManagedHistoryPage(viewer,ids.managedHistory,baseUrl,{limit:1,after:firstPage.next}))?.orderedItems,[a.addId]);
     assert.deepEqual(await readDisposableManagedForeignActivity(viewer,{historyUri:ids.managedHistory,addId:a.addId},baseUrl),{raw:a.raw,sha:a.sha});
+    const exactObjectRef=JSON.parse(a.raw).object;
+    assert.deepEqual([exactObjectRef.actor,exactObjectRef.context,exactObjectRef.object.attributedTo,exactObjectRef.object.inReplyTo],
+      [{id:author},{id:ids.managedHistory},{id:author},{id:ids.root}]);
+    assert.equal(JSON.stringify(exactObjectRef),original.rawBody);assert.ok(remote.verifies(exactObjectRef));
+    const objectRefSources=await readDisposableManagedPendingSources(native,{rootUri:ids.root,activityUri:ids.create,expectedEpoch:epoch,limit:10},baseUrl);
+    assert.ok(objectRefSources);assert.equal(objectRefSources.find(s=>s.activityId===a.addId)?.rawSha,a.sha);
+    assert.equal(objectRefSources.length,3);
+    console.log('ok actual signed object references retained byte-exact through admitted Add read and pending dispatch source; unchanged original signature');
     const injected=owner+'/unqualified-history-test';
     await update(`INSERT DATA { <${ids.managedHistory}> <${AS}#items> <${injected}> . }`);
     assert.deepEqual((await readDisposableManagedHistoryPage(viewer,ids.managedHistory,baseUrl,{limit:3}))?.orderedItems,[ids.rootAddId,a.addId]);

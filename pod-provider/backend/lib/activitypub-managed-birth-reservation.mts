@@ -1237,8 +1237,11 @@ async function loadStoredForeignAdmission(ctx:Context,birth:NonNullable<Awaited<
   if(identity.receiptId!==receiptId||identity.addId!==addId||new URL(authorUri).origin===new URL(ids.owner).origin||
     [activityUri,objectUri,verificationMethod].some(uri=>new URL(uri).origin!==new URL(authorUri).origin))return null;
   const add=asRecord(JSON.parse(raw)),inner=asRecord(add?.object),innerProof=asRecord(inner?.proof),note=asRecord(inner?.object);
-  if(!inner||!innerProof||!note||inner.id!==activityUri||inner.actor!==authorUri||inner.context!==ids.managedHistory||
-    note.id!==objectUri||note.attributedTo!==authorUri||note.inReplyTo!==ids.root||innerProof.verificationMethod!==verificationMethod)return null;
+  // Use the same exact one-key reference extraction as the admission proof.
+  // Do not rewrite the original signed fields: their raw/canonical digests
+  // below must still match the independently verified receipt.
+  if(!inner||!innerProof||!note||inner.id!==activityUri||refValue(inner.actor)!==authorUri||refValue(inner.context)!==ids.managedHistory||
+    note.id!==objectUri||refValue(note.attributedTo)!==authorUri||refValue(note.inReplyTo)!==ids.root||innerProof.verificationMethod!==verificationMethod)return null;
   const originalRaw=JSON.stringify(inner),{proof:_proof,...document}=inner;void _proof;
   const suite=require('@digitalbazaar/eddsa-jcs-2022-cryptosuite').createVerifyCryptosuite();
   const hash=(value:string)=>createHash('sha256').update(value).digest('hex');

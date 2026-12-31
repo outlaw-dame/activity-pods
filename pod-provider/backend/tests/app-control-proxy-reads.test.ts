@@ -323,6 +323,26 @@ describe('reads through the proxy', () => {
     expect(result).toEqual({ type: CREATE, nameMap: { en: 'kept' } });
   });
 
+  test('a node that is both an activity and ungranted content needs the content grant', async () => {
+    await expect(read({ type: [CREATE, IMAGE], url: 'private.png' }).promise).rejects.toMatchObject(FORBIDDEN);
+    const result = await read({
+      type: PAGE,
+      orderedItems: [{ id: 'https://remote.example/x/1', type: [CREATE, IMAGE], url: 'private.png' }]
+    }).promise;
+    expect(result).toEqual({ type: PAGE, orderedItems: ['https://remote.example/x/1'] });
+  });
+
+  test("keeps a granted note whole, its attachments included, as the Pod's own reads do", async () => {
+    const note = {
+      id: 'https://remote.example/n/1',
+      type: NOTE,
+      attachment: [{ type: IMAGE, url: 'photo.png' }],
+      tag: [{ type: AS + 'Mention', href: 'https://remote.example/users/bob' }]
+    };
+    const doc = { type: CREATE, object: note };
+    await expect(read(JSON.parse(JSON.stringify(doc))).promise).resolves.toEqual(doc);
+  });
+
   test('refuses an answer too large to check', async () => {
     const orderedItems = Array.from({ length: 2001 }, (_, i) => ({ type: NOTE, id: 'n' + i }));
     await expect(read({ type: PAGE, orderedItems }).promise).rejects.toMatchObject(FORBIDDEN);

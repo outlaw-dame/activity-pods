@@ -331,7 +331,9 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
     const types = await expand(nodeTypes(node), scope);
     const walk = types.some(t => WALKED_TYPES.has(t));
     if (types.length > 0 && types.every(t => FRAME_TYPES.has(t))) return { allowed: true, walk };
-    return { allowed: types.some(t => allowedTypes.includes(t)), walk };
+    // A node that is also content ([Create, Image]) needs a granted content type: the activity and actor types every
+    // app may read (DEFAULT_ALLOWED_TYPES) never open the content they are mixed with.
+    return { allowed: types.some(t => !FRAME_TYPES.has(t) && allowedTypes.includes(t)), walk };
   };
   const asReference = (node: JsonRecord): unknown => (isBareReference(node) ? node : nodeId(node));
 

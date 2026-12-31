@@ -79,6 +79,7 @@
     "groups",
     "initialize",
     "invite",
+    "move-in",
     "network",
     "profile",
     "reset-password",

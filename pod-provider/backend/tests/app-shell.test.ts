@@ -89,6 +89,13 @@ describe('classifyAppShellRequest', () => {
     expect(classifyAppShellRequest(req('/Actor/abc/show'), BASE_HOST)).toBe('page');
   });
 
+  test('every page the frontend has a route for is served', () => {
+    const app = fs.readFileSync(path.join(__dirname, '../../frontend/src/App.tsx'), 'utf8');
+    const pages = [...app.matchAll(/<Route path="\/([^"/]+)/gu)].map(match => match[1]!.toLowerCase());
+    expect(pages).toContain('move-in');
+    expect(pages.filter(page => !APP_PAGES.has(page))).toEqual([]);
+  });
+
   test('every page of the app longer than two letters is a reserved username', () => {
     const reserved = JSON.parse(
       fs.readFileSync(path.join(__dirname, '../config/moderation/reserved-names.json'), 'utf8')

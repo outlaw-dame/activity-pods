@@ -1568,3 +1568,117 @@ export async function qualifyDisposableManagedRootCreateSourceHandoff(ctx:Contex
       {sourceId:seed.id,intentId:plan.intentId,rawSha:seed.rawSha,planDigest,status:'bull-queued' as const}:null;
   }catch{return null;}
 }
+
+// Inactive fixture-only source receipt fence, exercised by the actual incumbent
+// Bull processor. The frozen plan is the existing durable Bull job, not a new
+// plan store; the same-Pod source marker binds only its digest and sidecar receipt.
+interface ManagedRootSidecarReceipt {
+  intentId:string; bindingDigest:string; rawSha:string; messageId:string; sourcePublished:string;
+}
+export async function qualifyDisposableManagedRootCreateReceipt(
+  ctx:Context,input:Allocation&{expectedEpoch:string},baseUrl:unknown,service:ManagedSourceBullService,
+  job:import('../utils/activitypub-delivery-handoff.mts').HandoffJob,loseAfterCommitForProof=false
+){
+  const refuse=()=>{throw Error('Unqualified disposable managed source receipt');};
+  if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+    process.env.APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE!=='confirmed'||typeof baseUrl!=='string'||
+    Object.keys(input).sort().join(',')!=='activityUri,expectedEpoch,rootUri'||!digestString(input.expectedEpoch)||
+    typeof service.settings?.queueServiceUrl!=='string'||new URL(service.settings.queueServiceUrl).hostname!=='127.0.0.1'||
+    typeof service.settings?.deliveryHandoffUrl!=='string')return refuse();
+  const target=new URL(service.settings.deliveryHandoffUrl);
+  if(target.protocol!=='http:'||target.hostname!=='127.0.0.1'||target.pathname!=='/disposable/outbox'||target.search||target.hash||target.username||target.password)return refuse();
+  const ids=await ownerIdentity(ctx,input,baseUrl);
+  if(!ids||ids.dataset!=='managedallocator')return refuse();
+  const current=await currentPublishedScope(ctx,ids);
+  if(current?.state!=='active'||current.epoch!==input.expectedEpoch)return refuse();
+  const rootProof=await readDisposableManagedBirthRootInvariant(ctx,ids.managedHistory,baseUrl);
+  if(!rootProof||rootProof.choice.mode!=='public-only'||rootProof.rawSha!==current.rawSha)return refuse();
+  const activity=asRecord(asRecord(JSON.parse(rootProof.rawAdd))?.object);
+  if(!activity||typeof activity.published!=='string'||activity.id!==ids.create)return refuse();
+  const raw=JSON.stringify(activity),seed=managedSourceSeed(materializationId(ids),ids.create,'root-create',raw,activity.published);
+  const freshAge=()=>{const age=Date.now()-Date.parse(seed.published);return Number.isFinite(age)&&age>=-1000&&age<=48*60*60*1000;};
+  if(!freshAge())return refuse();
+  const {validateDeliveryPlanV1,deliveryPlanFingerprint}=await import('../utils/activitypub-delivery-plan.mts');
+  const {processDeliveryHandoffJob,toSidecarOutboxPayload,DELIVERY_HANDOFF_QUEUE}=await import('../utils/activitypub-delivery-handoff.mts');
+  const given=job?.data?.deliveryPlan;
+  if(!given||!validateDeliveryPlanV1(given))return refuse();
+  const plan=JSON.parse(JSON.stringify(given)) as import('../utils/activitypub-delivery-plan.mts').DeliveryPlanV1;
+  if(!isDeepStrictEqual(plan,given)||plan.actorUri!==ids.owner||plan.activityId!==ids.create||plan.localRecipients.length!==0||
+    plan.remoteRecipients.length!==0||JSON.stringify(plan.activity)!==raw||Object.hasOwn(plan.meta,'managedSourceBinding'))return refuse();
+  const {activity:_body,...withoutBody}=plan;void _body;
+  const planDigest=deliveryPlanFingerprint(withoutBody);
+  const source={sourceId:seed.id,epoch:current.epoch,rootRawSha:current.rawSha,rawSha:seed.rawSha,providerPlanDigest:planDigest,sourcePublished:seed.published};
+  const payload=toSidecarOutboxPayload({...plan,meta:{...plan.meta}}),meta={...payload.meta,managedSourceBinding:source};
+  const bindingDigest=deliveryPlanFingerprint({version:'managed-source-admission-v1',source,intentId:plan.intentId,activityId:plan.activityId,
+    actorUri:plan.actorUri,targets:[],meta,bridgeHints:null});
+  const currentGuard=`${publishedInboundWhere(ids,ids.owner+'/inbox',current.rawSha,rootProof.choice,false)}
+      FILTER(sameTerm(?epoch,${lit(current.epoch)}))
+      ${graph(`${term(materializationId(ids))} ${property('rawAdd')} ${lit(rootProof.rawAdd)} .
+        FILTER NOT EXISTS { ${term(publishedWithdrawalId(ids,current.epoch))} ?p ?o . }`)}
+      ${rootCollectionWhere(ids)} ${publicationContainersGuard(ids)} ?outbox ${term(AS+'items')} ${term(seed.activityId)} .`;
+  const stableEdges:Edge[]=[...pendingSourceEdges(ids,current.epoch,seed).filter(([p])=>p!==property('state')),
+    [property('intentId'),lit(plan.intentId)],[property('planDigest'),lit(planDigest)]];
+  const queuedEdges:Edge[]=[...stableEdges,[property('state'),lit('bull-queued')]];
+  const acceptedEdges=(receipt:ManagedRootSidecarReceipt):Edge[]=>[...stableEdges,[property('state'),lit('sidecar-accepted')],
+    [property('sidecarBindingDigest'),lit(receipt.bindingDigest)],[property('sidecarAdmissionId'),lit(receipt.messageId)],
+    [property('sidecarRawSha'),lit(receipt.rawSha)],[property('sidecarSourcePublished'),lit(receipt.sourcePublished)]];
+  const query=(s:string)=>ctx.call('triplestore.query',{query:s,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+  const present=async(edges:Edge[])=>{
+    const rows=await query(`SELECT ?source WHERE { ${graph(exactResource(seed.id,edges))} BIND(${term(seed.id)} AS ?source) } LIMIT 2`);
+    return Array.isArray(rows)&&rows.length===1;
+  };
+  const eligible=async()=>{
+    if(!freshAge()||!isDeepStrictEqual(await currentPublishedScope(ctx,ids),current))return false;
+    const rows=await query(`SELECT ?epoch WHERE { ${currentGuard} } LIMIT 2`);
+    return Array.isArray(rows)&&rows.length===1&&stringBinding((rows[0] as {epoch?:Binding}).epoch)===current.epoch;
+  };
+  const exactJob=async()=>isDeepStrictEqual((await service.getQueue(DELIVERY_HANDOFF_QUEUE).getJob(plan.intentId))?.data?.deliveryPlan,plan);
+  const prior=async():Promise<ManagedRootSidecarReceipt|null>=>{
+    const rows=await query(`SELECT ?admission WHERE { ${graph(`${term(seed.id)} ${property('state')} "sidecar-accepted" ; ${property('sidecarAdmissionId')} ?admission .`)} } LIMIT 2`);
+    if(!Array.isArray(rows)||rows.length!==1)return null;
+    const admission=stringBinding((rows[0] as {admission?:Binding}).admission);
+    if(!admission||!/^[0-9]{1,20}-[0-9]{1,20}$/u.test(admission))return null;
+    const receipt={intentId:plan.intentId,bindingDigest,rawSha:seed.rawSha,messageId:admission,sourcePublished:seed.published};
+    return await present(acceptedEdges(receipt))?receipt:null;
+  };
+  if(!await exactJob()||!await eligible()||(!await present(queuedEdges)&&!await prior()))return refuse();
+  let committed:ManagedRootSidecarReceipt|null=null;
+  const result=await processDeliveryHandoffJob(service,job,async(url,init)=>{
+    if(url!==target.href||init.body!==JSON.stringify(payload)||!await exactJob()||!await eligible())return refuse();
+    const response=await fetch(url,{...init,redirect:'error',body:JSON.stringify({...payload,meta}),
+      headers:{...init.headers,'X-Managed-Binding-Digest':bindingDigest}});
+    if(response.status!==202){await response.body?.cancel();return refuse();}
+    if(response.url!==target.href||!/^application\/json(?:\s*;|$)/iu.test(response.headers.get('content-type')??'')||!response.body)return refuse();
+    const reader=response.body.getReader(),chunks:Uint8Array[]=[];let length=0;
+    try{while(true){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>4096)return refuse();chunks.push(value);}}
+    finally{await reader.cancel().catch(()=>undefined);}
+    const body=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks));
+    const ack=asRecord(JSON.parse(body));
+    // Explicit compact JSON contract for this initial fixture: equality rejects
+    // duplicated JSON keys and ambiguous/rewritten receipt encoding.
+    if(!ack||JSON.stringify(ack)!==body||Object.keys(ack).sort().join(',')!==
+      'accepted,intentId,jobCount,managedAdmissionId,managedBindingDigest,managedRawSha,sourcePublished'||ack.accepted!==true||
+      ack.intentId!==plan.intentId||ack.jobCount!==0||ack.managedBindingDigest!==bindingDigest||ack.managedRawSha!==seed.rawSha||
+      ack.sourcePublished!==seed.published||typeof ack.managedAdmissionId!=='string'||!/^[0-9]{1,20}-[0-9]{1,20}$/u.test(ack.managedAdmissionId))return refuse();
+    const receipt:ManagedRootSidecarReceipt={intentId:plan.intentId,bindingDigest,rawSha:seed.rawSha,messageId:ack.managedAdmissionId,sourcePublished:seed.published};
+    if(!await exactJob()||!await eligible())return refuse();
+    const existing=await prior();
+    if(existing&&!isDeepStrictEqual(existing,receipt))return refuse();
+    if(!existing){
+      // Conditional current owner scope and exact queued source in the same
+      // store commit. A malformed or absent readback is never an ACK.
+      await update(ctx,ids,`DELETE { ${graph(triplesFor(seed.id,[[property('state'),lit('bull-queued')]]))} }
+        INSERT { ${graph(triplesFor(seed.id,acceptedEdges(receipt).filter(([p])=>p===property('state')||p===property('sidecarBindingDigest')||
+          p===property('sidecarAdmissionId')||p===property('sidecarRawSha')||p===property('sidecarSourcePublished'))))} }
+        WHERE { ${graph(exactResource(seed.id,queuedEdges))} ${currentGuard} }`);
+    }
+    if(!await present(acceptedEdges(receipt))||!await exactJob()||!await eligible())return refuse();
+    // Fault injection is fixture-only and deliberately occurs AFTER actual
+    // owner-store readback, before generic existing processor sees the ACK.
+    if(loseAfterCommitForProof&&!existing)throw Error('Disposable loss after actual source receipt CAS');
+    committed=receipt;
+    return {status:202,json:async()=>ack};
+  });
+  if(!committed||result.jobCount!==0)return refuse();
+  return {result,receipt:committed,sourceId:seed.id,planDigest};
+}

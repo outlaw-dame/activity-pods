@@ -34,7 +34,13 @@ export async function proveManagedRootSourceHandoff(broker:Broker,fixture:{owner
     let enqueueCalls=0;
     const original=service.createJob.bind(service);
     service.createJob=async(...args:unknown[])=>{
-      enqueueCalls++;const job=await original(...args);
+      enqueueCalls++;
+      if(process.env.APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE==='confirmed'){
+        // Disposable test opts only; production timing is qualified separately.
+        const opts=args[3] as Record<string,unknown>;
+        args[3]={...opts,attempts:2,backoff:{type:'fixed',delay:250}};
+      }
+      const job=await original(...args);
       assert.ok(await queue.getJob(job.id));
       throw Error('Disposable lost actual Bull source handoff acknowledgement');
     };

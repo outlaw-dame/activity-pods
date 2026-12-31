@@ -1,0 +1,63 @@
+/** Disposable same incumbent queue HTTP receipt peer for the provider's
+ * actual owner-Pod CAS fixture. No production route, worker, fanout or broker. */
+import assert from 'node:assert/strict';
+import {createServer,type ServerResponse} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import {RedisStreamsQueue,createOutboxIntent} from '../../queue/sidecar-redis-queue.js';
+import {deriveDisposableManagedOutboxBinding,type DisposableManagedSourceBinding,type DisposableManagedAdmissionReceipt} from '../../queue/managed-outbox-admission-proof.js';
+import {normalizeAndDedupeOutboundTargets,validateApdmWebhookIdentity} from '../outbound-webhook.js';
+assert.equal(process.env['NODE_ENV'],'development');
+assert.equal(process.env['MANAGED_OUTBOX_ADMISSION_DISPOSABLE'],'confirmed');
+assert.equal(process.env['MANAGED_PROVIDER_RECEIPT_CAS_DISPOSABLE'],'confirmed');
+assert.ok(process.send);
+const url=process.env['MANAGED_RECEIPT_REDIS_URL'],mode=process.env['MANAGED_RECEIPT_CAS_MODE'];
+assert.ok(url&&new URL(url).hostname==='127.0.0.1'&&(mode==='prepare'||mode==='verify'));
+const redis=new URL(url);redis.pathname='/0';
+const queue=new RedisStreamsQueue({redisUrl:redis.href,consumerGroup:'managed-source-cas-fixture',consumerId:mode,
+  maxStreamLength:10,readBatchCount:1,claimBatchCount:1,payloadCompression:{writeEnabled:true,minBytes:1,brotliQuality:4}});
+const token='disposable-managed-source-receipt-cas';
+let requests=0,receipt:DisposableManagedAdmissionReceipt|undefined,release:()=>void=()=>undefined;
+const json=(res:ServerResponse,status:number,body:unknown)=>{res.statusCode=status;res.setHeader('content-type','application/json');res.end(JSON.stringify(body));};
+const server=createServer(async(req,res)=>{
+  try{
+    if(req.method!=='POST'||req.url!=='/disposable/outbox'||req.headers.authorization!=='Bearer '+token)return json(res,401,{error:'unauthorized'});
+    let data='';for await(const part of req){data+=String(part);if(Buffer.byteLength(data)>256*1024)return json(res,413,{error:'size'});}
+    const payload=JSON.parse(data);
+    if(!payload||typeof payload.actorUri!=='string'||typeof payload.activityId!=='string'||payload.activity?.type!=='Create'||
+      !Array.isArray(payload.remoteTargets)||payload.remoteTargets.length!==0||!payload.meta)return json(res,400,{error:'shape'});
+    const normalized=normalizeAndDedupeOutboundTargets(payload.remoteTargets,{maxTargetsPerRequest:50,maxPending:100,maxQueueDepth:100,retryAfterSeconds:1,sharedInboxMinRecipients:2});
+    if(normalized.invalidTargetCount||normalized.duplicateTargetCount||normalized.targets.length!==0)return json(res,400,{error:'targets'});
+    const intentId=validateApdmWebhookIdentity({normalizedTargets:normalized,headerIntentId:req.headers['x-apdm-intent-id'],meta:payload.meta});
+    if(!intentId)return json(res,400,{error:'identity'});
+    const source=payload.meta['managedSourceBinding'] as DisposableManagedSourceBinding;
+    const intent={...createOutboxIntent({intentId,actorUri:payload.actorUri,activityId:payload.activityId,activity:JSON.stringify(payload.activity),targets:normalized.targets,meta:payload.meta}),createdAt:Date.parse(source.sourcePublished)};
+    const binding=deriveDisposableManagedOutboxBinding(intent,source);
+    if(binding.bindingDigest!==req.headers['x-managed-binding-digest'])return json(res,409,{error:'digest'});
+    const admitted=await queue.qualifyDisposableManagedOutboxAdmission(intent,source);
+    if(!admitted)return json(res,503,{error:'unproven'});
+    if(receipt)assert.deepEqual(admitted,receipt);receipt=admitted;requests++;
+    // Every fault follows actual queue admission/readback. No mocked acceptance.
+    if(mode==='prepare'&&requests===1){req.socket.destroy();return;}
+    if(mode==='prepare'&&requests===5){
+      await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Fixture scope change deadline')),4500);release=()=>{clearTimeout(timer);resolve();};process.send!({type:'before-response',request:requests});});
+    }
+    const ack={accepted:true,intentId,jobCount:0,managedBindingDigest:mode==='prepare'&&requests===2?'0'.repeat(64):admitted.bindingDigest,
+      managedRawSha:admitted.rawSha,managedAdmissionId:admitted.messageId,sourcePublished:admitted.sourcePublished};
+    if(mode==='prepare'&&(requests===3||requests===4)){
+      res.statusCode=202;res.setHeader('content-type','application/json');
+      const body=JSON.stringify(ack);
+      res.end(requests===3?body.slice(0,-1)+',\"accepted\":true}':body+' '.repeat(4096));
+      return;
+    }
+    return json(res,202,ack);
+  }catch{return json(res,400,{error:'rejected'});}
+});
+await queue.connect();
+await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+process.send({type:'ready',endpoint:`http://127.0.0.1:${(server.address() as AddressInfo).port}/disposable/outbox`});
+process.on('message',async(message:unknown)=>{
+  const kind=(message as {type?:string})?.type;
+  if(kind==='release'){release();return;}
+  if(kind==='snapshot'){process.send!({type:'snapshot',requests,receipt,outbox:await queue.getStreamLength('outbox_intent'),outbound:await queue.getStreamLength('outbound')});return;}
+  if(kind==='close'){server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await queue.disconnect();process.send!({type:'closed'});process.disconnect?.();}
+});

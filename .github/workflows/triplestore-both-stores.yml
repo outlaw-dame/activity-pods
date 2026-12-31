@@ -28,6 +28,8 @@ on:
       - 'pod-provider/backend/scripts/proof-managed-birth-delivery.mts'
       - 'pod-provider/backend/scripts/proof-managed-foreign-admission.mts'
       - 'pod-provider/backend/scripts/proof-managed-source-handoff.mts'
+      - 'pod-provider/backend/scripts/proof-managed-source-receipt-cas.mts'
+      - 'pod-provider/backend/tests/fixtures/managed-source-receipt-cas-peer.ts.fixture'
       - 'pod-provider/backend/lib/activitypub-managed-original-proof.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
       - 'pod-provider/backend/tests/fixtures/w3c-multikey-v1-context.json'
@@ -288,6 +290,22 @@ jobs:
       # The ordinary HTTP-owner birth/transport fixtures above are complete
       # before this separate disposable dataset is recreated with canonical
       # HTTPS owner identifiers. No actual hosted accounts or network route.
+      - name: Checkout exact merged sidecar queue source for owner receipt CAS fixture
+        uses: actions/checkout@v4
+        with:
+          repository: outlaw-dame/mastopod-federation-architecture
+          ref: 5e6a6fa9d777b636e0870d1194ce7223d24cfafd
+          path: managed-source-cas-sidecar-fixture
+          persist-credentials: false
+      - name: Install pinned sidecar dependencies and type-check controlled proof peer
+        working-directory: managed-source-cas-sidecar-fixture/fedify-sidecar
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5e6a6fa9d777b636e0870d1194ce7223d24cfafd
+          cp "$GITHUB_WORKSPACE/pod-provider/backend/tests/fixtures/managed-source-receipt-cas-peer.ts.fixture" src/delivery/tests/ManagedSourceReceiptCasPeer.ts
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/tsc --noEmit
+
       - name: Start isolated managed source handoff Valkey (fixture only)
         run: |
           set -euo pipefail
@@ -314,7 +332,10 @@ jobs:
           APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
           APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE: confirmed
           APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE: confirmed
-          MANAGED_SOURCE_VALKEY_URL: redis://:disposable-source-bull@127.0.0.1:30504
+          APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE: confirmed
+          MANAGED_SOURCE_VALKEY_URL: redis://:disposable-source-bull@127.0.0.1:30504/1
+          MANAGED_SOURCE_RECEIPT_EVIDENCE: ${{ runner.temp }}/managed-source-receipt.json
+          MANAGED_SOURCE_RECEIPT_SIDECAR_DIR: ${{ github.workspace }}/managed-source-cas-sidecar-fixture/fedify-sidecar
           MANAGED_SOURCE_HANDOFF_EVIDENCE: ${{ runner.temp }}/managed-source-handoff.json
           MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-foreign-birth.json
           MANAGED_FOREIGN_EVIDENCE: ${{ runner.temp }}/managed-foreign-membership.json
@@ -357,7 +378,10 @@ jobs:
           APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
           APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE: confirmed
           APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE: confirmed
-          MANAGED_SOURCE_VALKEY_URL: redis://:disposable-source-bull@127.0.0.1:30504
+          APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE: confirmed
+          MANAGED_SOURCE_VALKEY_URL: redis://:disposable-source-bull@127.0.0.1:30504/1
+          MANAGED_SOURCE_RECEIPT_EVIDENCE: ${{ runner.temp }}/managed-source-receipt.json
+          MANAGED_SOURCE_RECEIPT_SIDECAR_DIR: ${{ github.workspace }}/managed-source-cas-sidecar-fixture/fedify-sidecar
           MANAGED_SOURCE_HANDOFF_EVIDENCE: ${{ runner.temp }}/managed-source-handoff.json
           MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-foreign-birth.json
           MANAGED_FOREIGN_EVIDENCE: ${{ runner.temp }}/managed-foreign-membership.json

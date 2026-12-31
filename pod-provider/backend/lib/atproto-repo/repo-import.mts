@@ -8,10 +8,11 @@
  * and no missing block. Only blocks the walk reaches are copied into the repository, so a CAR cannot leave anything else
  * behind.
  *
- * Both walks and every copy give the event loop a turn between batches: a large account must not stall the others.
+ * This runs in the process that also serves everyone else here, so a large account must not stall them: both walks and
+ * every copy work in short batches, and rest between them (`rest`).
  */
 import crypto from 'node:crypto';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 import { readCarStream } from '@atproto/car';
 import { decode } from '@atproto/lex-cbor';
 import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
@@ -26,14 +27,27 @@ export const DEFAULT_MAX_IMPORT_BYTES = 1024 * 1024 * 1024;
 export const MAX_IMPORT_BLOCK_BYTES = 2_000_000;
 /** A CAR frame holds the block's CID before its bytes. */
 const CID_BYTES = 36;
-/** Rows or bytes per transaction, at most. */
-const BATCH_ROWS = 1000;
-const BATCH_BYTES = 4 * 1024 * 1024;
+/** Rows or bytes per transaction, at most: about ten milliseconds of work. */
+const BATCH_ROWS = 100;
+const BATCH_BYTES = 512 * 1024;
+/** After this much work, others get REST_MS for theirs: a request takes several turns, not one. */
+const WORK_MS = 10;
+const REST_MS = 5;
 /** A key's layer is half the leading zero bits of its SHA-256 hash; nobody finds a key above this. */
 const MAX_LAYER = 40;
 
 function badCar(message: string): Error {
   return repoError(message, 400, 'InvalidRequest');
+}
+
+/** Lets the rest of the process go on, for longer when `since` is a while ago. Answers when it is over. */
+async function rest(since: number): Promise<number> {
+  if (performance.now() - since < WORK_MS) {
+    await nextTurn();
+    return since;
+  }
+  await sleep(REST_MS);
+  return performance.now();
 }
 
 /** The commit a CAR is rooted at. */
@@ -89,17 +103,41 @@ async function* limited(input: AsyncIterable<Uint8Array>, maxBytes: number): Asy
   }
 }
 
-export function dropStaging(db: Database) {
-  db.exec('DROP TABLE IF EXISTS import_block');
+/** Memory for one repository while it is filled: its keys come in no order, so a small cache is read over and over. */
+const IMPORT_CACHE_KIB = 32 * 1024;
+
+/**
+ * Settings of a repository's file while it is filled: no wait for the disk after each batch, since an import that broke
+ * off starts again anyway, and more memory. `restore` has to come before the commit that makes the repository count.
+ */
+export function fillQuickly(db: Database): { restore: () => void } {
+  const synchronous = db.pragma('synchronous', { simple: true }) as number;
+  const cacheSize = db.pragma('cache_size', { simple: true }) as number;
+  db.pragma('synchronous = NORMAL');
+  db.pragma(`cache_size = -${IMPORT_CACHE_KIB}`);
+  return {
+    restore: () => {
+      db.pragma(`synchronous = ${synchronous}`);
+      db.pragma(`cache_size = ${cacheSize}`);
+    }
+  };
+}
+
+/** Emptied in batches first: dropping a large table at once holds everything up. */
+export async function dropStaging(db: Database) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_block'").get()) return;
+  await empty(db, 'import_block');
+  db.exec('DROP TABLE import_block');
 }
 
 /** Read the CAR into the staging table; answers its root. */
 export async function stageCar(db: Database, car: AsyncIterable<Uint8Array>, maxBytes: number): Promise<Cid> {
-  dropStaging(db);
+  await dropStaging(db);
   db.exec('CREATE TABLE import_block (cid TEXT PRIMARY KEY, content BLOB NOT NULL)');
   const insert = db.prepare('INSERT OR IGNORE INTO import_block (cid, content) VALUES (?, ?)');
   let batch: { cid: string; bytes: Uint8Array }[] = [];
   let batchBytes = 0;
+  let since = performance.now();
   const flush = () => {
     const rows = batch;
     batch = [];
@@ -118,7 +156,7 @@ export async function stageCar(db: Database, car: AsyncIterable<Uint8Array>, max
         batchBytes += bytes.length;
         if (batch.length >= BATCH_ROWS || batchBytes >= BATCH_BYTES) {
           flush();
-          await nextTurn();
+          since = await rest(since);
         }
       }
       if (batch.length) flush();
@@ -200,7 +238,7 @@ function parseNode(cid: Cid, bytes: Uint8Array): { left: Cid | null; entries: Tr
 /** Walk the staged repository's tree in key order, checking it on the way (see the module comment). */
 export async function* walkStaged(db: Database, data: Cid): AsyncGenerator<ImportStep, void, undefined> {
   const read = stagedBlocks(db);
-  const state = { lastKey: '', steps: 0 };
+  const state = { lastKey: '', steps: 0, since: performance.now() };
 
   // `layer` is what the parent says it must be; the root's follows from its first key, or from the nodes under it.
   async function* visit(cid: Cid, layer: number | null): AsyncGenerator<ImportStep, void, undefined> {
@@ -228,7 +266,7 @@ export async function* walkStaged(db: Database, data: Cid): AsyncGenerator<Impor
         throw badCar(`Invalid record path: ${key.slice(0, 200)}`);
       }
       state.steps += 1;
-      if (state.steps % BATCH_ROWS === 0) await nextTurn();
+      if (state.steps % BATCH_ROWS === 0) state.since = await rest(state.since);
       yield { kind: 'record', cid: value, bytes: read(value), collection, rkey };
       if (right) yield* visit(right, own - 1);
     }
@@ -252,10 +290,13 @@ export function decodeRecord(step: Extract<ImportStep, { kind: 'record' }>): Lex
 /** Empty the repository's own tables, in batches. Spaces and their records are not touched. */
 export async function clearRepository(db: Database) {
   // record_blob goes with its record (ON DELETE CASCADE).
-  for (const table of ['record', 'repo_block', 'write_receipt']) {
-    const remove = db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} LIMIT ${BATCH_ROWS})`);
-    while (remove.run().changes > 0) await nextTurn();
-  }
+  for (const table of ['record', 'repo_block', 'write_receipt']) await empty(db, table);
+}
+
+async function empty(db: Database, table: string) {
+  let since = performance.now();
+  const remove = db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} LIMIT ${BATCH_ROWS})`);
+  while (remove.run().changes > 0) since = await rest(since);
 }
 
 /** Copy the staged repository into the (empty) repository tables; answers how many records it holds. */
@@ -264,9 +305,7 @@ export async function copyStaged(
   input: { did: string; data: Cid; rev: string; time: string; blobCids: (record: LexMap) => Iterable<string> }
 ): Promise<number> {
   const { did, rev, time } = input;
-  const insertBlock = db.prepare(
-    'INSERT OR IGNORE INTO repo_block (cid, repo_rev, size, content) VALUES (?, ?, ?, ?)'
-  );
+  const insertBlock = db.prepare('INSERT OR IGNORE INTO repo_block (cid, repo_rev, size, content) VALUES (?, ?, ?, ?)');
   const insertRecord = db.prepare(
     'INSERT INTO record (uri, cid, collection, rkey, repo_rev, indexed_at) VALUES (?, ?, ?, ?, ?, ?)'
   );
@@ -274,6 +313,7 @@ export async function copyStaged(
   let records = 0;
   let batch: ImportStep[] = [];
   let batchBytes = 0;
+  let since = performance.now();
   const flush = () => {
     const steps = batch;
     batch = [];
@@ -295,7 +335,7 @@ export async function copyStaged(
     batchBytes += step.bytes.length;
     if (batch.length >= BATCH_ROWS || batchBytes >= BATCH_BYTES) {
       flush();
-      await nextTurn();
+      since = await rest(since);
     }
   }
   if (batch.length) flush();

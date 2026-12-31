@@ -49,7 +49,11 @@ const AS_PUBLIC = `${AS_NAMESPACE}Public`;
 /** How long one step may take before another server may take over. */
 const HOLD_MS = 15 * 60 * 1000;
 const MAX_PAGES = 5000;
-const POSTS_A_STEP = 5;
+const POSTS_A_STEP = 12;
+/** How many posts of a step are added side by side; more would be felt by the others on this server. */
+const POSTS_AT_ONCE = 3;
+/** Files on their way at once, for all imports: each is held in memory. */
+const FILES_AT_ONCE = 3;
 /** How often one post is tried before it is left out. */
 const POST_TRIES = 3;
 /** How often a step is tried again when a server doesn't answer: over about two days in all. */
@@ -91,6 +95,50 @@ interface OldPostsServiceThis {
   copyMedia(row: ImportRow, post: JsonRecord): Promise<{ post: JsonRecord; files: string[] }>;
   removeResources(webId: string, uris: Iterable<string | undefined>): Promise<void>;
   earlierTry(webId: string, outbox: string, original: string): Promise<string | null>;
+}
+
+/** Runs at most `most` pieces of work at once; the others wait in line. */
+function atMost(most: number) {
+  let running = 0;
+  const line: (() => void)[] = [];
+  return async <T,>(work: () => Promise<T>): Promise<T> => {
+    if (running >= most) await new Promise<void>(resolve => line.push(resolve));
+    else running += 1;
+    try {
+      return await work();
+    } finally {
+      // The place goes straight to the next in line.
+      const next = line.shift();
+      if (next) next();
+      else running -= 1;
+    }
+  };
+}
+const withFile = atMost(FILES_AT_ONCE);
+
+/**
+ * Adds posts side by side, but none before the one it replies to. After a failure no other is begun, and the failure is
+ * thrown once those that were on their way are through.
+ */
+export async function addSideBySide(
+  posts: readonly PostRow[],
+  addOne: (post: PostRow) => Promise<void>,
+  atOnce = POSTS_AT_ONCE
+): Promise<void> {
+  const begun = new Map<string, Promise<void>>();
+  const waiting = [...posts];
+  const failures: unknown[] = [];
+  const lane = async () => {
+    for (let post = waiting.shift(); post && failures.length === 0; post = waiting.shift()) {
+      const row = post;
+      const parent = begun.get(idOf(row.post?.inReplyTo) ?? '');
+      const work = (parent ?? Promise.resolve()).then(() => addOne(row));
+      begun.set(row.original, work);
+      await work.catch(error => failures.push(error));
+    }
+  };
+  await Promise.all(Array.from({ length: atOnce }, lane));
+  if (failures.length > 0) throw failures[0];
 }
 
 const reasonOf = (error: unknown) => (error as { data?: { reason?: string } } | null)?.data?.reason;
@@ -303,10 +351,19 @@ export const OldPostsService = {
     },
 
     async run(this: OldPostsServiceThis) {
+      let stepped = false;
       for (;;) {
-        const row = this.stopping ? null : await this.requireStore().claim(HOLD_MS);
+        // Imports take turns: one that made a step is due again after a pause, behind those that waited longer.
+        let row = this.stopping ? null : await this.requireStore().claim(HOLD_MS);
+        if (!row && stepped && !this.stopping) {
+          await new Promise(resolve => {
+            setTimeout(resolve, this.settings.pauseMs + 50);
+          });
+          row = this.stopping ? null : await this.requireStore().claim(HOLD_MS);
+        }
         if (!row) return;
         await this.step(row);
+        stepped = true;
       }
     },
 
@@ -382,10 +439,10 @@ export const OldPostsService = {
       if (waiting.length > 0) {
         const actor = await this.actorOf(this.broker, row.account);
         const context = asArray(await this.broker.call('jsonld.context.get', {}));
-        for (const post of waiting) {
+        await addSideBySide(waiting, async post => {
           await store.hold(row, HOLD_MS);
           await this.addOne(row, post, actor, context);
-        }
+        });
       }
       const done = waiting.length < POSTS_A_STEP;
       await store.leaveOff(row, { state: done ? 'done' : 'adding', tries: 0 }, this.settings.pauseMs);
@@ -448,38 +505,37 @@ export const OldPostsService = {
       const { account, source } = row;
       const files: string[] = [];
       const until = Date.now() + MEDIA_MS;
-      const attachment: unknown[] = [];
-      for (const item of asArray(post.attachment) as JsonRecord[]) {
+      const copy = async (item: JsonRecord): Promise<JsonRecord> => {
         const room = Date.now() < until && (await store.mediaBytes(account, source)) < this.settings.maxMediaBytes;
         const media = room ? await fetchOldMedia(String(item.url)) : null;
-        const file =
-          media &&
-          (await this.broker
-            .call<string>(
-              'files.post',
-              {
-                slug: media.fileName,
-                file: {
-                  filename: media.fileName,
-                  mimetype: media.mimeType,
-                  encoding: '7bit',
-                  readableStream: Readable.from([media.bytes])
-                },
-                contentType: MIME_TYPES.JSON,
-                webId: account
+        if (!media) return item;
+        try {
+          const file = await this.broker.call<string>(
+            'files.post',
+            {
+              slug: media.fileName,
+              file: {
+                filename: media.fileName,
+                mimetype: media.mimeType,
+                encoding: '7bit',
+                readableStream: Readable.from([media.bytes])
               },
-              { meta: { webId: account, dataset: getDatasetFromUri(account) } }
-            )
-            .catch((error: unknown) => {
-              this.logger.warn('[old-posts] A file could not be kept', { account, error: (error as Error)?.message });
-              return null;
-            }));
-        if (file) {
+              contentType: MIME_TYPES.JSON,
+              webId: account
+            },
+            { meta: { webId: account, dataset: getDatasetFromUri(account) } }
+          );
           files.push(file);
           await store.addMedia(account, source, media.bytes.length);
+          return { ...item, url: file, mediaType: media.mimeType };
+        } catch (error) {
+          this.logger.warn('[old-posts] A file could not be kept', { account, error: (error as Error)?.message });
+          return item;
         }
-        attachment.push(file ? { ...item, url: file, mediaType: media.mimeType } : item);
-      }
+      };
+      const attachment = await Promise.all(
+        (asArray(post.attachment) as JsonRecord[]).map(item => withFile(() => copy(item)))
+      );
       return { post: attachment.length > 0 ? { ...post, attachment } : post, files };
     },
 

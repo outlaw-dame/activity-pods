@@ -13,6 +13,7 @@ const {
   postOf
 }: typeof import('../lib/fediverse-old-posts.mts') = require('../lib/fediverse-old-posts.mts');
 const {
+  addSideBySide,
   OldPostsService
 }: typeof import('../services/old-posts.service.mts') = require('../services/old-posts.service.mts');
 const { OldPostsStore }: typeof import('../utils/old-posts-store.mts') = require('../utils/old-posts-store.mts');
@@ -293,7 +294,8 @@ describe('bringing posts in', () => {
     documents[`${OLD}/activities/5`] = { id: `${OLD}/activities/5`, type: 'Announce', actor: OLD, object: id(4) };
     await start();
     await service.run();
-    expect(posted.map(({ object }) => object.previously)).toEqual([id(2), id(4)]);
+    // Side by side, so in either order.
+    expect(posted.map(({ object }) => object.previously).sort()).toEqual([id(2), id(4)]);
   });
 
   test('adds nothing twice', async () => {
@@ -389,6 +391,45 @@ describe('bringing posts in', () => {
     await store.halt();
     await service.step(row);
     expect(store.rows[0].state).toBe('stopped');
+  });
+});
+
+describe('adding posts side by side', () => {
+  const row = (n: number, inReplyTo?: string) =>
+    ({ original: id(n), post: { inReplyTo }, state: 'waiting', tries: 0 }) as const;
+  const tick = () =>
+    new Promise(resolve => {
+      setTimeout(resolve, 5);
+    });
+
+  test('no more than a few at once, and a reply only after its parent', async () => {
+    const log: string[] = [];
+    let now = 0;
+    let most = 0;
+    await addSideBySide([row(1), row(2, id(1)), row(3, id(2)), row(4), row(5), row(6)], async ({ original }) => {
+      now += 1;
+      most = Math.max(most, now);
+      await tick();
+      log.push(original);
+      now -= 1;
+    });
+    expect(log).toHaveLength(6);
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(3);
+    expect(log.indexOf(id(1))).toBeLessThan(log.indexOf(id(2)));
+    expect(log.indexOf(id(2))).toBeLessThan(log.indexOf(id(3)));
+  });
+
+  test('after a failure no reply to it is added and nothing new is begun', async () => {
+    const begun: string[] = [];
+    const adding = addSideBySide([row(1), row(2, id(1)), row(3), row(4), row(5)], async ({ original }) => {
+      begun.push(original);
+      await tick();
+      if (original === id(1)) throw new Error('store is away');
+    });
+    await expect(adding).rejects.toThrow('store is away');
+    expect(begun).not.toContain(id(2));
+    expect(begun).not.toContain(id(5));
   });
 });
 

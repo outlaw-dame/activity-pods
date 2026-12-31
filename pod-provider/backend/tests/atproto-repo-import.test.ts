@@ -466,6 +466,13 @@ describe('activation', () => {
     await here.writer.setAccountStatus({ did, active: false, status: 'deactivated' });
     await old.writer.applyWrites({ did, writes: [post('away', 'Written elsewhere')] });
     await here.writer.beginImport({ did, canonicalAccountId: ACCOUNT });
+    // Held still from the first step, like an account that is new here.
+    await expect(here.writer.applyWrites({ did, writes: [post('early', 'Too early')] })).rejects.toMatchObject({
+      type: 'AccountDeactivated'
+    });
+    await expect(here.writer.setAccountStatus({ did, active: true })).rejects.toMatchObject({
+      type: 'AccountDeactivated'
+    });
     await here.writer.importRepo({ did, car: pieces(await exportCar(old, did)) });
     await here.writer.activateRepo({ did });
     expect(await recordCids(here, did)).toEqual(await recordCids(old, did));

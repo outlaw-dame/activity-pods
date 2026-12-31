@@ -654,6 +654,8 @@ export class RepoWriter {
     return this.mutex.run(did, async () => {
       this.assertImportable(did);
       this.store.create(did, input.canonicalAccountId, IMPORTING_STATUS);
+      // An account that comes back has an entry already, which create() leaves alone.
+      this.store.setIndexStatus(did, IMPORTING_STATUS);
       return { did, importing: true };
     });
   }

@@ -2,6 +2,7 @@
 
 // Fetching pictures from the old server of an account that moves here (services/core/atproto-move-in.service.mts).
 
+jest.mock('../config/config.js', () => ({ BASE_URL: 'https://pod.example/', FRONTEND_URL: 'https://pod.example/' }));
 const mockFetch = jest.fn();
 jest.mock(
   'node-fetch',

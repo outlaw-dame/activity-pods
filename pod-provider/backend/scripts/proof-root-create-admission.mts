@@ -178,6 +178,44 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
   assert.equal(replay.createDigest, a.createDigest);
   assert.equal(receiptAttempts, beforeReplayWrites, 'ordinary persisted duplicate needs no write');
   display('subsequent exact Create retry reads existing receipt without another write');
+  // Exercise the real store through a valid alternative SPARQL JSON encoding:
+  // systems may return a plain xsd:string with no explicit datatype field.
+  // Keep actual persisted values and query outcomes, altering only wire shape.
+  const alternate = (mode: 'plain' | 'language' | 'typed') => context(broker, async (action, params, run) => {
+    assert.ok(run);
+    const value = await run();
+    if (action !== 'triplestore.query' || typeof params?.query !== 'string' ||
+        !params.query.includes(GRAPH) || !Array.isArray(value)) return value;
+    return value.map(row => {
+      if (!row || typeof row !== 'object') return row;
+      const rewrite = (entry: unknown) => {
+        if (!entry || typeof entry !== 'object' || !('value' in entry) ||
+            typeof entry.value !== 'string') return entry;
+        const binding = entry as Resource;
+        if (binding.type !== 'literal' && binding.type !== 'typed-literal' && binding.termType !== 'Literal') return entry;
+        if (mode === 'language') return { type: 'literal', value: binding.value, 'xml:lang': 'en' };
+        if (mode === 'typed') return { type: 'literal', value: binding.value, datatype: 'http://www.w3.org/2001/XMLSchema#integer' };
+        return { type: 'literal', value: binding.value };
+      };
+      return { ...row, ...('epoch' in row ? { epoch: rewrite(row.epoch) } : {}),
+        ...('o' in row ? { o: rewrite(row.o) } : {}) };
+    });
+  });
+  const readAlternate = (mode: 'plain' | 'language' | 'typed') =>
+    read.call(signer as unknown as ThisParameterType<typeof read>, alternate(mode), actorUri, rootUri, activityUri);
+  const qualifyAlternate = (mode: 'plain' | 'language' | 'typed') =>
+    write.call(signer as unknown as ThisParameterType<typeof write>, alternate(mode), actorUri, rootUri, activityUri);
+  const plain = await qualifyAlternate('plain');
+  assert.ok(plain.ok && plain.status === 'existing' && plain.createDigest === a.createDigest);
+  assert.deepEqual(await readAlternate('plain'), { receiptId: ids.receiptId, addId: ids.addId,
+    createDigest: a.createDigest, scopeStillEnabled: true });
+  assert.deepEqual(await qualifyAlternate('language'), { ok: false, error: 'NOT_OPTED_IN', retryable: false });
+  assert.deepEqual(await qualifyAlternate('typed'), { ok: false, error: 'NOT_OPTED_IN', retryable: false });
+  assert.equal(await readAlternate('language'), null);
+  assert.equal(await readAlternate('typed'), null);
+  assert.equal((await receiptRows()).length, 13, 'alternate encodings never mutate immutable receipt');
+  display('plain SPARQL JSON literals accepted; language and non-string data type bindings denied');
+
   await insert(changedCreate);
   await refuse('same canonical Create ID with changed signed document conflicts without overwrite', 'CONFLICT', 1, 0);
   await remove(changedCreate);

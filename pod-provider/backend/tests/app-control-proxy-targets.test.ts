@@ -9,6 +9,14 @@ jest.mock('@semapps/ldp', () => ({
   getWebIdFromUri: (uri: string) => uri
 }));
 const { AppControlMiddleware } = require('../middlewares/app-control.mts');
+const jsonld = require('jsonld');
+const AS_CONTEXT_DOCUMENT = require('../config/context-as.json');
+const AS_CONTEXT_URL = 'https://www.w3.org/ns/activitystreams';
+// Proxy reads are checked through the real JSON-LD processor (limitProxyRead), with no network in tests.
+async function documentLoader(url: string) {
+  if (url === AS_CONTEXT_URL) return { contextUrl: null, documentUrl: url, document: AS_CONTEXT_DOCUMENT };
+  throw new Error(`No network in tests: ${url}`);
+}
 const { UnsafeTargetError } = require('../utils/oauth-http.mts');
 
 const baseUrl = 'https://provider.example/';
@@ -43,12 +51,16 @@ function run({ id, method = 'GET', webId = app, impersonatedUser, registered = t
     params: { username: 'alice', id, method } as Record<string, unknown>,
     call: jest.fn<Promise<unknown>, ServiceCall>(async (name, args) => {
       if (name === 'app-registrations.isRegistered') return registered;
-      if (name === 'auth.account.findByUsername') return ACCOUNTS.has(args.username) ? { username: args.username } : null;
+      if (name === 'auth.account.findByUsername')
+        return ACCOUNTS.has(args.username) ? { username: args.username } : null;
       if (name === 'data-authorizations.getForApp') return [grant];
       if (name === 'ldp.remote.get') return { type };
       if (name === 'shape-trees.getShapeUri') return 'https://shapes.example/shape';
       if (name === 'shacl.getTypes') return [type];
       if (name === 'jsonld.parser.expandTypes') return [].concat(args.types);
+      if (name === 'jsonld.context.get') return AS_CONTEXT_URL;
+      if (name === 'jsonld.parser.expand') return jsonld.expand(args.input, { documentLoader });
+      if (name === 'jsonld.parser.compact') return jsonld.compact(args.input, args.context, { documentLoader });
       throw Error('Unexpected service call ' + name);
     })
   };
@@ -57,7 +69,8 @@ function run({ id, method = 'GET', webId = app, impersonatedUser, registered = t
   return { ctx, next, checked, promise };
 }
 const FORBIDDEN = { code: 403 };
-const typeChecked = (ctx: { call: jest.Mock }) => ctx.call.mock.calls.some(c => c[0] === 'data-authorizations.getForApp');
+const typeChecked = (ctx: { call: jest.Mock }) =>
+  ctx.call.mock.calls.some(c => c[0] === 'data-authorizations.getForApp');
 
 describe("the app's own backend", () => {
   test('is reached signed as the owner, without type checks, at its exact origin', async () => {
@@ -114,7 +127,7 @@ describe('targets on this provider', () => {
     'https://provider.example/.auth-agent/register-app',
     'https://provider.example/api/dashboard/settings',
     'https://provider.example/_admin/x'
-  ])('refuses the owner\'s own data and provider paths: %s', async id => {
+  ])("refuses the owner's own data and provider paths: %s", async id => {
     const f = run({ id });
     await expect(f.promise).rejects.toMatchObject(FORBIDDEN);
     expect(f.next).not.toHaveBeenCalled();
@@ -124,7 +137,7 @@ describe('targets on this provider', () => {
     "allows another person's Pod, which answers by that person's grants to the owner: %s",
     async id => {
       const f = run({ id });
-      await expect(f.promise).resolves.toEqual({ type });
+      await expect(f.promise).resolves.toMatchObject({ type });
       expect(f.next).toHaveBeenCalledTimes(1);
       // A provider target is never DNS-checked: it is this server.
       expect(f.checked).toEqual([]);
@@ -135,7 +148,7 @@ describe('targets on this provider', () => {
 describe('remote targets', () => {
   test('are checked for a public address, and the checked URL is the one fetched', async () => {
     const f = run({ id: 'https://REMOTE.example:443/a/./b/../article' });
-    await expect(f.promise).resolves.toEqual({ type });
+    await expect(f.promise).resolves.toMatchObject({ type });
     expect(f.checked).toEqual(['https://remote.example/a/article']);
     expect(f.ctx.params.id).toBe('https://remote.example/a/article');
   });
@@ -194,7 +207,7 @@ describe('who may use the proxy', () => {
 
   test("allows an app holding this person's token", async () => {
     const f = run({ id: 'https://remote.example/article', impersonatedUser: owner });
-    await expect(f.promise).resolves.toEqual({ type });
+    await expect(f.promise).resolves.toMatchObject({ type });
   });
 
   test.each(['anon', 'system', 'not-a-uri'])('refuses a caller with no app identity: %s', async webId => {
@@ -205,7 +218,7 @@ describe('who may use the proxy', () => {
 
   test('lets the owner use their own proxy unchanged', async () => {
     const f = run({ id: 'https://remote.example/article', webId: owner });
-    await expect(f.promise).resolves.toEqual({ type });
+    await expect(f.promise).resolves.toMatchObject({ type });
     expect(f.checked).toEqual([]);
   });
 });

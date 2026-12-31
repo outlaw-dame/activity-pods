@@ -21,12 +21,14 @@
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const fs = require('fs');
+const assert = require('node:assert/strict');
 const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
 const { TriplestoreMirrorMixin } = require('../mixins/triplestore-mirror.mts');
 const { createStoreClient, parseNQuads, fingerprint, sameFingerprint } = require('../utils/triplestore-mirror.mts');
 
-const docker = (...args) => promisify(execFile)('docker', args);
+const execFileAsync = promisify(execFile);
+const docker = (...args) => execFileAsync('docker', args);
 const env = name => {
   if (!process.env[name]) throw new Error(`${name} is required`);
   return process.env[name];
@@ -37,6 +39,13 @@ const PODS = Number(process.env.PODS || 60);
 const SECONDS = Number(process.env.SECONDS || 60);
 const WORKERS = Number(process.env.WORKERS || 16);
 const MIRROR_CONTAINER = process.env.MIRROR_CONTAINER;
+const FUSEKI_GRACEFUL = process.env.MIRROR_FIXTURE_ENGINE === 'fuseki';
+const FORCE_REBUILD = process.env.MIRROR_FORCE_REBUILD_PROOF === '1';
+const FUSEKI_JETTY_CONFIG = '/mirror-proof/jetty-graceful.xml';
+const PRIMARY_CONTAINER = 'mirror-primary';
+const QUARANTINE_CONTAINER = 'mirror-target-quarantine';
+const ORIGINAL_MIRROR_VOLUME = '/tmp/mirror-target';
+const PRIMARY_VOLUME = '/tmp/mirror-primary';
 
 const BASE = 'http://localhost:3000';
 const WEBACL = 'http://semapps.org/webacl';
@@ -161,6 +170,38 @@ const bootstrap = (broker, name) =>
     query: `INSERT DATA { GRAPH <${WEBACL}> { <urn:semapps:dataset-bootstrap:${name}> <urn:semapps:bootstrapAt> "x" } GRAPH <${MIRROR_GRAPH}> { <urn:semapps:dataset-bootstrap:${name}> <urn:semapps:bootstrapAt> "x" } }`
   });
 
+// The proof hosts multiple brokers in one Node process. Observe actual
+// scheduled sweep promises so the old broker cannot touch a new target after
+// its shutdown. No production mirror method or timer cadence is changed.
+const mirrorSweepDrains = new WeakMap();
+const trackMirrorSweeps = broker => {
+  const { mirror } = broker.getLocalService('triplestore');
+  const sweep = mirror.sweep;
+  const pending = new Set();
+  let closed = false;
+  let admissions = 0;
+  mirror.sweep = () => {
+    // A timer may fire while broker.stop() is still clearing timers.
+    // Do not admit another sweep after shutdown admission has closed.
+    if (closed) return Promise.resolve();
+    admissions += 1;
+    const task = sweep();
+    if (!pending.has(task)) {
+      pending.add(task);
+      const untrack = () => pending.delete(task);
+      task.then(untrack, untrack);
+    }
+    return task;
+  };
+  mirrorSweepDrains.set(broker, {
+    close() {
+      closed = true;
+      return [...pending];
+    },
+    status: () => ({ pending: pending.size, admissions })
+  });
+};
+
 const startBroker = async mirror => {
   const broker = new ServiceBroker({
     nodeID: `mirror-proof-${mirror ? 'on' : 'off'}`,
@@ -185,6 +226,7 @@ const startBroker = async mirror => {
         : null
     }
   });
+  if (mirror) trackMirrorSweeps(broker);
   await broker.start();
   return broker;
 };
@@ -264,8 +306,336 @@ const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
   };
 };
 
+
+/** Read only the specific non-secret Docker metadata required by the proof. */
+const inspect = async (container, format) => (await docker('inspect', '--format', format, container)).stdout.trim();
+
+/** Guard the CI-only container/process operations against targeting any other store. */
+async function proofContainers() {
+  const run = process.env.GITHUB_RUN_ID;
+  if (
+    !run || !/^\d+$/.test(run) ||
+    MIRROR_CONTAINER !== 'mirror-target' ||
+    PRIMARY.url !== 'http://127.0.0.1:3040/' ||
+    MIRROR.url !== 'http://127.0.0.1:3041/'
+  ) throw new Error('Fuseki shutdown/rebuild requires the labeled, disposable CI mirror pair');
+  for (const [name, role] of [[PRIMARY_CONTAINER, 'primary'], [MIRROR_CONTAINER, 'target']]) {
+    const actualRole = await inspect(name, '{{index .Config.Labels "io.papel.mirror-proof.role"}}');
+    const actualRun = await inspect(name, '{{index .Config.Labels "io.papel.mirror-proof.run"}}');
+    assert.equal(actualRole, role);
+    assert.equal(actualRun, run);
+  }
+  const primaryID = await inspect(PRIMARY_CONTAINER, '{{.Id}}');
+  const targetID = await inspect(MIRROR_CONTAINER, '{{.Id}}');
+  assert.notEqual(primaryID, targetID);
+  const primaryMounts = JSON.parse(await inspect(PRIMARY_CONTAINER, '{{json .Mounts}}'));
+  const targetMounts = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Mounts}}'));
+  assert(primaryMounts.some(mount => mount.Source === PRIMARY_VOLUME && mount.Destination === '/data'));
+  assert(!targetMounts.some(mount => mount.Source === PRIMARY_VOLUME));
+  const data = targetMounts.find(mount => mount.Destination === '/fuseki' && mount.Type === 'bind');
+  assert(data && (data.Source === ORIGINAL_MIRROR_VOLUME || data.Source.startsWith(`${ORIGINAL_MIRROR_VOLUME}-rebuild-`)));
+  assert.notEqual(data.Source, PRIMARY_VOLUME);
+  return { primaryID, targetID, image: await inspect(MIRROR_CONTAINER, '{{.Image}}'), targetVolume: data.Source };
+}
+
+// The pinned vendor entrypoint supervises the Java child with a shell wait
+// and does not forward signals to it. Enumerate /proc inside the disposable
+// container to identify exactly one Java process by the actual Java main
+// class; never signal PID1, a matching shell command, or the primary here.
+const FUSEKI_PROCESS = String.raw`set -eu
+count=0
+pid=
+for proc in /proc/[0-9]*; do
+  comm=$(cat "$proc/comm" 2>/dev/null || true)
+  [ "$comm" = java ] || continue
+  if tr '\000' '\n' < "$proc/cmdline" | grep -Fxq 'org.apache.jena.fuseki.cmd.FusekiCmd'; then
+    count=$((count+1))
+    pid=$(basename "$proc")
+  fi
+done
+[ "$count" -eq 1 ] && [ "$pid" -gt 1 ]
+ppid=$(awk '/^PPid:/{print $2}' "/proc/$pid/status")
+pid1=$(basename "$(readlink /proc/1/exe)")
+tr '\000' '\n' < /proc/1/cmdline | grep -Fxq '/docker-entrypoint.sh'
+printf '%s|%s|%s\n' "$pid1" "$pid" "$ppid"
+if [ "$1" = term ]; then kill -TERM "$pid"; fi
+`;
+
+/** Positive process identity evidence, optionally delivering TERM to the exact JVM. */
+async function fusekiProcess(terminate = false) {
+  await proofContainers();
+  const { stdout } = await docker('exec', MIRROR_CONTAINER, 'sh', '-ec', FUSEKI_PROCESS, 'fuseki-proof', terminate ? 'term' : 'inspect');
+  const [pid1, pid, parent] = stdout.trim().split('|');
+  const result = { pid1, javaPid: Number(pid), javaParentPid: Number(parent) };
+  assert.match(result.pid1, /^(bash|sh)$/);
+  assert(Number.isInteger(result.javaPid) && result.javaPid > 1);
+  assert.equal(result.javaParentPid, 1);
+  return result;
+}
+
+/** Wait for the container itself to exit without silently sending any escalation signal. */
+async function waitForContainerExit(timeoutMs) {
+  const { stdout } = await execFileAsync('docker', ['wait', MIRROR_CONTAINER], { timeout: timeoutMs });
+  const state = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .State}}'));
+  assert.equal(state.Running, false);
+  assert.equal(state.OOMKilled, false);
+  assert.equal(Number(stdout.trim()), state.ExitCode);
+  return state.ExitCode;
+}
+
+/** Verify the mounted test-only Jetty configuration was loaded by the exact container. */
+async function verifyConfiguredFuseki(checkStartup = false) {
+  await proofContainers();
+  const cmd = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Config.Cmd}}'));
+  assert(cmd.includes(`--jetty-config=${FUSEKI_JETTY_CONFIG}`));
+  const mounts = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Mounts}}'));
+  assert(mounts.some(mount => mount.Destination === FUSEKI_JETTY_CONFIG && mount.RW === false));
+  assert(mounts.some(mount => mount.Destination === '/jena-fuseki/log4j2.properties' && mount.RW === false));
+  const xml = await docker('exec', MIRROR_CONTAINER, 'cat', FUSEKI_JETTY_CONFIG);
+  assert(xml.stdout.includes('<Set name="stopAtShutdown">true</Set>'));
+  assert(xml.stdout.includes('<Set name="stopTimeout">20000</Set>'));
+  if (checkStartup) {
+    const log = await docker('logs', '--tail', '500', MIRROR_CONTAINER);
+    assert((log.stdout + log.stderr).includes(`Jetty server config file = ${FUSEKI_JETTY_CONFIG}`));
+  }
+}
+
+/**
+ * Verify the explicit graceful Jetty variant, deliver TERM to the JVM rather
+ * than the stock shell wrapper, then wait for actual shutdown. Timeout is a
+ * failure, not permission to force-kill and call it graceful.
+ */
+async function stopFusekiGracefully() {
+  const before = await proofContainers();
+  await verifyConfiguredFuseki();
+  const started = Date.now();
+  const signal = await fusekiProcess(true);
+  const exitCode = await waitForContainerExit(30000);
+  assert([0, 143].includes(exitCode), `non-graceful Fuseki termination: ${exitCode}`);
+  // The test-only logger differs from the image default only in Jetty's INFO
+  // level, so the actual connector and webapp stop events are observable.
+  const log = await docker('logs', '--since', new Date(started).toISOString(), MIRROR_CONTAINER);
+  const shutdownLog = log.stdout + log.stderr;
+  const connectorStopped = /Stopped .*ServerConnector@/.test(shutdownLog);
+  const webappStopped = /Stopped .*WebAppContext@/.test(shutdownLog);
+  assert(connectorStopped && webappStopped, 'positive Jetty connector/webapp shutdown logs are missing');
+  const after = await proofContainers();
+  assert.equal(after.primaryID, before.primaryID);
+  assert.equal(after.targetID, before.targetID);
+  assert.equal(after.targetVolume, before.targetVolume);
+  const evidence = { ...signal, signal: 'TERM to JVM', configuredJettyShutdown: true, connectorStopped, webappStopped, forcedKill: false, exitCode, ms: Date.now() - started };
+  console.log(`verified Fuseki JVM stop ${JSON.stringify(evidence)}`);
+  return evidence;
+}
+
+/** Compare all fixture datasets independently of the mirror's own counters. */
+async function compareStores() {
+  const primaryList = (await primaryStore.list()).filter(n => n.startsWith('mirror-')).sort();
+  const mirrorList = (await mirrorStore.list()).filter(n => n.startsWith('mirror-')).sort();
+  const mismatched = [];
+  let quads = 0;
+  for (const name of primaryList) {
+    // eslint-disable-next-line no-await-in-loop -- bounded sequential verification, no parallel full dumps
+    const a = fingerprint(parseNQuads(await primaryStore.dump(name)));
+    // eslint-disable-next-line no-await-in-loop -- read the corresponding target snapshot
+    const b = (await mirrorStore.exists(name)) ? fingerprint(parseNQuads(await mirrorStore.dump(name))) : null;
+    quads += a.total;
+    if (!b || !sameFingerprint(a, b)) mismatched.push(name);
+  }
+  const extraOnMirror = mirrorList.filter(n => !primaryList.includes(n));
+  return { primaryList, verification: { pods: primaryList.length, quads, mismatched, extraOnMirror } };
+}
+
+/** Wait until the fresh or restarted fixture store responds to its authenticated dataset inventory. */
+async function waitForMirror() {
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- startup readiness, not a write retry
+      return await mirrorStore.list();
+    } catch {
+      // eslint-disable-next-line no-await-in-loop -- bounded readiness poll
+      await sleep(1000);
+    }
+  }
+  throw new Error('Mirror fixture did not become ready');
+}
+
+/** Start the exact same immutable local image with stock CMD and a specified disposable bind volume. */
+async function startStockFuseki(image, volume) {
+  assert(process.env.GITHUB_RUN_ID && /^\d+$/.test(process.env.GITHUB_RUN_ID));
+  assert(volume === ORIGINAL_MIRROR_VOLUME || volume.startsWith(`${ORIGINAL_MIRROR_VOLUME}-rebuild-`));
+  assert(fs.existsSync(volume));
+  await execFileAsync(
+    'docker',
+    [
+      'run', '--detach', '--name', MIRROR_CONTAINER, '--ulimit', 'nofile=1048576:1048576',
+      '--label', 'io.papel.mirror-proof.role=target', '--label', `io.papel.mirror-proof.run=${process.env.GITHUB_RUN_ID}`,
+      '--env', 'ADMIN_PASSWORD', '-v', `${volume}:/fuseki`, '--publish', '127.0.0.1:3041:3030', image
+    ],
+    { env: { ...process.env, ADMIN_PASSWORD: MIRROR.password }, timeout: 30000 }
+  );
+  const actual = await proofContainers();
+  assert.equal(actual.image, image);
+  assert.equal(actual.targetVolume, volume);
+  assert.deepEqual(JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Config.Cmd}}')), ['/jena-fuseki/fuseki-server']);
+  return actual;
+}
+
+/** A uniquely identified controlled write, used only on the disposable primary/target pair. */
+const recoveryMarker = n => `INSERT DATA { GRAPH <urn:mirror-recovery-proof> { <urn:mirror-recovery-proof:${n}> <urn:marker> "accepted" } }`;
+const recoveryWrite = (broker, dataset, n) => broker.call('triplestore.update', {
+  dataset, webId: 'system', query: recoveryMarker(n)
+});
+
+
+/** Close fixture sweep admission, stop timers, and await all actual old sweep promises. */
+async function stopMirrorBrokerAndDrain(broker) {
+  // Capture the actual service before Moleculer removes it; the runtime
+  // stopped callback clears timers but does not await their active promises.
+  // Callers already await every explicitly submitted copy/write.
+  const { mirror } = broker.getLocalService('triplestore');
+  const drain = mirrorSweepDrains.get(broker);
+  assert(drain);
+  const active = drain.close();
+  const before = drain.status();
+  const started = Date.now();
+  await broker.stop();
+  // Each actual sweep awaits its coalesced copyAll work. No new sweep is
+  // admitted after close, and no fresh target starts until all settle.
+  await Promise.all(active);
+  const after = drain.status();
+  assert.equal(after.pending, 0);
+  assert.equal(after.admissions, before.admissions);
+  assert.equal(mirror.status().busyPods, 0, 'old mirror still holds dataset locks after drain');
+  const evidence = {
+    brokerStopped: true, sweepAdmissionClosed: true, pendingAtClose: active.length,
+    pendingAfterDrain: after.pending, busyPods: mirror.status().busyPods, ms: Date.now() - started
+  };
+  console.log(`mirror broker stopped and drained ${JSON.stringify(evidence)}`);
+  return evidence;
+}
+
+/** Exercise the stock image's real crash behavior separately, then rebuild a fresh target from authority. */
+async function proveForcedFusekiRebuild(priorNames) {
+  const configured = await proofContainers();
+  assert.equal(configured.targetVolume, ORIGINAL_MIRROR_VOLUME);
+  assert(priorNames.length >= 4);
+  await stopFusekiGracefully();
+  await docker('rm', MIRROR_CONTAINER);
+  await startStockFuseki(configured.image, configured.targetVolume);
+  await waitForMirror();
+  const stock = await proofContainers();
+  assert.equal(stock.primaryID, configured.primaryID);
+  const stockBefore = await compareStores();
+  assert.deepEqual(stockBefore.primaryList, priorNames);
+  assert.deepEqual(stockBefore.verification.mismatched, []);
+  assert.deepEqual(stockBefore.verification.extraOnMirror, []);
+  const processBefore = await fusekiProcess(false);
+  await docker('kill', '--signal', 'TERM', MIRROR_CONTAINER);
+  await sleep(500);
+  assert.deepEqual(await fusekiProcess(false), processBefore);
+  await mirrorStore.list();
+  console.log('stock Fuseki PID1 TERM was not forwarded to JVM');
+
+  const [untouched, changed, deleted, outageWitness] = priorNames;
+  const untouchedBefore = fingerprint(parseNQuads(await primaryStore.dump(untouched)));
+  const added = 'mirror-recovery-fresh';
+  assert(!priorNames.includes(added));
+  const broker = await startBroker(true);
+  const markers = [];
+  const submit = n => {
+    markers.push(n);
+    return recoveryWrite(broker, changed, n);
+  };
+  // Existing primary authority, real mirror copy and a bounded set of in-flight writes.
+  await broker.call('triplestore.mirror.copyAll', { force: true });
+  assert.deepEqual((await broker.call('triplestore.mirror.status')).notSynced, []);
+  const first = submit(1);
+  const inFlight = Promise.all([first, ...Array.from({ length: 19 }, (_, i) => submit(i + 2))]);
+  inFlight.catch(() => {});
+  await first;
+  assert((await broker.call('triplestore.mirror.status')).busyPods > 0, 'no in-flight mirror work at crash');
+  await docker('kill', '--signal', 'KILL', MIRROR_CONTAINER);
+  const exitCode = await waitForContainerExit(30000);
+  assert.equal(exitCode, 137);
+  await inFlight;
+  // A different synced dataset guarantees an actual failed mirrored write even
+  // if the already-queued writes all reached the stock target before KILL.
+  await writes.insert(broker, outageWitness);
+  await broker.call('triplestore.mirror.settle', { dataset: outageWitness });
+  await Promise.all([21, 22, 23].map(submit));
+  await createPrimaryPod(added);
+  await broker.call('triplestore.mirror.datasetCreated', { dataset: added });
+  await bootstrap(broker, added);
+  await broker.getLocalService('triplestore').mirror.deleted(deleted, () => primaryStore.delete(deleted));
+  await broker.call('triplestore.mirror.settle', { dataset: changed });
+  await broker.call('triplestore.mirror.settle', { dataset: added });
+  const failed = await broker.call('triplestore.mirror.status');
+  assert(failed.writesFailed > 0, 'no mirror writes failed during forced outage');
+  // Exercise a real sweep against the stopped stock target; close admission
+  // synchronously before it can settle, then drain it before replacement.
+  // sweep() catches its actual storage error, preserving the normal semantics.
+  broker.getLocalService('triplestore').mirror.sweep();
+  const outageBrokerDrain = await stopMirrorBrokerAndDrain(broker);
+  assert(outageBrokerDrain.pendingAtClose >= 1, 'forced proof did not drain active sweep work');
+
+  // Leave the original stopped container and bind directory intact. No recovery,
+  // journal edits, or restart of the crash-killed target is attempted.
+  await docker('rename', MIRROR_CONTAINER, QUARANTINE_CONTAINER);
+  const freshVolume = fs.mkdtempSync(`${ORIGINAL_MIRROR_VOLUME}-rebuild-`);
+  const fresh = await startStockFuseki(configured.image, freshVolume);
+  assert.equal(fresh.primaryID, configured.primaryID);
+  assert.notEqual(fresh.targetID, stock.targetID);
+  assert.notEqual(fresh.targetVolume, stock.targetVolume);
+  assert.equal((await waitForMirror()).filter(name => name.startsWith('mirror-')).length, 0);
+  markers.push(24);
+  await primaryStore.update(changed, recoveryMarker(24));
+
+  // A new single broker resets the mirror identity and sync state. A forced
+  // full copy proceeds while more authoritative writes enter the actual service.
+  const replacement = await startBroker(true);
+  const copy = replacement.call('triplestore.mirror.copyAll', { force: true });
+  copy.catch(() => {});
+  await Promise.all([25, 26, 27, 28].map(n => {
+    markers.push(n);
+    return recoveryWrite(replacement, changed, n);
+  }));
+  assert.equal((await copy).failed, 0);
+  await replacement.call('triplestore.mirror.settle', { dataset: changed });
+  assert.equal((await replacement.call('triplestore.mirror.copyAll', { force: true })).failed, 0);
+  const recovered = await replacement.call('triplestore.mirror.status');
+  assert.deepEqual(recovered.notSynced, []);
+  assert.equal(recovered.readsDifferent, 0);
+  const replacementBrokerDrain = await stopMirrorBrokerAndDrain(replacement);
+
+  const final = await compareStores();
+  assert.deepEqual(final.primaryList, [...priorNames.filter(name => name !== deleted), added].sort());
+  assert.deepEqual(final.verification.mismatched, []);
+  assert.deepEqual(final.verification.extraOnMirror, []);
+  assert(sameFingerprint(untouchedBefore, fingerprint(parseNQuads(await primaryStore.dump(untouched)))));
+  assert(!(await mirrorStore.exists(deleted)));
+  assert(await mirrorStore.exists(added));
+  const results = await primaryStore.query(changed, 'SELECT ?s WHERE { GRAPH <urn:mirror-recovery-proof> { ?s <urn:marker> "accepted" } }', 'application/sparql-results+json');
+  const observedMarkers = JSON.parse(results).results.bindings.map(row => row.s.value).sort();
+  assert.deepEqual(observedMarkers, markers.map(n => `urn:mirror-recovery-proof:${n}`).sort());
+  assert.equal((await proofContainers()).primaryID, configured.primaryID);
+  assert.equal(await inspect(QUARANTINE_CONTAINER, '{{.Id}}'), stock.targetID);
+  assert.equal(await inspect(QUARANTINE_CONTAINER, '{{.State.Running}}'), 'false');
+  assert(JSON.parse(await inspect(QUARANTINE_CONTAINER, '{{json .Mounts}}')).some(mount => mount.Source === ORIGINAL_MIRROR_VOLUME && mount.Destination === '/fuseki'));
+  assert(fs.existsSync(ORIGINAL_MIRROR_VOLUME));
+  return {
+    stockPID1TermNotForwarded: true, actualSIGKILLExit: exitCode, oldVolumeQuarantined: true,
+    outageBrokerDrain, replacementBrokerDrain,
+    primaryWritesAcknowledged: markers.length, writesFailedDuringOutage: failed.writesFailed,
+    primaryUnchanged: true, untouchedDatasetUnchanged: true, newDatasetPresent: true, deletedDatasetAbsent: true,
+    verification: final.verification
+  };
+}
+
 const main = async () => {
   const report = { pods: PODS, seconds: SECONDS, workers: WORKERS };
+  if (FUSEKI_GRACEFUL) await verifyConfiguredFuseki(true);
 
   // 1. Pods that predate the mirror, filled on the primary only
   for (const name of await primaryStore.list()) if (name.startsWith('mirror-')) await primaryStore.delete(name);
@@ -285,6 +655,7 @@ const main = async () => {
   const broker = await startBroker(true);
   let restarted = false;
   let restartTask;
+  let gracefulStop;
   const live = [...podNames];
   const restartAt = Date.now() + SECONDS * 400;
   report.withMirror = await traffic(broker, {
@@ -299,9 +670,13 @@ const main = async () => {
           console.log(`stopping ${MIRROR_CONTAINER} for 5 s mid-run`);
           // Time for a clean stop. Killed after 1 s, Fuseki 3.17 could be left with a half-written journal, and it then
           // refuses to start at all: a fault of the killed store that no mirror can repair.
-          const stopping = Date.now();
-          await docker('stop', '--timeout', '30', MIRROR_CONTAINER);
-          console.log(`${MIRROR_CONTAINER} stopped after ${Date.now() - stopping} ms`);
+          if (FUSEKI_GRACEFUL) {
+            gracefulStop = await stopFusekiGracefully();
+          } else {
+            const stopping = Date.now();
+            await docker('stop', '--timeout', '30', MIRROR_CONTAINER);
+            console.log(`${MIRROR_CONTAINER} stopped after ${Date.now() - stopping} ms`);
+          }
           await sleep(5000);
           await docker('start', MIRROR_CONTAINER);
           console.log(`${MIRROR_CONTAINER} started again`);
@@ -314,6 +689,10 @@ const main = async () => {
   });
   if (restartTask) await restartTask;
   report.mirrorRestarted = restarted;
+  if (FUSEKI_GRACEFUL) {
+    assert(gracefulStop && !gracefulStop.forcedKill, 'configured Java shutdown was not proven');
+    report.configuredFusekiGracefulStop = gracefulStop;
+  }
 
   // Every queued mirrored write finished, then the sweep repairs what failed
   for (const name of live) await broker.call('triplestore.mirror.settle', { dataset: name });
@@ -326,21 +705,12 @@ const main = async () => {
     await sleep(1000);
   }
   report.mirror = status;
-  await broker.stop();
+  report.mirrorBrokerDrain = await stopMirrorBrokerAndDrain(broker);
 
   // 4. Every Pod read back from both stores and compared, independently of the mirror's own checks
-  const primaryList = (await primaryStore.list()).filter(n => n.startsWith('mirror-'));
-  const mirrorList = (await mirrorStore.list()).filter(n => n.startsWith('mirror-'));
-  const mismatched = [];
-  let quads = 0;
-  for (const name of primaryList) {
-    const a = fingerprint(parseNQuads(await primaryStore.dump(name)));
-    const b = (await mirrorStore.exists(name)) ? fingerprint(parseNQuads(await mirrorStore.dump(name))) : null;
-    quads += a.total;
-    if (!b || !sameFingerprint(a, b)) mismatched.push(name);
-  }
-  const extra = mirrorList.filter(n => !primaryList.includes(n));
-  report.verification = { pods: primaryList.length, quads, mismatched, extraOnMirror: extra };
+  const { primaryList, verification } = await compareStores();
+  const { quads, mismatched, extraOnMirror: extra } = verification;
+  report.verification = verification;
   console.log(JSON.stringify(report, null, 2));
   if (process.env.OUT) fs.writeFileSync(process.env.OUT, JSON.stringify(report));
 
@@ -361,6 +731,12 @@ const main = async () => {
     process.exit(1);
   }
   console.log(`OK: ${primaryList.length} Pods (${quads} quads) identical on both stores`);
+  if (FORCE_REBUILD) {
+    assert(FUSEKI_GRACEFUL);
+    report.forcedDefaultFusekiRebuild = await proveForcedFusekiRebuild(primaryList);
+    console.log(JSON.stringify(report.forcedDefaultFusekiRebuild, null, 2));
+    if (process.env.OUT) fs.writeFileSync(process.env.OUT, JSON.stringify(report));
+  }
 };
 
 main().catch(error => {

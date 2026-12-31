@@ -1,0 +1,133 @@
+/** Cross-repo disposable real-store/queue receipt CAS proof. Existing Bull
+ * processor only, no production caller, remote delivery or event worker. */
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {fork,type ChildProcess} from 'node:child_process';
+import {readFile,writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManagedScope,withdrawDisposablePublishedManagedScope} from '../lib/activitypub-managed-birth-reservation.mts';
+import {DELIVERY_HANDOFF_QUEUE,DELIVERY_HANDOFF_JOB_NAME} from '../utils/activitypub-delivery-handoff.mts';
+const require=createRequire(import.meta.url);
+const NS='urn:apods:managed-conversation:v2';
+type Json=Record<string,unknown>;
+interface Broker {call:(name:string,params:Json,opts?:{meta?:Json})=>Promise<unknown>}
+interface Receipt {intentId:string;bindingDigest:string;rawSha:string;messageId:string;sourcePublished:string}
+interface SourceEvidence {sourceId:string;intentId:string;rawSha:string;planDigest:string;status:string}
+interface PeerMessage {type:string;endpoint?:string;requests?:number;receipt?:Receipt;outbox?:number;outbound?:number}
+function waitPeer(child:ChildProcess,type:string):Promise<PeerMessage>{
+  return new Promise((resolve,reject)=>{
+    const cleanup=()=>{clearTimeout(timer);child.off('message',onMessage);child.off('exit',onExit);};
+    const onMessage=(m:unknown)=>{const data=m as PeerMessage;if(data?.type!==type)return;cleanup();resolve(data);};
+    const onExit=()=>{cleanup();reject(Error('Disposable sidecar fixture exited before '+type));};
+    const timer=setTimeout(()=>{cleanup();reject(Error('Disposable sidecar fixture deadline '+type));},15000);
+    child.on('message',onMessage);child.once('exit',onExit);
+  });
+}
+export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{owner:string;dataset:string;baseUrl:string;root:string;create:string},verifyOnly=false){
+  assert.equal(process.env.APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE,'confirmed');
+  const {owner,dataset,baseUrl,root,create}=fixture;assert.equal(dataset,'managedallocator');
+  const redis=process.env.MANAGED_SOURCE_VALKEY_URL,sourceFile=process.env.MANAGED_SOURCE_HANDOFF_EVIDENCE,
+    file=process.env.MANAGED_SOURCE_RECEIPT_EVIDENCE,sidecarDir=process.env.MANAGED_SOURCE_RECEIPT_SIDECAR_DIR;
+  assert.ok(redis&&sourceFile&&file&&sidecarDir&&new URL(redis).hostname==='127.0.0.1'&&new URL(redis).pathname==='/1');
+  const source=JSON.parse(await readFile(sourceFile,'utf8')) as SourceEvidence;assert.equal(source.status,'bull-queued');
+  assert.match(source.sourceId,/^urn:apods:managed-conversation:v2:event-source:[a-f0-9]{64}$/u);
+  const ctx={meta:{webId:owner},call:(name:string,params:Json,opts?:{meta?:Json})=>broker.call(name,params,opts)};
+  const current=await readDisposablePublishedManagedScope(ctx,{rootUri:root,activityUri:create},baseUrl);assert.equal(current?.state,'active');assert.ok(current?.epoch);
+  const input={rootUri:root,activityUri:create,expectedEpoch:current.epoch};
+  const system=(name:string,params:Json)=>broker.call(name,params,{meta:{dataset,webId:'system',$cache:false}});
+  const readRows=async()=>{
+    const rows=await system('triplestore.query',{query:`SELECT ?state ?binding ?admission ?raw ?published WHERE { GRAPH <${NS}> { <${source.sourceId}> <${NS}:state> ?state .
+      OPTIONAL { <${source.sourceId}> <${NS}:sidecarBindingDigest> ?binding ; <${NS}:sidecarAdmissionId> ?admission ; <${NS}:sidecarRawSha> ?raw ; <${NS}:sidecarSourcePublished> ?published . } } } LIMIT 2`,dataset,webId:'system',accept:'application/sparql-results+json'});
+    assert.ok(Array.isArray(rows));assert.equal(rows.length,1);return rows[0];
+  };
+  const state=async()=>String((await readRows()).state.value);
+  const assertStored=async(r:Receipt)=>{const row=await readRows();assert.equal(row.state.value,'sidecar-accepted');assert.deepEqual([row.binding.value,row.admission.value,row.raw.value,row.published.value],[r.bindingDigest,r.messageId,r.rawSha,r.sourcePublished]);};
+  const child=fork(path.join(sidecarDir,'src/delivery/tests/ManagedSourceReceiptCasPeer.ts'),[],{cwd:sidecarDir,execArgv:['--import','tsx'],stdio:['ignore','inherit','inherit','ipc'],
+    env:{...process.env,NODE_ENV:'development',APDM_COMPLETION_MARKER_V2_CUTOVER:'fresh',MANAGED_OUTBOX_ADMISSION_DISPOSABLE:'confirmed',
+      MANAGED_PROVIDER_RECEIPT_CAS_DISPOSABLE:'confirmed',MANAGED_RECEIPT_REDIS_URL:redis,MANAGED_RECEIPT_CAS_MODE:verifyOnly?'verify':'prepare'}});
+  let queue:ReturnType<typeof require>;
+  try{
+    const ready=await waitPeer(child,'ready');assert.ok(ready.endpoint);
+    const mixin=require('moleculer-bull')(redis),service={...mixin.methods,$queues:{},schema:{},broker,logger:{warn(){return undefined;}},
+      settings:{remoteDeliveryMode:'external',queueServiceUrl:redis,deliveryHandoffUrl:ready.endpoint,deliveryHandoffToken:'disposable-managed-source-receipt-cas',deliveryHandoffTimeoutMs:5000}};
+    mixin.created.call(service);queue=service.getQueue(DELIVERY_HANDOFF_QUEUE);
+    assert.ok(queue);
+    const job=await queue.getJob(source.intentId);assert.ok(job);assert.equal(job.data.deliveryPlan.activityId,create);
+    const snapshot=async()=>{const pending=waitPeer(child,'snapshot');child.send({type:'snapshot'});return pending;};
+    let manualProgress=0;
+    const manual={data:job.data,progress(){manualProgress++;}};
+    const process=(candidate:typeof manual|typeof job,lose=false)=>qualifyDisposableManagedRootCreateReceipt(ctx,input,baseUrl,service,candidate,lose);
+    if(!verifyOnly){
+      assert.equal(await state(),'bull-queued');assert.equal(await queue.getWaitingCount(),1);
+      assert.equal(await queue.getCompletedCount(),0);
+      // Changed frozen plan body/metadata/target, wrong owner/epoch cannot
+      // consume the existing queue or HTTP receipt authority.
+      for(const mutate of [(plan:Json)=>{(plan.activity as Json).id=create+'/wrong';},(plan:Json)=>{(plan.meta as Json).visibility='direct';},
+        (plan:Json)=>{plan.remoteRecipients=[{actorUri:'https://remote.example/test',inboxUrl:'https://remote.example/inbox',targetDomain:'remote.example'}];}]){
+        const bad=structuredClone(job.data);mutate(bad.deliveryPlan);
+        await assert.rejects(process({data:bad,progress:manual.progress}));
+      }
+      await assert.rejects(qualifyDisposableManagedRootCreateReceipt(ctx,{...input,expectedEpoch:'0'.repeat(64)},baseUrl,service,manual));
+      await assert.rejects(qualifyDisposableManagedRootCreateReceipt({...ctx,meta:{webId:'https://other.example/actor'}},input,baseUrl,service,manual));
+      assert.equal((await snapshot()).requests,0);assert.equal(manualProgress,0);assert.equal(await state(),'bull-queued');
+      await assert.rejects(process(manual)); // actual sidecar admitted, socket lost
+      assert.equal(await state(),'bull-queued');assert.equal(manualProgress,0);
+      const first=await snapshot();assert.equal(first.requests,1);assert.equal(first.outbox,1);assert.ok(first.receipt);
+      await assert.rejects(process(manual)); // corrupt ACK after same actual admission
+      assert.equal(await state(),'bull-queued');assert.equal(manualProgress,0);
+      const second=await snapshot();assert.equal(second.requests,2);assert.deepEqual(second.receipt,first.receipt);
+      await assert.rejects(process(manual)); // duplicate JSON acknowledgement key
+      await assert.rejects(process(manual)); // oversized acknowledgement
+      assert.equal(await state(),'bull-queued');assert.equal(manualProgress,0);
+      const malformed=await snapshot();assert.equal(malformed.requests,4);assert.deepEqual(malformed.receipt,first.receipt);assert.equal(malformed.outbox,1);
+      // Real current owner ACL change after sidecar admitted, before its HTTP ACK.
+      const hold=waitPeer(child,'before-response').then(async()=>{
+        await system('webacl.resource.removeRights',{resourceUri:root,rights:{anon:{read:true}},webId:'system'});
+        child.send({type:'release'});
+      });
+      await Promise.all([assert.rejects(process(manual)),hold]);
+      assert.equal(await state(),'bull-queued');assert.equal(manualProgress,0);
+      await system('webacl.resource.addRights',{resourceUri:root,additionalRights:{anon:{read:true}},webId:'system'});
+      assert.equal((await snapshot()).requests,5);
+      let attempts=0,lost=false;
+      // Existing actual named Bull processor; test-only short backoff of the
+      // already durable source job permits actual retry within the fixture.
+      queue.process(DELIVERY_HANDOFF_JOB_NAME,1,async(actualJob:typeof job)=>{
+        attempts++;
+        try{return await process(actualJob,attempts===1);}
+        catch(error){if(attempts===1){assert.equal(await state(),'sidecar-accepted');assert.equal(actualJob.progress(),0);lost=true;}throw error;}
+      });
+      const deadline=AbortSignal.timeout(20000);
+      const result=await Promise.race([job.finished(),new Promise<never>((_,reject)=>deadline.addEventListener('abort',()=>reject(Error('Actual Bull receipt completion deadline')),{once:true}))]);
+      assert.equal(attempts,2);assert.ok(lost);assert.equal(result.result.status,'accepted');assert.deepEqual(result.receipt,first.receipt);
+      assert.equal(result.sourceId,source.sourceId);assert.equal(result.planDigest,source.planDigest);await assertStored(result.receipt);
+      const durable=await queue.getJob(source.intentId);assert.ok(durable);assert.equal(durable.progress(),100);assert.equal(durable.attemptsMade,1);
+      const observed=await snapshot();assert.equal(observed.requests,7);assert.deepEqual(observed.receipt,result.receipt);assert.equal(observed.outbox,1);assert.equal(observed.outbound,0);
+      assert.equal(await queue.getCompletedCount(),1);assert.equal(await queue.getWaitingCount(),0);
+      await writeFile(file,JSON.stringify({receipt:result.receipt,sourceId:source.sourceId,planDigest:source.planDigest}),{mode:0o600});
+      console.log('ok actual native same-Pod source receipt CAS after changed frozen plan/actor/epoch and sidecar lost/corrupt/duplicate/oversized ACK and in-flight root ACL denial, then lost post-CAS result and actual Bull retry, one durable job/receipt/outbox row, no outbound/event');
+    }else{
+      const saved=JSON.parse(await readFile(file,'utf8')) as {receipt:Receipt;sourceId:string;planDigest:string};
+      assert.equal(saved.sourceId,source.sourceId);assert.equal(saved.planDigest,source.planDigest);await assertStored(saved.receipt);
+      assert.equal(await queue.getCompletedCount(),1);assert.equal(job.progress(),100);
+      const replay=await process(manual);assert.equal(replay.sourceId,saved.sourceId);assert.deepEqual(replay.receipt,saved.receipt);assert.equal(manualProgress,1);
+      const observed=await snapshot();assert.deepEqual(observed.receipt,saved.receipt);assert.equal(observed.outbox,1);assert.equal(observed.outbound,0);
+      // Historic receipt collision: a changed plausible identity never
+      // authorizes completion from an otherwise genuine sidecar 202.
+      const receiptPredicate=`${NS}:sidecarAdmissionId`,badId=saved.receipt.messageId==='1-1'?'1-2':'1-1';
+      const replace=(from:string,to:string)=>system('triplestore.update',{query:`DELETE { GRAPH <${NS}> { <${source.sourceId}> <${receiptPredicate}> ${JSON.stringify(from)} } }
+        INSERT { GRAPH <${NS}> { <${source.sourceId}> <${receiptPredicate}> ${JSON.stringify(to)} } } WHERE { GRAPH <${NS}> { <${source.sourceId}> <${receiptPredicate}> ${JSON.stringify(from)} } }`,dataset,webId:'system'});
+      await replace(saved.receipt.messageId,badId);
+      await assert.rejects(process(manual));assert.equal(manualProgress,1);assert.equal((await snapshot()).requests,(observed.requests??0)+1);
+      await replace(badId,saved.receipt.messageId);await assertStored(saved.receipt);
+      assert.ok(await withdrawDisposablePublishedManagedScope(ctx,{...input,explicitWithdrawChoice:true},baseUrl));
+      await assert.rejects(process(manual));assert.equal(manualProgress,1);assert.equal((await snapshot()).requests,(observed.requests??0)+1);
+      await assertStored(saved.receipt);assert.equal(await queue.getCompletedCount(),1);
+      console.log('ok actual independent owner-store and Valkey AOF replacement retains exact completed Bull/sidecar receipt and same-Pod historical receipt; conflicting historic receipt denied, current withdrawal refuses replay before network/progress, no requeue/outbound');
+    }
+  }finally{
+    if(queue)await queue.close();
+    if(child.connected){const closed=waitPeer(child,'closed');child.send({type:'close'});await closed.catch(()=>undefined);}
+    if(child.exitCode===null)child.kill();
+  }
+}

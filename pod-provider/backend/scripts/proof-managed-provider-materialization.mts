@@ -13,6 +13,8 @@ import {setTimeout as sleep} from 'node:timers/promises';
 
 const require=createRequire(import.meta.url);
 const proveForeign=process.env.APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE==='confirmed';
+const proveReceipt=process.env.APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE==='confirmed';
+assert.ok(!proveReceipt||(proveForeign&&process.env.APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE==='confirmed')); 
 const BASE=proveForeign?'https://managed-provider.example/':'http://localhost:3000/',DATASET='managedallocator',owner=BASE+DATASET;
 const AS='https://www.w3.org/ns/activitystreams';
 process.env.SEMAPPS_HOME_URL=BASE;process.env.SEMAPPS_AVAILABLE_LOCALES='en';
@@ -105,8 +107,9 @@ try{
    const outbox=await call('triplestore.query',{query:`SELECT ?item WHERE { <${owner}/outbox> <${AS}#items> ?item . VALUES ?item { <${expected.create}> <${expected.add}> } }`,dataset:DATASET,webId:'system',accept:'application/sparql-results+json'});
    assert.equal(outbox.length,2);
    console.log('ok actual replaced provider store/fresh broker scoped collection, exact raw SHA and both public-key proofs, root context and exact outbox membership survive');
-   if(process.env.APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE==='confirmed')await (await import('./proof-managed-source-handoff.mts')).proveManagedRootSourceHandoff(broker,{owner,dataset:DATASET,baseUrl:BASE,root:expected.root,create:expected.create},true);
+   if(process.env.APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE==='confirmed'&&!proveReceipt)await (await import('./proof-managed-source-handoff.mts')).proveManagedRootSourceHandoff(broker,{owner,dataset:DATASET,baseUrl:BASE,root:expected.root,create:expected.create},true);
  if(proveForeign)await (await import('./proof-managed-foreign-admission.mts')).proveManagedForeignAdmission(broker,{owner,dataset:DATASET,baseUrl:BASE,storage:owner+'/data'},true);
+ if(proveReceipt)await (await import('./proof-managed-source-receipt-cas.mts')).proveManagedRootSourceReceiptCas(broker,{owner,dataset:DATASET,baseUrl:BASE,root:expected.root,create:expected.create},true);
    if(proveDelivery){
      await proveManagedDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage:owner+'/data',rawAdd:restored.rawAdd},true);
      await proveManagedFollowerDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage:owner+'/data',rawAdd:restored.rawAdd},true);
@@ -308,6 +311,7 @@ try{
  await writeFile(evidencePath,JSON.stringify({root:ids.root,create:ids.create,add:ids.rootAddId,history:ids.managedHistory,rawSha:publishedA.sha}),{mode:0o600});
 if(process.env.APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE==='confirmed')await (await import('./proof-managed-source-handoff.mts')).proveManagedRootSourceHandoff(broker,{owner,dataset:DATASET,baseUrl:BASE,root:ids.root,create:ids.create});
  if(proveForeign)await (await import('./proof-managed-foreign-admission.mts')).proveManagedForeignAdmission(broker,{owner,dataset:DATASET,baseUrl:BASE,storage});
+ if(proveReceipt)await (await import('./proof-managed-source-receipt-cas.mts')).proveManagedRootSourceReceiptCas(broker,{owner,dataset:DATASET,baseUrl:BASE,root:ids.root,create:ids.create});
  if(proveDelivery){
    await proveManagedDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage,rawAdd:publishedA.raw});
    await proveManagedFollowerDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage,rawAdd:publishedA.raw});

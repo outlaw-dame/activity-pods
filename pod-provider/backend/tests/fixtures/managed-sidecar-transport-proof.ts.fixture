@@ -1,0 +1,99 @@
+/** Local cross-repository disposable worker proof; no production caller. */
+import assert from "node:assert/strict";
+import { MemoryKvStore } from "@fedify/fedify";
+import { CompressionTypes } from "kafkajs";
+import { RedisStreamsQueue, createOutboxIntent, type OutboundJob, type OutboxIntent } from "../../queue/sidecar-redis-queue.js";
+import { RedisOutboundDeliveryClaimStore } from "../outbound-delivery-claims.js";
+import { SigningClient } from "../../signing/signing-client.js";
+import { OutboundWorker } from "../outbound-worker.js";
+import { createFedifyAdapter } from "../../federation/FedifyFederationAdapter.js";
+import { RedPandaProducer } from "../../streams/redpanda-producer.js";
+import { normalizeAndDedupeOutboundTargets,validateApdmWebhookIdentity } from "../outbound-webhook.js";
+import { applyActivityPubOutboundDeliveryPolicy } from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
+interface Plan {actorUri:string;activityId:string;intentId:string;raw:string;target:string;payload:{actorUri:string;activityId:string;activity:Record<string,unknown>;remoteTargets:unknown;meta:OutboxIntent["meta"]}}
+interface Input {signer:string;token:string;redisUrl:string;mode:"positive"|"stale"|"verify";add:Plan;fallback:Plan}
+assert.equal(process.env["MANAGED_LOOPBACK_TRANSPORT_FIXTURE"],"confirmed");
+assert.equal(process.env["NODE_ENV"],"development");
+assert.equal(process.env["APDM_ALLOW_LOOPBACK_HTTP"],"true");
+const input=JSON.parse(process.env["MANAGED_LOOPBACK_PROVIDER_TRANSPORT"]??"null") as Input;
+assert.ok(input);
+for(const u of [input.signer,input.redisUrl,input.add.target,input.fallback.target]) assert.equal(new URL(u).hostname,"127.0.0.1");
+assert.ok(input.add.target!==input.fallback.target);
+const queue=new RedisStreamsQueue({redisUrl:input.redisUrl,consumerId:"managed-transport-fixture",consumerGroup:"managed-transport-fixture",
+  blockTimeoutMs:100,claimIdleTimeMs:60000,readBatchCount:1,claimBatchCount:1,maxStreamLength:30,
+  payloadCompression:{writeEnabled:true,minBytes:1,brotliQuality:4}});
+const claimStore=new RedisOutboundDeliveryClaimStore(input.redisUrl);
+const client=new SigningClient({baseUrl:input.signer,token:input.token,maxBatchSize:2,maxBodyBytes:256*1024,timeoutMs:15000,maxRetries:1,retryDelayMs:5});
+const redpanda=new RedPandaProducer({brokers:["127.0.0.1:1"],clientId:"unused-managed-egress-fixture",connectionTimeout:1000,requestTimeout:1000,
+  stream1Topic:"fixture.stream1",stream2Topic:"fixture.stream2",firehoseTopic:"fixture.firehose",tombstoneTopic:"fixture.tombstone",
+  compressionType:CompressionTypes.None,batchSize:1,lingerMs:0});
+// OutboundWorker does not publish Stream1; the existing outbox intent
+// event publication worker is explicitly not exercised in this fixture.
+class Worker extends OutboundWorker {
+  run(messageId:string,job:OutboundJob){return this.processJob(messageId,job);}
+  attempt(job:OutboundJob){return this.deliver(job);}
+}
+const actualWorker=(fedify:boolean)=>new Worker(queue,client,redpanda,{concurrency:1,maxConcurrentPerDomain:1,requestTimeoutMs:10000,userAgent:"managed-disposable-proof/1.0",
+  fedifyRuntimeIntegrationEnabled:fedify,...(fedify?{adapter:createFedifyAdapter(new MemoryKvStore(),{domain:"managed-fixture.invalid",activityPodsUrl:input.signer,activityPodsToken:input.token,requestTimeoutMs:10000})}:{}),
+  outboundRfc9421Signatures:true,deliveryClaimStore:claimStore});
+async function take<T>(stream:AsyncIterable<T>):Promise<T>{
+ const iter=stream[Symbol.asyncIterator]();let timer:ReturnType<typeof setTimeout>|undefined,timedOut=false;
+ try{const x=await Promise.race([iter.next(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>{timedOut=true;reject(Error("disposable queue read timeout"));},5000);})]);
+ assert.equal(x.done,false);return x.value;}
+ finally{if(timer)clearTimeout(timer);if(timedOut)await queue.disconnect();await iter.return?.();}
+}
+const jobFor=(p:Plan):OutboundJob=>({jobId:`${p.activityId}::${p.target}`,activityId:p.activityId,actorUri:p.actorUri,activity:p.raw,targetInbox:p.target,
+ targetDomain:new URL(p.target).hostname,attempt:0,maxAttempts:2,notBeforeMs:0,meta:{...p.payload.meta,apdmFirstQueuedAtMs:Date.now()}});
+try{
+ await queue.connect();
+ if(input.mode==="positive"){
+  // Reuse exact existing queue intent/enqueue handoff. The event-log marker
+  // is NOT fabricated; this proof stops at delivery queue, not Stream1.
+  for(const [p,fedify] of [[input.add,true],[input.fallback,false]] as const){
+    assert.equal(p.payload.actorUri,p.actorUri);assert.equal(p.payload.activityId,p.activityId);assert.equal(JSON.stringify(p.payload.activity),p.raw);
+    const normalized=normalizeAndDedupeOutboundTargets(p.payload.remoteTargets,{maxTargetsPerRequest:32,maxPending:100,maxQueueDepth:100,retryAfterSeconds:1,sharedInboxMinRecipients:2});
+    assert.equal(normalized.targets.length,1);assert.equal(normalized.targets[0]?.deliveryUrl,p.target);
+    assert.equal(validateApdmWebhookIdentity({normalizedTargets:normalized,headerIntentId:p.intentId,meta:p.payload.meta}),p.intentId);
+    const wire=applyActivityPubOutboundDeliveryPolicy(p.payload.activity,new URL(p.target).hostname,undefined);
+    assert.equal(JSON.stringify(wire),p.raw);
+    const intent=createOutboxIntent({intentId:p.intentId,activityId:p.activityId,actorUri:p.actorUri,activity:JSON.stringify(p.payload.activity),
+      targets:normalized.targets,...(p.payload.meta?{meta:p.payload.meta}:{})});
+    await queue.enqueueOutboxIntent(intent);
+    const pending=await take(queue.consumeOutboxIntents());
+    assert.equal(pending.intent.activity,p.raw);assert.equal(pending.intent.intentId,p.intentId);
+    const job=jobFor(p);
+    const planned=await queue.enqueueOutboundBatchForIntent(intent.intentId,[job]);
+    assert.equal(planned.enqueued,true);assert.equal(planned.jobCount,1);
+    const received=await take(queue.consumeOutbound());
+    assert.equal(received.job.activity,p.raw);assert.equal(received.job.targetInbox,p.target);assert.equal(received.job.jobId,job.jobId);
+    const worker=actualWorker(fedify);await worker.run(received.messageId,received.job);
+    assert.equal(await claimStore.claim(job.jobId,"fixture-completion-probe",1000),"completed");
+    await queue.enqueueOutbound(job);const duplicate=await take(queue.consumeOutbound());
+    await worker.run(duplicate.messageId,duplicate.job);
+    assert.equal(await claimStore.claim(job.jobId,"fixture-duplicate-probe",1000),"completed");
+    console.log("ok actual APDM webhook identity/target and unchanged policy bytes, real sidecar outbound queue + actual "+(fedify?"Fedify":"native")+" worker and durable duplicate claim");
+    // Leave the original intent pending; ACK/event-log completion is not
+    // simulated or falsely certified by this local transport-only proof.
+  }
+ }else if(input.mode==="stale"){
+   const result=await actualWorker(false).attempt(jobFor(input.fallback));
+   assert.equal(result.success,false);assert.equal(result.permanent,true);
+   assert.match(result.error??"",/Current managed scope denied/u);
+   console.log("ok real native sidecar signer refusal of stale follower: no external POST");
+ }else{
+   // New process, same durable AOF only. The old peer/signing listener is
+   // gone; replay must stop at the actual completed claim, not try to sign.
+   for(const p of [input.add,input.fallback]){
+     const job=jobFor(p);assert.equal(await claimStore.claim(job.jobId,"fixture-restart-probe",1000),"completed");
+     await queue.enqueueOutbound(job);
+     const replay=await take(queue.consumeOutbound());
+     await actualWorker(false).run(replay.messageId,replay.job);
+     assert.equal(await claimStore.claim(job.jobId,"fixture-restart-replay",1000),"completed");
+     const state=await queue.getOutboxIntentState(p.intentId);
+     assert.equal(state.eventLogPublishedAt,undefined);
+   }
+   assert.equal(await queue.getPendingCount("outbound"),0);
+   assert.equal(await queue.getPendingCount("outbox_intent"),2);
+   console.log("ok actual sidecar completed delivery claims survive broker replacement: replay never reaches the stopped signer; original event-log intents still pending with no fabricated publication marker");
+ }
+}finally{await queue.disconnect();await claimStore.close();}

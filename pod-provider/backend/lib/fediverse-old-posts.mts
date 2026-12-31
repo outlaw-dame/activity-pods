@@ -14,6 +14,9 @@ export interface OldPost {
   published: string;
   /** What to store, or null for a post that can't be brought along. */
   post: JsonRecord | null;
+  /** What the old server says it has now; null where it doesn't say. */
+  likes: number | null;
+  shares: number | null;
 }
 export interface OutboxPage {
   items: unknown[];
@@ -116,6 +119,11 @@ function tagOf(value: unknown): JsonRecord | null {
   return null;
 }
 
+function totalOf(collection: unknown): number | null {
+  const total = isRecord(collection) ? collection.totalItems : undefined;
+  return typeof total === 'number' && Number.isInteger(total) && total >= 0 && total <= 2 ** 31 - 1 ? total : null;
+}
+
 const isPublic = (post: JsonRecord): boolean =>
   [...asArray(post.to), ...asArray(post.cc)].some(reader => PUBLIC.has(String(reader)));
 
@@ -132,7 +140,9 @@ export function oldPost(object: unknown, account: string): OldPost | null {
   const authors = asArray(object.attributedTo).map(idOf);
   if (!original || !published || !onSameServer(original, account) || !authors.includes(account)) return null;
   if (!isPublic(object)) return null;
-  if (!TYPES.has(String(object.type))) return { original, published, post: null };
+  if (!TYPES.has(String(object.type))) {
+    return { original, published, post: null, likes: null, shares: null };
+  }
 
   const attachment = asArray(object.attachment).slice(0, MAX_ATTACHMENTS).map(attachmentOf).filter(Boolean);
   const tag = asArray(object.tag).slice(0, MAX_TAGS).map(tagOf).filter(Boolean);
@@ -150,5 +160,11 @@ export function oldPost(object: unknown, account: string): OldPost | null {
     previously: original
   });
   const empty = !post.content && !post.name && attachment.length === 0;
-  return { original, published, post: empty || JSON.stringify(post).length > MAX_POST_CHARS ? null : post };
+  return {
+    original,
+    published,
+    post: empty || JSON.stringify(post).length > MAX_POST_CHARS ? null : post,
+    likes: totalOf(object.likes),
+    shares: totalOf(object.shares)
+  };
 }

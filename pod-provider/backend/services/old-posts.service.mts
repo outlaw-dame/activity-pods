@@ -6,6 +6,12 @@
  *   POST /api/old-posts {account}        start, or start again
  *   POST /api/old-posts/stop {account}   stop; what was added stays
  *
+ * For anyone, about a post here that was brought along:
+ *   GET  /api/old-posts/original?post=…  the address it had, and the numbers its old server gave when it was read
+ *
+ * The federation sidecar adds the original's likes and boosts to a post's own with that, and only with that: a post
+ * can state any address as its earlier one, and here it was proven.
+ *
  * Proof first: this account must name the old one (Settings > Move an account here), and the old one this one, as the
  * account it moved to or as another of its own. Otherwise anyone could bring in someone else's posts.
  *
@@ -164,7 +170,12 @@ export const OldPostsService = {
           res.setHeader('Cache-Control', 'no-store');
         },
         bodyParsers: { json: { strict: true, limit: '4kb' } },
-        aliases: { 'GET /': 'old-posts.list', 'POST /': 'old-posts.start', 'POST /stop': 'old-posts.stop' }
+        aliases: {
+          'GET /': 'old-posts.list',
+          'GET /original': 'old-posts.original',
+          'POST /': 'old-posts.start',
+          'POST /stop': 'old-posts.stop'
+        }
       },
       toBottom: false
     });
@@ -205,6 +216,16 @@ export const OldPostsService = {
         const { webId } = await verifyOwnerSession(ctx as never);
         await this.requireStore().halt(webId, String(ctx.params.account));
         return { account: ctx.params.account, state: 'stopped' };
+      }
+    },
+
+    original: {
+      params: { post: { type: 'string', min: 8, max: 2048 } },
+      async handler(this: OldPostsServiceThis, ctx: OldPostsContext) {
+        const found = await this.requireStore().originalOf(String(ctx.params.post));
+        if (!found) throw new MoleculerError('Not a post that was brought along', 404, 'NOT_AN_OLD_POST');
+        const { original, likes, shares, counted_at: countedAt } = found;
+        return { original, likes, shares, countedAt };
       }
     },
 

@@ -29,6 +29,12 @@ export interface PostRow {
   state: 'waiting' | 'adding';
   tries: number;
 }
+export interface OriginalRow {
+  original: string;
+  likes: number | null;
+  shares: number | null;
+  counted_at: Date | string;
+}
 export type ImportChange = Partial<Pick<ImportRow, 'state' | 'page' | 'pages' | 'tries' | 'reason'>>;
 
 const SCHEMA_LOCK = 734_221_932;
@@ -56,10 +62,14 @@ CREATE TABLE IF NOT EXISTS pod_old_posts (
   tries INTEGER NOT NULL DEFAULT 0,
   post JSONB,
   copy TEXT,
+  likes INTEGER,
+  shares INTEGER,
+  counted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (account, original)
 );
 CREATE INDEX IF NOT EXISTS pod_old_posts_next ON pod_old_posts (account, source, published, original)
   WHERE state IN ('waiting', 'adding');
+CREATE INDEX IF NOT EXISTS pod_old_posts_copy ON pod_old_posts (copy) WHERE copy IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pod_old_posts_counts ON pod_old_posts (account, source, state);
 `;
 
@@ -161,9 +171,10 @@ export class OldPostsStore {
   async keep(account: string, source: string, posts: OldPost[]): Promise<void> {
     if (posts.length === 0) return;
     await this.pool.query(
-      `INSERT INTO pod_old_posts (account, source, original, published, post, state)
-       SELECT $1, $2, p.original, p.published, p.post, CASE WHEN p.post IS NULL THEN 'left_out' ELSE 'waiting' END
-         FROM jsonb_to_recordset($3::jsonb) AS p(original text, published timestamptz, post jsonb)
+      `INSERT INTO pod_old_posts (account, source, original, published, post, likes, shares, state)
+       SELECT $1, $2, p.original, p.published, p.post, p.likes, p.shares,
+              CASE WHEN p.post IS NULL THEN 'left_out' ELSE 'waiting' END
+         FROM jsonb_to_recordset($3::jsonb) AS p(original text, published timestamptz, post jsonb, likes int, shares int)
        ON CONFLICT (account, original) DO NOTHING`,
       // An absent post is left out of the JSON, so that it is NULL and not a JSON null.
       [account, source, JSON.stringify(posts.map(({ post, ...rest }) => (post ? { ...rest, post } : rest)))]
@@ -211,6 +222,15 @@ export class OldPostsStore {
       [account, original]
     );
     return rows[0]?.copy ?? null;
+  }
+
+  /** The post that `copy` was made from, with the numbers its server gave when it was read. */
+  async originalOf(copy: string): Promise<OriginalRow | null> {
+    const { rows } = await this.pool.query<OriginalRow>(
+      `SELECT original, likes, shares, counted_at FROM pod_old_posts WHERE copy = $1 LIMIT 1`,
+      [copy]
+    );
+    return rows[0] ?? null;
   }
 
   async forget(account: string): Promise<void> {

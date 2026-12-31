@@ -70,6 +70,7 @@ describe('reading the old outbox', () => {
         inReplyTo: 'https://other.example/notes/5',
         url: 'https://old.example/@alice/1',
         likes: { totalItems: 4 },
+        shares: { totalItems: -1 },
         attachment: [
           {
             type: 'Document',
@@ -115,7 +116,9 @@ describe('reading the old outbox', () => {
           { type: 'Emoji', name: ':x:', icon: { type: 'Image', url: 'https://old.example/x.png' } }
         ],
         previously: id(1)
-      }
+      },
+      likes: 4,
+      shares: null
     });
   });
 
@@ -314,6 +317,15 @@ describe('bringing posts in', () => {
     expect(posted.map(({ object }) => object.previously)).toEqual([id(3)]);
   });
 
+  test('tells which post one was made from, with its numbers', async () => {
+    const { service, store } = setUp();
+    (store as any).originalOf = async (copy: string) =>
+      copy === `${ALICE}/data/1` ? { original: id(2), likes: 4, shares: null, counted_at: '2020-01-05' } : null;
+    const ask = (post: string) => OldPostsService.actions.original.handler.call(service, { params: { post } } as any);
+    expect(await ask(`${ALICE}/data/1`)).toEqual({ original: id(2), likes: 4, shares: null, countedAt: '2020-01-05' });
+    await expect(ask(`${ALICE}/data/2`)).rejects.toMatchObject({ code: 404 });
+  });
+
   test('a stop holds while a step is running', async () => {
     const { start, service, store } = setUp();
     await start();
@@ -332,7 +344,11 @@ test('the store keeps posts by their old address, and a missing post as missing'
       return { rows: [] };
     }
   } as never);
-  await store.keep(ALICE, OLD, [{ original: id(1), published: '2020-01-01T00:00:00.000Z', post: null }]);
+  await store.keep(ALICE, OLD, [
+    { original: id(1), published: '2020-01-01T00:00:00.000Z', post: null, likes: null, shares: null }
+  ]);
   expect(queries[0]![0]).toContain('ON CONFLICT (account, original) DO NOTHING');
-  expect(queries[0]![1][2]).toBe(`[{"original":"${id(1)}","published":"2020-01-01T00:00:00.000Z"}]`);
+  expect(queries[0]![1][2]).toBe(
+    `[{"original":"${id(1)}","published":"2020-01-01T00:00:00.000Z","likes":null,"shares":null}]`
+  );
 });

@@ -26,6 +26,9 @@ on:
       - 'pod-provider/backend/scripts/proof-managed-birth-store.mts'
       - 'pod-provider/backend/scripts/proof-managed-provider-materialization.mts'
       - 'pod-provider/backend/scripts/proof-managed-birth-delivery.mts'
+      - 'pod-provider/backend/scripts/proof-managed-foreign-admission.mts'
+      - 'pod-provider/backend/scripts/proof-managed-source-handoff.mts'
+      - 'pod-provider/backend/lib/activitypub-managed-original-proof.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
       - 'pod-provider/backend/tests/fixtures/w3c-multikey-v1-context.json'
       - 'pod-provider/backend/tests/fixtures/managed-sidecar-transport-proof.ts.fixture'
@@ -282,11 +285,90 @@ jobs:
           MANAGED_SIDECAR_PROOF_DIR: ${{ matrix.store == 'oxigraph' && format('{0}/managed-sidecar-fixture/fedify-sidecar', github.workspace) || '' }}
         run: node scripts/proof-managed-provider-materialization.mts verify
 
+      # The ordinary HTTP-owner birth/transport fixtures above are complete
+      # before this separate disposable dataset is recreated with canonical
+      # HTTPS owner identifiers. No actual hosted accounts or network route.
+      - name: Start isolated managed source handoff Valkey (fixture only)
+        run: |
+          set -euo pipefail
+          docker volume create managed-source-aof
+          docker run --detach --name managed-source-valkey --publish 127.0.0.1:30504:6379 \
+            --mount source=managed-source-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass disposable-source-bull --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=disposable-source-bull managed-source-valkey valkey-cli ping | grep -qx PONG; then
+              docker exec managed-source-valkey valkey-server --version | grep -F 'v=9.1.5'; exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Actual independently verified foreign Add and scoped owner Remove CAS
+        env:
+          NODE_ENV: test
+          PAPER_LOCAL_POD_DATA_PASSWORD: ${{ env.STORE_PASSWORD }}
+          SEMAPPS_HOME_URL: https://managed-provider.example/
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
+          APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE: confirmed
+          APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE: confirmed
+          MANAGED_SOURCE_VALKEY_URL: redis://:disposable-source-bull@127.0.0.1:30504
+          MANAGED_SOURCE_HANDOFF_EVIDENCE: ${{ runner.temp }}/managed-source-handoff.json
+          MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-foreign-birth.json
+          MANAGED_FOREIGN_EVIDENCE: ${{ runner.temp }}/managed-foreign-membership.json
+        run: node scripts/proof-managed-provider-materialization.mts
+
+      - name: Replace store retaining only data after managed membership mutation
+        env:
+          IMAGE: ${{ matrix.image }}
+          DATA_PATH: ${{ matrix.dataPath }}
+        run: |
+          set -euo pipefail
+          docker rm -f store
+          docker run --detach --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+            -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
+          FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+
+      - name: Replace isolated source handoff Valkey retaining only AOF
+        run: |
+          set -euo pipefail
+          docker rm -f managed-source-valkey
+          docker run --detach --name managed-source-valkey --publish 127.0.0.1:30504:6379 \
+            --mount source=managed-source-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass disposable-source-bull --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=disposable-source-bull managed-source-valkey valkey-cli ping | grep -qx PONG; then
+              docker exec managed-source-valkey valkey-server --version | grep -F 'v=9.1.5'; exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Verify exact current membership page, original Add and scoped Remove after replacement
+        env:
+          NODE_ENV: test
+          PAPER_LOCAL_POD_DATA_PASSWORD: ${{ env.STORE_PASSWORD }}
+          SEMAPPS_HOME_URL: https://managed-provider.example/
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
+          APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE: confirmed
+          APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE: confirmed
+          MANAGED_SOURCE_VALKEY_URL: redis://:disposable-source-bull@127.0.0.1:30504
+          MANAGED_SOURCE_HANDOFF_EVIDENCE: ${{ runner.temp }}/managed-source-handoff.json
+          MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-foreign-birth.json
+          MANAGED_FOREIGN_EVIDENCE: ${{ runner.temp }}/managed-foreign-membership.json
+        run: node scripts/proof-managed-provider-materialization.mts verify
+
       - name: Store logs on failure
         if: failure()
         run: |
           docker logs --tail 250 store || true
           docker logs --tail 150 managed-delivery-valkey || true
+          docker logs --tail 150 managed-source-valkey || true
 
       - name: Remove the store
         if: always()

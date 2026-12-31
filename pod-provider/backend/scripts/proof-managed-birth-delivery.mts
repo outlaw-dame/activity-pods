@@ -18,9 +18,10 @@ const DI='https://w3id.org/security/data-integrity/v2';
 const canonicalize=createRequire(require.resolve('@digitalbazaar/eddsa-jcs-2022-cryptosuite'))('canonicalize');
 const base58=require('base58-universal');
 const hash=(v:unknown)=>createHash('sha256').update(canonicalize(v)).digest();
-function ephemeralSigner(actor:string){
+export function ephemeralSigner(actor:string){
   const pair=generateKeyPairSync('ed25519'),keyId=actor+'#fixture-key';
   return {
+    keyId,publicKeyMultibase:'z'+base58.encode(Buffer.concat([Buffer.from([0xed,1]),Buffer.from(String(pair.publicKey.export({format:'jwk'}).x),'base64url')])),
     signDoc(doc:Json){
       const options={'@context':doc['@context'],type:'DataIntegrityProof',cryptosuite:'eddsa-jcs-2022',
         proofPurpose:'assertionMethod',verificationMethod:keyId,created:'2026-01-01T00:00:00Z'};
@@ -362,6 +363,32 @@ export async function proveManagedFollowerDeliveryBoundary(broker:Broker,fixture
       const observed=await observeDisposablePublishedManagedInboundScope(readObservation,inboundInput);
       assert.equal(observed?.version,'published-managed-v2');assert.equal(observed?.epoch,epoch);assert.equal(observed?.rootRawSha,publication.sha);
       assert.equal(observed?.audienceMode,'public-followers');assert.equal(observed?.followersUri,followers);assert.equal(observed?.historyUri,ids.managedHistory);
+      // Actual bounded birth authority remains independent of extra history
+      // items. This does NOT qualify those items: the root-only public fixture
+      // explicitly refuses foreign/unreceipted members.
+      let historyLoads=0;
+      const pointOnly={...readObservation,call:async(name:string,params:Json,opts?:{meta?:Json})=>{
+        if(name==='ldp.resource.get'&&params.resourceUri===ids.managedHistory){historyLoads++;throw Error('Full history read forbidden');}
+        return readObservation.call(name,params,opts);
+      }};
+      const extraMember=owner+'/unqualified-history-member';
+      await call('triplestore.update',{query:`INSERT DATA { <${ids.managedHistory}> <${AS}#items> <${extraMember}> . }`,dataset,webId:'system'});
+      assert.deepEqual(await observeDisposablePublishedManagedInboundScope(pointOnly,inboundInput),observed);
+      assert.equal(historyLoads,0);
+      assert.equal(await readDisposableManagedBirthCollection(viewer,ids.managedHistory,baseUrl),null);
+      await call('triplestore.update',{query:`DELETE DATA { <${ids.managedHistory}> <${AS}#items> <${ids.rootAddId}> . }`,dataset,webId:'system'});
+      assert.equal(await observeDisposablePublishedManagedInboundScope(pointOnly,inboundInput),null);
+      await call('triplestore.update',{query:`INSERT DATA { <${ids.managedHistory}> <${AS}#items> <${ids.rootAddId}> . };
+        DELETE DATA { <${ids.managedHistory}> <${AS}#items> <${extraMember}> . }`,dataset,webId:'system'});
+      await call('triplestore.update',{query:`INSERT DATA { <${ids.managedHistory}> <${AS}#attributedTo> <${extraMember}> . }`,dataset,webId:'system'});
+      assert.equal(await observeDisposablePublishedManagedInboundScope(pointOnly,inboundInput),null);
+      await call('triplestore.update',{query:`DELETE DATA { <${ids.managedHistory}> <${AS}#attributedTo> <${extraMember}> . }`,dataset,webId:'system'});
+      assert.deepEqual(await observeDisposablePublishedManagedInboundScope(pointOnly,inboundInput),observed);
+      assert.equal(historyLoads,0);
+      assert.equal((await readDisposableManagedBirthCollection(viewer,ids.managedHistory,baseUrl))?.rawSha,publication.sha);
+      console.log('ok actual point-read immutable root membership/collection metadata: additional unqualified item never authorize public membership, missing root or conflicting owner denied, zero full history LDP reads');
+
+
       const {cc:_cc,...withoutAudience}=inbound;void _cc;
       assert.equal(await observeDisposablePublishedManagedInboundScope(readObservation,{...inboundInput,activity:withoutAudience}),null);
       assert.equal(await observeDisposablePublishedManagedInboundScope(readObservation,{...inboundInput,activity:{...inbound,cc:owner+'/wrong-followers'}}),null);

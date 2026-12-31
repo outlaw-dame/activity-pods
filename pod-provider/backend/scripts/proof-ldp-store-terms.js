@@ -17,6 +17,7 @@ const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
 const { LdpService } = require('@semapps/ldp');
 const { WebAclService, WebAclMiddleware } = require('@semapps/webacl');
 const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
+const { proveAssertionKeyBinding } = require('./proof-assertion-key-binding.mts');
 
 const BASE = 'http://localhost:3000/';
 const STORE_URL = process.env.STORE_URL || 'http://localhost:3030/';
@@ -157,6 +158,7 @@ const main = async () => {
       .filter(Boolean)
       .sort();
     expectEqual('the tags read back under the keys Mastodon reads', tagTypes, ['Emoji', 'Hashtag']);
+    await proveAssertionKeyBinding(broker, { baseUrl: BASE, dataset: DATASET });
   } finally {
     await broker.stop();
   }

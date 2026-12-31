@@ -1544,6 +1544,10 @@ describe('starter packs service', () => {
     // Not kept: shown again as soon as it can be checked.
     consent[BSKY] = true;
     expect((await h.get('anon', data.uri)).orderedItems).toHaveLength(2);
+    // Nor is anyone lost when the kept answers are cleared because there are too many.
+    for (let n = 0; n < 10_001; n += 1)
+      h.self.signedOutAnswers.set(`did:web:${n}.example`, { shown: true, until: Infinity });
+    expect((await h.get('anon', data.uri)).orderedItems).toHaveLength(2);
   });
 
   test('a bridged copy is added as the person: a fediverse account is asked on its own server', async () => {

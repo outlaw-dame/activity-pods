@@ -3220,6 +3220,8 @@ export const StarterPacksService = {
      * server see everyone (`viewPack`).
      */
     async shownSignedOut(this: Self, members: StarterPackMember[]) {
+      // Before anything is read from it, so that everyone here is either known or asked about.
+      if (this.signedOutAnswers.size > SIGNED_OUT_ANSWERS_MAX) this.signedOutAnswers.clear();
       const now = Date.now();
       const asked = [
         ...new Set(
@@ -3232,7 +3234,6 @@ export const StarterPacksService = {
       const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
       const batches: string[][] = [];
       for (let i = 0; i < missing.length; i += CONSENT_BATCH) batches.push(missing.slice(i, i + CONSENT_BATCH));
-      if (this.signedOutAnswers.size > SIGNED_OUT_ANSWERS_MAX) this.signedOutAnswers.clear();
       const shown = new Set(asked.filter(did => this.signedOutAnswers.get(did)?.shown));
       for (const did of missing) {
         shown.delete(did);

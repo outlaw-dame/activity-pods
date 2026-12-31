@@ -797,7 +797,18 @@ function harness({
         writes.push({ action: 'put', uri });
         return null;
       }
+      case 'ldp.resource.patch':
+        for (const { predicate, object } of params.triplesToRemove) {
+          expect(predicate.value).toBe(lib.FEATURED_OBJECT);
+          expect(store.get(params.resourceUri).featuredObject).toBe(object.value);
+          delete store.get(params.resourceUri).featuredObject;
+        }
+        return null;
       case 'ldp.resource.delete':
+        // As in production: the resource is read in the provider's context first, where `did` is a prefix.
+        if (String(store.get(params.resourceUri)?.featuredObject).startsWith('did:')) {
+          throw new Error('Absolute IRI confused with prefix "did".');
+        }
         if (!store.delete(params.resourceUri)) throw Object.assign(new Error('not found'), { code: 404 });
         anon.delete(params.resourceUri);
         writes.push({ action: 'delete', uri: params.resourceUri });
@@ -2077,8 +2088,9 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     await h.run('updatePack', ALICE, { id: data.id, name: 'Q' });
     await h.run('addMembersToPack', ALICE, { id: data.id, actorUri: 'https://social.example/users/finn' });
     await settle();
-    expect(of(h, 'Update')).toHaveLength(1);
-    expect(of(h, 'Update')[0]!.object.name).toBe('Q');
+    const updates = of(h, 'Update').filter(activity => activity.object !== ALICE);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.object.name).toBe('Q');
     expect(of(h, 'FeatureRequest').map(a => a.object)).toEqual([REMOTE, 'https://social.example/users/finn']);
 
     // Made private: Remove from featuredCollections and Delete; deleting it then sends nothing more.
@@ -2096,6 +2108,38 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     await h.run('createPack', ALICE, { name: 'R', discoverable: false, members: ['https://social.example/users/gil'] });
     await settle();
     expect(h.sent).toHaveLength(count);
+  });
+
+  test('the profile is announced with a public pack, before it; accounts in it hear of its end too', async () => {
+    const docs: Record<string, unknown> = {};
+    const h = harness({ federation: true, remote: docs });
+    const { packUri, requestId } = await remotePack(h);
+    // A server with an older copy of the profile, without featuredCollections, would ignore the Remove later.
+    const kinds = h.sent.map(activity => activity.type);
+    expect(kinds.slice(0, 2)).toEqual(['Update', 'Add']);
+    expect(h.sent[0]).toMatchObject({ actor: ALICE, object: ALICE, to: `${ALICE}/followers`, cc: PUBLIC });
+    expect(of(h, 'Add')[0]!.to).toBe(`${ALICE}/followers`);
+
+    docs[AUTH] = authorization(packUri);
+    await h.receive({ type: 'Accept', actor: REMOTE, object: requestId, result: AUTH }, ALICE);
+    await settle();
+    expect(of(h, 'Update').at(-1)!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+    await h.run('removePack', ALICE, { id: lib.packIdOf(packUri) });
+    await settle();
+    expect(of(h, 'Remove')[0]!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+    expect(of(h, 'Delete')[0]!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+  });
+
+  test('a Bluesky account can be taken out of a pack, and goes with a deleted pack', async () => {
+    const h = harness({ federation: true });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', members: [BSKY, BSKY2] });
+    const [first] = h.itemOf(data.uri, BSKY)!;
+    const [second] = h.itemOf(data.uri, BSKY2)!;
+    const { members } = await h.run('removeMembersFromPack', ALICE, { id: data.id, actorUri: BSKY });
+    expect(members).toEqual([expect.objectContaining({ result: 'removed' })]);
+    expect(h.store.has(first)).toBe(false);
+    await h.run('removePack', ALICE, { id: data.id });
+    expect(h.store.has(second)).toBe(false);
   });
 
   test("an Accept is believed only when the member's authorization backs it; a Reject declines", async () => {
@@ -2160,6 +2204,10 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     expect(h.store.get(itemUri)).toMatchObject({ featureState: 'revoked' });
     expect(h.store.get(itemUri).featureAuthorization).toBeUndefined();
     expect(h.anon.has(itemUri)).toBe(false);
+    // Their server hears of it too: it may follow nobody here, and was sent the pack when they agreed.
+    await settle();
+    expect(of(h, 'Update').at(-1)!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+    expect(JSON.stringify(of(h, 'Update').at(-1)!.object)).not.toContain(REMOTE);
     // The account deleted: a pending place is revoked too.
     const second = await remotePack(h);
     await h.receive({ type: 'Delete', actor: REMOTE, object: REMOTE }, ALICE);
@@ -2172,6 +2220,23 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     await h.receive({ type: 'Block', actor: REMOTE, object: ALICE }, ALICE);
     await settle();
     expect(h.itemOf(packUri, REMOTE)).toBeUndefined();
+  });
+
+  test('a block takes an accepted account elsewhere out, and its server is told the pack changed', async () => {
+    const docs: Record<string, unknown> = {};
+    const h = harness({ federation: true, remote: docs });
+    const { packUri, requestId } = await remotePack(h);
+    docs[AUTH] = authorization(packUri);
+    await h.receive({ type: 'Accept', actor: REMOTE, object: requestId, result: AUTH }, ALICE);
+    await settle();
+    const before = of(h, 'Update').length;
+    expect(await h.run('removeBlockedAccount', 'system', { curatorUri: ALICE, actorUri: REMOTE })).toEqual({
+      removed: 1
+    });
+    await settle();
+    expect(of(h, 'Update').length).toBe(before + 1);
+    expect(of(h, 'Update').at(-1)!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+    expect(JSON.stringify(of(h, 'Update').at(-1)!.object)).not.toContain(REMOTE);
   });
 
   test('a FeatureRequest from elsewhere: automatic accepts, manual waits for the member, a block rejects', async () => {
@@ -2800,7 +2865,12 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     });
     const h = harness({
       dids: { [DAN]: BSKY2 },
-      remotePacks: { [page]: atPack([BSKY2]), [short]: atPack([BSKY2]), [apPage]: ap(AP_PACK), 'https://evil.example/x': ap(`${ALICE}/data/x`) }
+      remotePacks: {
+        [page]: atPack([BSKY2]),
+        [short]: atPack([BSKY2]),
+        [apPage]: ap(AP_PACK),
+        'https://evil.example/x': ap(`${ALICE}/data/x`)
+      }
     });
     const view = (await h.run('viewPack', DAN, { uri: page })).data;
     expect(view.uri).toBe(AT_PACK);

@@ -1011,7 +1011,8 @@ export function packActivity({
   packUri,
   document = null,
   featuredCollectionsUri,
-  followersUri
+  followersUri,
+  alsoTo = []
 }: {
   type: PackActivityType;
   id: string;
@@ -1020,14 +1021,16 @@ export function packActivity({
   document?: JsonObject | null;
   featuredCollectionsUri: string;
   followersUri: string | null;
+  alsoTo?: string[];
 }): JsonObject {
+  const to = [...(followersUri ? [followersUri] : []), ...alsoTo];
   const activity: JsonObject = {
     '@context': starterPackContext(),
     id,
     type,
     actor: curatorUri,
     object: packUri,
-    ...(followersUri ? { to: followersUri } : {}),
+    ...(to.length > 0 ? { to: to.length === 1 ? to[0] : to } : {}),
     cc: AS_PUBLIC
   };
   if ((type === 'Add' || type === 'Update') && document) {

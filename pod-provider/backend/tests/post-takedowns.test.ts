@@ -223,6 +223,21 @@ describe('single-post takedowns', () => {
     expect(t.notices[0]).toMatchObject({ principal: ALICE });
   });
 
+  test('a moderator doesn’t settle a report about themself with a takedown', async () => {
+    const t = setup();
+    const target = { apObjectId: `${MOD}/data/note/1` };
+    const own = await t.svc.createLocalModerationReport(null, ALICE, {
+      subject: { kind: 'object', object: { activityPubObjectId: target.apObjectId } }
+    });
+    const refused = { type: 'MODERATION_OWN_CASE' };
+    const sourceCaseId = own.case.id;
+    await expect(takedowns.takeDownPost(t.svc, t.ctx({ target, sourceCaseId }))).rejects.toMatchObject(refused);
+    await expect(
+      takedowns.setSpaceTakedown(t.svc, t.ctx({ space: SPACE, hidden: true, sourceCaseId }))
+    ).rejects.toMatchObject(refused);
+    expect(t.svc.patchStoredModerationCase).not.toHaveBeenCalled();
+  });
+
   test('a report about another post, encrypted Chat and bad targets are refused', async () => {
     const t = setup();
     await expect(

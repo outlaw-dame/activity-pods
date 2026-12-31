@@ -2015,6 +2015,7 @@ export const UserSettingsApiService = {
       let targetAtDid = typeof input.targetAtDid === 'string' ? input.targetAtDid.trim() : undefined;
       const targetHandle = typeof input.targetHandle === 'string' ? input.targetHandle.trim() : undefined;
       const sourceCaseId = typeof input.sourceCaseId === 'string' ? input.sourceCaseId.trim() : undefined;
+      if (sourceCaseId) reports.refuseOwnCase(this.findStoredModerationCaseById(sourceCaseId), webId);
 
       if (!targetWebId && !targetActorUri && !targetAtDid && !targetHandle) {
         throw new MoleculerError(
@@ -2210,6 +2211,7 @@ export const UserSettingsApiService = {
       if (typeof input.status !== 'string' || !VALID_STATUS.has(input.status)) {
         throw new MoleculerError('status must be open or dismissed', 400, 'VALIDATION_ERROR');
       }
+      reports.refuseOwnCase(this.findStoredModerationCaseById(id), webId);
 
       const upstream = await this.mrfProxy(ctx, {
         method: 'PATCH',

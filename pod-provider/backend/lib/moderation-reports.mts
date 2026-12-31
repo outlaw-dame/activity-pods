@@ -311,9 +311,11 @@ function passingOf(entry: ReportCase, now: number): { state: Passing; why?: stri
   if (forwarding?.status === 'delivered') return { state: 'sent' };
   if (forwarding?.status === 'failed') return { state: 'failed' };
   if (forwarding?.status === 'skipped') {
-    return forwarding.skippedReason === 'reporter_atproto_identity_missing'
-      ? { state: 'not-sent', why: 'no-bluesky-account' }
-      : { state: 'not-sent' };
+    if (forwarding.skippedReason === 'reporter_atproto_identity_missing') {
+      return { state: 'not-sent', why: 'no-bluesky-account' };
+    }
+    if (forwarding.skippedReason === 'no_server_inbox') return { state: 'not-sent', why: 'no-admin-inbox' };
+    return { state: 'not-sent' };
   }
   if (!forwarding && entry.canonicalEvent?.lastError === 'not_configured') return { state: 'not-sent' };
   // Not tried any more by now, or lost: it doesn't stay "on its way" for good.
@@ -492,15 +494,35 @@ export function forwardsUsedUp(
   );
 }
 
+/** Whether a case is about this account, or about a post kept under its address. */
+export function isCaseAbout({ subject }: Pick<ReportCase, 'subject'>, webId: string): boolean {
+  const about = subject.kind === 'account' ? subject.actor : subject.owner;
+  const plain = (uri: unknown) => String(uri ?? '').split('#')[0]!;
+  const account = plain(webId);
+  return (
+    [about?.webId, about?.activityPubActorUri].some(uri => uri && plain(uri) === account) ||
+    (subject.kind !== 'account' &&
+      [subject.object?.canonicalObjectId, subject.object?.activityPubObjectId].some(uri =>
+        uri?.startsWith(`${account}/`)
+      ))
+  );
+}
+
+/** A moderator doesn't decide a case about themself, in whichever way it would be closed. */
+export function refuseOwnCase(entry: unknown, moderatorWebId: string): void {
+  if (entry && isCaseAbout(entry as ReportCase, moderatorWebId)) {
+    throw new MoleculerError('This case is about you. Another moderator has to decide it.', 403, 'MODERATION_OWN_CASE');
+  }
+}
+
 /** A case as this moderator may see it: one that is about themself doesn't say who reported them. */
 export function caseForModerator<C extends Pick<ReportCase, 'subject' | 'reporter' | 'source'>>(
   entry: C,
   moderatorWebId: string
 ): C {
-  const about = entry.subject.kind === 'account' ? entry.subject.actor : entry.subject.owner;
-  const plain = (uri: unknown) => String(uri ?? '').split('#')[0];
-  const themself = [about?.webId, about?.activityPubActorUri].some(uri => uri && plain(uri) === plain(moderatorWebId));
-  return themself && entry.source === 'local-user-report' ? { ...entry, reporter: null } : entry;
+  return entry.source === 'local-user-report' && isCaseAbout(entry, moderatorWebId)
+    ? { ...entry, reporter: null }
+    : entry;
 }
 
 /** Ends the dedupe of a closed case: the same report made again after it is a new one. */

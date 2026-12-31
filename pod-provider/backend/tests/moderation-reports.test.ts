@@ -312,6 +312,58 @@ describe('what keeps a report private and fair', () => {
     expect(JSON.stringify(service.recordAuditEvent.mock.calls)).not.toContain(ALICE);
   });
 
+  test('a moderator who is reported can’t close the case; another one can', async () => {
+    const { service, report, call } = setup();
+    service.requireProvider = jest.fn();
+    service.mrfProxy = jest.fn(async () => ({ case: service._moderationCases[0] }));
+    const close = (webId: string) =>
+      definition.actions.updateModerationCaseStatus.call(service, {
+        params: { id: service._moderationCases[0].id, data: { status: 'dismissed' } },
+        meta: { webId },
+        call
+      });
+    for (const subject of [
+      { kind: 'account', uri: `${HOME}/moderator` },
+      // Also when nobody said whose post it is.
+      { kind: 'post', uri: `${HOME}/moderator/data/as/note/1` }
+    ]) {
+      await report(subject);
+      await expect(close(`${HOME}/moderator`)).rejects.toMatchObject({ code: 403, type: 'MODERATION_OWN_CASE' });
+      expect(service.mrfProxy).not.toHaveBeenCalled();
+      // Nor by a decision about someone else that names the case, or a takedown.
+      const { id } = service._moderationCases[0];
+      const own = { meta: { webId: `${HOME}/moderator` }, call };
+      const decide = definition.actions.applyModerationDecision.call(service, {
+        ...own,
+        params: { data: { action: 'label', targetAtDid: STRANGER, sourceCaseId: id } }
+      });
+      await expect(decide).rejects.toMatchObject({ type: 'MODERATION_OWN_CASE' });
+      expect(service.mrfProxy).not.toHaveBeenCalled();
+      expect(service._moderationCases[0].status).toBe('open');
+      await close(`${HOME}/other`);
+      expect(service._moderationCases[0].status).toBe('dismissed');
+      service.mrfProxy.mockClear();
+    }
+  });
+
+  test('says when a server has no inbox of its own to report to', () => {
+    const { to } = reports.reportView({
+      id: 'x',
+      source: 'local-user-report',
+      reasonType: 'spam',
+      status: 'open',
+      receivedAt: '2026-12-31T12:00:00.000Z',
+      requestedForwarding: { remote: true },
+      subject: {
+        kind: 'account',
+        actor: { activityPubActorUri: 'https://tiny.example/me' },
+        authoritativeProtocol: 'ap'
+      },
+      forwarding: { activityPub: { status: 'skipped', skippedReason: 'no_server_inbox' } }
+    });
+    expect(to[1]).toEqual({ kind: 'server', host: 'tiny.example', state: 'not-sent', why: 'no-admin-inbox' });
+  });
+
   test('a report nobody could pass on doesn’t stay on its way for good', () => {
     const entry = (receivedAt: string) =>
       reports.reportView(

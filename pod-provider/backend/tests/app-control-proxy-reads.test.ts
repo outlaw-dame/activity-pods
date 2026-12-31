@@ -313,6 +313,16 @@ describe('reads through the proxy', () => {
     expect(result).toEqual({ type: CREATE });
   });
 
+  test('takes a language map only under contentMap, nameMap or summaryMap', async () => {
+    const result = await read({
+      type: CREATE,
+      object: { url: 'https://remote.example/private.png' },
+      target: { tag: 'private' },
+      nameMap: { en: 'kept' }
+    }).promise;
+    expect(result).toEqual({ type: CREATE, nameMap: { en: 'kept' } });
+  });
+
   test('refuses an answer too large to check', async () => {
     const orderedItems = Array.from({ length: 2001 }, (_, i) => ({ type: NOTE, id: 'n' + i }));
     await expect(read({ type: PAGE, orderedItems }).promise).rejects.toMatchObject(FORBIDDEN);

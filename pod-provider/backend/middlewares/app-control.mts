@@ -262,6 +262,10 @@ const MAX_PROXY_READ_DEPTH = 5;
 const nodeTypes = (node: JsonRecord) => arrayOf(node.type ?? node['@type']);
 const nodeId = (node: JsonRecord) => [node.id, node['@id']].find((v): v is string => typeof v === 'string' && v !== '');
 const isNode = (value: unknown): value is JsonRecord => !!value && typeof value === 'object' && !Array.isArray(value);
+/** The ActivityStreams properties whose value is a language map (@container @language in its context). */
+const LANGUAGE_MAP_KEYS = new Set(
+  ['contentMap', 'nameMap', 'summaryMap'].flatMap(k => [k, 'as:' + k])
+);
 /** A language map: text by language tag, with no id or type of its own. */
 const isLanguageMap = (node: JsonRecord) =>
   nodeId(node) === undefined &&
@@ -340,11 +344,11 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
     if (walk) await walkFrame(node, nodeScope, depth + 1);
     return node;
   };
-  const limitValue = async (value: unknown, scope: Scope, depth: number): Promise<unknown> => {
+  const limitValue = async (value: unknown, scope: Scope, depth: number, key: string): Promise<unknown> => {
     if (Array.isArray(value)) {
       const kept: unknown[] = [];
       for (const item of value) {
-        const limited = await limitValue(item, scope, depth);
+        const limited = await limitValue(item, scope, depth, key);
         if (limited !== undefined) kept.push(limited);
       }
       return kept;
@@ -354,10 +358,12 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
       if ('@value' in value) return value;
       // A JSON-LD list or set holds values: each is checked as the frame's own would be.
       for (const container of ['@list', '@set']) {
-        if (container in value) return { ...value, [container]: await limitValue(arrayOf(value[container]), scope, depth) };
+        if (container in value) return { ...value, [container]: await limitValue(arrayOf(value[container]), scope, depth, key) };
       }
-      // A language map (contentMap, summaryMap: { en: '...' }) is text, like the frame's plain strings.
-      if (isLanguageMap(value)) return value;
+      // A language map is text, like the frame's plain strings, but only under the ActivityStreams properties that
+      // hold one (contentMap, nameMap, summaryMap): elsewhere an object whose keys look like language tags
+      // ({ url: ... }) is a node like any other.
+      if (LANGUAGE_MAP_KEYS.has(key) && isLanguageMap(value)) return value;
       return limitNode(value, scope, depth);
     }
     return value;
@@ -366,7 +372,7 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
   async function walkFrame(frame: JsonRecord, scope: Scope, depth: number): Promise<void> {
     for (const key of Object.keys(frame)) {
       if (NODE_KEYS.has(key)) continue;
-      const limited = await limitValue(frame[key], scope, depth);
+      const limited = await limitValue(frame[key], scope, depth, key);
       if (limited === undefined) delete frame[key];
       else frame[key] = limited;
     }

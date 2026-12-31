@@ -4,8 +4,8 @@
 
 jest.mock('@semapps/ldp', () => ({ getDatasetFromUri: (uri: string) => new URL(uri).pathname.split('/')[1] }));
 jest.mock('@semapps/triplestore', () => ({ sanitizeSparqlQuery: String.raw }));
-const media = new Map<string, { bytes: Buffer; mimeType: string; fileName: string }>();
-jest.mock('../lib/old-post-media.mts', () => ({ fetchOldMedia: async (url: string) => media.get(url) ?? null }));
+const mockMedia = new Map<string, { bytes: Buffer; mimeType: string; fileName: string }>();
+jest.mock('../lib/old-post-media.mts', () => ({ fetchOldMedia: async (url: string) => mockMedia.get(url) ?? null }));
 const {
   namesAccount,
   oldPost,
@@ -309,7 +309,11 @@ describe('bringing posts in', () => {
     const { start, service, documents, posted, found, deleted, store } = setUp();
     const picture = (name: string) => ({ type: 'Document', url: `https://cdn.example/${name}`, name });
     documents[`${OLD}/outbox`] = { orderedItems: [create(note(2, { attachment: [picture('a'), picture('b')] }))] };
-    media.set('https://cdn.example/a', { bytes: Buffer.from('abc'), mimeType: 'image/png', fileName: 'old-post.png' });
+    mockMedia.set('https://cdn.example/a', {
+      bytes: Buffer.from('abc'),
+      mimeType: 'image/png',
+      fileName: 'old-post.png'
+    });
     found.failPosts = 1;
     await start();
     await service.run();

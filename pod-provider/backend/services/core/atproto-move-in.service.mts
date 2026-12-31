@@ -25,7 +25,6 @@
  *   ATPROTO_XRPC_UPSTREAM_URL            the ATProto sidecar, which keeps pictures and app settings
  */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import dns from 'node:dns';
 import { createRequire } from 'node:module';
 import type { Readable } from 'node:stream';
 import Redis from 'ioredis';
@@ -38,6 +37,7 @@ import type { MoveInState, NewServer, OldServer, PlcCredentials } from '../../li
 import { AtprotoOAuthClient, AtprotoOAuthError } from '../../lib/atproto-oauth-client.mts';
 import type { OAuthSession, PendingSignIn } from '../../lib/atproto-oauth-client.mts';
 import { validatePlcAuditLog } from '../../lib/atproto-plc-log.mts';
+import { lookUpHandle } from '../../lib/atproto-own-handle.mts';
 import { callRepo, resolveRepoNode } from '../../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
 import type { PlcSignedOperation } from '../../lib/atproto-signing-policy.mts';
@@ -633,7 +633,7 @@ export const AtprotoMoveInService = {
       let did = DID_PLC.test(input) ? input : null;
       if (!did) {
         if (!HANDLE.test(input) || input.length > 253) throw unknownHandle();
-        did = await didOfHandle(input);
+        ({ did } = await lookUpHandle(input));
       }
       if (!did) throw unknownHandle();
       const { operation } = await identityOf(did);
@@ -651,7 +651,12 @@ export const AtprotoMoveInService = {
       );
       const given = Array.isArray(about.availableUserDomains) ? about.availableUserDomains : [];
       if (given.some(domain => typeof domain === 'string' && handle.endsWith(domain.toLowerCase()))) return false;
-      return (await didOfHandle(handle)) === did;
+      // The same look as sign-up takes: a name under this server's own domain is no domain of theirs either.
+      const { problem } = await this.broker.call<{ problem: string | null }>('atproto-handle.problemOf', {
+        handle,
+        did
+      });
+      return problem === null;
     },
 
     toFrontend(this: MoveInServiceThis, ctx: MoveInContext, result: Record<string, string>) {
@@ -1076,17 +1081,6 @@ export const AtprotoMoveInService = {
     }
   }
 };
-
-/** The DID a handle names today, by DNS or by its web address; null when it names none. */
-async function didOfHandle(handle: string): Promise<string | null> {
-  const records = await dns.promises.resolveTxt(`_atproto.${handle}`).catch(() => [] as string[][]);
-  const named = records.map(parts => parts.join('')).filter(value => value.startsWith('did='));
-  if (named.length === 1 && DID_PLC.test(named[0]!.slice(4))) return named[0]!.slice(4);
-  const response = await guardedFetch(`https://${handle}/.well-known/atproto-did`, { size: 2048 }).catch(() => null);
-  if (!response) return null;
-  const text = (await response.text().catch(() => '')).trim();
-  return response.ok && DID_PLC.test(text) ? text : null;
-}
 
 /** The checked state of an identity in the directory. */
 async function identityOf(did: string) {

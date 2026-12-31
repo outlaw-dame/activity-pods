@@ -101,6 +101,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   atproto_plc_submit: { windowSec: 3_600, max: 10 }, // 10 submissions / user / hour
   // Each one reads the DID's audit log from the PLC directory, which rate-limits this provider as a whole.
   atproto_identity_status: { windowSec: 3_600, max: 120 }, // 120 identity status reads / user / hour
+  // Handles on a domain of one's own (services/core/atproto-handle.service.mts). The page looks again by itself.
+  atproto_handle_check: { windowSec: 3_600, max: 400 }, // 400 looks at a domain / user / hour
+  atproto_handle_change: { windowSec: 3_600, max: 10 }, // 10 handle changes / user / hour
   // Starter packs (services/starter-packs.service.mts): each write rewrites a pack and may write in members' Pods.
   starter_pack_write: { windowSec: 3_600, max: 300 }, // 300 starter pack changes / user / hour
   // Feature requests from one server to one account: a server cannot fill an account's requests or its fetches.

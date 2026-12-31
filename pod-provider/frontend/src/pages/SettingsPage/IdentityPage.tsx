@@ -3,6 +3,7 @@ import { useCheckAuthenticated } from '@semapps/auth-provider';
 import { useTranslate } from 'react-admin';
 import { Alert, Box, Card, CircularProgress, Link, List, ListItem, ListItemText, Typography } from '@mui/material';
 import Header from '../../common/Header';
+import HandleCard from './HandleCard';
 import { dashboardApi } from './dashboardApi';
 
 // Read only: a rotation key of the user's own is added with standard ATProto tools (goat, plc-touch) through
@@ -65,6 +66,7 @@ const IdentityPage = () => {
       <Typography variant="h2" component="h1" sx={{ mt: 2 }}>
         {translate('app.atproto_identity.title')}
       </Typography>
+      <HandleCard onChanged={load} />
       <Box mt={1}>
         <Card sx={{ padding: 2 }}>
           <Typography variant="body1">{translate('app.atproto_identity.intro')}</Typography>

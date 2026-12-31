@@ -323,7 +323,7 @@ export default {
       delete: 'Podを削除',
       developer_mode: '開発者モード',
       atproto_identity: 'ATProtoアイデンティティ',
-      atproto_identity_description: 'DIDの鍵と最近の変更',
+      atproto_identity_description: 'ハンドル、DIDの鍵、最近の変更',
       move_account_here: 'ここにアカウントを引っ越す',
       move_account_here_description: 'Blueskyのアカウント、または別のFediverseアカウントのフォロワーを移します',
       mastodon_import: 'Mastodonから読み込む',
@@ -552,6 +552,37 @@ export default {
       already_connected: '招待した人とはすでにつながっています。',
       export_failed: '書き出しに失敗しました: %{error}',
       profile_metadata_verification_summary: '%{total}件中%{verified}件のリンクを確認済み'
+    },
+    handle: {
+      title: 'ハンドル',
+      intro:
+        'Blueskyなどのアプリでは、この名前が表示されます。代わりに、自分のドメインを使えます。フォロワー、投稿、Fediverseのアドレスは変わりません。',
+      domain: '自分のドメイン',
+      check: 'ドメインを確認',
+      copy: 'コピー',
+      copied: 'コピーしました',
+      add_record: 'ドメインの管理画面でこのレコードを追加してから、ここに戻ってください。',
+      record_name: '名前（ドメインより前の部分だけを入力するサービスもあります）',
+      record_type: '種類',
+      record_value: '値',
+      looking: '数秒ごとに確認しています。新しいレコードの反映には数分、場合によってはそれ以上かかります。',
+      no_dns: 'DNSを変更できない場合は、サイトにファイルを置いてください',
+      file_address: 'ファイルのアドレス',
+      file_content: 'ファイルの内容',
+      ready: '%{domain}はあなたのアカウントを指しています。すぐに使えます。',
+      use: '%{domain}を使う',
+      go_back: '%{handle}に戻す',
+      changed: 'ハンドルは@%{handle}になりました。アプリに表示されるまで数分かかることがあります。',
+      pending:
+        'IDのディレクトリが応答しないため、@%{handle}への変更はまだ完了していません。引き続き試みます。それまでハンドルは変わりません。',
+      failed: 'ハンドルを変更できませんでした: %{error}',
+      problem: {
+        invalid: '%{domain}はハンドルとして使えません。',
+        not_found: '%{domain}はまだあなたのアカウントを指していません。',
+        another_account: '%{domain}は別のアカウントを指しています。そのレコードをこれに置き換えてください。',
+        several_records: '%{domain}には複数のアカウントのレコードがあります。これだけを残してください。',
+        unreachable: '今は%{domain}を確認できません。引き続き確認します。'
+      }
     },
     atproto_identity: {
       title: 'ATProtoアイデンティティ',

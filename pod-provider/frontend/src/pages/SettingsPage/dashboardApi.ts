@@ -170,6 +170,15 @@ export const dashboardApi = {
 
   listAtprotoIdentityNotices: () => apiReq('/api/atproto-identity/notices'),
 
+  // The ATProto handle: this server's name or a domain of one's own (backend: services/core/atproto-handle.service.mts).
+  getAtprotoHandle: () => apiReq('/api/atproto-handle'),
+
+  checkAtprotoHandle: (handle: string) =>
+    apiReq('/api/atproto-handle/check', { method: 'POST', body: JSON.stringify({ handle }) }),
+
+  changeAtprotoHandle: (handle: string) =>
+    apiReq('/api/atproto-handle', { method: 'POST', body: JSON.stringify({ handle }) }),
+
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>
     apiReq('/api/mastodon-import', {

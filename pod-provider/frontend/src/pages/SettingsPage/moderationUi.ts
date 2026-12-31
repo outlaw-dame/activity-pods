@@ -58,6 +58,11 @@ export interface ModerationCase {
   clientContext?: { app?: string | null; surface?: string | null } | null;
   subject:
     | {
+        kind: 'server';
+        authoritativeProtocol?: 'local';
+        host: string;
+      }
+    | {
         kind: 'account';
         authoritativeProtocol?: 'local' | 'ap' | 'at';
         actor: {
@@ -189,7 +194,7 @@ export const describeCaseSource = (entry: ModerationCase) =>
   entry.source === 'activitypub-flag' ? 'Inbound ActivityPub Flag' : 'Local user report';
 
 export const caseSubjectKindLabel = (entry: ModerationCase) =>
-  entry.subject.kind === 'account' ? 'Account report' : 'Object report';
+  ({ account: 'Account report', object: 'Object report', server: 'Server report' })[entry.subject.kind];
 
 export const caseAuthorityLabel = (entry: ModerationCase) => {
   switch (entry.subject.authoritativeProtocol) {
@@ -221,6 +226,7 @@ export const caseReporterLines = (entry: ModerationCase) => {
 };
 
 export const caseTargetLines = (entry: ModerationCase) => {
+  if (entry.subject.kind === 'server') return [entry.subject.host];
   if (entry.subject.kind === 'account') {
     return [
       firstNonEmpty(
@@ -259,7 +265,8 @@ export const caseTargetLines = (entry: ModerationCase) => {
 export const caseForwardingBadges = (entry: ModerationCase): ForwardingBadge[] => {
   const badges: ForwardingBadge[] = [];
 
-  if (entry.canonicalEvent?.status) {
+  // A report about a server isn't passed on.
+  if (entry.canonicalEvent?.status && entry.subject.kind !== 'server') {
     badges.push({
       key: `${entry.id}-canonical`,
       label: `Canonical ${entry.canonicalEvent.status}`,

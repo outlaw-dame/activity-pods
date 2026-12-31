@@ -161,7 +161,7 @@ describe('reports from an app', () => {
     [{ kind: 'account', uri: 'alice.example' }],
     [{ kind: 'post', uri: 'at://alice.example/app.bsky.feed.post/1' }],
     [{ kind: 'post', uri: 'https://user:pass@mastodon.example/1' }],
-    [{ kind: 'server', uri: 'https://mastodon.example' }],
+    [{ kind: 'group', uri: 'https://mastodon.example' }],
     [{}]
   ])('refuses %j', async subject => {
     const { report, service } = setup();
@@ -322,7 +322,7 @@ describe('what keeps a report private and fair', () => {
   test('a moderator who is reported can’t close the case; another one can', async () => {
     const { service, report, call } = setup();
     service.requireProvider = jest.fn();
-    service.mrfProxy = jest.fn(async () => ({ case: service._moderationCases[0] }));
+    service.mrfProxy = jest.fn();
     const close = (webId: string) =>
       definition.actions.updateModerationCaseStatus.call(service, {
         params: { id: service._moderationCases[0].id, data: { status: 'dismissed' } },
@@ -350,9 +350,91 @@ describe('what keeps a report private and fair', () => {
       expect(service.mrfProxy).not.toHaveBeenCalled();
       expect(service._moderationCases[0].status).toBe('open');
       await close(`${HOME}/other`);
-      expect(service._moderationCases[0].status).toBe('dismissed');
-      service.mrfProxy.mockClear();
+      // Kept here, so it doesn't take the sidecar to close it.
+      expect(service._moderationCases[0]).toMatchObject({ status: 'dismissed', resolvedBy: `${HOME}/other` });
+      expect(service.mrfProxy).not.toHaveBeenCalled();
     }
+  });
+
+  describe('a whole server', () => {
+    const MODERATOR = `${HOME}/moderator`;
+    const withRules = (service: Json, rules: Json[], mode = 'enforce') => {
+      const policy = { revision: 4, mode, config: { rules } };
+      service.requireProvider = jest.fn();
+      service.mrfProxy = jest.fn(async (_ctx: Json, { method, body }: Json) => {
+        if (method === 'PATCH') policy.config.rules = body.config.rules;
+        return { data: { config: policy } };
+      });
+      return policy;
+    };
+    const decide = (service: Json, call: unknown, id: string, blocked: boolean) =>
+      definition.actions.blockReportedServer.call(service, {
+        params: { id, data: { blocked } },
+        meta: { webId: MODERATOR },
+        call
+      });
+
+    test('is reported by any address on it, and only to the moderators here', async () => {
+      const { service, report } = setup();
+      const { data } = await report({ kind: 'server', uri: 'https://Bad.Example/users/bo' }, { forward: true });
+      expect(data.subject).toMatchObject({ kind: 'server', host: 'bad.example', uri: null });
+      expect(data.to).toEqual([{ kind: 'moderators' }]);
+      expect(service.publishCanonicalModerationReport).not.toHaveBeenCalled();
+      expect((await report({ kind: 'server', uri: 'bad.example' })).duplicate).toBe(true);
+    });
+
+    test('has to be a server, and not this one', async () => {
+      const { report } = setup();
+      for (const uri of [
+        'localhost',
+        'https://127.0.0.1/x',
+        'https://[::1]/',
+        BOB_DID,
+        'at://x/y',
+        '',
+        'a b.example'
+      ]) {
+        await expect(report({ kind: 'server', uri })).rejects.toMatchObject({ type: 'VALIDATION_ERROR' });
+      }
+      await expect(report({ kind: 'server', uri: `${HOME}/bob` })).rejects.toMatchObject({ type: 'OWN_SERVER' });
+    });
+
+    test('is blocked from its report, which settles every report about it, and unblocked again', async () => {
+      const { service, report, call } = setup();
+      const other = { id: 'by-hand', action: 'reject', domain: 'other.example' };
+      const policy = withRules(service, [other]);
+      const { data: first } = await report({ kind: 'server', uri: 'bad.example' });
+      const { data: second } = await report({ kind: 'server', uri: 'bad.example' }, { category: 'spam' });
+      const { data: elsewhere } = await report({ kind: 'server', uri: 'fine.example' });
+      const status = (id: string) => service._moderationCases.find((entry: Json) => entry.id === id).status;
+
+      expect(await decide(service, call, first.id, true)).toMatchObject({ settled: 2, case: { status: 'resolved' } });
+      expect(policy.config.rules).toEqual([
+        other,
+        expect.objectContaining({ action: 'reject', domain: 'bad.example', createdBy: MODERATOR })
+      ]);
+      expect(service.mrfProxy.mock.calls[1][1].body.expectedRevision).toBe(4);
+      expect([first, second, elsewhere].map(({ id }) => status(id))).toEqual(['resolved', 'resolved', 'open']);
+
+      await decide(service, call, first.id, false);
+      expect(policy.config.rules).toEqual([other]);
+      expect(status(first.id)).toBe('open');
+    });
+
+    test('isn’t called blocked when the rules can’t be read or do nothing', async () => {
+      const { service, report, call } = setup();
+      const { data } = await report({ kind: 'server', uri: 'bad.example' });
+      withRules(service, [], 'dry-run');
+      await expect(decide(service, call, data.id, true)).rejects.toMatchObject({ type: 'SERVER_RULES_NOT_ENFORCED' });
+      service.mrfProxy = jest.fn(async () => ({}));
+      await expect(decide(service, call, data.id, true)).rejects.toMatchObject({ type: 'SERVER_RULES_UNAVAILABLE' });
+      expect(service.mrfProxy).toHaveBeenCalledTimes(1);
+      expect(service._moderationCases[0].status).toBe('open');
+      service.requireProvider = jest.fn(() => {
+        throw Object.assign(new Error('Forbidden'), { code: 403 });
+      });
+      await expect(decide(service, call, data.id, true)).rejects.toMatchObject({ code: 403 });
+    });
   });
 
   test('says when a server has no inbox of its own to report to', () => {

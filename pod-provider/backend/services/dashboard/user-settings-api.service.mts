@@ -423,6 +423,8 @@ interface ModerationObjectRef {
 
 interface ModerationSubject {
   kind: string;
+  /** Of a report about a whole server. */
+  host?: string;
   actor?: ModerationActorRef | null;
   object?: ModerationObjectRef;
   owner?: ModerationActorRef | null;
@@ -499,6 +501,7 @@ interface ModerationObjectRefInput {
 
 interface ModerationSubjectInput {
   kind?: unknown;
+  host?: unknown;
   actor?: ModerationActorRefInput | null;
   object?: ModerationObjectRefInput | null;
   owner?: ModerationActorRefInput | null;
@@ -1304,6 +1307,7 @@ export const UserSettingsApiService = {
           'DELETE /provider/moderation/decisions/:id': 'user-settings-api.revokeModerationDecision',
           'GET /provider/moderation/cases': 'user-settings-api.listModerationCases',
           'PATCH /provider/moderation/cases/:id': 'user-settings-api.updateModerationCaseStatus',
+          'POST /provider/moderation/cases/:id/server-block': 'user-settings-api.blockReportedServer',
           'POST /provider/moderation/cases/:id/forwarding/retry': 'user-settings-api.retryModerationCaseForwarding',
           'GET /provider/moderation/inbox-events': 'user-settings-api.listProviderInboxEvents',
           'GET /provider/moderation/labels': 'user-settings-api.listAtLabels',
@@ -2206,30 +2210,11 @@ export const UserSettingsApiService = {
     },
 
     async updateModerationCaseStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-      const webId = this.requireWebId(ctx);
-      this.requireProvider(webId);
+      return reports.updateCaseStatus(this as unknown as reports.ReportsService, ctx as unknown as reports.Ctx);
+    },
 
-      const id = this.sanitizePathSegment(ctx.params.id, 'id');
-      const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
-      const VALID_STATUS = new Set(['open', 'dismissed']);
-      if (typeof input.status !== 'string' || !VALID_STATUS.has(input.status)) {
-        throw new MoleculerError('status must be open or dismissed', 400, 'VALIDATION_ERROR');
-      }
-      await reports.refuseOwnCase(ctx, this.findStoredModerationCaseById(id), webId);
-
-      const upstream = await this.mrfProxy(ctx, {
-        method: 'PATCH',
-        path: `/internal/admin/moderation/cases/${encodeURIComponent(id)}`,
-        permission: 'provider:write',
-        body: { status: input.status }
-      });
-
-      if (upstream?.case) {
-        await this.patchStoredModerationCase(id, { status: input.status });
-        this.recordAuditEvent(webId, 'moderation_case_status_update', { caseId: id, status: input.status });
-      }
-
-      return upstream;
+    async blockReportedServer(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return reports.blockReportedServer(this as unknown as reports.ReportsService, ctx as unknown as reports.Ctx);
     },
 
     async retryModerationCaseForwarding(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -6464,7 +6449,13 @@ export const UserSettingsApiService = {
         };
       }
 
-      throw new MoleculerError(`${fieldName}.kind must be "account" or "object"`, 400, 'VALIDATION_ERROR');
+      if (value.kind === 'server') {
+        const host = reports.serverHostOf(value.host);
+        if (!host) throw new MoleculerError(`${fieldName}.host must be a server`, 400, 'VALIDATION_ERROR');
+        return { kind: 'server', host, authoritativeProtocol: 'local' };
+      }
+
+      throw new MoleculerError(`${fieldName}.kind must be "account", "object" or "server"`, 400, 'VALIDATION_ERROR');
     },
 
     normalizeModerationEvidenceObjectRefs(this: UserSettingsApiServiceThis, value: unknown): ModerationObjectRef[] {
@@ -7469,6 +7460,11 @@ export const UserSettingsApiService = {
           canonicalPublished: created.case.canonicalEvent?.status === 'published',
           canonicalIntentId: created.case.canonicalEvent?.canonicalIntentId || null
         };
+      }
+
+      // A report about a whole server goes nowhere else: who runs that server is who it is about.
+      if (subject.kind === 'server') {
+        return { case: created.case, duplicate: false, canonicalPublished: false, canonicalIntentId: null };
       }
 
       const publishResult = await this.publishCanonicalModerationReport(created.case);

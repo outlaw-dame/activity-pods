@@ -31,6 +31,34 @@ function storedCreate() {
 }
 
 describe('outgoing ActivityPub wire shape', () => {
+  test('leaves out a Create context that is not its post context, which Akkoma refuses (FEP-f228 histories)', () => {
+    const note = 'https://pods.example/alice/data/note-1';
+    const create = (context: unknown, object: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
+      const stored = storedCreate();
+      return { ...stored, ...extra, context, object: { ...stored.object, ...object } };
+    };
+    const posts = { context: `${note}/context`, contextHistory: `${note}/context/history` };
+
+    const input = create(`${note}/context/history`, posts);
+    const wire = toFederationWireActivity(input, {});
+    expect(wire).not.toHaveProperty('context');
+    expect(wire.object).toMatchObject(posts);
+    expect(input.context).toBe(`${note}/context/history`);
+    expect(toFederationWireActivity(create({ id: `${note}/context/history` }, posts), {})).not.toHaveProperty(
+      'context'
+    );
+
+    // The same conversation, a post that names none, another activity or a signed one: sent as they are.
+    expect(toFederationWireActivity(create(`${note}/context`, posts), {}).context).toBe(`${note}/context`);
+    expect(toFederationWireActivity(create('https://a.example/c'), {}).context).toBe('https://a.example/c');
+    expect(toFederationWireActivity(create('https://a.example/c', posts, { type: 'Add' }), {}).context).toBe(
+      'https://a.example/c'
+    );
+    expect(toFederationWireActivity(create('https://a.example/c', posts, { proof: {} }), {}).context).toBe(
+      'https://a.example/c'
+    );
+  });
+
   test('sends the full public address and a published date on the object, like Mastodon', () => {
     const input = storedCreate();
     const snapshot = JSON.parse(JSON.stringify(input));

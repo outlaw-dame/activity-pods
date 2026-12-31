@@ -7,7 +7,10 @@
 // need a `published` date on the object of a Create. Mastodon itself always sends the full public address
 // and a `published` date. So, on the way out:
 //   - "as:Public" and "Public" in to, cc and audience become https://www.w3.org/ns/activitystreams#Public;
-//   - an embedded object with no `published` gets one from its `dc:created`.
+//   - an embedded object with no `published` gets one from its `dc:created`;
+//   - a delivered Create leaves out its `context` when that isn't its post's. FEP-f228 has a new thread's Create name
+//     the collection of activities and its post the collection of posts, and Akkoma refuses such a pair, so none of the
+//     post reached it. The post still names both collections, and the Create read from the Pod keeps its `context`.
 // The same shape is served when another server reads a post, a collection page or an actor from a Pod
 // (PeerTube, for one, fetches a reply by its id before storing it as a comment).
 // Nothing else changes, and the stored copy is untouched. Kill switch: APDM_FEDERATION_WIRE_NORMALIZE=false.
@@ -100,11 +103,22 @@ function normalizeNode(value: JsonObject, depth: number, isEmbedded: boolean): J
   return output || value;
 }
 
+const refOf = (value: unknown): unknown => (isPlainObject(value) ? (value.id ?? value['@id']) : value);
+
+function withoutForeignContext(activity: JsonObject): JsonObject {
+  const { context, ...rest } = activity;
+  if (activity.type !== 'Create' || context === undefined || !isPlainObject(activity.object)) return activity;
+  // A proof covers every field of what it was made for.
+  if (activity.proof !== undefined || activity.signature !== undefined) return activity;
+  const ofPost = refOf(activity.object.context);
+  return ofPost === undefined || ofPost === refOf(context) ? activity : rest;
+}
+
 // Returns the activity to send. It returns the same object when nothing needed to change, and never edits
 // its input.
 export function toFederationWireActivity<T>(activity: T, env: NodeJS.ProcessEnv = process.env): T {
   if (!isPlainObject(activity) || !isFederationWireNormalizeEnabled(env)) return activity;
-  return normalizeNode(activity, 0, false) as T;
+  return normalizeNode(withoutForeignContext(activity), 0, false) as T;
 }
 
 // The same shaping for a document another server reads from a Pod: the document is itself the object, so it

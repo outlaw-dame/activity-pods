@@ -208,8 +208,8 @@ describe('ATProto block relationships', () => {
       params: { ownerUri: ALICE, dids: [...dids, dids[0]] }
     });
     expect(Object.keys(answers).sort()).toEqual([...dids].sort());
-    expect(answers[dids[0]]).toEqual({ blocking: false, blockedBy: true });
-    expect(answers[dids[39]]).toEqual({ blocking: true, blockedBy: false });
+    expect(answers[dids[0]!]).toEqual({ blocking: false, blockedBy: true });
+    expect(answers[dids[39]!]).toEqual({ blocking: true, blockedBy: false });
     expect(most).toBe(10);
 
     service.relationshipOf = async () => {

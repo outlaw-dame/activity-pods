@@ -16,6 +16,7 @@
  * The last three only go in. A list or pack is named itself: who is on it is read when the feed is, so it keeps up.
  * With "together": true beside the entries, a post must have one of the words and be by one of the people or in one
  * of the communities.
+ * "order" is "popular" or "mixed" (new and popular); without it, the newest come first.
  * An app that finds a type it doesn't know leaves the entry as it is. What stays out always wins over what goes in.
  */
 import {
@@ -69,11 +70,15 @@ export interface FeedSource {
 }
 export type FeedEntry = FeedWord | FeedAccount | FeedSource;
 
+export const FEED_ORDERS = ['newest', 'popular', 'mixed'] as const;
+export type FeedOrder = (typeof FEED_ORDERS)[number];
+
 export interface FeedRules {
   include: FeedEntry[];
   exclude: FeedEntry[];
   /** Only posts that have one of the words and are by one of the people or in one of the communities; otherwise either is enough. */
   together: boolean;
+  order: FeedOrder;
 }
 
 export interface FeedFields extends FeedRules {
@@ -207,7 +212,7 @@ function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigi
   return entries;
 }
 
-const FIELDS = ['name', 'description', 'onHome', 'include', 'exclude', 'together'] as const;
+const FIELDS = ['name', 'description', 'onHome', 'include', 'exclude', 'together', 'order'] as const;
 
 /**
  * The fields of a new feed (name and what goes in are required), or with `partial` the ones a change gives. Unknown
@@ -252,6 +257,11 @@ export function prepareFeed(
     }
     feed.together = data.together === true;
   }
+  if (!partial || given('order')) {
+    const order = FEED_ORDERS.find(known => known === (data.order ?? 'newest'));
+    if (!order) throw new FeedInputError('order', `order must be ${FEED_ORDERS.join(', ')}`);
+    feed.order = order;
+  }
   if (Object.keys(feed).length === 0) throw new FeedInputError('body', 'nothing to change');
   return feed;
 }
@@ -276,7 +286,8 @@ export function feedToResource(feed: CustomFeed): JsonObject {
       version: RULES_VERSION,
       include: feed.include,
       exclude: feed.exclude,
-      ...(feed.together ? { together: true } : {})
+      ...(feed.together ? { together: true } : {}),
+      ...(feed.order && feed.order !== 'newest' ? { order: feed.order } : {})
     }),
     published: feed.createdAt,
     updated: feed.updatedAt
@@ -291,6 +302,7 @@ export function rulesFromText(text: unknown): FeedRules | null {
       include?: unknown;
       exclude?: unknown;
       together?: unknown;
+      order?: unknown;
     };
     if (stored.version !== RULES_VERSION || !Array.isArray(stored.include) || !Array.isArray(stored.exclude)) {
       return null;
@@ -298,7 +310,8 @@ export function rulesFromText(text: unknown): FeedRules | null {
     return {
       include: stored.include as FeedEntry[],
       exclude: stored.exclude as FeedEntry[],
-      together: stored.together === true
+      together: stored.together === true,
+      order: FEED_ORDERS.find(known => known === stored.order) ?? 'newest'
     };
   } catch {
     return null;
@@ -307,7 +320,7 @@ export function rulesFromText(text: unknown): FeedRules | null {
 
 /** A feed as the API answers it. */
 export function feedView(feed: CustomFeed) {
-  const { uri, name, description, onHome, include, exclude, together, createdAt, updatedAt } = feed;
+  const { uri, name, description, onHome, include, exclude, together, order, createdAt, updatedAt } = feed;
   return {
     id: (uri || '').split('/').pop() || '',
     uri,
@@ -317,6 +330,7 @@ export function feedView(feed: CustomFeed) {
     include,
     exclude,
     together,
+    order,
     createdAt,
     updatedAt
   };

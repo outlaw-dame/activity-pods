@@ -149,6 +149,15 @@ describe('feed rules', () => {
     expect(() => lib.prepareFeed({ together: 'yes' }, { partial: true })).toThrow(/true or false/);
   });
 
+  test('the order is kept with the rules, and is the newest first unless said', () => {
+    const feed = lib.prepareFeed({ name: 'Games', include: [word('NieR')], order: 'popular' });
+    const stored = lib.feedToResource({ ...feed, uri: null, owner: ALICE, createdAt: '', updatedAt: '' });
+    expect(lib.rulesFromText(stored.feedRules)).toMatchObject({ order: 'popular' });
+    expect(lib.prepareFeed({ name: 'Games', include: [word('NieR')] }).order).toBe('newest');
+    expect(lib.rulesFromText('{"version":1,"include":[],"exclude":[],"order":"odd"}').order).toBe('newest');
+    expect(() => lib.prepareFeed({ order: 'odd' }, { partial: true })).toThrow(/order must be/);
+  });
+
   test('a hashtag with a dot or joiner inside stays as it is written', () => {
     const tag = (value: string) => lib.tagsOfFeeds([{ include: [word(value)], exclude: [] }])[0];
     expect(tag('初音ミク・ライブ')).toBe('初音ミク・ライブ');
@@ -247,12 +256,13 @@ describe('the routes of own feeds', () => {
       id: 'f1',
       name: 'B',
       together: true,
+      order: 'mixed',
       webId: 'https://evil.example/'
     });
     await settings.actions.updateOwnFeed.call(service, ctx);
     expect(ctx.call).toHaveBeenCalledWith(
       'custom-feeds.updateFeed',
-      { id: 'f1', name: 'B', together: true },
+      { id: 'f1', name: 'B', together: true, order: 'mixed' },
       { meta: { webId: ALICE } }
     );
   });

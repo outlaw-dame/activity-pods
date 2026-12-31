@@ -227,7 +227,10 @@ interface ProvisioningServiceThis {
   _assertHandleSafeForPlcSubmission: (handle: string) => void;
   _assertPdsSafeForPlcSubmission: (pdsEndpoint: string) => void;
   createPlcDid: (ctx: CallContext, input: PlcDidInput) => Promise<string>;
-  createDidWeb: (ctx: CallContext, input: { canonicalAccountId: string; webId: string; handle: string }) => Promise<string>;
+  createDidWeb: (
+    ctx: CallContext,
+    input: { canonicalAccountId: string; webId: string; handle: string }
+  ) => Promise<string>;
   _requiresVerifiedManagedRepo: () => boolean;
   _trustedManagedRepositoryProof: (
     ctx: CallContext,
@@ -258,8 +261,7 @@ export const AtprotoProvisioningService = {
     // Allow mock-mode DID creation (sha256-derived did:plc, did:web with
     // dev-only TLDs). MUST be false in production environments where DIDs
     // need to be resolvable on plc.directory or via real DNS+HTTPS.
-    allowMockAtprotoIdentity:
-      allowMockAtprotoIdentity(),
+    allowMockAtprotoIdentity: allowMockAtprotoIdentity(),
     // On by default; APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false is the escape hatch.
     plcSubmissionEnabled: plcSubmissionEnabled()
   },
@@ -500,8 +502,8 @@ export const AtprotoProvisioningService = {
      * empty repository, all under a DID that still names the old server. Nothing is announced and no DID is made.
      *
      * The caller must have proven that the person controls `did`; nothing here checks it. `keepHandle` is a handle the
-     * person brings (their own domain, which has to name `did` now); without it the account gets a name of this server. Repeating the call for the
-     * same DID goes on where it stopped.
+     * person brings (their own domain, which has to name `did` now); without it the account gets a name of this server.
+     * Repeating the call for the same DID goes on where it stopped.
      */
     prepareMoveIn: {
       params: {
@@ -679,17 +681,17 @@ export const AtprotoProvisioningService = {
     _isUnprovisionedManagedBinding(binding: Binding | null | undefined) {
       return Boolean(
         binding &&
-          binding.atprotoSource !== 'external' &&
-          binding.atprotoManaged !== false &&
-          !binding.atprotoDid &&
-          !binding.atprotoHandle &&
-          !binding.atSigningKeyRef &&
-          !binding.atRotationKeyRef &&
-          !binding.repoInitialized &&
-          !binding.repoProjectionFence &&
-          // A suspended or deactivated account is not given a new identity.
-          binding.status !== 'suspended' &&
-          binding.status !== 'deactivated'
+        binding.atprotoSource !== 'external' &&
+        binding.atprotoManaged !== false &&
+        !binding.atprotoDid &&
+        !binding.atprotoHandle &&
+        !binding.atSigningKeyRef &&
+        !binding.atRotationKeyRef &&
+        !binding.repoInitialized &&
+        !binding.repoProjectionFence &&
+        // A suspended or deactivated account is not given a new identity.
+        binding.status !== 'suspended' &&
+        binding.status !== 'deactivated'
       );
     },
 
@@ -700,12 +702,12 @@ export const AtprotoProvisioningService = {
     ) {
       return Boolean(
         didMethod === 'plc' &&
-          this.settings.plcSubmissionEnabled &&
-          binding &&
-          !binding.atprotoDid &&
-          binding.atprotoHandle &&
-          binding.atSigningKeyRef &&
-          binding.atRotationKeyRef
+        this.settings.plcSubmissionEnabled &&
+        binding &&
+        !binding.atprotoDid &&
+        binding.atprotoHandle &&
+        binding.atSigningKeyRef &&
+        binding.atRotationKeyRef
       );
     },
 
@@ -1094,8 +1096,10 @@ export const AtprotoProvisioningService = {
       // never reaches here (the release lock refuses first); a released one
       // (hosted staging) uses the real per-Pod repository service, whose
       // genesis is signed and read back with verifyRepoCar.
-      return (process.env.NODE_ENV === 'production' && !atprotoProvisioningReleased()) ||
-        process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true';
+      return (
+        (process.env.NODE_ENV === 'production' && !atprotoProvisioningReleased()) ||
+        process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true'
+      );
     },
 
     async _trustedManagedRepositoryProof(
@@ -1108,10 +1112,13 @@ export const AtprotoProvisioningService = {
       // production env toggle may NEVER register it or unlock a fake PDS.
       // Only the disposable integration suite can exercise this contract.
       const capability = process.env.APODS_ATPROTO_MANAGED_REPO_CAPABILITY;
-      if (process.env.NODE_ENV !== 'test' ||
-          process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
-          process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO !== 'true' ||
-          typeof capability !== 'string' || capability.length < 32) {
+      if (
+        process.env.NODE_ENV !== 'test' ||
+        process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
+        process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO !== 'true' ||
+        typeof capability !== 'string' ||
+        capability.length < 32
+      ) {
         throw new MoleculerError(
           'Verified managed repository authority has not been released',
           503,
@@ -1124,9 +1131,13 @@ export const AtprotoProvisioningService = {
         // Only this exact provider action receives the one-purpose secret.
         // The receiving adapter creates fresh broker contexts for its
         // signing/PLC calls and never forwards the capability downstream.
-        evidence = await ctx.call(action, { canonicalAccountId, did, handle }, {
-          meta: { providerRepoCapability: capability }
-        });
+        evidence = await ctx.call(
+          action,
+          { canonicalAccountId, did, handle },
+          {
+            meta: { providerRepoCapability: capability }
+          }
+        );
       } catch {
         throw new MoleculerError(
           'Signed managed repository authority is unavailable',
@@ -1136,7 +1147,8 @@ export const AtprotoProvisioningService = {
       }
       try {
         return requireVerifiedManagedRepoProof({
-          canonicalAccountId, did,
+          canonicalAccountId,
+          did,
           expectedPdsOrigin: this._resolveLocalPdsUrl(canonicalAccountId),
           proof: evidence
         });
@@ -1149,7 +1161,11 @@ export const AtprotoProvisioningService = {
       }
     },
 
-    async initializeRepoState(this: ProvisioningServiceThis, ctx: CallContext, { canonicalAccountId, did, handle }: RepoIdentity) {
+    async initializeRepoState(
+      this: ProvisioningServiceThis,
+      ctx: CallContext,
+      { canonicalAccountId, did, handle }: RepoIdentity
+    ) {
       // Fail before any helper, provider RPC, RDF write or optional test flag.
       // Open only where the release lock is (hosted staging); production stays locked.
       if (!atprotoProvisioningReleased()) {
@@ -1161,20 +1177,29 @@ export const AtprotoProvisioningService = {
         );
       }
       if (this._requiresVerifiedManagedRepo()) {
-        const proof = await this._trustedManagedRepositoryProof(
-          ctx, 'atproto-managed-repository.bootstrapAndVerify',
-          { canonicalAccountId, did, handle }
-        );
+        const proof = await this._trustedManagedRepositoryProof(ctx, 'atproto-managed-repository.bootstrapAndVerify', {
+          canonicalAccountId,
+          did,
+          handle
+        });
         // This is ONLY a disposable integration path. The protected
         // generation-CAS PG->Jena writer, not this legacy upsert, must
         // commit the final production readiness projection.
         await ctx.call('identitybindings.upsertRepoBootstrap', {
-          canonicalAccountId, did, handle,
-          repoInitialized: true, rootCid: proof.rootCid, rev: proof.rev
+          canonicalAccountId,
+          did,
+          handle,
+          repoInitialized: true,
+          rootCid: proof.rootCid,
+          rev: proof.rev
         });
         return {
-          ok: true, canonicalAccountId, did, handle,
-          rootCid: proof.rootCid, rev: proof.rev
+          ok: true,
+          canonicalAccountId,
+          did,
+          handle,
+          rootCid: proof.rootCid,
+          rev: proof.rev
         };
       }
 
@@ -1225,16 +1250,20 @@ export const AtprotoProvisioningService = {
       // Reject missing and fixture-only repository evidence before treating
       // the binding as ready. Preserve the verification path for pre-existing
       // accounts with actual repository metadata; migrations are separate.
-      const placeholderRepo = !binding?.repoInitialized ||
-        !binding?.repoRootCid || !binding?.repoRev ||
+      const placeholderRepo =
+        !binding?.repoInitialized ||
+        !binding?.repoRootCid ||
+        !binding?.repoRev ||
         binding.repoRootCid === 'bafyreigenesisplaceholder' ||
         binding.repoRev === '0';
       if (this._requiresVerifiedManagedRepo()) {
-        if (placeholderRepo ||
-            binding.webId !== canonicalAccountId ||
-            binding.activityPubActorId !== canonicalAccountId ||
-            binding.atprotoSource !== 'local' ||
-            binding.atprotoManaged !== true) {
+        if (
+          placeholderRepo ||
+          binding.webId !== canonicalAccountId ||
+          binding.activityPubActorId !== canonicalAccountId ||
+          binding.atprotoSource !== 'local' ||
+          binding.atprotoManaged !== true
+        ) {
           throw new MoleculerError(
             'A complete locally managed signed repository is required',
             503,
@@ -1244,15 +1273,16 @@ export const AtprotoProvisioningService = {
         // Re-read the cryptographically verified PG head after the binding
         // write. Do not confuse matching metadata with an authoritative
         // signed commit, current DID key, outbox and provider identity.
-        const proof = await this._trustedManagedRepositoryProof(
-          ctx, 'atproto-managed-repository.verifyReady', {
-            canonicalAccountId, did: binding.atprotoDid,
-            handle: binding.atprotoHandle
-          }
-        );
-        if (proof.rootCid !== binding.repoRootCid ||
-            proof.rev !== binding.repoRev ||
-            proof.pdsOrigin !== binding.atprotoPdsUrl) {
+        const proof = await this._trustedManagedRepositoryProof(ctx, 'atproto-managed-repository.verifyReady', {
+          canonicalAccountId,
+          did: binding.atprotoDid,
+          handle: binding.atprotoHandle
+        });
+        if (
+          proof.rootCid !== binding.repoRootCid ||
+          proof.rev !== binding.repoRev ||
+          proof.pdsOrigin !== binding.atprotoPdsUrl
+        ) {
           throw new MoleculerError(
             'Protected identity binding differs from the signed repository',
             503,

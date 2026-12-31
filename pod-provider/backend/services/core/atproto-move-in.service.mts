@@ -37,7 +37,7 @@ import type { MoveInState, NewServer, OldServer, PlcCredentials } from '../../li
 import { AtprotoOAuthClient, AtprotoOAuthError } from '../../lib/atproto-oauth-client.mts';
 import type { OAuthSession, PendingSignIn } from '../../lib/atproto-oauth-client.mts';
 import { validatePlcAuditLog } from '../../lib/atproto-plc-log.mts';
-import { lookUpHandle, ownHandleProblem } from '../../lib/atproto-own-handle.mts';
+import { lookUpHandle } from '../../lib/atproto-own-handle.mts';
 import { callRepo, resolveRepoNode } from '../../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
 import type { PlcSignedOperation } from '../../lib/atproto-signing-policy.mts';
@@ -651,7 +651,12 @@ export const AtprotoMoveInService = {
       );
       const given = Array.isArray(about.availableUserDomains) ? about.availableUserDomains : [];
       if (given.some(domain => typeof domain === 'string' && handle.endsWith(domain.toLowerCase()))) return false;
-      return (await ownHandleProblem(handle, did)) === null;
+      // The same look as sign-up takes: a name under this server's own domain is no domain of theirs either.
+      const { problem } = await this.broker.call<{ problem: string | null }>('atproto-handle.problemOf', {
+        handle,
+        did
+      });
+      return problem === null;
     },
 
     toFrontend(this: MoveInServiceThis, ctx: MoveInContext, result: Record<string, string>) {

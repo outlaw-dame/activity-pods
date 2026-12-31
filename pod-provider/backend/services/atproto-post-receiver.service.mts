@@ -9,13 +9,15 @@
  * as usual. The answer carries the id, which the sidecar needs for a later edit or delete.
  *
  * Route: POST /api/internal/atproto-bridge/receive (Bearer ACTIVITYPODS_TOKEN, the sidecar's credential)
- * Body:  { actorUri, activity, bridge: { canonicalIntentId, sourceProtocol, provenance, object? } }
+ * Body:  { actorUri, activity, bridge: { canonicalIntentId, sourceProtocol, provenance, object?, quiet? } }
  *
  *  - A Create, Update or Delete of a Note or Article by a local account, that ATProto is the origin of. An Update or a
  *    Delete must name a post in that account's own Pod.
  *  - A Like, Announce or Follow, with the target's id as its object, or an Undo of one, with { type, object }. The Pod
  *    works out who it goes to. An Undo takes back what the account has on that target, whichever app made it.
  *  - An Update of the account itself, with the profile fields that changed; null takes one away.
+ *  - `quiet: true` on a Create adds a post from before the account moved here: stored under its own date, announced to
+ *    nobody (lib/quiet-outbox-post.mts).
  *  - One canonicalIntentId is posted once: a repeat gets the first answer, a repeat while the first is still being
  *    posted gets 503 and is tried again.
  *  - The posted event carries `meta.protocolBridge`, so the sidecar does not write the post to ATProto again.
@@ -313,6 +315,8 @@ export const AtprotoPostReceiverService = {
           return refuse(400, 'invalid_request', 'The object must be a Note or an Article');
         }
         const isPost = !action && !isProfile;
+        const quiet = bridge.quiet === true;
+        if (quiet && type !== 'Create') return refuse(400, 'invalid_request', 'Only a new post can be added quietly');
         if (isPost && type !== 'Delete' && !namesOnly((object as JsonRecord).attributedTo, actorUri)) {
           return refuse(400, 'actor_mismatch', 'The object is not by actorUri');
         }
@@ -461,6 +465,7 @@ export const AtprotoPostReceiverService = {
               {
                 meta: {
                   ...meta,
+                  ...(quiet ? { quietPost: true } : {}),
                   protocolBridge: {
                     activityType: type,
                     canonicalIntentId: intentId,

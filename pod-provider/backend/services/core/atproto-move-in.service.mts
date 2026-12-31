@@ -926,10 +926,26 @@ export const AtprotoMoveInService = {
             if ((error as { type?: string }).type === 'ATPROTO_IDENTITY_NOT_MOVED') return false;
             throw new MoveInError('failed-here', 'The account could not go live yet', { transient: true });
           }
-          await kept('finished', {
-            method: 'POST',
-            body: JSON.stringify({ canonicalAccountId: state.canonicalAccountId })
-          }).catch(() => this.logger.warn('[move-in] the labelers an account brought are not in its Settings yet'));
+          // The account is live whatever becomes of this, so the move doesn't wait for long.
+          for (const waitMs of [2_000, 10_000, 0]) {
+            try {
+              await kept('finished', {
+                method: 'POST',
+                body: JSON.stringify({ canonicalAccountId: state.canonicalAccountId })
+              });
+              break;
+            } catch {
+              if (waitMs === 0) {
+                this.logger.warn(
+                  "[move-in] an account's labelers and old posts did not reach its Settings and profile"
+                );
+              } else {
+                await new Promise(resolve => {
+                  setTimeout(resolve, waitMs);
+                });
+              }
+            }
+          }
           return true;
         }
       };

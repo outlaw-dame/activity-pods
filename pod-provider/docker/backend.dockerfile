@@ -9,10 +9,15 @@ WORKDIR /app/backend
 RUN apk add --update --no-cache autoconf bash libtool automake python3 py3-pip alpine-sdk openssh-keygen yarn nano
 
 # Preserve the existing PM2 supervisor in the first runtime candidate.
-RUN yarn global add pm2@7.1.4 \
+# Patch only the supervisor's existing ws 8.x and js-yaml 4.x dependency
+# families. PM2 7.1.4 pins older patch releases, including the nested ws
+# under @pm2/js-api; Yarn resolutions stay confined to its global install.
+RUN node -e 'const fs=require("node:fs"),path=require("node:path"),dir=process.argv[1]; fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(path.join(dir,"package.json"), JSON.stringify({private:true,resolutions:{"**/ws":"8.23.4","**/js-yaml":"4.3.3"}}));' "$(yarn global dir)" \
+    && yarn global add pm2@7.1.4 --non-interactive \
     && mkdir -p /opt/pod-supervisor \
     && cp -a "$(yarn global dir)/node_modules" /opt/pod-supervisor/node_modules \
     && test -f /opt/pod-supervisor/node_modules/pm2/bin/pm2-runtime \
+    && node -e 'const assert=require("node:assert/strict"),req=require("node:module").createRequire; const pm2=req("/opt/pod-supervisor/node_modules/pm2/package.json"),api=req("/opt/pod-supervisor/node_modules/@pm2/js-api/package.json"); assert.equal(pm2("ws/package.json").version,"8.23.4"); assert.equal(api("ws/package.json").version,"8.23.4"); assert.equal(pm2("js-yaml/package.json").version,"4.3.3");' \
     && yarn cache clean
 
 ADD docker/ecosystem.config.js /app/backend
@@ -67,9 +72,10 @@ WORKDIR /app/backend
 # Grype CVE-2026-119170: refuse the vulnerable 3.14.10-r1 runtime package.
 # APK resolves the matching Python subpackages together; fail closed if the
 # reviewed Alpine repository cannot supply the fixed minimum.
-# Pick up Alpine fixes released after the base image (Grype CVE-2026-38753 busybox, CVE-2026-119586 sqlite-libs).
+# Pick up Alpine fixes released after the base image; require the fixed SQLite
+# package for CVE-2026-154739 and CVE-2026-154740, not merely an unbounded upgrade.
 RUN apk upgrade --no-cache \
-    && apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
+    && apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' 'sqlite-libs>=3.54.1-r2' \
     && python3 -c 'import sys; assert sys.version_info >= (3, 14, 11), sys.version' \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn* \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \

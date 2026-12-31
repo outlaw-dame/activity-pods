@@ -149,8 +149,10 @@ export function credentialsForMove(
   oldServerKeys: readonly string[]
 ): PlcCredentials {
   const own = current.rotationKeys.filter(key => !oldServerKeys.includes(key) && !ours.rotationKeys.includes(key));
-  const { atproto_pds: _pds, ...otherServices } = current.services as PlcCredentials['services'];
-  const { atproto: _key, ...otherKeys } = current.verificationMethods as Record<string, string>;
+  const without = <T,>(entries: Record<string, T>, name: string): Record<string, T> =>
+    Object.fromEntries(Object.entries(entries).filter(([key]) => key !== name));
+  const otherServices = without(current.services as PlcCredentials['services'], 'atproto_pds');
+  const otherKeys = without(current.verificationMethods as Record<string, string>, 'atproto');
   return {
     rotationKeys: [...own, ...ours.rotationKeys],
     alsoKnownAs: [...ours.alsoKnownAs, ...current.alsoKnownAs.filter(name => !name.startsWith('at://'))],

@@ -146,6 +146,7 @@ interface MoveInServiceThis {
   open<T>(sealed: string | null): T | null;
   loadState(account: string): Promise<MoveInState | null>;
   saveState(state: MoveInState): Promise<void>;
+  drop(account: string): Promise<void>;
   saveSession(account: string, session: OAuthSession): Promise<void>;
   freshSession(account: string, force?: boolean): Promise<OAuthSession>;
   oldServer(state: MoveInState): OldServer;
@@ -561,8 +562,7 @@ export const AtprotoMoveInService = {
           if (response) discard(response);
           if (!response?.ok) this.logger.warn('[move-in] the pictures of a deleted account could not be dropped');
         }
-        await this.redis.srem(ACTIVE_SET, account);
-        await this.redis.del(key('state', account), key('session', account), key('operation', account));
+        await this.drop(account);
       }
     },
 
@@ -741,6 +741,12 @@ export const AtprotoMoveInService = {
       else await this.redis.set(key('state', account), JSON.stringify(state));
       if (over) await this.redis.srem(ACTIVE_SET, account);
       else await this.redis.sadd(ACTIVE_SET, account);
+    },
+
+    /** Forget what is kept here about a move. */
+    async drop(this: MoveInServiceThis, account: string) {
+      await this.redis.srem(ACTIVE_SET, account);
+      await this.redis.del(key('state', account), key('session', account), key('operation', account));
     },
 
     async saveSession(this: MoveInServiceThis, account: string, session: OAuthSession) {
@@ -1019,6 +1025,14 @@ export const AtprotoMoveInService = {
       await this.withLease(account, async checkLease => {
         const state = await this.loadState(account);
         if (!state) return;
+        // The account may be gone: deleted while this worked on it, or its sign-up failed after all.
+        const binding = await this.broker.call<Binding | null>('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId: account
+        });
+        if (binding?.atprotoDid !== state.did) {
+          await this.drop(account);
+          return;
+        }
         await this.runner(state, checkLease).run();
         if (state.oldAccountOff) {
           const session = this.open<OAuthSession>(await this.redis.getdel(key('session', account)));

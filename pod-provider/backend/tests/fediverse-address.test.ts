@@ -23,7 +23,13 @@ const {
 }: typeof import('../utils/fediverse-addresses-store.mts') = require('../utils/fediverse-addresses-store.mts');
 const { shownAddress }: typeof import('../utils/shown-address.mts') = require('../utils/shown-address.mts');
 
-type Row = { account: string; username: string; domain: string; state: string; failing_since: Date | null };
+interface Row {
+  account: string;
+  username: string;
+  domain: string;
+  state: string;
+  failing_since: Date | null;
+}
 type Call = [string, Record<string, any>];
 
 const WEB_ID = 'https://pod.example/alice';
@@ -142,7 +148,8 @@ function service({
     logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
     store
   };
-  for (const [name, method] of Object.entries(methods)) self[name] = (method as Function).bind(self);
+  for (const [name, method] of Object.entries(methods))
+    self[name] = (method as (...args: unknown[]) => unknown).bind(self);
   self.problem = jest.fn(async () => problem);
   const run = (name: string, params: object = {}, token = 'owner') =>
     (actions[name].handler ?? actions[name]).call(self, {
@@ -151,7 +158,7 @@ function service({
       call
     });
   const sent = (action: string) => calls.filter(([name]) => name === action).map(([, params]) => params);
-  return { self, run, store, sent, call };
+  return { self, run, store, sent, call, calls };
 }
 const row = (domain: string, state: string, failing_since: Date | null = null): Row => ({
   account: WEB_ID,
@@ -163,7 +170,7 @@ const row = (domain: string, state: string, failing_since: Date | null = null): 
 
 describe('the owner', () => {
   test('uses a domain that leads here: the actor states it, and followers are told', async () => {
-    const { run, store, sent } = service();
+    const { run, store, sent, calls } = service();
     expect(await run('change', { domain: '@Alice.com' })).toEqual({ address: 'alice@alice.com' });
     expect(store.rows).toEqual([expect.objectContaining({ domain: 'alice.com', state: 'active' })]);
     const [patch] = sent('ldp.resource.patch');
@@ -173,6 +180,8 @@ describe('the owner', () => {
       predicate: { value: 'https://purl.archive.org/socialweb/webfinger#webfinger' },
       object: { value: 'alice@alice.com' }
     });
+    const order = calls.map(([name]) => name);
+    expect(order.indexOf('ldp.resource.patch')).toBeLessThan(order.indexOf('activitypub.outbox.post'));
     expect(sent('activitypub.outbox.post')).toEqual([
       expect.objectContaining({ type: 'Update', object: WEB_ID, to: [`${WEB_ID}/followers`, expect.any(String)] })
     ]);
@@ -310,6 +319,19 @@ describe('looking again', () => {
       to: 'a@mail.example',
       data: { content: expect.stringContaining('@alice@pod.example') }
     });
+  });
+
+  test('tries again when the actor could not be written', async () => {
+    const down = service({
+      rows: [row('alice.com', 'active', new Date(Date.now() - THREE_DAYS - 1000))],
+      problem: 'not-found'
+    });
+    down.self.write = jest.fn(async () => {
+      throw new Error('store is down');
+    });
+    await down.self.lookAgain();
+    expect(down.store.rows[0]!.state).toBe('active');
+    expect(down.sent('mail-notifications.send')).toEqual([]);
   });
 
   test('forgets an account that is gone', async () => {

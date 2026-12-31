@@ -68,7 +68,9 @@ interface AddressServiceThis {
   requireStore(): FediverseAddressesStore;
   accountOf(ctx: Caller, webId: string): Promise<{ webId: string; username: string; email?: string }>;
   problem(username: string, domain: string, webId: string): Promise<AddressProblem | null>;
-  state(ctx: Caller, webId: string, address: string | null, announce: boolean): Promise<void>;
+  write(ctx: Caller, webId: string, address: string | null): Promise<boolean>;
+  announce(ctx: Caller, webId: string): Promise<void>;
+  switchTo(ctx: Caller, webId: string, username: string, domain: string | null): Promise<void>;
   lookAgain(): Promise<void>;
   tellLost(webId: string, address: string, now: string, email?: string): Promise<void>;
 }
@@ -221,10 +223,8 @@ export const FediverseAddressService = {
             { problem }
           );
         }
-        await store.use(webId, domain);
-        const address = `${username}@${domain}`;
-        await this.state(ctx, webId, address, true);
-        return { address };
+        await this.switchTo(ctx, webId, username, domain);
+        return { address: `${username}@${domain}` };
       }
     },
 
@@ -232,8 +232,7 @@ export const FediverseAddressService = {
       const { webId } = await verifyOwnerSession(ctx as never);
       const { username } = await this.accountOf(ctx, webId);
       await enforceUserRateLimit(ctx as never, 'fediverse_address_change', webId, this.logger as never);
-      await this.requireStore().use(webId, null);
-      await this.state(ctx, webId, null, true);
+      await this.switchTo(ctx, webId, username, null);
       return { address: `${username}@${hostOf(webId)}` };
     },
 
@@ -291,8 +290,8 @@ export const FediverseAddressService = {
       return ownAddressProblem(username, domain, webId);
     },
 
-    /** Writes the address on the actor, or takes it off, and tells followers' servers to read the actor again. */
-    async state(this: AddressServiceThis, ctx: Caller, webId: string, address: string | null, announce: boolean) {
+    /** Writes the address on the actor, or takes it off. False when the actor said so already. */
+    async write(this: AddressServiceThis, ctx: Caller, webId: string, address: string | null) {
       const dataset = getDatasetFromUri(webId);
       const actor = await ctx.call<Record<string, unknown> | null>(
         'activitypub.actor.get',
@@ -305,24 +304,31 @@ export const FediverseAddressService = {
         rdf.quad(rdf.namedNode(webId), rdf.namedNode(WEBFINGER_PREDICATE), rdf.literal(value));
       const add = address && !stated.includes(address) ? [says(address)] : [];
       const remove = stated.filter(value => value !== address).map(says);
-      if (add.length || remove.length) {
-        await ctx.call(
-          'ldp.resource.patch',
-          {
-            resourceUri: webId,
-            ...(add.length ? { triplesToAdd: add } : {}),
-            ...(remove.length ? { triplesToRemove: remove } : {}),
-            webId: 'system'
-          },
-          // The Update below announces it.
-          { meta: { dataset, skipObjectsWatcher: true } }
-        );
-      } else if (!announce) {
-        return;
-      }
-      const { outbox, followers } = actor;
+      if (!add.length && !remove.length) return false;
+      await ctx.call(
+        'ldp.resource.patch',
+        {
+          resourceUri: webId,
+          ...(add.length ? { triplesToAdd: add } : {}),
+          ...(remove.length ? { triplesToRemove: remove } : {}),
+          webId: 'system'
+        },
+        // announce() tells others.
+        { meta: { dataset, skipObjectsWatcher: true } }
+      );
+      return true;
+    },
+
+    /** Tells followers' servers to read the actor, and with it its address, again. */
+    async announce(this: AddressServiceThis, ctx: Caller, webId: string) {
+      const dataset = getDatasetFromUri(webId);
+      const actor = await ctx.call<Record<string, unknown> | null>(
+        'activitypub.actor.get',
+        { actorUri: webId, webId: 'system' },
+        { meta: { dataset } }
+      );
+      const { outbox, followers } = actor ?? {};
       if (typeof outbox !== 'string') return;
-      // The object is the actor's address: receivers read the actor, and with it its address, again.
       await ctx.call(
         'activitypub.outbox.post',
         {
@@ -335,6 +341,16 @@ export const FediverseAddressService = {
         },
         { meta: { webId, dataset } }
       );
+    },
+
+    /**
+     * The actor first: when it can't be written, nothing has changed and the step can be taken again. The announcement
+     * last: whoever hears it asks WebFinger, which has to give the new answer by then.
+     */
+    async switchTo(this: AddressServiceThis, ctx: Caller, webId: string, username: string, domain: string | null) {
+      await this.write(ctx, webId, domain ? `${username}@${domain}` : null);
+      await this.requireStore().use(webId, domain);
+      await this.announce(ctx, webId);
     },
 
     async lookAgain(this: AddressServiceThis) {
@@ -354,10 +370,10 @@ export const FediverseAddressService = {
           const since = await store.looked(webId, domain, problem === null);
           if (problem === null) {
             // An app that rewrote the profile may have dropped the address from it.
-            await this.state(this.broker, webId, address, false);
+            if (await this.write(this.broker, webId, address)) await this.announce(this.broker, webId);
           } else if (since && Date.now() - since.getTime() >= LOST_AFTER_MS) {
-            await store.use(webId, null);
-            await this.state(this.broker, webId, null, true);
+            // When the actor can't be written now, the address stays in use and this is tried again tomorrow.
+            await this.switchTo(this.broker, webId, username, null);
             this.logger.info('[fediverse-address] a domain stopped leading here; back to the address of this server');
             await this.tellLost(webId, address, `${username}@${hostOf(webId)}`, owner.email);
           }

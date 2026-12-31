@@ -105,6 +105,15 @@ describe('feed rules', () => {
     expect(() => lib.prepareFeed({}, { partial: true })).toThrow(/nothing to change/);
   });
 
+  test('a hashtag with a dot or joiner inside stays as it is written', () => {
+    const tag = (value: string) => lib.tagsOfFeeds([{ include: [word(value)], exclude: [] }])[0];
+    expect(tag('初音ミク・ライブ')).toBe('初音ミク・ライブ');
+    expect(tag('paral·lel')).toBe('paral·lel');
+    expect(tag("Baldur's Gate 3")).toBe('baldursgate3');
+    const both = [word('paral·lel'), word('parallel')];
+    expect(lib.prepareFeed({ name: 'Tags', include: both }).include).toEqual(both);
+  });
+
   test('hashtags: every feed gets its turn, up to the limit', () => {
     const many = { include: Array.from({ length: 50 }, (_, i) => word(`tag${i}`)), exclude: [] };
     const feeds = [many, many, { include: [word("Baldur's Gate 3"), word('2026')], exclude: [word('giveaway')] }];

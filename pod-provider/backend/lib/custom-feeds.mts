@@ -103,18 +103,20 @@ export function normalizeFeedName(value: unknown): string {
   return name;
 }
 
-/** The hashtag that goes with a word or name ("Final Fantasy": finalfantasy), or null when it can't be one. */
+const lettersOf = (word: string) => word.normalize('NFKC').replace(/[^\p{L}\p{M}\p{N}_]+/gu, '');
+
+/**
+ * The hashtag that goes with a word or name ("Final Fantasy": finalfantasy), or null when it can't be one. What already
+ * is a hashtag stays as it is written: some have a dot or joiner inside ("初音ミク・ライブ").
+ */
 export const tagOfWord = (word: string): string | null =>
-  normalizeHashtag(word.replace(/[^\p{L}\p{M}\p{N}_]+/gu, ''), { allowMissingHash: true });
+  normalizeHashtag(word, { allowMissingHash: true }) ?? normalizeHashtag(lettersOf(word), { allowMissingHash: true });
 
 /** What two entries for the same thing share: "NieR", "#nier" and "nier" are one. */
-export function entryKey(entry: FeedEntry): string {
-  if (entry.type === 'account') return `account:${entry.value}`;
-  return `word:${entry.value
-    .normalize('NFKC')
-    .replace(/[^\p{L}\p{M}\p{N}_]+/gu, '')
-    .toLowerCase()}`;
-}
+export const entryKey = (entry: FeedEntry): string =>
+  entry.type === 'account'
+    ? `account:${entry.value}`
+    : `word:${tagOfWord(entry.value) ?? lettersOf(entry.value).toLowerCase()}`;
 
 function normalizeEntry(raw: unknown, field: string, localOrigin: string | null): FeedEntry {
   const entry = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as JsonObject;

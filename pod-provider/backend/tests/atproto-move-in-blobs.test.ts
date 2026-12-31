@@ -44,3 +44,33 @@ test("follows Bluesky's servers to the public copy of a picture, with every addr
   expect(() => guardedAgent(new URL('http://cdn.example/a'))).toThrow();
   expect(() => guardedAgent(new URL('https://127.0.0.1/a'))).toThrow();
 });
+
+test('waits when the old server says it was asked too often, and then gets the picture', async () => {
+  jest.useFakeTimers();
+  try {
+    const answers = [429, 200];
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => {
+      const status = answers.shift();
+      return {
+        ok: status === 200,
+        status,
+        headers: { get: (name: string) => (name === 'retry-after' ? '60' : 'image/jpeg') },
+        body: 'the bytes',
+        json: async () => ({})
+      };
+    });
+    const old = (AtprotoMoveInService.methods.oldServer as (this: unknown, state: unknown) => OldServer).call(
+      {},
+      { did: DID, oldPdsUrl: 'https://busy.example', canonicalAccountId: 'acct-1' }
+    );
+    const picture = old.blob('cid-1');
+    await jest.advanceTimersByTimeAsync(55_000);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(await picture).toEqual({ body: 'the bytes', mimeType: 'image/jpeg' });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  } finally {
+    jest.useRealTimers();
+  }
+});

@@ -63,12 +63,19 @@ export class MoveInError extends Error {
   problem: MoveInProblem;
   /** Worth trying again by itself later. */
   transient: boolean;
+  /** This server is only busy: the same step again after this long. */
+  againInMs: number | null;
 
-  constructor(problem: MoveInProblem, message: string, { transient = false } = {}) {
+  constructor(
+    problem: MoveInProblem,
+    message: string,
+    { transient = false, againInMs = null }: { transient?: boolean; againInMs?: number | null } = {}
+  ) {
     super(message);
     this.name = 'MoveInError';
     this.problem = problem;
     this.transient = transient;
+    this.againInMs = againInMs;
   }
 }
 
@@ -146,6 +153,8 @@ export interface MoveInRunnerDeps {
 }
 
 const COMPLETE_ATTEMPTS = 6;
+/** How often a repository waits for its turn, before the move is left for later. */
+const REPO_TURNS = 60;
 
 /**
  * What the identity should say once the account lives here: this server's keys, name and address. Keys the person added
@@ -271,6 +280,8 @@ export class MoveInRunner {
       await this.update({ preferences: count });
     }
     await this.copyBlobs();
+    // Once more for those that failed: whatever is missing when the account goes live is missing from its profile.
+    if (this.waitingFor('later')) await this.copyBlobs();
     await this.update({ phase: 'needs-code' });
   }
 
@@ -282,14 +293,31 @@ export class MoveInRunner {
     if (repo?.rev === rev) return false;
     this.deps.checkLease?.();
     const identity = await newServer.identity(did);
-    const { records } = await newServer.importRepo(
-      did,
-      await oldServer.repo(),
-      identity.operation.verificationMethods.atproto
-    );
+    const { records } = await this.importRepo(identity.operation.verificationMethods.atproto);
     // Posts written during the download may be in it already: then the next look copies it once more, never too little.
     await this.update({ repo: { rev, records } });
     return true;
+  }
+
+  private async importRepo(signingKey: string | undefined): Promise<{ records: number }> {
+    const { oldServer, newServer } = this.deps;
+    for (let turn = 1; ; turn += 1) {
+      this.deps.checkLease?.();
+      const car = await oldServer.repo();
+      try {
+        return await newServer.importRepo(this.state.did, car, signingKey);
+      } catch (error) {
+        // Nothing of the download is kept open while waiting.
+        (car as { destroy?: () => void }).destroy?.();
+        const againInMs = error instanceof MoveInError ? error.againInMs : null;
+        if (againInMs === null || turn >= REPO_TURNS) throw error;
+        await this.pause(againInMs);
+      }
+    }
+  }
+
+  private pause(ms: number): Promise<void> {
+    return (this.deps.wait ?? (time => new Promise<void>(resolve => setTimeout(resolve, time))))(ms);
   }
 
   private async copyBlobs(): Promise<void> {
@@ -310,7 +338,7 @@ export class MoveInRunner {
           if (reason) missing[cid] = reason;
         }
       };
-      await Promise.all(Array.from({ length: this.deps.blobConcurrency ?? 4 }, worker));
+      await Promise.all(Array.from({ length: this.deps.blobConcurrency ?? 8 }, worker));
       await this.update({ blobs: { total, missing: { ...missing } } });
       cursor = page.cursor;
     } while (cursor);
@@ -347,9 +375,7 @@ export class MoveInRunner {
       if (attempt === COMPLETE_ATTEMPTS) {
         throw new MoveInError('failed-here', 'The directory does not show the change yet', { transient: true });
       }
-      await (this.deps.wait ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(
-        1000 * 2 ** (attempt - 1)
-      );
+      await this.pause(1000 * 2 ** (attempt - 1));
     }
     await this.update({ phase: 'done', finishedAt: this.time() });
     await record.saveOperation(null);

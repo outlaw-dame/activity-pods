@@ -44,6 +44,7 @@ import {
   decodeRecord,
   DEFAULT_MAX_IMPORT_BYTES,
   dropStaging,
+  fillQuickly,
   readStagedCommit,
   stageCar,
   walkStaged
@@ -692,6 +693,7 @@ export class RepoWriter {
         this.store.use(did, async handle => {
           this.assertImportable(did);
           const { db } = handle;
+          const settings = fillQuickly(db);
           try {
             const root = await stageCar(db, input.car, this.maxImportBytes);
             const source = readStagedCommit(db, root);
@@ -719,6 +721,8 @@ export class RepoWriter {
               blobCids: record =>
                 Array.from(enumBlobRefs(record, { allowLegacy: true, strict: false }), blob => getBlobCidString(blob))
             });
+            // From here on it counts: this commit is on disk, and everything before it, once it returns.
+            settings.restore();
             db.transaction(() => {
               this.insertBlocks(db, commit.blocks, rev);
               db.prepare('INSERT INTO repo_root (did, cid, data_cid, rev, indexed_at) VALUES (?, ?, ?, ?, ?)').run(
@@ -731,7 +735,8 @@ export class RepoWriter {
             }).immediate();
             return { did, cid: commit.cid.toString(), rev, records };
           } finally {
-            dropStaging(db);
+            settings.restore();
+            await dropStaging(db);
           }
         })
       );
@@ -785,7 +790,7 @@ export class RepoWriter {
         if (!head) throw repoError('The repository has not been imported yet', 409, 'RepoNotFound');
         const data = parseCid(head.dataCid);
         // Left behind when the process stopped during an import.
-        dropStaging(db);
+        await dropStaging(db);
         // The key may have been read before the move: ask for it again.
         this.forgetKey(did);
         const rev = this.nextRev(head.rev);

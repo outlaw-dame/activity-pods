@@ -37,6 +37,7 @@ import type { MoveInState, NewServer, OldServer, PlcCredentials } from '../../li
 import { AtprotoOAuthClient, AtprotoOAuthError } from '../../lib/atproto-oauth-client.mts';
 import type { OAuthSession, PendingSignIn } from '../../lib/atproto-oauth-client.mts';
 import { validatePlcAuditLog } from '../../lib/atproto-plc-log.mts';
+import { OldServerPace } from '../../lib/old-server-pace.mts';
 import { lookUpHandle } from '../../lib/atproto-own-handle.mts';
 import { callRepo, resolveRepoNode } from '../../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
@@ -70,6 +71,12 @@ const SESSION_TTL_SEC = 14 * DAY;
 const FINISHED_TTL_SEC = 90 * DAY;
 const LEASE_MS = 60_000;
 const SWEEP_MS = 5 * MINUTE * 1000;
+/** Moves that go on at once after a restart; the others follow. */
+const SWEEP_AT_ONCE = 3;
+/** How often a picture is asked for again when the old server says it was asked too often. */
+const BLOB_TURNS = 5;
+/** When this server takes in as many repositories as it can, others wait this long for their turn. */
+const REPO_TURN_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 /** A repository is up to 1 GiB, a video up to 99 MB. */
 const REPO_TIMEOUT_MS = 30 * MINUTE * 1000;
@@ -147,6 +154,7 @@ interface MoveInServiceThis {
   kick(account: string): void;
   work(account: string): Promise<void>;
   sweep(): Promise<void>;
+  goOn(account: string): Promise<void>;
   newState(account: string, ticket: Ticket, handle: string): MoveInState;
   act(ctx: MoveInContext, step: (runner: MoveInRunner) => Promise<void>): Promise<unknown>;
 }
@@ -182,6 +190,9 @@ async function jsonOf(response: Response): Promise<Record<string, unknown>> {
 function discard(response: Response): void {
   (response.body as Readable | null)?.resume?.();
 }
+
+/** For all moves together: the old server counts them together too. */
+const oldServerPace = new OldServerPace();
 
 const unknownHandle = () => new MoleculerError('No account has this handle', 404, 'MOVE_IN_UNKNOWN_HANDLE');
 
@@ -340,10 +351,12 @@ export const AtprotoMoveInService = {
       toBottom: false
     });
     // Moves that a restart broke off, or that wait for a server that was busy.
-    this.sweepTimer = setInterval(() => {
+    const sweep = () =>
       this.sweep().catch((error: Error) => this.logger.warn(`[move-in] sweep failed: ${error.message}`));
-    }, SWEEP_MS);
+    this.sweepTimer = setInterval(sweep, SWEEP_MS);
     this.sweepTimer.unref();
+    // Soon after a restart, once the process before this one has surely let go.
+    setTimeout(sweep, LEASE_MS + 5_000).unref();
   },
 
   async stopped(this: MoveInServiceThis) {
@@ -805,12 +818,20 @@ export const AtprotoMoveInService = {
           }),
         blob: cid =>
           reading(async () => {
-            // Bluesky's servers answer with the address of a public copy. Whoever sends the bytes, they are checked
-            // against the CID when they are kept.
-            const response = await open('com.atproto.sync.getBlob', { did, cid }, BLOB_TIMEOUT_MS, {
-              redirect: 'follow',
-              follow: 3
-            });
+            const ask = async () => {
+              await oldServerPace.turn(oldPdsUrl, () => {
+                if (this.stopping) throw new MoveInError('failed-here', 'This server is stopping');
+              });
+              // Bluesky's servers answer with the address of a public copy. Whoever sends the bytes, they are checked
+              // against the CID when they are kept.
+              return open('com.atproto.sync.getBlob', { did, cid }, BLOB_TIMEOUT_MS, { redirect: 'follow', follow: 3 });
+            };
+            let response = await ask();
+            for (let turn = 1; response.status === 429 && turn < BLOB_TURNS; turn += 1) {
+              discard(response);
+              oldServerPace.hold(oldPdsUrl, response.headers);
+              response = await ask();
+            }
             if (response.status === 400 || response.status === 404) {
               discard(response);
               return null;
@@ -905,7 +926,9 @@ export const AtprotoMoveInService = {
               const refused = error.type === 'InvalidRequest';
               this.logger.warn(`[move-in] a repository was not taken in: ${error.message}`);
               throw new MoveInError(refused ? 'repository-unusable' : 'failed-here', 'The posts could not be copied', {
-                transient: !refused
+                transient: !refused,
+                // Others are being taken in right now.
+                ...(error.type === 'RepoBusy' ? { againInMs: REPO_TURN_MS } : {})
               });
             }),
         recordBlobs: (did, cursor) => callRepo(broker, broker as never, 'listRecordBlobs', { did, limit: 500, cursor }),
@@ -1050,20 +1073,29 @@ export const AtprotoMoveInService = {
     },
 
     async sweep(this: MoveInServiceThis) {
-      for (const account of await this.redis.smembers(ACTIVE_SET)) {
-        if (this.stopping) return;
-        const state = await this.loadState(account);
-        if (!state) await this.redis.srem(ACTIVE_SET, account);
-        // These wait for the person; the rest may go better this time.
-        else if (
-          state.phase !== 'needs-code' &&
-          !['sign-in-again', 'permission-missing', 'repository-unusable'].includes(state.problem ?? '')
-        ) {
-          // One move that breaks must not keep the others waiting.
-          await this.work(account).catch((error: Error) =>
+      if (this.stopping) return;
+      const accounts = await this.redis.smembers(ACTIVE_SET);
+      const next = async () => {
+        for (let account = accounts.shift(); account !== undefined; account = accounts.shift()) {
+          if (this.stopping) return;
+          // One move that breaks, or takes long, must not keep the others waiting.
+          await this.goOn(account).catch((error: Error) =>
             this.logger.error(`[move-in] a move broke off: ${error.message}`)
           );
         }
+      };
+      await Promise.all(Array.from({ length: SWEEP_AT_ONCE }, next));
+    },
+
+    async goOn(this: MoveInServiceThis, account: string) {
+      const state = await this.loadState(account);
+      if (!state) await this.redis.srem(ACTIVE_SET, account);
+      // These wait for the person; the rest may go better this time.
+      else if (
+        state.phase !== 'needs-code' &&
+        !['sign-in-again', 'permission-missing', 'repository-unusable'].includes(state.problem ?? '')
+      ) {
+        await this.work(account);
       }
     },
 

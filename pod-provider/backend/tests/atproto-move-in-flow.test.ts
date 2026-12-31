@@ -240,7 +240,7 @@ function move(change: Partial<State> = {}) {
   };
   const directory = { ops: [operation()] };
   const cidOf = (index: number) => `op-${index}`;
-  const here = { blobs: new Set<string>(), named: [] as string[], live: false, refuse: false, down: false };
+  const here = { blobs: new Set<string>(), named: [] as string[], live: false, refuse: false, down: false, busy: 0 };
   let kept: Operation | null = null;
   const identity = async () =>
     ({
@@ -285,6 +285,10 @@ function move(change: Partial<State> = {}) {
       },
       newServer: {
         importRepo: async (_did, car, signingKey) => {
+          if (here.busy > 0) {
+            here.busy -= 1;
+            throw new MoveInError('failed-here', 'busy', { transient: true, againInMs: 10 });
+          }
           let text = '';
           for await (const part of car) text += Buffer.from(part).toString();
           log.push(`import ${text} ${signingKey}`);
@@ -358,6 +362,30 @@ describe('the move', () => {
       verificationMethods: { atproto: 'did:key:pod-commit', atproto_label: 'did:key:label' },
       services: { atproto_labeler: { endpoint: 'https://labels.example' } }
     });
+  });
+
+  test('waits for its turn while others are taken in, and asks once more for pictures that failed', async () => {
+    const { state, log, old, here, runner } = move();
+    here.busy = 2;
+    old.blobs.set('cid-2', 'fails');
+    const link = here.blobs.add.bind(here.blobs);
+    here.blobs.add = cid => {
+      // The old server is back once the first pass is through the pictures it had.
+      old.blobs.set('cid-2', 'ok');
+      return link(cid);
+    };
+    await runner().run();
+    expect(log).toEqual(['import rev-1 did:key:old-commit']);
+    expect(state).toMatchObject({ phase: 'needs-code', problem: null, blobs: { missing: {} } });
+    expect([...here.blobs]).toEqual(['cid-1', 'cid-2']);
+  });
+
+  test('is left for later when its turn does not come', async () => {
+    const { state, here, runner } = move();
+    here.busy = 1000;
+    await runner().run();
+    expect(state).toMatchObject({ phase: 'copying', problem: 'failed-here' });
+    expect(here.busy).toBe(940);
   });
 
   test('keeps the old account on while a picture can still be fetched, not for one that is gone there too', async () => {

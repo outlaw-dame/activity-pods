@@ -96,6 +96,9 @@ export function presentMainKey<T>(actor: T): T {
 }
 
 const SECURITY_CONTEXT = 'https://w3id.org/security/v1';
+// The security context above does not know the Multikey type, and neither does the Pod's own context.
+const MULTIKEY_TERM = { Multikey: 'https://w3id.org/security#Multikey' };
+const MULTIKEY_TYPES = new Set(['Multikey', 'sec:Multikey', 'https://w3id.org/security#Multikey']);
 const AS_PREFIXES = ['https://www.w3.org/ns/activitystreams#', 'as:'];
 const shortActorType = (type: unknown): string | null => {
   if (typeof type !== 'string' || !ACTOR_TYPES.has(type)) return null;
@@ -104,13 +107,33 @@ const shortActorType = (type: unknown): string | null => {
 };
 
 /**
+ * The actor's Ed25519 keys as FEP-521a asks: always a list, each key with the one type `Multikey`. SemApps gives a
+ * single key as a bare object typed `["urn:ed25519-key", "sec:Multikey", "sec:VerificationMethod"]`; Mitra refuses
+ * the whole actor over that, and with it every activity the actor signs. Null when there is nothing to change: no
+ * keys, or an entry that is only a link or some other kind of key (those are left as they are).
+ */
+function presentAssertionKeys(value: unknown): unknown[] | null {
+  let changed = value != null && !Array.isArray(value);
+  const keys = asArray(value).map(key => {
+    if (!key || typeof key !== 'object') return key;
+    const { '@type': ldType, type = ldType, ...rest } = key as JsonRecord;
+    if (type === 'Multikey' && ldType === undefined) return key;
+    if (!asArray(type).some(one => typeof one === 'string' && MULTIKEY_TYPES.has(one))) return key;
+    changed = true;
+    const { id, ...others } = rest;
+    return { ...(id === undefined ? {} : { id }), type: 'Multikey', ...others };
+  });
+  return changed ? keys : null;
+}
+
+/**
  * Present an actor document as plain ActivityStreams JSON, for an
  * `application/activity+json` read. SemApps types a Pod's actor
  * `["Person", "foaf:Person"]`, and many servers (Akkoma among them) only
  * recognise an actor whose `type` is one ActivityStreams actor type string;
  * they also look for the `publicKey` terms in the security context. So the
- * one ActivityStreams actor type stands alone, and the security context is
- * listed. JSON-LD and Turtle reads (Solid clients) keep the full document.
+ * one ActivityStreams actor type stands alone, the security context is
+ * listed, and the Ed25519 keys take their FEP-521a form. JSON-LD and Turtle reads (Solid clients) keep the full document.
  */
 export function presentActivityStreamsActor<T>(actor: T): T {
   if (!actor || typeof actor !== 'object' || Array.isArray(actor)) return actor;
@@ -136,6 +159,17 @@ export function presentActivityStreamsActor<T>(actor: T): T {
     if (!contexts.includes(SECURITY_CONTEXT)) {
       presented['@context'] = [...contexts, SECURITY_CONTEXT];
       changed = true;
+    }
+  }
+  const assertionKeys = presentAssertionKeys(record.assertionMethod);
+  if (assertionKeys) {
+    presented.assertionMethod = assertionKeys;
+    changed = true;
+    if (
+      presented['@context'] !== undefined &&
+      assertionKeys.some(key => (key as JsonRecord | null)?.type === 'Multikey')
+    ) {
+      presented['@context'] = [...asArray(presented['@context']), MULTIKEY_TERM];
     }
   }
   const sharedInbox = sharedInboxFor(record);

@@ -4,7 +4,9 @@
  * The address comes from another server's post, so it may lead anywhere: only https to public addresses is asked, each
  * redirect is checked again, and only media of a bounded size is taken.
  */
+import type { Readable } from 'node:stream';
 import fetch from 'node-fetch';
+import type { Response } from 'node-fetch';
 import { retryWithBackoff } from '../utils/backoff.mts';
 import { isTransientError } from '../utils/fediverse-move.mts';
 import { assertSafeTarget, guardedAgent } from '../utils/oauth-http.mts';
@@ -35,6 +37,11 @@ const EXTENSIONS: Record<string, string> = {
   'audio/flac': 'flac'
 };
 
+/** An answer that isn't read would keep its connection from the next request. */
+const discard = (response: Response): void => {
+  (response.body as Readable | null)?.destroy?.();
+};
+
 async function fetchOnce(address: string): Promise<FetchedMedia | null> {
   let current = address;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
@@ -49,13 +56,20 @@ async function fetchOnce(address: string): Promise<FetchedMedia | null> {
     });
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {
+      discard(response);
       current = new URL(location, current).href;
       continue;
     }
-    if (!response.ok) throw Object.assign(new Error(`media: ${response.status}`), { status: response.status });
+    if (!response.ok) {
+      discard(response);
+      throw Object.assign(new Error(`media: ${response.status}`), { status: response.status });
+    }
     const mimeType = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
     const extension = EXTENSIONS[mimeType];
-    if (!extension || Number(response.headers.get('content-length')) > MAX_MEDIA_BYTES) return null;
+    if (!extension || Number(response.headers.get('content-length')) > MAX_MEDIA_BYTES) {
+      discard(response);
+      return null;
+    }
     const bytes = await response.buffer();
     return bytes.length > 0 ? { bytes, mimeType, fileName: `old-post.${extension}` } : null;
   }

@@ -53,6 +53,18 @@ test('takes nothing else', async () => {
   }
 });
 
+test('lets go of an answer it does not read', async () => {
+  const destroy = jest.fn();
+  fetchMock
+    .mockResolvedValueOnce({
+      ...answer('', { status: 302, headers: { location: 'https://files.example/a' } }),
+      body: { destroy }
+    })
+    .mockResolvedValueOnce({ ...answer('text/html'), body: { destroy } });
+  expect(await fetchOldMedia(ADDRESS)).toBeNull();
+  expect(destroy).toHaveBeenCalledTimes(2);
+});
+
 test('asks no address inside the network', async () => {
   mockUnsafe.add('https://inside.example/');
   fetchMock.mockResolvedValue(answer('', { status: 302, headers: { location: 'https://inside.example/' } }));

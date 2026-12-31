@@ -155,12 +155,15 @@ const digest = (value: string): string => createHash('sha256').update(value).dig
 const key = (kind: string, id: string): string => `atproto:move-in:${kind}:${digest(id)}`;
 const ACTIVE_SET = 'atproto:move-in:active';
 
-/** A request to a server of someone's choosing: https only, no private addresses, no redirects, limited in time. */
+/**
+ * A request to a server of someone's choosing: https only, no private addresses, limited in time. No redirects, unless
+ * the request allows them (`redirect: 'follow'`): then every address on the way is held to the same rules.
+ */
 function guardedFetch(url: string, init: RequestInit = {}, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {
   return fetch(url, {
     size: MAX_ANSWER_BYTES,
-    ...init,
     redirect: 'error',
+    ...init,
     agent: guardedAgent,
     signal: AbortSignal.timeout(timeoutMs) as RequestInit['signal']
   });
@@ -781,8 +784,8 @@ export const AtprotoMoveInService = {
         }
         return accepted(response);
       };
-      const open = async (nsid: string, query: Record<string, string>, timeoutMs?: number) =>
-        guardedFetch(`${oldPdsUrl}/xrpc/${nsid}?${new URLSearchParams(query)}`, {}, timeoutMs);
+      const open = async (nsid: string, query: Record<string, string>, timeoutMs?: number, init?: RequestInit) =>
+        guardedFetch(`${oldPdsUrl}/xrpc/${nsid}?${new URLSearchParams(query)}`, init, timeoutMs);
       return {
         latestRev: () =>
           reading(async () => {
@@ -802,7 +805,12 @@ export const AtprotoMoveInService = {
           }),
         blob: cid =>
           reading(async () => {
-            const response = await open('com.atproto.sync.getBlob', { did, cid }, BLOB_TIMEOUT_MS);
+            // Bluesky's servers answer with the address of a public copy. Whoever sends the bytes, they are checked
+            // against the CID when they are kept.
+            const response = await open('com.atproto.sync.getBlob', { did, cid }, BLOB_TIMEOUT_MS, {
+              redirect: 'follow',
+              follow: 3
+            });
             if (response.status === 400 || response.status === 404) {
               discard(response);
               return null;
@@ -864,6 +872,26 @@ export const AtprotoMoveInService = {
         if (response.ok) return jsonOf(response);
         discard(response);
         throw new MoveInError('failed-here', `The ATProto service answered ${response.status}`, { transient: true });
+      };
+      const tellFinished = async (state: MoveInState, more: { mediaArrived?: true } = {}) => {
+        // The account is live whatever becomes of this, so the move doesn't wait for long.
+        for (const waitMs of [2_000, 10_000, 0]) {
+          try {
+            await kept('finished', {
+              method: 'POST',
+              body: JSON.stringify({ canonicalAccountId: state.canonicalAccountId, ...more })
+            });
+            return;
+          } catch {
+            if (waitMs === 0) {
+              this.logger.warn("[move-in] an account's labelers and old posts did not reach its Settings and profile");
+            } else {
+              await new Promise(resolve => {
+                setTimeout(resolve, waitMs);
+              });
+            }
+          }
+        }
       };
       return {
         importRepo: (did, car, signingKey) =>
@@ -931,28 +959,10 @@ export const AtprotoMoveInService = {
             if ((error as { type?: string }).type === 'ATPROTO_IDENTITY_NOT_MOVED') return false;
             throw new MoveInError('failed-here', 'The account could not go live yet', { transient: true });
           }
-          // The account is live whatever becomes of this, so the move doesn't wait for long.
-          for (const waitMs of [2_000, 10_000, 0]) {
-            try {
-              await kept('finished', {
-                method: 'POST',
-                body: JSON.stringify({ canonicalAccountId: state.canonicalAccountId })
-              });
-              break;
-            } catch {
-              if (waitMs === 0) {
-                this.logger.warn(
-                  "[move-in] an account's labelers and old posts did not reach its Settings and profile"
-                );
-              } else {
-                await new Promise(resolve => {
-                  setTimeout(resolve, waitMs);
-                });
-              }
-            }
-          }
+          await tellFinished(state);
           return true;
-        }
+        },
+        mediaArrived: state => tellFinished(state, { mediaArrived: true })
       };
     },
 

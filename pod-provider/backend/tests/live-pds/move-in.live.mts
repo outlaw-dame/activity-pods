@@ -377,7 +377,8 @@ test('an account on Bluesky’s own server moves in', async () => {
       complete: async () => {
         live = (await identity()).operation.services.atproto_pds?.endpoint === HERE;
         return live;
-      }
+      },
+      mediaArrived: async () => undefined
     },
     record: {
       save: async () => undefined,

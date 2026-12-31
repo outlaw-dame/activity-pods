@@ -314,6 +314,9 @@ function move(change: Partial<State> = {}) {
           const last = directory.ops[directory.ops.length - 1]!;
           here.live = last.services.atproto_pds?.endpoint === 'https://pod.example';
           return here.live;
+        },
+        mediaArrived: async () => {
+          log.push('pictures arrived');
         }
       }
     });
@@ -358,7 +361,7 @@ describe('the move', () => {
   });
 
   test('keeps the old account on while a picture can still be fetched, not for one that is gone there too', async () => {
-    const { state, old, runner } = move();
+    const { state, log, old, runner } = move();
     old.blobs.set('cid-1', 'gone');
     old.blobs.set('cid-2', 'fails');
     await runner().run();
@@ -367,8 +370,11 @@ describe('the move', () => {
     await runner().run();
     expect(state).toMatchObject({ phase: 'done', oldAccountOff: false });
     expect(old.active).toBe(true);
+    await runner().run();
+    expect(log).not.toContain('pictures arrived');
     old.blobs.set('cid-2', 'ok');
     await runner().run();
+    expect(log.slice(-2)).toEqual(['pictures arrived', 'old off']);
     expect(state).toMatchObject({ oldAccountOff: true, blobs: { missing: { 'cid-1': 'gone' } } });
   });
 

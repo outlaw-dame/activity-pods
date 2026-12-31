@@ -4,6 +4,8 @@
 
 jest.mock('@semapps/ldp', () => ({ getDatasetFromUri: (uri: string) => new URL(uri).pathname.split('/')[1] }));
 jest.mock('@semapps/triplestore', () => ({ sanitizeSparqlQuery: String.raw }));
+const media = new Map<string, { bytes: Buffer; mimeType: string; fileName: string }>();
+jest.mock('../lib/old-post-media.mts', () => ({ fetchOldMedia: async (url: string) => media.get(url) ?? null }));
 const {
   namesAccount,
   oldPost,
@@ -157,6 +159,14 @@ class MemoryStore {
   async leaveOff(row: any, change: any, wait: number) {
     if (this.rows[0].state === row.state) Object.assign(this.rows[0], change, { wait: wait > 1000 ? wait : 0 });
   }
+  media = 0;
+  async hold() {}
+  async mediaBytes() {
+    return this.media;
+  }
+  async addMedia(_account: string, _source: string, bytes: number) {
+    this.media += bytes;
+  }
   async known(_account: string, originals: string[]) {
     return new Set(originals.filter(original => this.posts.has(original)));
   }
@@ -223,6 +233,8 @@ function setUp({ oldActor = { movedTo: ALICE } as Record<string, unknown>, alias
         return ['https://pod.example/context.json'];
       case 'triplestore.query':
         return found.rows;
+      case 'files.post':
+        return `${ALICE}/files/${params.slug}`;
       case 'ldp.resource.delete':
         return deleted.push(params.resourceUri);
       case 'activitypub.outbox.post':
@@ -291,6 +303,29 @@ describe('bringing posts in', () => {
     await service.run();
     expect(posted).toHaveLength(2);
     expect(fetched).not.toContain(id(2));
+  });
+
+  test('copies pictures here, and leaves one it cannot have where it is', async () => {
+    const { start, service, documents, posted, found, deleted, store } = setUp();
+    const picture = (name: string) => ({ type: 'Document', url: `https://cdn.example/${name}`, name });
+    documents[`${OLD}/outbox`] = { orderedItems: [create(note(2, { attachment: [picture('a'), picture('b')] }))] };
+    media.set('https://cdn.example/a', { bytes: Buffer.from('abc'), mimeType: 'image/png', fileName: 'old-post.png' });
+    found.failPosts = 1;
+    await start();
+    await service.run();
+    // The try failed, so its file goes again.
+    expect(deleted).toEqual([`${ALICE}/files/old-post.png`]);
+    store.rows[0].wait = 0;
+    await service.run();
+    expect(posted[0].object.attachment).toEqual([
+      { type: 'Document', url: `${ALICE}/files/old-post.png`, name: 'a', mediaType: 'image/png' },
+      picture('b')
+    ]);
+
+    // Past the limit nothing more is copied.
+    service.settings.maxMediaBytes = 6;
+    const copied = await service.copyMedia(store.rows[0], { attachment: [picture('a')] });
+    expect(copied).toEqual({ post: { attachment: [picture('a')] }, files: [] });
   });
 
   test('refuses without proof from both accounts', async () => {

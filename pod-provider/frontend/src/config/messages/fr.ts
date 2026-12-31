@@ -710,7 +710,7 @@ export default {
     old_posts: {
       title: 'Récupérer vos anciennes publications',
       intro:
-        'Vos publications publiques d’un ancien compte peuvent être ajoutées à ce profil, chacune à sa date. Personne n’est averti. Les images sont encore chargées depuis l’ancien serveur : gardez donc ce compte ouvert pour l’instant. Les sondages ne sont pas repris.',
+        'Vos publications publiques d’un ancien compte peuvent être ajoutées à ce profil, chacune à sa date. Personne n’est averti. Les images et les vidéos sont copiées aussi, jusqu’à 40 Mo chacune ; les plus lourdes restent sur l’ancien serveur. Les sondages ne sont pas repris.',
       start: 'Récupérer les publications',
       again: 'Chercher d’autres publications',
       stop: 'Arrêter',

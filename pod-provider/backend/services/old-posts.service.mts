@@ -17,19 +17,22 @@
  *
  * The posts are read from the old server's public outbox, a page at a time, then added here oldest first, each under
  * its own date and without telling anyone (lib/quiet-outbox-post.mts). A post remembers the address it had
- * (`previously`). Where it stands is kept in Postgres after every step, so a restart goes on from there and a second
+ * (`previously`). Its pictures, videos and sounds are copied to the account's files here, up to 40 MB each and
+ * OLD_POSTS_MEDIA_MAX_MB in all; beyond that a post goes on showing them from the old server. Where it stands is kept in Postgres after every step, so a restart goes on from there and a second
  * import adds nothing twice.
  *
  * Needs Postgres (NOTIFICATIONS_PG_URL or DATABASE_URL). FEDIVERSE_OLD_POSTS=false turns it off.
  */
 import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import moleculer from 'moleculer';
 import { isSparqlSafeIri } from '../lib/actor-binding.mts';
 import { namesAccount, oldPost, onSameServer, outboxPage, postOf } from '../lib/fediverse-old-posts.mts';
 import type { OldPost } from '../lib/fediverse-old-posts.mts';
-import { asArray, extractAliases, idOf, isTransientError } from '../utils/fediverse-move.mts';
+import { fetchOldMedia } from '../lib/old-post-media.mts';
+import { asArray, extractAliases, idOf, isRequestTimeout, isTransientError } from '../utils/fediverse-move.mts';
 import type { PoolLike } from '../utils/notifications-store.mts';
 import { PREVIOUSLY_PREDICATE } from '../utils/old-posts-jsonld-terms.mts';
 import { OldPostsStore } from '../utils/old-posts-store.mts';
@@ -51,6 +54,15 @@ const POST_TRIES = 3;
 /** How often a step is tried again when a server doesn't answer: over about two days in all. */
 const STEP_TRIES = 12;
 const MAX_WAIT_MS = 6 * 60 * 60 * 1000;
+/** How long the files of one post may take to copy, well within HOLD_MS. */
+const MEDIA_MS = 5 * 60 * 1000;
+const DEFAULT_MEDIA_MB = 5000;
+
+/** 0 copies nothing; a wrong setting counts as the default. */
+const mediaLimit = (setting: string | undefined): number => {
+  const megabytes = setting?.trim() ? Number(setting) : DEFAULT_MEDIA_MB;
+  return (Number.isFinite(megabytes) && megabytes >= 0 ? megabytes : DEFAULT_MEDIA_MB) * 1024 * 1024;
+};
 
 type JsonRecord = Record<string, unknown>;
 interface OldPostsContext {
@@ -60,7 +72,7 @@ interface OldPostsContext {
 }
 type Caller = Pick<OldPostsContext, 'call'>;
 interface OldPostsServiceThis {
-  settings: { enabled: boolean; pgUrl: string; everyMs: number; pauseMs: number };
+  settings: { enabled: boolean; pgUrl: string; everyMs: number; pauseMs: number; maxMediaBytes: number };
   broker: { call: OldPostsContext['call'] };
   logger: Record<'info' | 'warn' | 'error', (message: string, data?: object) => void>;
   store: OldPostsStore | null;
@@ -75,6 +87,8 @@ interface OldPostsServiceThis {
   read(row: ImportRow): Promise<void>;
   add(row: ImportRow): Promise<void>;
   addOne(row: ImportRow, waiting: PostRow, actor: JsonRecord, context: unknown[]): Promise<void>;
+  copyMedia(row: ImportRow, post: JsonRecord): Promise<{ post: JsonRecord; files: string[] }>;
+  removeResources(webId: string, uris: Iterable<string | undefined>): Promise<void>;
   earlierTry(webId: string, outbox: string, original: string): Promise<string | null>;
 }
 
@@ -107,7 +121,8 @@ export const OldPostsService = {
     pgUrl: process.env.NOTIFICATIONS_PG_URL || process.env.DATABASE_URL || '',
     everyMs: 10_000,
     /** Between two steps, so that neither the old server nor this one is busy with it alone. */
-    pauseMs: 1000
+    pauseMs: 1000,
+    maxMediaBytes: mediaLimit(process.env.OLD_POSTS_MEDIA_MAX_MB)
   },
 
   created(this: OldPostsServiceThis) {
@@ -362,7 +377,10 @@ export const OldPostsService = {
       if (waiting.length > 0) {
         const actor = await this.actorOf(this.broker, row.account);
         const context = asArray(await this.broker.call('jsonld.context.get', {}));
-        for (const post of waiting) await this.addOne(row, post, actor, context);
+        for (const post of waiting) {
+          await store.hold(row, HOLD_MS);
+          await this.addOne(row, post, actor, context);
+        }
       }
       const done = waiting.length < POSTS_A_STEP;
       await store.leaveOff(row, { state: done ? 'done' : 'adding', tries: 0 }, this.settings.pauseMs);
@@ -388,27 +406,86 @@ export const OldPostsService = {
       const inReplyTo = parent && ((await store.copyOf(account, parent)) ?? parent);
       const readers = { to: [AS_PUBLIC], cc: followers ? [followers] : [] };
       await store.trying(account, original);
-      const posted = await this.broker.call<JsonRecord>(
-        'activitypub.outbox.post',
-        {
-          collectionUri: outbox,
-          '@context': context,
-          type: 'Create',
-          actor: account,
-          object: {
-            ...post,
-            ...(inReplyTo ? { inReplyTo } : {}),
+      const { post: ready, files } = await this.copyMedia(row, post);
+      let posted: JsonRecord;
+      try {
+        posted = await this.broker.call<JsonRecord>(
+          'activitypub.outbox.post',
+          {
+            collectionUri: outbox,
             '@context': context,
-            attributedTo: account,
+            type: 'Create',
+            actor: account,
+            object: {
+              ...ready,
+              ...(inReplyTo ? { inReplyTo } : {}),
+              '@context': context,
+              attributedTo: account,
+              ...readers
+            },
             ...readers
           },
-          ...readers
-        },
-        { meta: { webId: account, dataset: getDatasetFromUri(account), quietPost: true } }
-      );
+          { meta: { webId: account, dataset: getDatasetFromUri(account), quietPost: true } }
+        );
+      } catch (error) {
+        // After a timeout the post may still arrive, with these files.
+        if (!isRequestTimeout(error)) await this.removeResources(account, files).catch(() => undefined);
+        throw error;
+      }
       const copy = idOf(posted?.object);
       if (!copy) throw new Error('The Pod gave the post no address');
       return store.settle(account, original, copy);
+    },
+
+    /** The post with its media on the account's own Pod; what can't be copied stays where it is. */
+    async copyMedia(this: OldPostsServiceThis, row: ImportRow, post: JsonRecord) {
+      const store = this.requireStore();
+      const { account, source } = row;
+      const files: string[] = [];
+      const until = Date.now() + MEDIA_MS;
+      const attachment: unknown[] = [];
+      for (const item of asArray(post.attachment) as JsonRecord[]) {
+        const room = Date.now() < until && (await store.mediaBytes(account, source)) < this.settings.maxMediaBytes;
+        const media = room ? await fetchOldMedia(String(item.url)) : null;
+        const file =
+          media &&
+          (await this.broker
+            .call<string>(
+              'files.post',
+              {
+                slug: media.fileName,
+                file: {
+                  filename: media.fileName,
+                  mimetype: media.mimeType,
+                  encoding: '7bit',
+                  readableStream: Readable.from([media.bytes])
+                },
+                webId: account
+              },
+              { meta: { webId: account, dataset: getDatasetFromUri(account) } }
+            )
+            .catch((error: unknown) => {
+              this.logger.warn('[old-posts] A file could not be kept', { account, error: (error as Error)?.message });
+              return null;
+            }));
+        if (file) {
+          files.push(file);
+          await store.addMedia(account, source, media.bytes.length);
+        }
+        attachment.push(file ? { ...item, url: file, mediaType: media.mimeType } : item);
+      }
+      return { post: attachment.length > 0 ? { ...post, attachment } : post, files };
+    },
+
+    async removeResources(this: OldPostsServiceThis, webId: string, uris: Iterable<string | undefined>) {
+      for (const resourceUri of uris) {
+        if (!resourceUri?.startsWith(`${webId}/`)) continue;
+        await this.broker.call(
+          'ldp.resource.delete',
+          { resourceUri, webId: 'system' },
+          { meta: { dataset: getDatasetFromUri(webId), skipObjectsWatcher: true } }
+        );
+      }
     },
 
     /** The address of the post when an earlier try did add it. Half-added leftovers are removed. */
@@ -424,15 +501,10 @@ export const OldPostsService = {
       });
       const listed = (rows ?? []).find(found => found.listed?.value)?.post?.value;
       if (listed) return listed;
-      const left = new Set((rows ?? []).flatMap(found => [found.activity?.value, found.post?.value]));
-      for (const resourceUri of left) {
-        if (!resourceUri?.startsWith(`${webId}/`)) continue;
-        await this.broker.call(
-          'ldp.resource.delete',
-          { resourceUri, webId: 'system' },
-          { meta: { dataset, skipObjectsWatcher: true } }
-        );
-      }
+      await this.removeResources(
+        webId,
+        new Set((rows ?? []).flatMap(found => [found.activity?.value, found.post?.value]))
+      );
       return null;
     }
   }

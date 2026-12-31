@@ -689,7 +689,7 @@ export default {
     old_posts: {
       title: 'Bring in your old posts',
       intro:
-        'Your public posts from an old account can be added to this profile, each on its own date. Nobody is notified. Pictures still load from the old server, so keep that account open for now. Polls are left out.',
+        'Your public posts from an old account can be added to this profile, each on its own date. Nobody is notified. Pictures and videos are copied too, up to 40 MB each; larger ones stay on the old server. Polls are left out.',
       start: 'Bring in posts',
       again: 'Look for more posts',
       stop: 'Stop',

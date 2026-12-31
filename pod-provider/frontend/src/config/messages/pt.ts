@@ -702,7 +702,7 @@ export default {
     old_posts: {
       title: 'Traga suas publicações antigas',
       intro:
-        'Suas publicações públicas de uma conta antiga podem ser adicionadas a este perfil, cada uma na sua data. Ninguém é avisado. As imagens ainda são carregadas do servidor antigo, por isso mantenha essa conta aberta por enquanto. Enquetes ficam de fora.',
+        'Suas publicações públicas de uma conta antiga podem ser adicionadas a este perfil, cada uma na sua data. Ninguém é avisado. Imagens e vídeos também são copiados, até 40 MB cada; os maiores ficam no servidor antigo. Enquetes ficam de fora.',
       start: 'Trazer publicações',
       again: 'Procurar mais publicações',
       stop: 'Parar',

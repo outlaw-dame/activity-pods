@@ -50,8 +50,10 @@ CREATE TABLE IF NOT EXISTS pod_old_post_imports (
   reason TEXT,
   started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   next_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  media_bytes BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (account, source)
 );
+ALTER TABLE pod_old_post_imports ADD COLUMN IF NOT EXISTS media_bytes BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS pod_old_post_imports_due ON pod_old_post_imports (next_at) WHERE state IN ('reading', 'adding');
 CREATE TABLE IF NOT EXISTS pod_old_posts (
   account TEXT NOT NULL,
@@ -147,6 +149,30 @@ export class OldPostsStore {
       [holdMs]
     );
     return rows[0] ?? null;
+  }
+
+  /** Keeps an import that takes long from the other servers for longer. */
+  async hold(row: ImportRow, holdMs: number): Promise<void> {
+    await this.pool.query(
+      `UPDATE pod_old_post_imports SET next_at = now() + $3 * interval '1 millisecond' WHERE account = $1 AND source = $2`,
+      [row.account, row.source, holdMs]
+    );
+  }
+
+  /** How much media this import has copied. */
+  async mediaBytes(account: string, source: string): Promise<number> {
+    const { rows } = await this.pool.query<{ media_bytes: string }>(
+      'SELECT media_bytes FROM pod_old_post_imports WHERE account = $1 AND source = $2',
+      [account, source]
+    );
+    return Number(rows[0]?.media_bytes ?? 0);
+  }
+
+  async addMedia(account: string, source: string, bytes: number): Promise<void> {
+    await this.pool.query(
+      'UPDATE pod_old_post_imports SET media_bytes = media_bytes + $3 WHERE account = $1 AND source = $2',
+      [account, source, bytes]
+    );
   }
 
   /** Where a step left off. Nothing changes when the person stopped it meanwhile. */

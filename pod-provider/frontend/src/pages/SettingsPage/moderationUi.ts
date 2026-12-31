@@ -82,6 +82,7 @@ export interface ModerationCase {
           cid?: string;
           activityPubObjectId?: string;
           canonicalUrl?: string;
+          type?: string;
         };
         owner?: {
           canonicalAccountId?: string;
@@ -193,8 +194,19 @@ export const caseStatusColor = (status: ModerationCase['status']): ModerationChi
 export const describeCaseSource = (entry: ModerationCase) =>
   entry.source === 'activitypub-flag' ? 'Inbound ActivityPub Flag' : 'Local user report';
 
-export const caseSubjectKindLabel = (entry: ModerationCase) =>
-  ({ account: 'Account report', object: 'Object report', server: 'Server report' })[entry.subject.kind];
+/** What a reported record is when it isn't a post: a feed, a list or a starter pack. */
+export const caseObjectType = ({ subject }: ModerationCase) =>
+  subject.kind === 'object' ? (subject.object.type ?? null) : null;
+
+export const caseSubjectKindLabel = ({ subject }: ModerationCase) => {
+  if (subject.kind === 'object') {
+    return (
+      { feed: 'Feed report', list: 'List report', pack: 'Starter pack report' }[subject.object.type ?? ''] ??
+      'Object report'
+    );
+  }
+  return { account: 'Account report', server: 'Server report' }[subject.kind];
+};
 
 export const caseAuthorityLabel = (entry: ModerationCase) => {
   switch (entry.subject.authoritativeProtocol) {

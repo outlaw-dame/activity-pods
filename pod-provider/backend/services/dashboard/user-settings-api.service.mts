@@ -419,6 +419,8 @@ interface ModerationObjectRef {
   cid?: string;
   activityPubObjectId?: string;
   canonicalUrl?: string;
+  /** A feed, a list or a starter pack; none for a post. */
+  type?: string;
 }
 
 interface ModerationSubject {
@@ -497,6 +499,7 @@ interface ModerationObjectRefInput {
   activityPubObjectId?: unknown;
   canonicalUrl?: unknown;
   cid?: unknown;
+  type?: unknown;
 }
 
 interface ModerationSubjectInput {
@@ -6368,6 +6371,7 @@ export const UserSettingsApiService = {
       const activityPubObjectId = this.normalizeOptionalHttpUrl(value.activityPubObjectId);
       const canonicalUrl = this.normalizeOptionalHttpUrl(value.canonicalUrl);
       const cid = this.normalizeOptionalTrimmedString(value.cid, 512);
+      const type = reports.objectTypeOf(value.type);
       const canonicalObjectId =
         this.normalizeOptionalTrimmedString(value.canonicalObjectId, 2048) ||
         atUri ||
@@ -6387,7 +6391,8 @@ export const UserSettingsApiService = {
         ...(atUri ? { atUri } : {}),
         ...(cid ? { cid } : {}),
         ...(activityPubObjectId ? { activityPubObjectId } : {}),
-        ...(canonicalUrl ? { canonicalUrl } : {})
+        ...(canonicalUrl ? { canonicalUrl } : {}),
+        ...(type ? { type } : {})
       };
     },
 
@@ -10629,7 +10634,7 @@ export const UserSettingsApiService = {
           subject: { $type: 'com.atproto.admin.defs#repoRef', did: parsed.did },
           subjectDid: parsed.did,
           subjectAtUri: parsed.uri,
-          note: `Reported post: ${parsed.uri}`
+          note: `Reported ${reports.recordWord(caseRecord.subject.object?.type)}: ${parsed.uri}`
         };
       }
       return {

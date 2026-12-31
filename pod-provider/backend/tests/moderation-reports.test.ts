@@ -137,6 +137,35 @@ describe('reports from an app', () => {
     expect(entry.reporter.webId).toBe(ALICE);
   });
 
+  test.each([
+    [{ kind: 'feed', uri: `at://${STRANGER}/app.bsky.feed.generator/cats` }, 'feed', { kind: 'bluesky' }],
+    [{ kind: 'list', uri: `at://${STRANGER}/app.bsky.graph.list/3k` }, 'list', { kind: 'bluesky' }],
+    [{ kind: 'pack', uri: `at://${STRANGER}/app.bsky.graph.starterpack/3k` }, 'pack', { kind: 'bluesky' }],
+    // The address says what it is, whatever the app calls it.
+    [{ kind: 'post', uri: `at://${STRANGER}/app.bsky.graph.list/3k` }, 'list', { kind: 'bluesky' }],
+    [{ kind: 'feed', uri: `at://${STRANGER}/app.bsky.feed.post/3k` }, 'post', { kind: 'bluesky' }],
+    [{ kind: 'feed', uri: `at://${BOB_DID}/app.bsky.feed.generator/cats` }, 'feed', null],
+    [
+      { kind: 'pack', uri: 'https://mastodon.example/collections/1', account: 'https://mastodon.example/users/bob' },
+      'pack',
+      { kind: 'server', host: 'mastodon.example' }
+    ],
+    [{ kind: 'list', uri: `${HOME}/bob/data/people-lists/1`, account: `${HOME}/bob` }, 'list', null]
+  ])('%j is kept as a %s and goes where it belongs', async (subject, kind, to) => {
+    const { service, report } = setup();
+    const { data } = await report(subject);
+    expect(data.subject).toMatchObject({ kind, uri: subject.uri });
+    expect(data.to).toEqual(to ? [{ kind: 'moderators' }, { ...to, state: 'sending' }] : [{ kind: 'moderators' }]);
+    expect(service._moderationCases[0].subject.object.type).toBe(kind === 'post' ? undefined : kind);
+    expect(service._moderationCases[0].subject.owner).toBeTruthy();
+  });
+
+  test('refuses a list of one’s own', async () => {
+    await expect(
+      setup().report({ kind: 'list', uri: `${ALICE}/data/people-lists/1`, account: ALICE })
+    ).rejects.toMatchObject({ type: 'OWN_ACCOUNT' });
+  });
+
   test('stays with the moderators here when the reporter says so', async () => {
     const { report, service } = setup();
     const { data } = await report({ kind: 'account', uri: STRANGER }, { forward: false });

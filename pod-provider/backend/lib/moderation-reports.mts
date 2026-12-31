@@ -1,5 +1,6 @@
 /**
- * Reports people make from an app (Paper): a post, a comment or an account, on any network.
+ * Reports people make from an app (Paper): a post, a comment, a feed, a list, a starter pack or an account, on any
+ * network.
  *
  * Every report is a moderation case for this provider's moderators. One about an account elsewhere is also passed on,
  * unless the reporter says not to: to the admins of the account's fediverse server (an ActivityPub Flag from the
@@ -155,6 +156,20 @@ export async function atprotoReasonFor(category: ReportCategory, labelerDid: str
 const DID_RE = /^did:(?:plc:[a-z2-7]{24}|web:[a-zA-Z0-9.-]+(?::[a-zA-Z0-9._~%-]+)*)$/;
 const AT_RECORD_RE = /^at:\/\/(did:[a-z]+:[a-zA-Z0-9._:%-]+)\/([a-zA-Z][a-zA-Z0-9.-]+)\/([a-zA-Z0-9._:~-]{1,512})$/;
 
+/** What a reported record can be, next to a post. The Bluesky record types that are always one of these. */
+const COLLECTION_TYPES: Record<string, string> = {
+  'app.bsky.feed.generator': 'feed',
+  'app.bsky.graph.list': 'list',
+  'app.bsky.graph.starterpack': 'pack'
+};
+const OBJECT_TYPES = ['feed', 'list', 'pack'];
+
+/** What a reported record is called in what another service's moderators read. */
+export const recordWord = (type?: string | null) => (type === 'pack' ? 'starter pack' : type || 'post');
+
+export const objectTypeOf = (value: unknown): string | null =>
+  typeof value === 'string' && OBJECT_TYPES.includes(value) ? value : null;
+
 const invalid = (message: string) => new MoleculerError(message, 400, 'VALIDATION_ERROR');
 
 function httpUrlOf(value: unknown): URL | null {
@@ -206,8 +221,8 @@ const actorHere = (binding: Binding, did: string) => ({
 });
 
 /**
- * The subject of a case, from the address of what is reported: `{ kind: 'post', uri, cid?, account? }` or
- * `{ kind: 'account', uri }`, where an address is an at:// record, a DID or a fediverse URL. `{ kind: 'server', uri }`
+ * The subject of a case, from the address of what is reported: `{ kind: 'post', uri, cid?, account? }`, the same with
+ * the kind `feed`, `list` or `pack` (a starter pack, or a Mastodon collection), or `{ kind: 'account', uri }`, where an address is an at:// record, a DID or a fediverse URL. `{ kind: 'server', uri }`
  * is the whole fediverse server that an address is on. Its own admins are who such a report is about, so it stays here.
  */
 export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Json> {
@@ -220,8 +235,9 @@ export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Js
     }
     return { kind: 'server', host, authoritativeProtocol: 'local' };
   }
-  if (input.kind !== 'post' && input.kind !== 'account') {
-    throw invalid('subject.kind must be post, account or server');
+  const type = objectTypeOf(input.kind);
+  if (input.kind !== 'post' && input.kind !== 'account' && !type) {
+    throw invalid('subject.kind must be post, feed, list, pack, account or server');
   }
 
   if (input.kind === 'account') {
@@ -248,10 +264,17 @@ export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Js
     // The repository a record is in is its owner's, whatever the app says.
     const did = record[1]!;
     const here = await accountHereByDid(ctx, did);
+    // What it is, is in its address too, which counts for more than the app's word.
+    const recordType = COLLECTION_TYPES[record[2]!];
     const cid = typeof input.cid === 'string' && /^[a-z2-7]{20,200}$/.test(input.cid) ? input.cid : null;
     return {
       kind: 'object',
-      object: { canonicalObjectId: input.uri, atUri: input.uri, ...(cid ? { cid } : {}) },
+      object: {
+        canonicalObjectId: input.uri,
+        atUri: input.uri,
+        ...(cid ? { cid } : {}),
+        ...(recordType ? { type: recordType } : {})
+      },
       owner: here ? actorHere(here, did) : { did },
       authoritativeProtocol: here ? 'local' : 'at'
     };
@@ -268,7 +291,12 @@ export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Js
       : null;
   return {
     kind: 'object',
-    object: { canonicalObjectId: url.href, activityPubObjectId: url.href, canonicalUrl: url.href },
+    object: {
+      canonicalObjectId: url.href,
+      activityPubObjectId: url.href,
+      canonicalUrl: url.href,
+      ...(type ? { type } : {})
+    },
     ...(owner ? { owner: { ...(here ? { webId: owner } : {}), activityPubActorUri: owner } } : {}),
     authoritativeProtocol: here ? 'local' : 'ap'
   };
@@ -312,7 +340,13 @@ export interface ReportCase {
     /** Of a report about a whole server. */
     host?: string;
     actor?: Actor | null;
-    object?: { canonicalObjectId?: string; atUri?: string | null; activityPubObjectId?: string | null };
+    object?: {
+      canonicalObjectId?: string;
+      atUri?: string | null;
+      activityPubObjectId?: string | null;
+      /** A feed, a list or a starter pack; none for a post. */
+      type?: string;
+    };
     owner?: Actor | null;
     authoritativeProtocol?: unknown;
   };
@@ -366,7 +400,7 @@ export function reportView(entry: ReportCase, now = Date.now()): Json {
     createdAt: entry.createdAt || entry.receivedAt,
     closedAt: entry.status === 'open' ? null : entry.resolvedAt || entry.updatedAt || null,
     subject: {
-      kind: subject.kind === 'object' ? 'post' : subject.kind,
+      kind: subject.kind === 'object' ? subject.object?.type || 'post' : subject.kind,
       uri: subject.kind === 'account' ? uri : subject.object?.canonicalObjectId || null,
       ...(subject.kind === 'server' ? { host: subject.host } : {}),
       account: { uri, did: account?.did || null, handle: account?.handle || null }

@@ -38,6 +38,7 @@ import {
   caseForwardingNotes,
   caseReporterLines,
   caseStatusColor,
+  caseObjectType,
   caseSubjectKindLabel,
   caseTargetLines,
   decisionEnforcementLines,
@@ -855,7 +856,10 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                       const forwardingNotes = caseForwardingNotes(entry);
                       const forwardingControl = caseForwardingControl(entry);
                       const retryingCase = Boolean(retryingCases[entry.id]);
-                      const post = entry.status === 'open' ? postOfReport(entry) : null;
+                      // A list or pack kept on a Pod isn't a post, and can't be taken down as one; its at:// record can.
+                      const reported = entry.status === 'open' ? postOfReport(entry) : null;
+                      const post =
+                        reported && 'apObjectId' in reported && caseObjectType(entry) !== null ? null : reported;
                       const reportedServer = entry.subject.kind === 'server' ? entry.subject.host : null;
                       return (
                         <TableRow key={entry.id} hover>

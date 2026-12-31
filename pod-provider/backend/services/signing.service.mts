@@ -36,6 +36,7 @@ import {
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
 import { SPACE_MAC_PROFILES, SpaceMacRequestError, spaceMacHeaders } from '../lib/atproto-space-mac.mts';
 import type { SpaceMacCommit, SpaceMacProfile } from '../lib/atproto-space-mac.mts';
+import { MOVING_IN_STATUS } from '../lib/atproto-move-in.mts';
 import { validatePlcAuditLog } from '../lib/atproto-plc-log.mts';
 import type { PlcLogState } from '../lib/atproto-plc-log.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
@@ -913,7 +914,9 @@ export const SigningService = {
 
         const { canonicalAccountId, did, unsignedCommitBytesBase64, rev } = ctx.params;
 
-        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        // An account that is moving in has its imported repository signed with its key here before it is active.
+        if (binding.status !== MOVING_IN_STATUS) this._assertBindingStatus(binding, 'active');
         if (!binding.atSigningKeyRef) {
           throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
             canonicalAccountId

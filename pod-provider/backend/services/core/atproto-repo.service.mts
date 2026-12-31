@@ -252,6 +252,25 @@ export const AtprotoRepoService = {
         return this.requireWriter().beginImport(ctx.params as never);
       }
     },
+    /**
+     * Take in the repository of such an account: the params are the CAR itself, as a stream (Moleculer passes it on
+     * between processes), and `meta.repoImport` says whose it is.
+     */
+    importRepo(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+      const { did, signingKey } = (ctx.meta as { repoImport?: { did?: string; signingKey?: string } }).repoImport ?? {};
+      if (!(ctx.params instanceof Readable)) throw repoError('A CAR stream is required', 400, 'InvalidRequest');
+      return this.requireWriter().importRepo({ did: did as string, car: ctx.params, signingKey });
+    },
+    listRecordBlobs: {
+      params: {
+        did: 'string',
+        limit: { type: 'number', optional: true },
+        cursor: { type: 'string', optional: true }
+      },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().listRecordBlobs(ctx.params as never);
+      }
+    },
     /** Announce the account once its DID document names this server. */
     activateRepo: {
       params: { did: 'string', handle: { type: 'string', optional: true } },

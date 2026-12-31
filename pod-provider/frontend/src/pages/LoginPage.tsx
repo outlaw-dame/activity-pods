@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { FormEvent } from 'react';
 import urlJoin from 'url-join';
 import { useLocaleState, useTranslate, useLogin, useNotify } from 'react-admin';
 import { useSearchParams, Link, useNavigate } from 'react-router-dom';
@@ -12,85 +12,26 @@ import BlockOutlinedIcon from '@mui/icons-material/BlockOutlined';
 import Visibility from '@mui/icons-material/Visibility';
 import VisibilityOff from '@mui/icons-material/VisibilityOff';
 import SignupConsent from './SignupConsent';
-import Header from '../common/Header';
-import { FooterCard } from '../layout/Sidebar';
+import {
+  centeredButtonSx,
+  errorFieldSx,
+  labelSx,
+  linkStyle,
+  mutedLinkStyle,
+  PageShell,
+  subtitleSx,
+  titleSx,
+  validFieldSx
+} from '../layout/AuthPage';
 import SurfaceCard from '../layout/SurfaceCard';
-import Wordmark from '../layout/Wordmark';
 import { colors, fieldSx } from '../config/tokens';
 import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
 import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
 import { readPodSession } from '../utils/podSession';
 import { PodDisabledError, saysPodDisabled } from '../utils/podDisabled';
-
-// ─── Shared layout wrapper ────────────────────────────────────────────────────
-
-interface PageShellProps {
-  children?: ReactNode;
-  titleKey: string;
-}
-
-const PageShell = ({ children, titleKey }: PageShellProps) => {
-  const translate = useTranslate();
-  return (
-    <>
-      <Header title={titleKey} />
-      <Box
-        component="main"
-        sx={{
-          minHeight: '100vh',
-          boxSizing: 'border-box',
-          backgroundColor: colors.page,
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          px: 2,
-          pt: { xs: 8, sm: '172px' },
-          pb: 4
-        }}
-      >
-        <Wordmark component={Link} to="/" sx={{ mb: '32px' }}>
-          {translate('app.login.welcome')}
-        </Wordmark>
-        <Box sx={{ width: '100%', maxWidth: 357, display: 'flex', flexDirection: 'column', gap: 1 }}>
-          {children}
-          <FooterCard />
-        </Box>
-      </Box>
-    </>
-  );
-};
-
-// ─── Shared styles ────────────────────────────────────────────────────────────
-
-const titleSx = { fontSize: 20, fontWeight: 500, lineHeight: 1.2 };
-
-const subtitleSx = { fontSize: 14, lineHeight: 1.4, color: colors.muted, mb: 3 };
-
-const labelSx = { fontSize: 14, color: colors.muted, px: '4px', mb: '4px' };
-
-const centeredButtonSx = { display: 'flex', mx: 'auto', mb: 1 };
-
-const linkStyle = { color: colors.dark, fontSize: 14, fontWeight: 500, textDecoration: 'none' };
-
-const mutedLinkStyle = { color: colors.muted, fontSize: 14 };
-
-const errorFieldSx = {
-  ...fieldSx,
-  '& .MuiOutlinedInput-root': {
-    ...fieldSx['& .MuiOutlinedInput-root'],
-    backgroundColor: colors.danger10,
-    '& fieldset': { borderColor: colors.danger }
-  }
-};
-
-const validFieldSx = {
-  ...fieldSx,
-  '& .MuiOutlinedInput-root': {
-    ...fieldSx['& .MuiOutlinedInput-root'],
-    '& fieldset': { borderColor: colors.success }
-  }
-};
+import { moveInOpen, suggestedUsername } from '../utils/moveIn';
+import type { MovingAccount } from '../utils/moveIn';
 
 // ─── Username shape validator (mirrors backend Stage A) ───────────────────────
 
@@ -145,6 +86,10 @@ interface SignUpFormProps {
   interactionId: string | null;
   redirectTarget: string;
   verifiedTransaction: boolean;
+  /** The ATProto account that comes along, once the person signed in at its server (pages/MoveInPage.tsx). */
+  movingIn?: MovingAccount;
+  /** That sign-in has ended: it has to be made again. */
+  onMoveInEnded?: () => void;
 }
 
 interface SignUpErrors {
@@ -163,7 +108,13 @@ interface NodeInfoLink {
   href?: string;
 }
 
-const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransaction }: SignUpFormProps) => {
+export const SignUpForm = ({
+  interactionId,
+  redirectTarget,
+  verifiedTransaction,
+  movingIn,
+  onMoveInEnded
+}: SignUpFormProps) => {
   const [locale] = useLocaleState();
   const translate = useTranslate();
   const notify = useNotify();
@@ -176,7 +127,8 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
       : ''
   }`;
 
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(() => suggestedUsername(movingIn?.oldHandle));
+  const [canMoveIn, setCanMoveIn] = useState(false);
   const [email, setEmail] = useState('');
   const [invitation, setInvitation] = useState('');
   // Invitation-only signup: the provider says so in its NodeInfo metadata.
@@ -192,6 +144,16 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
   const [usernameStatus, setUsernameStatus] = useState<UsernameStatus>('idle');
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+
+  // ── Can an ATProto account be brought along? ───────────────────────────────
+  useEffect(() => {
+    if (verifiedTransaction || movingIn) return undefined;
+    const controller = new AbortController();
+    moveInOpen(controller.signal).then(open => {
+      if (!controller.signal.aborted) setCanMoveIn(open);
+    });
+    return () => controller.abort();
+  }, [verifiedTransaction, movingIn]);
 
   // ── Does this provider require an invitation code? (NodeInfo metadata) ──────
   useEffect(() => {
@@ -353,7 +315,8 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
                   email,
                   password,
                   'schema:knowsLanguage': locale,
-                  ...(invitationCode.trim() ? { invitationCode: invitationCode.trim() } : {})
+                  ...(invitationCode.trim() ? { invitationCode: invitationCode.trim() } : {}),
+                  ...(movingIn ? { moveInTicket: movingIn.ticket } : {})
                 }
           )
         }
@@ -362,6 +325,10 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         const msg = data?.message || data?.error || translate('app.login.signup_failed');
+        if (movingIn && data?.type === 'MOVE_IN_TICKET_ENDED') {
+          onMoveInEnded?.();
+          return;
+        }
         if (data?.type === 'SIGNUP_INVITATION_REQUIRED' || data?.type === 'SIGNUP_INVITATION_INVALID') {
           setInvitationRequired(true);
           setErrors({
@@ -414,6 +381,21 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           {translate('app.login.signup')}
         </Typography>
         <Typography sx={subtitleSx}>{translate('app.login.signup_subtitle')}</Typography>
+        {movingIn && (
+          <Box sx={{ fontSize: 14, lineHeight: 1.4, mb: 3 }}>
+            <Typography sx={{ fontSize: 14, fontWeight: 500, wordBreak: 'break-word' }}>
+              {translate('app.move_in.bringing', { handle: movingIn.oldHandle })}
+            </Typography>
+            <Typography sx={{ fontSize: 14, color: colors.muted }}>
+              {translate(movingIn.keepsHandle ? 'app.move_in.keeps_handle' : 'app.move_in.new_handle')}
+            </Typography>
+            {movingIn.emailConfirmed === false && (
+              <Typography role="alert" sx={{ fontSize: 14, color: colors.dangerText, mt: 1 }}>
+                {translate('app.move_in.confirm_email_first')}
+              </Typography>
+            )}
+          </Box>
+        )}
 
         <Typography sx={labelSx}>{translate('app.login.username')}</Typography>
         <TextField
@@ -586,6 +568,13 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
             {translate('app.login.login')}
           </Link>
         </Typography>
+        {canMoveIn && (
+          <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center', mt: 1 }}>
+            <Link to="/move-in" style={linkStyle}>
+              {translate('app.move_in.bring_link')}
+            </Link>
+          </Typography>
+        )}
       </SurfaceCard>
     </PageShell>
   );

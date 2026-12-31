@@ -180,6 +180,11 @@ export const ManagementService = {
           }
         }
 
+        // An account that was still moving in was never announced, so nothing else tells the blob store to forget it.
+        if (this.broker.registry.hasService('atproto-move-in')) {
+          await ctx.call('atproto-move-in.forget', { canonicalAccountId: account.webId });
+        }
+
         // Delete the Pod's ATProto repository first: if its shard is unavailable the deletion stops here, before
         // anything else changed, and can be retried.
         await deleteAccountRepo(this.broker, this.broker, account.webId);

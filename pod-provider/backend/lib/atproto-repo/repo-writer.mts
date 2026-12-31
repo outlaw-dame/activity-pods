@@ -653,6 +653,12 @@ export class RepoWriter {
     }
     return this.mutex.run(did, async () => {
       this.assertImportable(did);
+      const left = this.store.indexEntry(did);
+      if (left?.status === IMPORTING_STATUS && left.canonicalAccountId !== input.canonicalAccountId) {
+        // From a sign-up that failed: nothing in it was ever announced.
+        await this.store.delete(did);
+        this.didKeys.delete(did);
+      }
       this.store.create(did, input.canonicalAccountId, IMPORTING_STATUS);
       // An account that comes back has an entry already, which create() leaves alone.
       this.store.setIndexStatus(did, IMPORTING_STATUS);
@@ -831,7 +837,7 @@ export class RepoWriter {
     });
   }
 
-  /** The blobs the records name, each with one record naming it, by CID after `cursor` (for listMissingBlobs). */
+  /** The blobs the records name, each with every record naming it, by CID after `cursor` (for a move here). */
   async listRecordBlobs(input: { did: string; limit?: number; cursor?: string }) {
     const did = this.checkDid(input?.did);
     const limit = Math.min(1000, Math.max(1, Math.floor(Number(input.limit ?? 500)) || 500));
@@ -842,11 +848,11 @@ export class RepoWriter {
       if (!handle.storage.head()) throw repoError('Repository not found', 404, 'RepoNotFound');
       const rows = handle.db
         .prepare(
-          `SELECT blob_cid, min(record_uri) AS record_uri FROM record_blob
+          `SELECT blob_cid, json_group_array(record_uri) AS record_uris FROM record_blob
            WHERE blob_cid > ? GROUP BY blob_cid ORDER BY blob_cid LIMIT ?`
         )
-        .all(input.cursor ?? '', limit) as { blob_cid: string; record_uri: string }[];
-      const blobs = rows.map(row => ({ cid: row.blob_cid, recordUri: row.record_uri }));
+        .all(input.cursor ?? '', limit) as { blob_cid: string; record_uris: string }[];
+      const blobs = rows.map(row => ({ cid: row.blob_cid, recordUris: (JSON.parse(row.record_uris) as string[]).sort() }));
       const last = rows[rows.length - 1];
       return rows.length === limit && last ? { blobs, cursor: last.blob_cid } : { blobs };
     });

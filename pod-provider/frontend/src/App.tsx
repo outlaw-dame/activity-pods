@@ -33,6 +33,7 @@ import InvitePage from './pages/InvitePage/InvitePage';
 import IntentPage from './pages/IntentPage/IntentPage';
 import ApplicationsPage from './pages/ApplicationsPage/ApplicationsPage';
 import LoginPage from './pages/LoginPage';
+import MoveInPage from './pages/MoveInPage';
 import NetworkPage from './pages/NetworkPage/NetworkPage';
 import NetworkActorPage from './pages/NetworkPage/NetworkActorPage';
 import NetworkRequestPage from './pages/NetworkPage/NetworkRequestPage';
@@ -105,6 +106,7 @@ const App = () => {
             <Route path="/u/:id" element={<UserPage />} />
             <Route path="/r" element={<RedirectPage />} />
             <Route path="/reset-password" element={<Navigate to="/login?reset_password=1" replace />} />
+            <Route path="/move-in" element={<MoveInPage />} />
             <Route path="/initialize" element={<ProfileCreatePage />} />
             <Route path="/authorize" element={<AuthorizePage />} />
             <Route path="/invite/:capability" element={<InvitePage />} />

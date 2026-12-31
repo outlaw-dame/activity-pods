@@ -55,9 +55,7 @@ interface ProofQueue {
   close(doNotWait?: boolean): Promise<void>;
   clean(grace: number, status: 'completed' | 'failed', limit: number): Promise<unknown>;
 }
-interface BullConstructor {
-  new(name: string, url: string, options: { prefix: string }): ProofQueue;
-}
+type BullConstructor = new (name: string, url: string, options: { prefix: string }) => ProofQueue;
 async function mustJob(q: ProofQueue, id: string): Promise<ProofJob> {
   const job = await q.getJob(id);
   assert(job, 'missing job ' + id);

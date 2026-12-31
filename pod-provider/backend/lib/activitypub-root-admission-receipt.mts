@@ -3,10 +3,11 @@
  * No route, managed admission caller, Add emitter or independent datastore.
  * The local signer provides the exact verified inner Create, never a wrapper.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
-import { isSafeIri } from '../middlewares/lazy-post-collections.mts';
+import { isSafeIri, readStoredRootCreate } from '../middlewares/lazy-post-collections.mts';
 import { signStoredPublicRootCreateProof } from './activitypub-stored-create-proof.mts';
+import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import type { StoredCreateProofWitness } from './activitypub-stored-create-proof.mts';
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -31,7 +32,7 @@ const statements = (triples: readonly Triple[]) => triples.map(t => t.join(' ') 
 
 interface Account { username?: unknown; webId?: unknown; group?: unknown }
 interface Input { actorUri: string; rootUri: string; activityUri: string; account: Account; baseUrl: unknown }
-interface Context { call: (action: string, params: Record<string, unknown>, options?: { meta: Record<string, unknown> }) => Promise<unknown> }
+interface Context { call: (action: string, params: Record<string, unknown>, options?: { meta?: Record<string, unknown>; timeout?: number; retries?: number }) => Promise<unknown> }
 interface Identity { dataset: string; owner: string; root: string; create: string; history: string; scopeId: string; receiptId: string; addId: string }
 interface RdfTerm { termType: string; value: string; language?: string; datatype?: RdfTerm }
 interface RdfQuad { subject: RdfTerm; predicate: RdfTerm; object: RdfTerm; graph: RdfTerm }
@@ -199,7 +200,7 @@ function keyGuard(ids: Identity, witness: StoredCreateProofWitness) {
       ' . FILTER(!sameTerm(?otherPrivate, ' + priv + ')) }',
     directPublicRead(ids.owner), directPublicRead(witness.publicKeyId)].join('\n');
 }
-function updateQuery(ids: Identity, receipt: Receipt, triples: Triple[], witness: StoredCreateProofWitness) {
+function currentRootGuard(ids: Identity, triples: Triple[]) {
   const owner = term(ids.owner), root = term(ids.root), create = term(ids.create);
   const audience = (predicate: string) => triples.filter(t => t[1] === term(predicate)).map(t => t[2]);
   const rootGuard = [exactObjects(root, term(RDF + 'type'), [term(AS + 'Note')]),
@@ -214,13 +215,16 @@ function updateQuery(ids: Identity, receipt: Receipt, triples: Triple[], witness
     'FILTER NOT EXISTS { ?outbox ' + term(AS + 'items') + ' ?otherCreate . ?otherCreate a ' + term(AS + 'Create') +
       ' ; ' + term(AS + 'actor') + ' ' + owner + ' ; ' + term(AS + 'object') + ' ' + root +
       ' . FILTER(!sameTerm(?otherCreate, ' + create + ')) }'].join('\n');
+  return rootGuard + '\n' + membership + '\n' + exactSubject(create, triples);
+}
+function updateQuery(ids: Identity, receipt: Receipt, triples: Triple[], witness: StoredCreateProofWitness) {
   return 'INSERT { ' + graph(statements(receiptTriples(ids, receipt))) + ' } WHERE { ' +
     graph(exactSubject(term(ids.scopeId), scopeTriples(ids, str(receipt.epoch)))) + '\n' +
     'FILTER NOT EXISTS { ' + graph(term(ids.scopeId + ':withdrawn:' + receipt.epoch) + ' ?wp ?wo .') + ' }\n' +
     'FILTER NOT EXISTS { ' + graph(term(ids.receiptId) + ' ?p ?o .') + ' }\n' +
     'FILTER NOT EXISTS { ' + term(ids.addId) + ' ?addP ?addO . }\n' +
     'FILTER NOT EXISTS { ' + graph('?otherReceipt ' + p('add') + ' ' + term(ids.addId) + ' .') + ' }\n' +
-    rootGuard + '\n' + membership + '\n' + exactSubject(create, triples) + '\n' + keyGuard(ids, witness) + ' }';
+    currentRootGuard(ids, triples) + '\n' + keyGuard(ids, witness) + ' }';
 }
 
 /** No caller-supplied proof, proof boolean, author or target; genuine local
@@ -278,4 +282,93 @@ export async function readRootCreateAdmission(ctx: Context, input: Input) {
     return { receiptId: ids.receiptId, addId: ids.addId, createDigest: receipt.digest,
       scopeStillEnabled: await optIn(ctx, ids) === receipt.epoch };
   } catch { return null; }
+}
+
+/** Inactive direct-owner lifecycle, never exposed as an action or route.
+ * Authentication metadata comes from the existing native owner boundary,
+ * not a requested actor, app impersonation or caller dataset. */
+interface LifecycleContext extends Context { meta: Record<string, unknown> }
+interface LifecycleInput { rootUri: string; activityUri: string; operation: 'enable' | 'withdraw'; expectedEpoch: string | null }
+type LifecycleResult =
+  | { ok: true; status: 'enabled' | 'withdrawn'; epoch: string }
+  | { ok: false; error: 'NOT_AUTHORIZED' | 'CONFLICT' | 'UNAVAILABLE' };
+async function lifecycleIdentity(ctx: LifecycleContext, input: Pick<LifecycleInput, 'rootUri' | 'activityUri'>, baseUrl: unknown) {
+  const meta = { ...ctx.meta };
+  const owner = await resolveNativeRegistrationOwner({
+    meta, call: async (name, params, opts) => {
+      const account = await ctx.call(name, params, { ...opts, meta });
+      if (account && typeof account === 'object' && 'group' in account && account.group !== false && account.group !== undefined)
+        throw Error('Group owner refused');
+      return account;
+    }
+  });
+  return rootAdmissionIdentity({ actorUri: owner, rootUri: input.rootUri, activityUri: input.activityUri,
+    baseUrl, account: { webId: owner, username: meta.dataset, group: false } });
+}
+function withdrawalTriples(ids: Identity, epoch: string): Triple[] {
+  const w = term(ids.scopeId + ':withdrawn:' + epoch);
+  return [[w, p('scope'), term(ids.scopeId)], [w, p('epoch'), str(epoch)]];
+}
+async function withdrawn(ctx: Context, ids: Identity, epoch: string) {
+  const rows = await select(ctx, ids, 'SELECT ?p ?o WHERE { ' + graph(
+    term(ids.scopeId + ':withdrawn:' + epoch) + ' ?p ?o .') + ' } LIMIT 3');
+  return rows.length === 2 && receiptValue(rows, NS + 'scope', 'uri') === ids.scopeId &&
+    receiptValue(rows, NS + 'epoch', 'literal') === epoch;
+}
+export async function readOwnerRootAdmissionEpoch(ctx: LifecycleContext,
+  input: Pick<LifecycleInput, 'rootUri' | 'activityUri'>, baseUrl: unknown): Promise<string | null> {
+  try {
+    const ids = await lifecycleIdentity(ctx, input, baseUrl);
+    return ids ? await optIn(ctx, ids) : null;
+  } catch { return null; }
+}
+export async function mutateOwnerRootAdmissionEpoch(ctx: LifecycleContext, input: LifecycleInput, baseUrl: unknown): Promise<LifecycleResult> {
+  let ids: Identity | null;
+  try { ids = await lifecycleIdentity(ctx, input, baseUrl); }
+  catch { return { ok: false, error: 'NOT_AUTHORIZED' }; }
+  if (!ids) return { ok: false, error: 'NOT_AUTHORIZED' };
+  try {
+    const perform = async (query: string) => {
+      // Resolve ambiguous acknowledgements only through exact authoritative readback.
+      try { await ctx.call('triplestore.update', { query, dataset: ids!.dataset, webId: 'system' },
+        { meta: { dataset: ids!.dataset, webId: 'system', $cache: false } }); } catch { /* no blind retry */ }
+    };
+    if (input.operation === 'enable' && input.expectedEpoch === null) {
+      const current = await optIn(ctx, ids);
+      if (current) return { ok: false, error: 'CONFLICT' };
+      const candidate = await readStoredRootCreate(ctx, { rootUri: ids.root, ownerUri: ids.owner, dataset: ids.dataset,
+        webId: 'anon', baseUrl, jsonContext: AS_CONTEXT, fresh: true });
+      if (!candidate || candidate.activityUri !== ids.create) return { ok: false, error: 'NOT_AUTHORIZED' };
+      const triples = await createTriples(ctx, ids, candidate.activity);
+      // The raw Create was not signed here. Require exact actor/type/object/context and public audience;
+      // the existing root guard checks matching public root, unique persisted owner outbox and direct ACL.
+      for (const [predicate, expected] of [[RDF + 'type', AS + 'Create'], [AS + 'actor', ids.owner],
+        [AS + 'object', ids.root], [AS + 'context', ids.history]]) {
+        const found = triples.filter(t => t[1] === term(predicate!));
+        if (found.length !== 1 || found[0]?.[2] !== term(expected!)) return { ok: false, error: 'NOT_AUTHORIZED' };
+      }
+      if (triples.some(t => ['bto', 'bcc', 'audience'].map(x => term(AS + x)).includes(t[1])))
+        return { ok: false, error: 'NOT_AUTHORIZED' };
+      const epoch = randomBytes(32).toString('hex');
+      await perform('INSERT { ' + graph(statements(scopeTriples(ids, str(epoch)))) + ' } WHERE { ' +
+        'FILTER NOT EXISTS { ' + graph(term(ids.scopeId) + ' ?p ?o .') + ' } ' +
+        'FILTER NOT EXISTS { ' + graph(term(ids.scopeId + ':withdrawn:' + epoch) + ' ?wp ?wo .') + ' } ' +
+        term(ids.owner) + ' a ' + term(AS + 'Person') + ' . ' +
+        'FILTER NOT EXISTS { ' + term(ids.owner) + ' a ?otherType . VALUES ?otherType { ' +
+        ['Group', 'Service', 'Application', 'Organization'].map(t => term(AS + t)).join(' ') + ' } } ' +
+        directPublicRead(ids.owner) + '\n' + currentRootGuard(ids, triples) + ' }');
+      return await optIn(ctx, ids) === epoch ? { ok: true, status: 'enabled', epoch } : { ok: false, error: 'CONFLICT' };
+    }
+    if (input.operation !== 'withdraw' || typeof input.expectedEpoch !== 'string' || !hex.test(input.expectedEpoch))
+      return { ok: false, error: 'CONFLICT' };
+    const epoch = input.expectedEpoch;
+    if (await withdrawn(ctx, ids, epoch)) return { ok: true, status: 'withdrawn', epoch };
+    const state = scopeTriples(ids, str(epoch)), tombstone = withdrawalTriples(ids, epoch);
+    // Revocation works even if a public root has disappeared or become private.
+    // A stale expected epoch can never delete a newer scope.
+    await perform('DELETE { ' + graph(statements(state)) + ' } INSERT { ' + graph(statements(tombstone)) +
+      ' } WHERE { ' + graph(exactSubject(term(ids.scopeId), state)) +
+      ' FILTER NOT EXISTS { ' + graph(term(ids.scopeId + ':withdrawn:' + epoch) + ' ?wp ?wo .') + ' } }');
+    return await withdrawn(ctx, ids, epoch) ? { ok: true, status: 'withdrawn', epoch } : { ok: false, error: 'CONFLICT' };
+  } catch { return { ok: false, error: 'UNAVAILABLE' }; }
 }

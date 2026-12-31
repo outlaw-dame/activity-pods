@@ -34,7 +34,7 @@ jobs:
 
     services:
       redis:
-        image: valkey/valkey:9.1.4-alpine
+        image: valkey/valkey:9.1.5-alpine
         ports:
           - 6379:6379
         options: >-

@@ -241,12 +241,12 @@ jobs:
         if: always()
         run: docker rm -f delete-proof-fuseki delete-proof-oxigraph || true
 
-      - name: Start isolated pinned Valkey 9.1.4 DPoP replay ledger
+      - name: Start isolated pinned Valkey 9.1.5 DPoP replay ledger
         run: |
           set -euo pipefail
           docker run --detach --rm --name paper-pds-dpop-redis \
             --publish 127.0.0.1:6398:6379 \
-            valkey/valkey:9.1.4-alpine valkey-server \
+            valkey/valkey:9.1.5-alpine valkey-server \
             --save '' --appendonly no --maxmemory 32mb --maxmemory-policy noeviction
           ready=false
           for attempt in $(seq 1 30); do
@@ -277,7 +277,7 @@ jobs:
             jest --testEnvironment=node pod-provider/backend/tests/indexed-redis-cacher.test.ts \
               pod-provider/backend/tests/oidc-app-approval.test.ts
 
-      - name: Verify real provider OAuth/DPoP on Redis 8.2
+      - name: Verify real provider OAuth/DPoP on Valkey 9.1.5
         env:
           NODE_ENV: test
           ATPROTO_REPO_PROOF_DISPOSABLE: confirmed

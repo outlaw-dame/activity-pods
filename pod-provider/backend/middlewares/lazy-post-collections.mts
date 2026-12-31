@@ -394,7 +394,7 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
   }
 
   /** The placeholder for a lazy collection that hasn't been made, or null when none applies. */
-  async function placeholderFor(ctx: MiddlewareContext, action: ActionDefinition) {
+  async function placeholderFor(ctx: MiddlewareContext, action: ActionDefinition, webId: string) {
     const { username, slugParts } = (ctx.params || {}) as JsonRecord;
     let uri: string | null = null;
     try {
@@ -410,13 +410,15 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     if (exists !== false) return null;
 
     // The reader must be able to read the post itself: this is its own ACL check.
+    const rootDataset = podDatasetOf(parsed.postUri, baseUrl);
+    if (!rootDataset) return null;
     let post: JsonRecord | null = null;
     try {
       post = (await ctx.call('ldp.resource.get', {
         resourceUri: parsed.postUri,
         accept: 'application/ld+json',
-        webId: (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon'
-      })) as JsonRecord | null;
+        webId
+      }, { meta: { dataset: rootDataset, webId } })) as JsonRecord | null;
     } catch {
       return null;
     }
@@ -427,10 +429,9 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     if (parsed.kind === 'history') {
       const ownerUri = singularRef(readProperty(post, 'attributedTo', `${AS}attributedTo`));
       if (singularRef(post) !== parsed.postUri) return null;
-      const dataset = podDatasetOf(parsed.postUri, baseUrl);
+      const dataset = rootDataset;
       // Root visibility is already checked; the Create is checked separately.
       // Missing, hidden and ambiguous histories must not be presented as empty.
-      const webId = (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon';
       if (!ownerUri || !dataset) return null;
       const rootCreateUri = await resolveStoredRootCreate(ctx, {
         rootUri: parsed.postUri, ownerUri, dataset, webId, baseUrl
@@ -488,8 +489,67 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     return links ? decorateContextCollection(served, links) : result;
   }
 
+  /**
+   * Materialized history uses per-item ACLs, but an activity could remain
+   * readable after access to its root post was withdrawn. Match the lazy
+   * history gate even when a materialized collection/page is returned.
+   */
+  async function guardServedHistory(ctx: MiddlewareContext, action: ActionDefinition, result: unknown, webId: string) {
+    let requested: string | null = null;
+    try {
+      const { username, slugParts } = (ctx.params || {}) as JsonRecord;
+      requested = action.service?.getUriFromSlugParts?.call(action.service, slugParts, username) ?? null;
+    } catch {
+      requested = null;
+    }
+    const served = result && typeof result === 'object' && !Array.isArray(result) ? result as JsonRecord : null;
+    // Page links are usually query parameters on the same path; also recognize
+    // an explicitly returned partOf collection when present.
+    const identifiers = [requested, singularRef(served?.partOf), singularRef(served)];
+    let parsed: ReturnType<typeof parseLazyCollectionUri> = null;
+    for (const identifier of identifiers) {
+      if (!isSafeIri(identifier) || !isLocalUri(identifier, baseUrl)) continue;
+      const url = new URL(identifier);
+      if (url.hash) continue;
+      url.search = '';
+      const candidate = parseLazyCollectionUri(url.href);
+      if (candidate?.kind === 'history' && isSafeIri(candidate.postUri)) {
+        parsed = candidate;
+        break;
+      }
+    }
+    if (!parsed) return true;
+    const dataset = podDatasetOf(parsed.postUri, baseUrl);
+    if (!dataset) {
+      if (ctx.meta) { ctx.meta.$statusCode = 404; ctx.meta.$statusMessage = 'Not found'; }
+      return false;
+    }
+    let status = 404;
+    try {
+      const post = await ctx.call('ldp.resource.get', {
+        resourceUri: parsed.postUri,
+        accept: 'application/ld+json',
+        webId
+      }, { meta: { dataset, webId } }) as JsonRecord | null;
+      if (post && singularRef(post) === parsed.postUri && isPostResource(post) &&
+          !idOf(readProperty(post, 'inReplyTo', AS_IN_REPLY_TO))) return true;
+    } catch (error) {
+      const code = Number((error as CodedError | null)?.code);
+      // Do not disclose inaccessible roots; transient store failures remain retryable.
+      if (![401, 403, 404].includes(code)) status = 503;
+    }
+    if (ctx.meta) {
+      ctx.meta.$statusCode = status;
+      ctx.meta.$statusMessage = status === 404 ? 'Not found' : 'Service unavailable';
+    }
+    return false;
+  }
+
   function wrapApiGet(next: ActionHandler, action: ActionDefinition): ActionHandler {
     return async ctx => {
+      // Moleculer child-call meta may be merged back after a store read.
+      // Preserve the authenticated viewer at the HTTP boundary.
+      const webId = (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon';
       // SemApps' ldp.api.get answers a missing resource by setting the status (404, or 403 when
       // the reader has no rights on a URI with nothing behind it), not by throwing.
       let result: unknown;
@@ -503,9 +563,12 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
       const missing = status === 404 || status === 403 || status === '404' || status === '403';
       if (!missing || !wantsJson(ctx.meta)) {
         if (thrown) throw thrown;
-        return missing ? result : decorateServed(ctx, action, result);
+        if (missing) return result;
+        if ((status === undefined || status === 200 || status === '200') &&
+            !(await guardServedHistory(ctx, action, result, webId))) return undefined;
+        return decorateServed(ctx, action, result);
       }
-      const placeholder = await placeholderFor(ctx, action).catch(() => null);
+      const placeholder = await placeholderFor(ctx, action, webId).catch(() => null);
       if (!placeholder) {
         if (thrown) throw thrown;
         return result;
@@ -527,9 +590,11 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
 
   function wrapServedOnly(next: ActionHandler, action: ActionDefinition): ActionHandler {
     return async ctx => {
+      const webId = (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon';
       const result = await next(ctx);
       const status = ctx.meta?.$statusCode;
       if (status !== undefined && status !== 200 && status !== '200') return result;
+      if (!(await guardServedHistory(ctx, action, result, webId))) return undefined;
       return decorateServed(ctx, action, result);
     };
   }

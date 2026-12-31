@@ -295,7 +295,7 @@ describe('reading a collection that has not been made yet', () => {
   });
 
   test('a missing history returns the real unique root Create, under the reader ACL, without writes', async () => {
-    const handler = handlerFor('ldp.api.get', async ctx => notFound(ctx), { service });
+    const handler = handlerFor('ldp.api.get', async ctx => { ctx.meta.webId = 'system'; notFound(ctx); }, { service });
     const ctx = getCtx({ slug: 'data/notes/1/context/history', webId: 'https://viewer.example/u/v', createRows: [ROOT_CREATE_ROW] });
     const result = await handler(ctx);
     expect(result).toMatchObject({ id: `${POST}/context/history`, totalItems: 1, orderedItems: [CREATE] });
@@ -338,6 +338,37 @@ describe('reading a collection that has not been made yet', () => {
     });
     await handler(unreadable);
     expect(unreadable.call.mock.calls.map(([action]) => action)).toEqual(['ldp.resource.exist', 'ldp.resource.get']);
+  });
+
+  test('materialized history and pages retain the same current root ACL', async () => {
+    const collection = { id: `${POST}/context/history`, type: 'OrderedCollection', orderedItems: [CREATE], totalItems: 1 };
+    const page = {
+      id: `${POST}/context/history?page=1`, type: 'OrderedCollectionPage',
+      partOf: collection.id, orderedItems: [CREATE]
+    };
+    for (const enabled of [true, false]) {
+      const middleware = LazyPostCollectionsMiddleware({ baseUrl: BASE, enabled });
+      for (const result of [collection, page]) {
+        const handler = middleware.localAction(async ctx => { ctx.meta.webId = 'system'; return result; }, { name: 'ldp.api.get', service });
+        const allowed = getCtx({ slug: 'data/notes/1/context/history', exists: true });
+        expect(await handler(allowed)).toEqual(result);
+        expect(allowed.call.mock.calls.map(([action]) => action)).toEqual(['ldp.resource.get']);
+
+        const withdrawn = getCtx({
+          slug: 'data/notes/1/context/history',
+          exists: true, postError: Object.assign(new Error('Forbidden'), { code: 403 })
+        });
+        expect(await handler(withdrawn)).toBeUndefined();
+        expect(withdrawn.meta.$statusCode).toBe(404);
+
+        const unavailable = getCtx({
+          slug: 'data/notes/1/context/history',
+          exists: true, postError: Object.assign(new Error('store down'), { code: 503 })
+        });
+        expect(await handler(unavailable)).toBeUndefined();
+        expect(unavailable.meta.$statusCode).toBe(503);
+      }
+    }
   });
 
   test('a collection that exists answers for itself', async () => {

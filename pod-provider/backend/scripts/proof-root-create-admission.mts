@@ -7,9 +7,11 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { SigningService } from '../services/signing.service.mts';
-import { rootAdmissionIdentity, mutateOwnerRootAdmissionEpoch, readOwnerRootAdmissionEpoch } from '../lib/activitypub-root-admission-receipt.mts';
+import { rootAdmissionIdentity, mutateOwnerRootAdmissionEpoch, readOwnerRootAdmissionEpoch, observeRoutedManagedRootScope } from '../lib/activitypub-root-admission-receipt.mts';
 
+const require = createRequire(import.meta.url);
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const SEC = 'https://w3id.org/security#';
 const NS = 'urn:apods:conversation-admission:v1:';
@@ -290,9 +292,98 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
   assert.ok(fresh.ok && fresh.status === 'enabled' && fresh.epoch !== current.epoch);
   assert.deepEqual(await mutateOwnerRootAdmissionEpoch(lifecycle, removeCurrent, baseUrl), removed);
   assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), fresh.epoch);
+  // This is explicitly a candidate observation, not proof verification or
+  // admission. The sidecar's genuine peer proof is qualified separately.
+  const remote = 'https://remote.example/bob', remoteCreate = remote + '/activities/create', remotePost = remote + '/posts/reply';
+  // Generate a genuine disposable author JCS proof; the observation still
+  // does not validate it or confer admission. The sidecar independently verifies.
+  const multi = require('@digitalbazaar/ed25519-multikey');
+  const generated = await multi.generate();
+  const material = await generated.export({ publicKey: true, secretKey: true });
+  const key = await multi.from({ '@context': 'https://w3id.org/security/multikey/v1', type: 'Multikey',
+    id: remote + '/public-key/fixture', controller: remote, publicKeyMultibase: material.publicKeyMultibase,
+    secretKeyMultibase: material.secretKeyMultibase });
+  const { DataIntegrityProof } = require('@digitalbazaar/data-integrity');
+  const { createSignCryptosuite } = require('@digitalbazaar/eddsa-jcs-2022-cryptosuite');
+  const jsigs = require('jsonld-signatures');
+  const candidate = await jsigs.sign({ '@context': [AS.slice(0, -1), 'https://w3id.org/security/data-integrity/v2'],
+    id: remoteCreate, type: 'Create', actor: remote, context: ids.history, to: AS + 'Public',
+    object: { id: remotePost, type: 'Note', attributedTo: remote, inReplyTo: rootUri, content: 'Disposable signed reply', to: AS + 'Public' } },
+  { suite: new DataIntegrityProof({ signer: key.signer(), cryptosuite: createSignCryptosuite() }),
+    purpose: new jsigs.purposes.AssertionProofPurpose(),
+    documentLoader: async () => { throw Error('fixture must not crawl remote'); } }) as Resource;
+  let beforeObservationRead: (() => Promise<unknown>) | undefined;
+  const observationTrace: unknown[] = [];
+  const readOnly = context(broker, async (action, params, run) => {
+    assert.ok(run);
+    assert.ok(!['triplestore.update', 'keys.container.get', 'ldp.remote.store', 'ldp.remote.get'].includes(action),
+      'observation cannot write, sign or crawl remote');
+    if (action === 'triplestore.query' && typeof params?.query === 'string' &&
+        params.query.startsWith('SELECT ?epoch') && params.query.includes('http://joinmastodon.org/ns#canReply')) {
+      await beforeObservationRead?.();
+    }
+    try {
+      const result = await run();
+      if (action === 'ldp.resource.get' || action === 'auth.account.findByWebId') {
+        const r = result as Resource | null;
+        observationTrace.push({ action, resourceUri: params?.resourceUri, rawKeys: r && Object.keys(r),
+          id: r?.id, type: r?.type, inbox: r?.inbox, attributedTo: r?.attributedTo, inReplyTo: r?.inReplyTo,
+          webId: r?.webId, username: r?.username, group: r?.group });
+      } else observationTrace.push({ action, rows: Array.isArray(result) ? result.length : undefined });
+      return result;
+    } catch (error) {
+      observationTrace.push({ action, code: (error as { code?: unknown }).code });
+      throw error;
+    }
+  });
+  const observation = { routedInboxUri: actorUri + '/inbox', transportActorUri: remote, activity: candidate, baseUrl };
+  const observe = (params = observation) => observeRoutedManagedRootScope(readOnly, params);
+  // Real SemApps AS compaction maps inbox to LDP; prove actual stored term,
+  // not a synthetic AS alias before checking the same-snapshot scope query.
+  const persistedInbox = await select('SELECT ?inbox WHERE { <' + actorUri +
+    '> <http://www.w3.org/ns/ldp#inbox> ?inbox . }');
+  assert.equal(persistedInbox.length, 1);
+  assert.equal((persistedInbox[0] as { inbox?: { value?: unknown } })?.inbox?.value, actorUri + '/inbox');
+  assert.equal((await select('SELECT ?inbox WHERE { <' + actorUri + '> <' + AS + 'inbox> ?inbox . }')).length, 0);
+  const expectedObservation = { ownerUri: actorUri, rootUri, rootCreateUri: activityUri, historyUri: ids.history,
+    parentUri: rootUri, activityUri: remoteCreate, objectUri: remotePost, authorUri: remote, epoch: fresh.epoch };
+  const observed = await observe();
+  // On failure only, disclose the disposable public shape/step counts; never proof material.
+  assert.deepEqual(observed, expectedObservation, JSON.stringify({
+    trace: observationTrace, candidate: { id: candidate.id, type: candidate.type, actor: candidate.actor,
+      context: candidate.context, to: candidate.to, object: candidate.object,
+      proof: { type: (candidate.proof as Resource)?.type, cryptosuite: (candidate.proof as Resource)?.cryptosuite,
+        proofPurpose: (candidate.proof as Resource)?.proofPurpose, verificationMethod: (candidate.proof as Resource)?.verificationMethod } }
+  }));
+  assert.equal(await observe({ ...observation, routedInboxUri: baseUrl + 'inbox' }), null);
+  assert.equal(await observe({ ...observation, routedInboxUri: actorUri + '/foreign/inbox' }), null);
+  assert.equal(await observe({ ...observation, transportActorUri: remote + '/other' }), null);
+  assert.equal(await observe({ ...observation, activity: { ...candidate, context: ids.history + '/wrong' } }), null);
+  assert.equal(await observe({ ...observation, activity: { ...candidate, object: { ...(candidate.object as Resource), inReplyTo: rootUri + '/invented' } } }), null);
+  const nonCanonicalInbox = '<' + actorUri + '> <' + AS + 'inbox> <' + actorUri + '/foreign/inbox> .';
+  await insert(nonCanonicalInbox);
+  assert.equal(await observe(), null, 'ambiguous noncanonical AS inbox alias cannot grant scope');
+  await remove(nonCanonicalInbox);
+  display('routed observation exact persisted LDP inbox owner, current root Create, immediate parent and epoch; no shared/foreign/context claim');
+  const policyTriple = '<' + rootUri + '> <http://joinmastodon.org/ns#canReply> <' + AS + 'Public> .';
+  await insert(policyTriple);
+  assert.equal(await observe(), null, 'explicit reply policy awaits existing approval qualification, not bypassed');
+  await remove(policyTriple);
+  beforeObservationRead = () => insert(policyTriple);
+  assert.equal(await observe(), null, 'actual reply policy changed after root read: same snapshot denies');
+  beforeObservationRead = undefined;
+  await remove(policyTriple);
+  beforeObservationRead = withdrawAcl;
+  assert.equal(await observe(), null, 'actual root ACL changed after root read: same snapshot denies');
+  beforeObservationRead = undefined;
+  await grant();
+  assert.deepEqual(await observe(), expectedObservation);
+  display('routed scope refuses explicit policy and in-flight policy/root ACL changes without writes or secret reads');
+
   assert.equal((await mutateOwnerRootAdmissionEpoch(lifecycle,
     { ...removeCurrent, expectedEpoch: fresh.epoch }, baseUrl)).ok, true);
   assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), null);
+  assert.equal(await observe(), null, 'withdrawn current epoch prevents observation');
   assert.equal((await receiptRows()).length, 13, 'lifecycle does not rewrite historical receipt');
   assert.equal(privateReads, lifecycleSecretReads, 'owner lifecycle never reads a signing key');
   await writeFile(expectedFile(), JSON.stringify({ digest: a.createDigest, epochs: [current.epoch, fresh.epoch] }), { mode: 0o600 });

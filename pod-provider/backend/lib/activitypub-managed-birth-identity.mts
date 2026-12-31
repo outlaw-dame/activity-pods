@@ -18,8 +18,8 @@ function reference(v: unknown): unknown {
   return node && Object.keys(node).length === 1 ? node.id : null;
 }
 export interface ManagedBirthIdentity {
-  mode: 'managed-container-v2'; dataset: string; owner: string; root: string; create: string;
-  posts: string; ordinaryHistory: string; managedHistory: string;
+  mode: 'managed-container-v2'; dataset: string; owner: string; root: string; create: string; storageRoot: string;
+  posts: string; ordinaryHistory: string; managedHistory: string; replies: string;
   scopeId: string; birthReceiptId: string; rootAddId: string; draftRoot: string; draftCreate: string;
 }
 
@@ -35,15 +35,17 @@ export function deriveManagedBirthIdentity(input: Input): ManagedBirthIdentity |
   if (!old || old.root.endsWith('/') || !/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(old.dataset) ||
       ['settings','system'].includes(old.dataset)) return null;
   const { dataset, owner, root, create } = old;
+  const storageRoot=root.slice(0,root.lastIndexOf('/'));
+  if(!storageRoot.startsWith(`${owner}/`)||create.slice(0,create.lastIndexOf('/'))!==storageRoot)return null;
   const posts = `${root}/context`, managedHistory = `${root}/context/managed-history`;
   if (create === managedHistory || create === old.history || create === posts || create === `${root}/replies`) return null;
   const scopeHash = digest(['managed-container-v2',owner,root,managedHistory]);
   const birthHash = digest(['managed-birth-v2',owner,root,managedHistory,create]);
-  return { mode:'managed-container-v2',dataset,owner,root,create,posts,ordinaryHistory:old.history,managedHistory,
+  return { mode:'managed-container-v2',dataset,owner,root,create,storageRoot,posts,ordinaryHistory:old.history,managedHistory,replies:`${root}/replies`,
     scopeId:`${NS}scope:${scopeHash}`,birthReceiptId:`${NS}birth:${birthHash}`,
-    rootAddId:`${owner}/activities/managed-add-${birthHash}`,
-    draftRoot:`${owner}/managed-private-staging/draft-note-${birthHash}`,
-    draftCreate:`${owner}/managed-private-staging/draft-create-${birthHash}` };
+    rootAddId:`${storageRoot}/managed-add-${birthHash}`,
+    draftRoot:`${storageRoot}/managed-draft-note-${birthHash}`,
+    draftCreate:`${storageRoot}/managed-draft-create-${birthHash}` };
 }
 
 /**
@@ -61,13 +63,14 @@ export function matchesManagedBirthPointers(identity: ManagedBirthIdentity, root
   if (!note || !activity || identity.mode !== 'managed-container-v2' ||
       identity.managedHistory !== `${identity.root}/context/managed-history` ||
       identity.ordinaryHistory !== `${identity.root}/context/history` ||
-      identity.posts !== `${identity.root}/context`) return false;
+      identity.posts !== `${identity.root}/context` || identity.replies!==`${identity.root}/replies` || identity.storageRoot!==identity.root.slice(0,identity.root.lastIndexOf('/')) ||
+      identity.storageRoot!==identity.create.slice(0,identity.create.lastIndexOf('/'))) return false;
   const scopeHash=digest(['managed-container-v2',identity.owner,identity.root,identity.managedHistory]);
   const birthHash=digest(['managed-birth-v2',identity.owner,identity.root,identity.managedHistory,identity.create]);
   if(identity.scopeId!==`${NS}scope:${scopeHash}`||identity.birthReceiptId!==`${NS}birth:${birthHash}`||
-     identity.rootAddId!==`${identity.owner}/activities/managed-add-${birthHash}`||
-     identity.draftRoot!==`${identity.owner}/managed-private-staging/draft-note-${birthHash}`||
-     identity.draftCreate!==`${identity.owner}/managed-private-staging/draft-create-${birthHash}`)return false;
+     identity.rootAddId!==`${identity.storageRoot}/managed-add-${birthHash}`||
+     identity.draftRoot!==`${identity.storageRoot}/managed-draft-note-${birthHash}`||
+     identity.draftCreate!==`${identity.storageRoot}/managed-draft-create-${birthHash}`)return false;
   // Only compact internal prewrite maps without a caller-provided JSON-LD
   // context; the emitted context mapping remains a separate protocol gate.
   if(Object.hasOwn(note,'@context')||Object.hasOwn(activity,'@context'))return false;

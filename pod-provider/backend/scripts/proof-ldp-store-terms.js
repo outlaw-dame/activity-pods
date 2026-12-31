@@ -15,6 +15,7 @@ const { TripleStoreService } = require('@semapps/triplestore');
 const { JsonLdService } = require('@semapps/jsonld');
 const { OntologiesService, as, dc, pair, sec } = require('@semapps/ontologies');
 const { LdpService } = require('@semapps/ldp');
+const { StorageService } = require('@semapps/solid');
 const { WebAclService, WebAclMiddleware } = require('@semapps/webacl');
 const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 const { proveAssertionKeyBinding } = require('./proof-assertion-key-binding.mts');
@@ -56,6 +57,7 @@ const startBroker = async () => {
     logger: { type: 'Console', options: { level: 'warn' } }
   });
   broker.createService({ name: 'api', actions: { addRoute() {}, removeRoute() {} } });
+  broker.createService({ name: 'solid-storage', settings: StorageService.settings, actions: { getUrl: StorageService.actions.getUrl } });
   broker.createService({
     mixins: [JsonLdService],
     settings: {

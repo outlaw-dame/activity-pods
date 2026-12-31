@@ -35,7 +35,7 @@ function ownerContext(broker:Broker,owner:string,extra:Resource={},loseAck=false
     return result;
   }};
 }
-const allocation=(owner:string)=>({rootUri:`${owner}/posts/${randomUUID()}`,activityUri:`${owner}/activities/${randomUUID()}`});
+const allocation=(owner:string)=>({rootUri:`${owner}/data/${randomUUID()}`,activityUri:`${owner}/data/${randomUUID()}`});
 type Allocation=ReturnType<typeof allocation>;
 const resource=(v:unknown)=>{assert.ok(v&&typeof v==='object'&&!Array.isArray(v));return v as Resource;};
 export async function proveManagedBirthStore(broker:Broker,fixture:Fixture){
@@ -63,7 +63,7 @@ export async function proveManagedBirthStore(broker:Broker,fixture:Fixture){
     try{await ldpRead(uri,'anon');}catch(error){denied=[401,403,404].includes(Number((error as {code?:unknown}).code));}
     assert.ok(denied,'staged resource must not be anonymous-readable');
   };
-  const stageContainer=`${owner}/managed-private-staging`;
+  const stageContainer=`${owner}/data/managed-private-staging`;
   const ownRights={user:{uri:owner,read:true,write:true,append:true,control:true}};
   // Explicit owner-only direct and default rights BEFORE creating this
   // detached private fixture container or any root/Create resource.
@@ -85,7 +85,12 @@ export async function proveManagedBirthStore(broker:Broker,fixture:Fixture){
   const grantPublic=(uri:string)=>system('webacl.resource.addRights',{resourceUri:uri,additionalRights:{anon:{read:true}}});
   const privatePost=async(uri:string,map:Resource)=>{
     await system('webacl.resource.addRights',{resourceUri:uri,newRights:ownRights});
-    return post(stageContainer,uri,map,owner);
+    // Reduced earlier harness has no DocumentTagger. Preserve the exact typed
+    // server metadata shape here; next fixture exercises the real tagger.
+    const tags={'http://purl.org/dc/terms/created':{'@value':'2026-12-30T00:00:00Z','@type':'http://www.w3.org/2001/XMLSchema#dateTime'},
+      'http://purl.org/dc/terms/modified':{'@value':'2026-12-30T00:00:00Z','@type':'http://www.w3.org/2001/XMLSchema#dateTime'},
+      'http://purl.org/dc/terms/creator':{'@id':owner}};
+    return post(stageContainer,uri,{...map,...tags},owner);
   };
   const ordinary=allocation(owner),ordinaryIds=derive(ordinary);
   const publicContainer=new URL(dataset,baseUrl).href;
@@ -114,7 +119,7 @@ export async function proveManagedBirthStore(broker:Broker,fixture:Fixture){
   assert.equal(await read(fresh,ownerContext(broker,'anon')),null);
   assert.equal(await read(fresh,ownerContext(broker,`${owner}/foreign`)),null);
   assert.equal(await read(fresh,ownerContext(broker,owner,{impersonatedUser:'app'})),null);
-  assert.equal((await select(`SELECT ?p ?o WHERE { GRAPH ${GRAPH} { <${freshIds.birthReceiptId}> ?p ?o } }`)).length,12);
+  assert.equal((await select(`SELECT ?p ?o WHERE { GRAPH ${GRAPH} { <${freshIds.birthReceiptId}> ?p ?o } }`)).length,13);
   assert.equal((await select(`SELECT ?s WHERE { VALUES ?s { <${fresh.rootUri}> <${fresh.activityUri}> } ?s ?p ?o }`)).length,0);
   display('explicit direct native owner reserves exactly one birth epoch before root/Create exists; simultaneous duplicate and wrong principals refused');
   // Current owner public actor authority changes in the same commit scope.

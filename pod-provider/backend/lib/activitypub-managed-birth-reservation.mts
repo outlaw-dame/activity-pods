@@ -1,10 +1,19 @@
-// Inactive owner-Pod birth reservation only. No active caller, creation,
-// managed pointer, Add/Remove, signer, public route or delivery. The eventual
-// creation coordinator must allocate these IDs internally under the owner Pod.
-// This refuses existing resources and retained historical identities in the
-// same store update. A reservation is not a membership/visibility grant.
+/**
+ * Inactive owner-Pod birth reservation and review, with an explicitly
+ * disposable atomic materialization/scoped reader proof. No active creator,
+ * route, managed admission, event, delivery or second storage authority.
+ * Only existing native ownership, allocation, key and conditional store
+ * mechanisms are used. Historical fixture-only reservations do not become
+ * runtime permission.
+ */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
+import { isSafeIri } from '../middlewares/lazy-post-collections.mts';
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
+import { storedOwnerAssertionKeyWhere } from './activitypub-root-admission-receipt.mts';
 import { deriveManagedBirthIdentity, type ManagedBirthIdentity } from './activitypub-managed-birth-identity.mts';
 
 const NS='urn:apods:managed-conversation:v2:';
@@ -26,31 +35,37 @@ interface Context {
   call: (action:string,params:Resource,options?:{meta?:Resource; timeout?:number; retries?:number})=>Promise<unknown>;
 }
 interface Allocation { rootUri:string; activityUri:string }
-interface Reservation { state:'reserved'|'withdrawn'; epoch:string; attempt:string }
-type Result = {ok:true;state:'reserved'|'withdrawn';epoch:string} |
+interface Reservation { state:'reserved'|'withdrawn'|'materialized'; epoch:string; attempt:string }
+type Result = {ok:true;state:'reserved'|'withdrawn'|'materialized';epoch:string} |
   {ok:false;error:'NOT_AUTHORIZED'|'CONFLICT'|'UNAVAILABLE'};
-async function ownerIdentity(ctx:Context,allocation:Allocation,baseUrl:unknown):Promise<ManagedBirthIdentity|null>{
+async function nativeOwner(ctx:Context){
   const meta={...ctx.meta};
   const owner=await resolveNativeRegistrationOwner({meta,call:async(name,params,opts)=>{
     const account=await ctx.call(name,params,{...opts,meta});
     if(account&&typeof account==='object'&&'group' in account&&account.group!==undefined&&account.group!==false)throw Error('Group owner refused');
     return account;
   }});
+  return {owner,dataset:meta.dataset};
+}
+async function ownerIdentity(ctx:Context,allocation:Allocation,baseUrl:unknown):Promise<ManagedBirthIdentity|null>{
+  const {owner,dataset}=await nativeOwner(ctx);
   const ids=deriveManagedBirthIdentity({actorUri:owner,rootUri:allocation.rootUri,activityUri:allocation.activityUri,
-    baseUrl,account:{webId:owner,username:meta.dataset,group:false}});
+    baseUrl,account:{webId:owner,username:dataset,group:false}});
   if(!ids)return null;
-  // Narrow initial managed creation allocator shape. Actual coordinator
-  // allocation and private staging container remain future integration gates.
-  const rootPrefix=`${owner}/posts/`,createPrefix=`${owner}/activities/`;
-  if(!ids.root.startsWith(rootPrefix)||!ids.create.startsWith(createPrefix)||
-    !uuid.test(ids.root.slice(rootPrefix.length))||!uuid.test(ids.create.slice(createPrefix.length)))return null;
+  // Actual native storage root is authoritative; both ordinary allocations
+  // are direct child UUIDs even though they have different logical containers.
+  const storageRoot=await ctx.call('solid-storage.getUrl',{webId:owner},{meta:{dataset:ids.dataset,webId:owner,$cache:false}});
+  if(storageRoot!==ids.storageRoot)return null;
+  const prefix=`${ids.storageRoot}/`;
+  if(!ids.root.startsWith(prefix)||!ids.create.startsWith(prefix)||
+    !uuid.test(ids.root.slice(prefix.length))||!uuid.test(ids.create.slice(prefix.length)))return null;
   return ids;
 }
 type Edge=readonly [string,string];
 function edges(ids:ManagedBirthIdentity,state:string,epoch:string,attempt:string):Edge[]{
   return [[term(`${RDF}type`),property('BirthReservation')],[property('scope'),term(ids.scopeId)],
     [property('owner'),term(ids.owner)],[property('root'),term(ids.root)],[property('create'),term(ids.create)],
-    [property('history'),term(ids.managedHistory)],[property('posts'),term(ids.posts)],
+    [property('history'),term(ids.managedHistory)],[property('posts'),term(ids.posts)],[property('storageRoot'),term(ids.storageRoot)],
     [property('draftRoot'),term(ids.draftRoot)],[property('draftCreate'),term(ids.draftCreate)],[property('state'),state],
     [property('epoch'),epoch],[property('attempt'),attempt]];
 }
@@ -77,7 +92,7 @@ async function read(ctx:Context,ids:ManagedBirthIdentity):Promise<Reservation|nu
   if(!Array.isArray(result)||result.length!==1)return null;
   const row=result[0] as {state?:Binding;epoch?:Binding;attempt?:Binding};
   const state=stringBinding(row.state),epoch=stringBinding(row.epoch),attempt=stringBinding(row.attempt);
-  return (state==='reserved'||state==='withdrawn')&&epoch&&attempt&&epochPattern.test(epoch)&&uuid.test(attempt)
+  return (state==='reserved'||state==='withdrawn'||state==='materialized')&&epoch&&attempt&&epochPattern.test(epoch)&&uuid.test(attempt)
     ? {state,epoch,attempt}:null;
 }
 function absent(uri:string){
@@ -116,7 +131,7 @@ export async function reserveManagedBirthConsent(ctx:Context,input:Allocation&{e
     const epoch=randomBytes(32).toString('hex'),attempt=randomUUID();
     const insert=`INSERT { ${graph(triples(ids,lit('reserved'),lit(epoch),lit(attempt)))} } WHERE {
       ${actorGuard(ids)}
-      ${[ids.root,ids.create,ids.posts,ids.managedHistory,ids.ordinaryHistory,ids.rootAddId,ids.draftRoot,ids.draftCreate].map(absent).join('\n')}
+      ${[ids.root,ids.create,ids.posts,ids.managedHistory,ids.ordinaryHistory,ids.replies,ids.rootAddId,ids.draftRoot,ids.draftCreate].map(absent).join('\n')}
       FILTER NOT EXISTS { ${graph(`${term(ids.birthReceiptId)} ?p ?o .`)} }
       FILTER NOT EXISTS { ${graph(`?prior ${property('scope')} ${term(ids.scopeId)} .`)} } }`;
     await update(ctx,ids,insert);
@@ -145,6 +160,7 @@ export async function withdrawManagedBirthConsent(ctx:Context,input:Allocation&{
     const prior=await read(ctx,ids);
     if(!prior||prior.epoch!==input.expectedEpoch)return {ok:false,error:'CONFLICT'};
     if(prior.state==='withdrawn')return {ok:true,state:'withdrawn',epoch:prior.epoch};
+    if(prior.state!=='reserved')return {ok:false,error:'CONFLICT'};
     const edge=(state:string)=>graph(`${term(ids!.birthReceiptId)} ${property('state')} ${lit(state)} .`);
     await update(ctx,ids,`DELETE { ${edge('reserved')} } INSERT { ${edge('withdrawn')} } WHERE {
       ${exact(ids,lit('reserved'),lit(prior.epoch),lit(prior.attempt))} }`);
@@ -164,15 +180,20 @@ function exactResource(uri:string,exactEdges:Edge[]){
   const allowed=exactEdges.map(([p,o])=>`(sameTerm(?otherP,${p}) && sameTerm(?otherO,${o}))`).join(' || ');
   return `${statements} FILTER NOT EXISTS { ${term(uri)} ?otherP ?otherO . FILTER(!(${allowed})) }`;
 }
-function privateDraftGuard(ids:ManagedBirthIdentity,content:string){
+const DC='http://purl.org/dc/terms/';
+interface DraftTags {created:string;modified:string;creator:string}
+interface DraftMetadata {note:DraftTags;create:DraftTags}
+const dateLiteral=(value:string)=>`${lit(value)}^^${term(`${XSD}dateTime`)}`;
+function tagEdges(tags:DraftTags):Edge[]{return [[term(`${DC}created`),dateLiteral(tags.created)],[term(`${DC}modified`),dateLiteral(tags.modified)],[term(`${DC}creator`),term(tags.creator)]];}
+function privateDraftGuard(ids:ManagedBirthIdentity,content:string,tags:DraftMetadata){
   const root=term(ids.draftRoot),draft=term(ids.draftCreate),owner=term(ids.owner);
-  const staging=term(`${ids.owner}/managed-private-staging`);
+  const staging=term(`${ids.storageRoot}/managed-private-staging`);
   const ownerRights=(uri:string)=>`FILTER EXISTS { GRAPH ${ACL_GRAPH} { ?own ${term(`${ACL}accessTo`)} ${uri}; ${term(`${ACL}agent`)} ${owner}; ${term(`${ACL}mode`)} ${term(`${ACL}Read`)} . } }
     FILTER NOT EXISTS { GRAPH ${ACL_GRAPH} { ?other ${term(`${ACL}accessTo`)} ${uri}; ?who ?agent .
       VALUES ?who { ${[`${ACL}agent`,`${ACL}agentGroup`,`${ACL}agentClass`].map(term).join(' ')} }
       FILTER(!sameTerm(?who,${term(`${ACL}agent`)}) || !sameTerm(?agent,${owner})) } }`;
-  return `${exactResource(ids.draftRoot,[[term(`${RDF}type`),term(`${AS}Note`)],[term(`${AS}attributedTo`),owner],[term(`${AS}to`),owner],[term(`${AS}content`),lit(content)]])}
-    ${exactResource(ids.draftCreate,[[term(`${RDF}type`),term(`${AS}Create`)],[term(`${AS}actor`),owner],[term(`${AS}to`),owner],[term(`${AS}object`),root]])}
+  return `${exactResource(ids.draftRoot,[[term(`${RDF}type`),term(`${AS}Note`)],[term(`${AS}attributedTo`),owner],[term(`${AS}to`),owner],[term(`${AS}content`),lit(content)],...tagEdges(tags.note)])}
+    ${exactResource(ids.draftCreate,[[term(`${RDF}type`),term(`${AS}Create`)],[term(`${AS}actor`),owner],[term(`${AS}to`),owner],[term(`${AS}object`),root],...tagEdges(tags.create)])}
     ${staging} ${term(`${LDP}contains`)} ${root}, ${draft} .
     FILTER NOT EXISTS { ?ancestor ${term(`${LDP}contains`)} ${staging} . }
     FILTER NOT EXISTS { ?container ${term(`${LDP}contains`)} ?item . VALUES ?item { ${root} ${draft} } FILTER(!sameTerm(?container,${staging})) }
@@ -183,6 +204,21 @@ function privateDraftGuard(ids:ManagedBirthIdentity,content:string){
 }
 function asRecord(v:unknown):Resource|null{return v&&typeof v==='object'&&!Array.isArray(v)?v as Resource:null;}
 function exactMap(value:Resource,expected:Resource){return Object.keys(value).length===Object.keys(expected).length&&Object.entries(expected).every(([k,v])=>value[k]===v);}
+function readTags(value:Resource,owner:string):{base:Resource;tags:DraftTags}|null{
+  const base={...value};
+  const date=(v:unknown)=>{
+    const node=asRecord(v);if(!node||Object.keys(node).length!==2)return null;
+    const type=node.type??node['@type'],time=node['@value'];
+    if(!['xsd:dateTime',`${XSD}dateTime`].includes(String(type))||typeof time!=='string'||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(time)||!Number.isFinite(Date.parse(time)))return null;
+    return time;
+  };
+  const created=date(base[`${DC}created`]),modified=date(base[`${DC}modified`]),creator=asRecord(base[`${DC}creator`]);
+  if(!created||!modified||Date.parse(created)>Date.parse(modified)||!creator||Object.keys(creator).length!==1||
+    (creator.id??creator['@id'])!==owner)return null;
+  delete base[`${DC}created`];delete base[`${DC}modified`];delete base[`${DC}creator`];
+  return {base,tags:{created,modified,creator:owner}};
+}
 async function observeDraft(ctx:Context,ids:ManagedBirthIdentity,epoch:string){
   const stored=await read(ctx,ids);
   if(stored?.state!=='reserved'||stored.epoch!==epoch)return null;
@@ -191,14 +227,17 @@ async function observeDraft(ctx:Context,ids:ManagedBirthIdentity,epoch:string){
   const [note,create]=await Promise.all([ldp(ids.draftRoot,ids.owner),ldp(ids.draftCreate,ids.owner)]).then(v=>v.map(asRecord));
   if(!note||!create||typeof note.content!=='string'||!note.content||Buffer.byteLength(note.content)>64*1024||
     Buffer.from(note.content).toString()!==note.content)return null;
-  if(!exactMap(note,{'@context':AS_CONTEXT,id:ids.draftRoot,type:'Note',attributedTo:ids.owner,to:ids.owner,content:note.content})||
-    !exactMap(create,{'@context':AS_CONTEXT,id:ids.draftCreate,type:'Create',actor:ids.owner,to:ids.owner,object:ids.draftRoot}))return null;
+  const taggedNote=readTags(note,ids.owner),taggedCreate=readTags(create,ids.owner);
+  if(!taggedNote||!taggedCreate||
+    !exactMap(taggedNote.base,{'@context':AS_CONTEXT,id:ids.draftRoot,type:'Note',attributedTo:ids.owner,to:ids.owner,content:note.content})||
+    !exactMap(taggedCreate.base,{'@context':AS_CONTEXT,id:ids.draftCreate,type:'Create',actor:ids.owner,to:ids.owner,object:ids.draftRoot}))return null;
+  const tags={note:taggedNote.tags,create:taggedCreate.tags};
   const denied=await Promise.all([ids.draftRoot,ids.draftCreate].map(async uri=>{
     try{await ldp(uri,'anon');return false;}catch(error){return [401,403,404].includes(Number((error as {code?:unknown})?.code));}
   }));
   if(!denied.every(Boolean))return null;
-  const digest=createHash('sha256').update(JSON.stringify(['managed-birth-draft-v2',ids.birthReceiptId,epoch,ids.draftRoot,ids.draftCreate,note.content])).digest('hex');
-  return {stored,content:note.content,digest};
+  const digest=createHash('sha256').update(JSON.stringify(['managed-birth-draft-v2',ids.birthReceiptId,epoch,ids.draftRoot,ids.draftCreate,note.content,tags])).digest('hex');
+  return {stored,content:note.content,digest,tags};
 }
 
 // Read-only pre-sign fixture candidate. This returns no signing capability or final public maps.
@@ -229,12 +268,12 @@ export async function confirmManagedBirthDraftReview(ctx:Context,input:Allocatio
     // observed private draft revision; it cannot make any resource public.
     await update(ctx,ids,`INSERT { ${graph(reviewStatements)} } WHERE {
       ${actorGuard(ids)} ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-      ${privateDraftGuard(ids,candidate.content)}
+      ${privateDraftGuard(ids,candidate.content,candidate.tags)}
       FILTER NOT EXISTS { ${graph(`${review} ?reviewP ?reviewO .`)} } }`);
     const rows=await ctx.call('triplestore.query',{query:`SELECT ?digest WHERE { ${exactReview}
       ${graph(`${review} ${property('digest')} ?digest .`)} ${actorGuard(ids)}
       ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-      ${privateDraftGuard(ids,candidate.content)} } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+      ${privateDraftGuard(ids,candidate.content,candidate.tags)} } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
     return Array.isArray(rows)&&rows.length===1&&stringBinding((rows[0] as {digest?:Binding}).digest)===candidate.digest;
   }catch{return false;}
 }
@@ -263,8 +302,8 @@ export async function readReviewedManagedBirthForProof(ctx:Context,input:Allocat
     const reviewEdges:Edge[]=[[term(`${RDF}type`),property('BirthDraftReview')],[property('birth'),term(ids.birthReceiptId)],
       [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)]];
     const where=`${actorGuard(ids)} ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-      ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content)}
-      ${[ids.root,ids.create,ids.posts,ids.ordinaryHistory,ids.managedHistory,ids.rootAddId].map(uri=>finalResourceAbsent(ids,uri)).join('\n')}`;
+      ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content,candidate.tags)}
+      ${[ids.root,ids.create,ids.posts,ids.ordinaryHistory,ids.managedHistory,ids.replies,ids.rootAddId].map(uri=>finalResourceAbsent(ids,uri)).join('\n')}`;
     const selected=await ctx.call('triplestore.query',{query:`SELECT ?digest WHERE { ${where} ${graph(`${term(reviewId(ids))} ${property('digest')} ?digest .`)} } LIMIT 2`,
       dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
     if(!Array.isArray(selected)||selected.length!==1||stringBinding((selected[0] as {digest?:Binding}).digest)!==candidate.digest)return null;
@@ -272,8 +311,265 @@ export async function readReviewedManagedBirthForProof(ctx:Context,input:Allocat
     // This uses the primary FEP's declared JSON-LD context on the root object.
     // Actual remote context interpretation/serializer still needs peer proof.
     const root={'@context':[AS_CONTEXT,'https://w3id.org/fep/171b'],id:ids.root,type:'Note',
-      attributedTo:ids.owner,to:audience,content:candidate.content,context:ids.posts,contextHistory:ids.managedHistory};
+      attributedTo:ids.owner,to:audience,content:candidate.content,context:ids.posts,contextHistory:ids.managedHistory,replies:ids.replies};
     return {ids,epoch:candidate.stored.epoch,digest:candidate.digest,
       activity:{'@context':AS_CONTEXT,id:ids.create,type:'Create',actor:ids.owner,object:root,to:audience,context:ids.managedHistory}};
+  }catch{return null;}
+}
+
+// Inactive internal coordinator: real existing native allocation and exact
+// registered logical container lookup. No external resource IDs are accepted.
+export async function allocateManagedBirthWithProvider(ctx:Context,input:{explicitOwnerChoice:true},baseUrl:unknown){
+  try{
+    if(Object.keys(input).join(',')!=='explicitOwnerChoice'||input.explicitOwnerChoice!==true)return null;
+    const {owner,dataset}=await nativeOwner(ctx);
+    if(typeof dataset!=='string')return null;
+    const nativeMeta={meta:{dataset,webId:owner,$cache:false}};
+    const storageRoot=await ctx.call('solid-storage.getUrl',{webId:owner},nativeMeta);
+    if(typeof storageRoot!=='string'||!storageRoot.startsWith(`${owner}/`))return null;
+    const paths=['/as/object','/as/activity','/as/collection','/managed-private-staging'];
+    const containers=await Promise.all(paths.map(async p=>{
+      const uri=await ctx.call('ldp.registry.getUri',{path:p,webId:owner},nativeMeta);
+      if(uri!==storageRoot+p)return null;
+      const options=asRecord(await ctx.call('ldp.registry.getByUri',{containerUri:uri},nativeMeta));
+      if(options?.path!==p||await ctx.call('ldp.container.exist',{containerUri:uri},nativeMeta)!==true)return null;
+      return uri;
+    }));
+    if(containers.some(v=>typeof v!=='string'))return null;
+    const [objectContainer,activityContainer,,staging]=containers;
+    const generate=(containerUri:unknown,slug?:string)=>ctx.call('ldp.resource.generateId',{containerUri,...(slug?{slug}:{})},nativeMeta);
+    const [rootUri,activityUri]=await Promise.all([generate(objectContainer),generate(activityContainer)]);
+    if(typeof rootUri!=='string'||typeof activityUri!=='string')return null;
+    const allocation={rootUri,activityUri};
+    const ids=await ownerIdentity(ctx,allocation,baseUrl);if(!ids)return null;
+    const targets=await Promise.all([[activityContainer,ids.rootAddId],[staging,ids.draftRoot],[staging,ids.draftCreate]].map(([containerUri,id])=>
+      generate(containerUri,String(id).slice(String(id).lastIndexOf('/')+1))));
+    if(targets[0]!==ids.rootAddId||targets[1]!==ids.draftRoot||targets[2]!==ids.draftCreate)return null;
+    const reservation=await reserveManagedBirthConsent(ctx,{...allocation,explicitOwnerChoice:true},baseUrl);
+    return reservation.ok?{ids,epoch:reservation.epoch}:null;
+  }catch{return null;}
+}
+
+
+const materializationId=(ids:ManagedBirthIdentity)=>`${ids.birthReceiptId}:materialization`;
+const SEM='http://semapps.org/ns/core#';
+const F171='https://w3id.org/fep/171b/';
+const COLLECTION_OF='https://fediversity.site/apschema#collectionOf';
+const require=createRequire(import.meta.url);
+function publicAclTriples(ids:ManagedBirthIdentity,baseUrl:string,uris:string[]){
+  // Compile ACL triples with the pinned existing WebACL helpers, not a new
+  // authorization graph/format. The same graph is part of the conditional update.
+  const root=path.dirname(require.resolve('@semapps/webacl'));
+  const {getAclUriFromResourceUri,processRights}=require(path.join(root,'utils.js'));
+  const {generateNewAuthNode}=require(path.join(root,'services/resource/index.js')).default.methods;
+  const nodes=new Set<string>();
+  return uris.flatMap(uri=>processRights({anon:{read:true},user:{uri:ids.owner,read:true}},`${getAclUriFromResourceUri(baseUrl,uri)}#`))
+    .map((edge:{auth:string;p:string;o:string})=>{
+      const created=nodes.has(edge.auth)?'':generateNewAuthNode(edge.auth);nodes.add(edge.auth);
+      return `${created}${term(edge.auth)} ${term(edge.p)} ${term(edge.o)} .`;
+    }).join('\n');
+}
+function triplesFor(uri:string,pairs:Edge[]){return pairs.map(([p,o])=>`${term(uri)} ${p} ${o} .`).join('\n');}
+function publicationProjection(ids:ManagedBirthIdentity,activity:Resource,add:Resource){
+  const root=asRecord(activity.object);
+  const target=asRecord(add.target);
+  const {published} = activity;
+  const keys=(value:Resource,expected:string[])=>isDeepStrictEqual(Object.keys(value).sort(),expected.sort());
+  const createKeys=['@context','id','type','actor','to','context','published','object','proof'];
+  const rootKeys=['@context','id','type','attributedTo','to','content','context','contextHistory','replies','published'];
+  if(!root||!target||!keys(root,rootKeys)||!keys(activity,createKeys)||!keys(add,[...createKeys,'target'])||
+    !keys(target,['id','type','attributedTo'])||root.type!=='Note'||activity.type!=='Create'||add.type!=='Add'||
+    !isDeepStrictEqual(root['@context'],[AS_CONTEXT,'https://w3id.org/fep/171b'])||
+    !isDeepStrictEqual(activity['@context'],[AS_CONTEXT,'https://w3id.org/security/data-integrity/v2'])||
+    !isDeepStrictEqual(add['@context'],activity['@context'])||root.published!==published)throw Error('Unexpected fixed final map');
+
+  if(!root||typeof root.content!=='string'||typeof published!=='string'||published!==add.published||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(published)||
+    activity.id!==ids.create||root.id!==ids.root||add.id!==ids.rootAddId||activity.actor!==ids.owner||add.actor!==ids.owner||
+    root.attributedTo!==ids.owner||root.contextHistory!==ids.managedHistory||root.context!==ids.posts||root.replies!==ids.replies||
+    activity.context!==ids.managedHistory||add.context!==ids.managedHistory||!target||target.id!==ids.managedHistory||
+    target.attributedTo!==ids.owner||target.type!=='OrderedCollection'||root.to!==`${AS}Public`||activity.to!==`${AS}Public`||add.to!==`${AS}Public`)throw Error('Fixed projection mismatch');
+  const owner=term(ids.owner),audience=term(`${AS}Public`);
+  const rdfType=term(`${RDF}type`),pubDate=dateLiteral(published);
+  const common:Edge[]=[[term(`${AS}published`),pubDate],[term(`${DC}created`),pubDate],[term(`${DC}modified`),pubDate],[term(`${DC}creator`),owner]];
+  const coll=(uri:string,items:string[],managed=false)=>triplesFor(uri,[[rdfType,term(`${AS}Collection`)],[rdfType,term(`${AS}OrderedCollection`)],
+    [term(`${AS}attributedTo`),owner],[term(`${SEM}sortPredicate`),term(`${AS}published`)],[term(`${SEM}sortOrder`),term(`${SEM}AscOrder`)],
+    [term(`${SEM}dereferenceItems`),`"false"^^${term(`${XSD}boolean`)}`],...items.map(i=>[term(`${AS}items`),term(i)] as Edge),
+    ...(managed?[[term(COLLECTION_OF),lit('Activity')] as Edge]:[])]);
+  const rootTriples=triplesFor(ids.root,[[rdfType,term(`${AS}Note`)],[term(`${AS}attributedTo`),owner],[term(`${AS}to`),audience],
+    [term(`${AS}content`),lit(root.content)],[term(`${AS}context`),term(ids.posts)],[term(`${F171}contextHistory`),term(ids.managedHistory)],[term(`${AS}replies`),term(ids.replies)],...common]);
+  const createTriples=triplesFor(ids.create,[[rdfType,term(`${AS}Create`)],[term(`${AS}actor`),owner],[term(`${AS}to`),audience],
+    [term(`${AS}object`),term(ids.root)],[term(`${AS}context`),term(ids.managedHistory)],...common]);
+  const addTriples=triplesFor(ids.rootAddId,[[rdfType,term(`${AS}Add`)],[term(`${AS}actor`),owner],[term(`${AS}to`),audience],
+    [term(`${AS}object`),term(ids.create)],[term(`${AS}target`),term(ids.managedHistory)],[term(`${AS}context`),term(ids.managedHistory)],...common]);
+  const objectContainer=term(`${ids.storageRoot}/as/object`),activityContainer=term(`${ids.storageRoot}/as/activity`),collectionContainer=term(`${ids.storageRoot}/as/collection`);
+  return {published,triples:[rootTriples,createTriples,addTriples,coll(ids.posts,[ids.root]),coll(ids.replies,[]),coll(ids.managedHistory,[ids.rootAddId],true),
+    `${objectContainer} ${term(`${LDP}contains`)} ${term(ids.root)} .`,
+    `${activityContainer} ${term(`${LDP}contains`)} ${term(ids.create)}, ${term(ids.rootAddId)} .`,
+    `${collectionContainer} ${term(`${LDP}contains`)} ${term(ids.posts)}, ${term(ids.replies)}, ${term(ids.managedHistory)} .`,
+    `?outbox ${term(`${AS}items`)} ${term(ids.create)}, ${term(ids.rootAddId)} .`].join('\n')};
+}
+function publicationContainersGuard(ids:ManagedBirthIdentity){
+  const root=term(ids.storageRoot),as=term(`${ids.storageRoot}/as`),owner=term(ids.owner);
+  const containers=['object','activity','collection'].map(name=>term(`${ids.storageRoot}/as/${name}`));
+  return `${root} a ${term(`${LDP}BasicContainer`)} ; ${term(`${LDP}contains`)} ${as} .
+    ${as} a ${term(`${LDP}BasicContainer`)} ; ${term(`${LDP}contains`)} ${containers.join(', ')} .
+    ${containers.map(c=>`${c} a ${term(`${LDP}BasicContainer`)} .`).join('\n')}
+    ${owner} ${term(`${AS}outbox`)} ?outbox .
+    ?outbox a ${term(`${AS}Collection`)}, ${term(`${AS}OrderedCollection`)} .
+    FILTER(isIRI(?outbox) && STRSTARTS(STR(?outbox),${lit(`${ids.owner}/`)}))
+    FILTER NOT EXISTS { ${owner} ${term(`${AS}outbox`)} ?otherOutbox . FILTER(!sameTerm(?outbox,?otherOutbox)) }`;
+}
+function reviewedWhere(ids:ManagedBirthIdentity,candidate:NonNullable<Awaited<ReturnType<typeof observeDraft>>>){
+  const reviewEdges:Edge[]=[[term(`${RDF}type`),property('BirthDraftReview')],[property('birth'),term(ids.birthReceiptId)],
+    [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)]];
+  return `${actorGuard(ids)} ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
+    ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content,candidate.tags)}
+    ${[ids.root,ids.create,ids.posts,ids.ordinaryHistory,ids.managedHistory,ids.replies,ids.rootAddId].map(uri=>finalResourceAbsent(ids,uri)).join('\n')}`;
+}
+async function readMaterializedRaw(ctx:Context,ids:ManagedBirthIdentity,epoch:string,digest:string){
+  const edges:Edge[]=[[term(`${RDF}type`),property('BirthMaterialization')],[property('birth'),term(ids.birthReceiptId)],
+    [property('epoch'),lit(epoch)],[property('digest'),lit(digest)],[property('rawAdd'),'?raw'],[property('rawSha'),'?sha'],
+    [property('createDigest'),'?inner'],[property('addDigest'),'?outer'],[property('proofKey'),'?key'],[property('published'),'?published']];
+  const rows=await ctx.call('triplestore.query',{query:`SELECT ?raw ?sha ?inner ?outer ?key ?published WHERE {
+    ${graph(exactResource(materializationId(ids),edges))} } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+  if(!Array.isArray(rows)||rows.length!==1)return null;
+  const row=rows[0] as {raw?:Binding;sha?:Binding;inner?:Binding;outer?:Binding;key?:Binding;published?:Binding};
+  const raw=stringBinding(row.raw),sha=stringBinding(row.sha),inner=stringBinding(row.inner),outer=stringBinding(row.outer),published=stringBinding(row.published);
+  const {key} = row;
+  const uriKind=key&&(key.type!==undefined||key.termType!==undefined)&&(key.type===undefined||key.type==='uri')&&
+    (key.termType===undefined||key.termType==='NamedNode')&&typeof key.value==='string';
+  if(!raw||Buffer.byteLength(raw)>256*1024||!sha||!digestString(sha)||createHash('sha256').update(raw).digest('hex')!==sha||
+    !digestString(inner)||!digestString(outer)||!published||!uriKind||typeof key?.value!=='string')return null;
+  const add=asRecord(JSON.parse(raw)),activity=asRecord(add?.object);
+  if(!add||!activity||add.id!==ids.rootAddId||activity.id!==ids.create||add.published!==published)return null;
+  publicationProjection(ids,activity,add);
+  const suite=require('@digitalbazaar/eddsa-jcs-2022-cryptosuite').createVerifyCryptosuite();
+  for(const [signed,digest] of [[activity,inner],[add,outer]] as const){
+    const document=structuredClone(signed),proof=asRecord(document.proof);delete document.proof;
+    if(!proof||proof.verificationMethod!==key.value||proof.cryptosuite!=='eddsa-jcs-2022'||proof.proofPurpose!=='assertionMethod')return null;
+    const data=await suite.createVerifyData({cryptosuite:suite,document,proof:structuredClone(proof)});
+    if(data.length!==64||Buffer.from(data.subarray(32)).toString('hex')!==digest)return null;
+  }
+  return {raw,sha,inner,outer,key:key.value,published,add,activity};
+}
+
+// Explicitly disposable only until final managed reader/event/cache/delivery
+// authority and peer behavior qualify. No route or production caller exists.
+export async function qualifyManagedBirthMaterialization(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string},baseUrl:unknown){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||typeof baseUrl!=='string')return null;
+    if(Object.keys(input).sort().join(',')!=='activityUri,expectedDraftDigest,expectedEpoch,rootUri'||
+      !digestString(input.expectedEpoch)||!digestString(input.expectedDraftDigest))return null;
+    const ids=await ownerIdentity(ctx,input,baseUrl);
+    if(!ids||ids.dataset!=='managedallocator')return null;
+    const readWinner=async()=>{
+      const currentIds=await ownerIdentity(ctx,input,baseUrl);
+      if(!currentIds||currentIds.birthReceiptId!==ids.birthReceiptId)return null;
+      const current=await read(ctx,ids);
+      return current?.state==='materialized'&&current.epoch===input.expectedEpoch
+        ?readMaterializedRaw(ctx,ids,input.expectedEpoch,input.expectedDraftDigest):null;
+    };
+    const prior=await read(ctx,ids);
+    if(prior?.state==='materialized')return readWinner();
+    const candidate=await observeDraft(ctx,ids,input.expectedEpoch);
+    if(!candidate||candidate.digest!==input.expectedDraftDigest)return readWinner();
+    const {signReviewedManagedBirthBundle}=await import('./activitypub-stored-create-proof.mts');
+    const bundle=await signReviewedManagedBirthBundle(ctx,input,baseUrl);
+    if(!bundle.ok||bundle.digest!==candidate.digest||bundle.epoch!==candidate.stored.epoch)return readWinner();
+    const projection=publicationProjection(ids,bundle.activity,bundle.add);
+    const raw=JSON.stringify(bundle.add),sha=createHash('sha256').update(raw).digest('hex');
+    const receiptEdges:Edge[]=[[term(`${RDF}type`),property('BirthMaterialization')],[property('birth'),term(ids.birthReceiptId)],
+      [property('epoch'),lit(bundle.epoch)],[property('digest'),lit(bundle.digest)],[property('rawAdd'),lit(raw)],[property('rawSha'),lit(sha)],
+      [property('createDigest'),lit(bundle.witness.createDigest)],[property('addDigest'),lit(bundle.addDigest)],[property('proofKey'),term(bundle.witness.publicKeyId)],
+      [property('published'),lit(projection.published)]];
+    const change=(state:string)=>graph(`${term(ids.birthReceiptId)} ${property('state')} ${lit(state)} .`);
+    await update(ctx,ids,`DELETE { ${change('reserved')} } INSERT {
+      ${change('materialized')} ${projection.triples}
+      GRAPH ${ACL_GRAPH} { ${publicAclTriples(ids,baseUrl,[ids.root,ids.create,ids.rootAddId,ids.posts,ids.replies,ids.managedHistory])} }
+      ${graph(triplesFor(materializationId(ids),receiptEdges))}
+    } WHERE { ${reviewedWhere(ids,candidate)} ${publicationContainersGuard(ids)}
+      ${storedOwnerAssertionKeyWhere(ids,bundle.witness)}
+      FILTER EXISTS { GRAPH ${ACL_GRAPH} { ?privateRead ${term(`${ACL}accessTo`)} ${term(bundle.witness.privateKeyId)} ;
+        ${term(`${ACL}agent`)} ${term(ids.owner)} ; ${term(`${ACL}mode`)} ${term(`${ACL}Read`)} . } }
+      FILTER NOT EXISTS { GRAPH ${ACL_GRAPH} { ?otherPrivateRight ${term(`${ACL}accessTo`)} ${term(bundle.witness.privateKeyId)} ;
+        ?who ?agent . VALUES ?who { ${[`${ACL}agent`,`${ACL}agentClass`,`${ACL}agentGroup`].map(term).join(' ')} }
+        FILTER(!sameTerm(?who,${term(`${ACL}agent`)}) || !sameTerm(?agent,${term(ids.owner)})) } }
+      FILTER NOT EXISTS { ${graph(`${term(materializationId(ids))} ?p ?o .`)} } }`);
+    // Lost acknowledgement or a concurrent winner during signing must return
+    // only the exact durable same-owner epoch/review receipt, never our candidate.
+    return readWinner();
+  }catch{return null;}
+}
+
+function iriBinding(v:Binding|undefined,receipt=false){
+  return v&&(v.type!==undefined||v.termType!==undefined)&&(v.type===undefined||v.type==='uri')&&
+    (v.termType===undefined||v.termType==='NamedNode')&&typeof v.value==='string'&&
+    (receipt?/^urn:apods:managed-conversation:v2:birth:[a-f0-9]{64}$/u.test(v.value):isSafeIri(v.value))?v.value:null;
+}
+function refValue(v:unknown){
+  if(typeof v==='string')return v;
+  const obj=asRecord(v);return obj&&Object.keys(obj).length===1?obj.id??obj['@id']:null;
+}
+// Disposable scoped initial collection reader. Real current viewer is
+// derived from context, not user-provided owner/viewer/dataset. Initial
+// materialization only (one root Add); generic paging/remote Add lifecycle
+// admission remains a separate gate.
+export async function readDisposableManagedBirthCollection(ctx:Context,historyUri:unknown,baseUrl:unknown){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+      !isSafeIri(historyUri)||!historyUri.endsWith('/context/managed-history'))return null;
+    const dataset=podDatasetOf(historyUri,baseUrl);
+    if(dataset!=='managedallocator')return null;
+    const viewer=ctx.meta.webId===undefined?'anon':ctx.meta.webId;
+    if(viewer!=='anon'&&!isSafeIri(viewer))return null;
+    const viewerMeta={meta:{dataset,webId:viewer,$cache:false}};
+    const canRead=async(uri:string)=>asRecord(await ctx.call('webacl.resource.hasRights',{resourceUri:uri,rights:{read:true},webId:viewer},viewerMeta))?.read===true;
+    const ldp=async(uri:string)=>asRecord(await ctx.call('ldp.resource.get',{resourceUri:uri,webId:viewer,accept:'application/ld+json',
+      jsonContext:[AS_CONTEXT,'https://w3id.org/fep/171b']},viewerMeta));
+    // Check existing WebACL before any private ledger observation.
+    if(!await canRead(historyUri))return null;
+    const collection=await ldp(historyUri);if(!collection||collection.id!==historyUri)return null;
+    const rows=await ctx.call('triplestore.query',{query:`SELECT ?birth ?root ?create ?owner ?epoch ?digest WHERE {
+      ${graph(`?birth a ${property('BirthReservation')} ; ${property('history')} ${term(historyUri)} ;
+        ${property('root')} ?root ; ${property('create')} ?create ; ${property('owner')} ?owner ; ${property('epoch')} ?epoch ; ${property('state')} "materialized" .
+        ?receipt a ${property('BirthMaterialization')} ; ${property('birth')} ?birth ; ${property('epoch')} ?epoch ; ${property('digest')} ?digest .`)}
+      } LIMIT 2`,dataset,webId:'system',accept:'application/sparql-results+json'},{meta:{dataset,webId:'system',$cache:false}});
+    if(!Array.isArray(rows)||rows.length!==1)return null;
+    const row=rows[0] as Record<string,Binding>;
+    const root=iriBinding(row.root),create=iriBinding(row.create),owner=iriBinding(row.owner),birth=iriBinding(row.birth,true);
+    const epoch=stringBinding(row.epoch),digest=stringBinding(row.digest);
+    if(!root||!create||!owner||!birth||!digestString(epoch)||!digestString(digest))return null;
+    const ids=deriveManagedBirthIdentity({actorUri:owner,rootUri:root,activityUri:create,baseUrl,account:{username:dataset,webId:owner,group:false}});
+    if(!ids||ids.managedHistory!==historyUri||ids.birthReceiptId!==birth||await ctx.call('solid-storage.getUrl',{webId:owner},viewerMeta)!==ids.storageRoot)return null;
+    const current=await read(ctx,ids);
+    if(current?.state!=='materialized'||current.epoch!==epoch)return null;
+    // Root/Create/Add viewer access is checked independently. A warm cached
+    // public right on the collection cannot leak a newly private root/Add.
+    if(!(await Promise.all([ids.root,ids.create,ids.rootAddId].map(canRead))).every(Boolean))return null;
+    const [rootResource,createResource,addResource]=await Promise.all([ids.root,ids.create,ids.rootAddId].map(ldp));
+    const publicTo=(v:unknown)=>['as:Public','Public',`${AS}Public`].includes(String(refValue(v)));
+    const additionalAudience=(v:Resource)=>['cc','bto','bcc','audience'].some(key=>Object.hasOwn(v,key));
+    if(!rootResource||!createResource||!addResource||rootResource.type!=='Note'||createResource.type!=='Create'||addResource.type!=='Add'||
+      !publicTo(rootResource.to)||!publicTo(createResource.to)||!publicTo(addResource.to)||
+      [rootResource,createResource,addResource].some(additionalAudience)||rootResource.id!==root||createResource.id!==create||addResource.id!==ids.rootAddId||
+      refValue(rootResource.contextHistory)!==historyUri||refValue(rootResource.context)!==ids.posts||refValue(rootResource.replies)!==ids.replies||
+      refValue(rootResource.attributedTo)!==owner||refValue(createResource.actor)!==owner||refValue(createResource.object)!==root||refValue(createResource.context)!==historyUri||
+      refValue(addResource.actor)!==owner||refValue(addResource.object)!==create||refValue(addResource.target)!==historyUri||refValue(addResource.context)!==historyUri||
+      Object.hasOwn(rootResource,'https://w3id.org/fep/f228#contextHistory'))return null;
+    const types=Array.isArray(collection.type)?collection.type:[collection.type];
+    if(!types.includes('OrderedCollection')||types.some(t=>!['OrderedCollection','Collection'].includes(String(t)))||
+      refValue(collection.attributedTo)!==owner||collection.collectionOf!=='Activity')return null;
+    const items=Array.isArray(collection.items)?collection.items:[collection.items];
+    if(items.length!==1||refValue(items[0])!==ids.rootAddId)return null;
+    const saved=await readMaterializedRaw(ctx,ids,epoch,digest);
+    if(!saved||asRecord(saved.activity.object)?.content!==rootResource.content)return null;
+    // Recheck current rights and scope after the private raw read. No
+    // cross-store atomicity is claimed; no cached value is an authorization.
+    if(!(await Promise.all([historyUri,ids.root,ids.create,ids.rootAddId].map(canRead))).every(Boolean))return null;
+    const latest=await read(ctx,ids);
+    if(latest?.state!=='materialized'||latest.epoch!==epoch||!isDeepStrictEqual(await Promise.all([historyUri,ids.root,ids.create,ids.rootAddId].map(ldp)),[collection,rootResource,createResource,addResource]))return null;
+    return {collection:{'@context':[AS_CONTEXT,'https://w3id.org/fep/171b'],id:historyUri,type:'OrderedCollection',
+      attributedTo:owner,collectionOf:'Activity',orderedItems:[ids.rootAddId],totalItems:1},rawAdd:saved.raw,rawSha:saved.sha};
   }catch{return null;}
 }

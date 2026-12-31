@@ -20,6 +20,7 @@ const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 const { proveAssertionKeyBinding } = require('./proof-assertion-key-binding.mts');
 const { installStoredCreateProofServices, proveStoredCreateSigning } = require('./proof-stored-create-signing.mts');
 const { verifyRootCreateAdmissionAfterRestart } = require('./proof-root-create-admission.mts');
+const { proveManagedBirthStore, verifyManagedBirthStoreAfterRestart } = require('./proof-managed-birth-store.mts');
 
 const BASE = 'http://localhost:3000/';
 const STORE_URL = process.env.STORE_URL || 'http://localhost:3030/';
@@ -103,6 +104,7 @@ const main = async () => {
   try {
     if (verifyReceiptOnly) {
       await verifyRootCreateAdmissionAfterRestart(broker, { baseUrl: BASE, dataset: DATASET });
+      await verifyManagedBirthStoreAfterRestart(broker, { baseUrl: BASE, dataset: DATASET });
       return;
     }
     const context = await broker.call('jsonld.context.get');
@@ -169,6 +171,7 @@ const main = async () => {
     expectEqual('the tags read back under the keys Mastodon reads', tagTypes, ['Emoji', 'Hashtag']);
     await proveAssertionKeyBinding(broker, { baseUrl: BASE, dataset: DATASET });
     await proveStoredCreateSigning(broker, { baseUrl: BASE, dataset: DATASET });
+    await proveManagedBirthStore(broker, { baseUrl: BASE, dataset: DATASET });
   } finally {
     await broker.stop();
   }

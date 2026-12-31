@@ -39,7 +39,10 @@ therefore unsafe when the transporter is on.
 - With no transporter, the existing default identity remains `pod-provider`.
 - With a transporter and no explicit node ID, a single-mode launcher generates a
   distinct `pod-provider-<UUID>` process identity. The child runner receives that
-  exact identity so its registry agrees with startup diagnostics.
+  exact identity so its registry agrees with startup diagnostics. The parent
+  resolves the same dotenv-flow identity precedence, without promoting unrelated
+  file-sourced configuration to shell environment or reading role-isolated test
+  dotenv files.
 - An explicitly configured `SEMAPPS_MOLECULER_NODE_ID` is preserved; a compatible
   legacy `NODEID` is accepted in single mode. Conflicting values are rejected.
   Explicit identities are the operator's responsibility: do not reuse one across
@@ -48,7 +51,8 @@ therefore unsafe when the transporter is on.
 - Existing namespace and service routing are unchanged. Short-lived operator
   callers should resolve service actions, not pin an implicit process ID.
 
-The P1 proof now overlaps real fixed-identity and generated-identity launchers on
+The P1 proof now verifies both explicit and legacy file-defined identities with
+shell-provided transport, then overlaps real fixed-identity and generated-identity launchers on
 the same isolated Redis namespace, exercises the existing operator RPC helper,
 verifies eight read-only calls split across two live brokers, and verifies that
 departing endpoints are removed and a later generated identity remains reachable.

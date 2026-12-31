@@ -1,6 +1,7 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 const { ServiceBroker } = require('moleculer');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
@@ -169,10 +170,10 @@ const SINGLE_ID_PATTERN = /^pod-provider-[0-9a-f-]{36}$/;
 /**
  * Start an actual P1 launcher with either the previous identity or an implicit generated one.
  * @param {string} testNamespace Isolated proof namespace.
- * @param {boolean} legacyIdentity Whether to retain the previous fixed identity.
+ * @param {string} [fileIdentity] Optional dotenv identity kind ('legacy' or 'explicit').
  * @returns {object} Child and captured diagnostics.
  */
-function launchSingleProbe(testNamespace, legacyIdentity) {
+function launchSingleProbe(testNamespace, fileIdentity) {
   const env = {
     ...process.env,
     NODE_ENV: 'test',
@@ -184,10 +185,17 @@ function launchSingleProbe(testNamespace, legacyIdentity) {
   };
   delete env.SEMAPPS_MOLECULER_NODE_ID;
   delete env.NODEID;
-  // Same fixed identity as the previous implicit single-mode configuration,
-  // through the supported legacy environment override. This is an identity
-  // compatibility fixture, not a claim to run a previous production image.
-  if (legacyIdentity) env.NODEID = 'pod-provider';
+  // Real shell transporter plus file-defined identity is the compatibility
+  // boundary under test. Use an exclusive, unique, synthetic dotenv file and
+  // remove it on teardown; do not overwrite any existing environment file.
+  // Both explicit and legacy forms represent the prior fixed identity.
+  let dotenvPath;
+  if (fileIdentity) {
+    env.NODE_ENV = `p1-fabric-${process.pid}-${Date.now()}-${fileIdentity}`;
+    dotenvPath = path.join(backendDir, `.env.${env.NODE_ENV}.local`);
+    const variable = fileIdentity === 'legacy' ? 'NODEID' : 'SEMAPPS_MOLECULER_NODE_ID';
+    fs.writeFileSync(dotenvPath, `${variable}=pod-provider\n`, { flag: 'wx', mode: 0o600 });
+  }
   const child = spawn(process.execPath, ['scripts/run-moleculer-fabric.js'], {
     cwd: backendDir,
     env,
@@ -203,6 +211,7 @@ function launchSingleProbe(testNamespace, legacyIdentity) {
   });
   return {
     child,
+    dotenvPath,
     get stdout() {
       return stdout;
     },
@@ -304,8 +313,8 @@ async function proveTransportedSingleOverlap() {
     registry: { preferLocal: true, strategy: 'RoundRobin' }
   });
   const probes = [];
-  const launch = legacy => {
-    const probe = launchSingleProbe(testNamespace, legacy);
+  const launch = fileIdentity => {
+    const probe = launchSingleProbe(testNamespace, fileIdentity);
     probes.push(probe);
     return probe;
   };
@@ -324,11 +333,17 @@ async function proveTransportedSingleOverlap() {
   };
   try {
     await caller.start();
-    const old = launch(true);
+    const legacy = launch('legacy');
+    const legacyID = await readSingleStartup(caller, legacy, testNamespace, true);
+    if ((await operatorCall()).servedBy !== legacyID) throw new Error('Operator RPC lost file-defined legacy identity');
+    await stopLauncher(legacy.child, legacy.stderr);
+    if (legacy.child.exitCode !== 0) throw new Error('File-defined legacy broker did not stop gracefully');
+    await waitForSingleNodes(caller, []);
+    const old = launch('explicit');
     const oldID = await readSingleStartup(caller, old, testNamespace, true);
     if ((await operatorCall()).servedBy !== oldID)
       throw new Error('Existing operator RPC could not reach fixed identity');
-    const first = launch(false);
+    const first = launch();
     const firstID = await readSingleStartup(caller, first, testNamespace, false);
     await waitForSingleNodes(caller, [oldID, firstID]);
     const served = [];
@@ -346,7 +361,7 @@ async function proveTransportedSingleOverlap() {
     await waitForSingleNodes(caller, [firstID]);
     if ((await operatorCall()).servedBy !== firstID) throw new Error('Operator RPC lost its service after replacement');
     // Two implicit replacements must not reuse each other's process IDs.
-    const second = launch(false);
+    const second = launch();
     const secondID = await readSingleStartup(caller, second, testNamespace, false);
     if (secondID === firstID) throw new Error('A generated process ID was reused');
     await waitForSingleNodes(caller, [firstID, secondID]);
@@ -361,6 +376,7 @@ async function proveTransportedSingleOverlap() {
           ok: true,
           proof: 'transported-single-process-identity',
           legacyID: oldID,
+          dotenvLegacyAndExplicitIdentity: true,
           generatedIDs: [firstID, secondID],
           oldAndNewRemoteCalls: { legacy: 4, first: 4 },
           gracefulLeaveAndRegistryConvergence: true,
@@ -373,7 +389,15 @@ async function proveTransportedSingleOverlap() {
     );
   } finally {
     await caller.stop().catch(() => undefined);
-    await Promise.all(probes.map(probe => stopLauncher(probe.child, probe.stderr)));
+    await Promise.all(
+      probes.map(async probe => {
+        try {
+          await stopLauncher(probe.child, probe.stderr);
+        } finally {
+          if (probe.dotenvPath) fs.rmSync(probe.dotenvPath, { force: true });
+        }
+      })
+    );
   }
 }
 

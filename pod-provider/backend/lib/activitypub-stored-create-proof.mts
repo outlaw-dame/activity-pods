@@ -410,11 +410,11 @@ export async function observeDisposableCurrentOwnerProofKey(
   return current?{proofKey:current.binding.publicKeyId,publicFingerprint:current.publicFingerprint}:null;
 }
 
-// Disposable send qualification only. Input is the exact durable owner Add
-// from the scoped reader, never an ingress-supplied proof or accepted flag.
-export async function verifyDisposableCurrentStoredOwnerBundle(
-  ctx:ProofContext,{actorUri,account,baseUrl,storedAdd}:{actorUri:string;account:Account;baseUrl:unknown;storedAdd:RecordValue}
-):Promise<{proofKey:string;publicFingerprint:string;createDigest:string;addDigest:string}|null>{
+// One existing current public-key verifier, used for local root bundles
+// and scoped foreign Add/Remove outer maps. It never reads a private key.
+async function verifyDisposableCurrentOwnerMaps(
+  ctx:ProofContext,{actorUri,account,baseUrl,maps}:{actorUri:string;account:Account;baseUrl:unknown;maps:RecordValue[]}
+){
   try{
     const initial=await readDisposableCurrentOwnerProofKey(ctx,{actorUri,account,baseUrl});
     if(!initial)return null;
@@ -422,10 +422,8 @@ export async function verifyDisposableCurrentStoredOwnerBundle(
     const packages=cryptoPackages();
     keyBytes(publicMaterial,packages.base58,[0xed,1],[32]);
     const verifier=await packages.multi.from({'@context':MK,type:'Multikey',id:binding.publicKeyId,controller:actorUri,publicKeyMultibase:publicMaterial});
-    const inner=asRecord(storedAdd.object);
-    if(storedAdd.type!=='Add'||storedAdd.actor!==actorUri||!inner||inner.type!=='Create'||inner.actor!==actorUri)return null;
     const digests:string[]=[];
-    for(const signed of [inner,storedAdd]){
+    for(const signed of maps){
       const {proof:proofValue,...document}=structuredClone(signed),proof=asRecord(proofValue);
       if(!proof||!isDeepStrictEqual(document['@context'],[ACTIVITYSTREAMS,DI])||
         !isDeepStrictEqual(proof['@context'],document['@context'])||proof.type!=='DataIntegrityProof'||
@@ -439,6 +437,74 @@ export async function verifyDisposableCurrentStoredOwnerBundle(
       digests.push(Buffer.from(data.subarray(32)).toString('hex'));
     }
     if(!isDeepStrictEqual(await readDisposableCurrentOwnerProofKey(ctx,{actorUri,account,baseUrl}),initial))return null;
-    return {proofKey:binding.publicKeyId,publicFingerprint,createDigest:digests[0]!,addDigest:digests[1]!};
+    return {proofKey:binding.publicKeyId,publicFingerprint,digests};
+  }catch{return null;}
+}
+
+// Disposable send qualification only. Input is the exact durable owner Add
+// from the scoped reader, never an ingress-supplied proof or accepted flag.
+export async function verifyDisposableCurrentStoredOwnerBundle(
+  ctx:ProofContext,{actorUri,account,baseUrl,storedAdd}:{actorUri:string;account:Account;baseUrl:unknown;storedAdd:RecordValue}
+):Promise<{proofKey:string;publicFingerprint:string;createDigest:string;addDigest:string}|null>{
+  const inner=asRecord(storedAdd.object);
+  if(storedAdd.type!=='Add'||storedAdd.actor!==actorUri||!inner||inner.type!=='Create'||inner.actor!==actorUri)return null;
+  const result=await verifyDisposableCurrentOwnerMaps(ctx,{actorUri,account,baseUrl,maps:[inner,storedAdd]});
+  return result?{proofKey:result.proofKey,publicFingerprint:result.publicFingerprint,createDigest:result.digests[0]!,addDigest:result.digests[1]!}:null;
+}
+
+/** The inner foreign author is checked by the independent remote JCS
+ * verifier. Verify only the owner-signed outer Add or scoped Remove here. */
+async function verifyDisposableCurrentOwnerManagedActivity(
+  ctx:ProofContext,{actorUri,account,baseUrl,storedAdd,expectedType}:{actorUri:string;account:Account;baseUrl:unknown;storedAdd:RecordValue;expectedType:'Add'|'Remove'}
+){
+  if(storedAdd.type!==expectedType||storedAdd.actor!==actorUri)return null;
+  const result=await verifyDisposableCurrentOwnerMaps(ctx,{actorUri,account,baseUrl,maps:[storedAdd]});
+  return result?{proofKey:result.proofKey,publicFingerprint:result.publicFingerprint,addDigest:result.digests[0]!}:null;
+}
+
+export async function verifyDisposableCurrentOwnerAdd(ctx:ProofContext,input:{actorUri:string;account:Account;baseUrl:unknown;storedAdd:RecordValue}){
+  return verifyDisposableCurrentOwnerManagedActivity(ctx,{...input,expectedType:'Add'});
+}
+export async function verifyDisposableCurrentOwnerRemove(ctx:ProofContext,input:{actorUri:string;account:Account;baseUrl:unknown;storedRemove:RecordValue}){
+  return verifyDisposableCurrentOwnerManagedActivity(ctx,{actorUri:input.actorUri,account:input.account,baseUrl:input.baseUrl,storedAdd:input.storedRemove,expectedType:'Remove'});
+}
+
+// Inactive end-to-end local owner Add receipt qualification. The real remote
+// author proof is independently verified by the provider before any owner key
+// read, and the original inner Create is never re-signed by the owner.
+export async function qualifyDisposableManagedForeignCreate(
+  ctx:Parameters<typeof readReviewedManagedBirthForProof>[0],
+  input:import('./activitypub-managed-birth-reservation.mts').DisposableManagedForeignInput,
+  reader:Parameters<typeof import('./activitypub-managed-original-proof.mts').verifyProviderPublishedManagedOriginalCreate>[1]
+){
+  try{
+    const {prepareDisposableManagedForeignAdmission,confirmDisposableManagedForeignScope,disposableManagedForeignUnsignedAdd,commitDisposableManagedForeignAdmission}
+      =await import('./activitypub-managed-birth-reservation.mts');
+    const prepared=await prepareDisposableManagedForeignAdmission(ctx,input,reader);
+    if(!prepared)return null;
+    const {candidate,existing}=prepared,{ids}=candidate;
+    if(existing)return {status:'existing',receiptId:candidate.identity.receiptId,addId:candidate.identity.addId,raw:existing.raw,sha:existing.sha};
+    const account={webId:ids.owner,username:ids.dataset,group:false};
+    const signed=await signWithCurrentOwnerKey(ctx,ids.owner,account,input.baseUrl,
+      disposableManagedForeignUnsignedAdd(candidate,new Date().toISOString()),()=>confirmDisposableManagedForeignScope(ctx,candidate));
+    return commitDisposableManagedForeignAdmission(ctx,candidate,signed);
+  }catch{return null;}
+}
+
+// Direct native owner, exact persisted historic membership; no foreign
+// Delete or caller-supplied signer/wrapper. No runtime route/event.
+export async function qualifyDisposableManagedScopedRemove(
+  ctx:Parameters<typeof readReviewedManagedBirthForProof>[0],
+  input:import('./activitypub-managed-birth-reservation.mts').DisposableManagedRemoveInput,baseUrl:unknown
+){
+  try{
+    const {prepareDisposableManagedRemove,confirmDisposableManagedRemove,disposableManagedUnsignedScopedRemove,commitDisposableManagedRemove}
+      =await import('./activitypub-managed-birth-reservation.mts');
+    const prepared=await prepareDisposableManagedRemove(ctx,input,baseUrl);if(!prepared)return null;
+    const {candidate,existing}=prepared,{ids}=candidate.stored.candidate;
+    if(existing)return {status:'existing',removeId:candidate.removeId,raw:existing.raw,sha:existing.sha};
+    const signed=await signWithCurrentOwnerKey(ctx,ids.owner,{webId:ids.owner,username:ids.dataset,group:false},baseUrl,
+      disposableManagedUnsignedScopedRemove(candidate,new Date().toISOString()),()=>confirmDisposableManagedRemove(ctx,candidate));
+    return commitDisposableManagedRemove(ctx,candidate,signed);
   }catch{return null;}
 }

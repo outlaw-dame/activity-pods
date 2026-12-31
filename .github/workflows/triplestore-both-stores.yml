@@ -25,6 +25,8 @@ on:
       - 'pod-provider/backend/scripts/proof-managed-birth-store.mts'
       - 'pod-provider/backend/scripts/proof-managed-provider-materialization.mts'
       - 'pod-provider/backend/scripts/proof-managed-birth-delivery.mts'
+      - 'pod-provider/backend/scripts/proof-managed-foreign-admission.mts'
+      - 'pod-provider/backend/lib/activitypub-managed-original-proof.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
       - 'pod-provider/backend/tests/fixtures/w3c-multikey-v1-context.json'
       - 'pod-provider/backend/tests/fixtures/managed-sidecar-transport-proof.ts.fixture'
@@ -279,6 +281,46 @@ jobs:
           MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
           MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
           MANAGED_SIDECAR_PROOF_DIR: ${{ matrix.store == 'oxigraph' && format('{0}/managed-sidecar-fixture/fedify-sidecar', github.workspace) || '' }}
+        run: node scripts/proof-managed-provider-materialization.mts verify
+
+      # The ordinary HTTP-owner birth/transport fixtures above are complete
+      # before this separate disposable dataset is recreated with canonical
+      # HTTPS owner identifiers. No actual hosted accounts or network route.
+      - name: Actual independently verified foreign Add and scoped owner Remove CAS
+        env:
+          NODE_ENV: test
+          PAPER_LOCAL_POD_DATA_PASSWORD: ${{ env.STORE_PASSWORD }}
+          SEMAPPS_HOME_URL: https://managed-provider.example/
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
+          APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-foreign-birth.json
+          MANAGED_FOREIGN_EVIDENCE: ${{ runner.temp }}/managed-foreign-membership.json
+        run: node scripts/proof-managed-provider-materialization.mts
+
+      - name: Replace store retaining only data after managed membership mutation
+        env:
+          IMAGE: ${{ matrix.image }}
+          DATA_PATH: ${{ matrix.dataPath }}
+        run: |
+          set -euo pipefail
+          docker rm -f store
+          docker run --detach --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+            -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
+          FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+
+      - name: Verify exact current membership page, original Add and scoped Remove after replacement
+        env:
+          NODE_ENV: test
+          PAPER_LOCAL_POD_DATA_PASSWORD: ${{ env.STORE_PASSWORD }}
+          SEMAPPS_HOME_URL: https://managed-provider.example/
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
+          APODS_MANAGED_REMOTE_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-foreign-birth.json
+          MANAGED_FOREIGN_EVIDENCE: ${{ runner.temp }}/managed-foreign-membership.json
         run: node scripts/proof-managed-provider-materialization.mts verify
 
       - name: Store logs on failure

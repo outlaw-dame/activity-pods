@@ -46,6 +46,8 @@ import { sameIri } from '../../lib/actor-binding.mts';
 import { cannotDisable, countOpenIncidents } from '../../lib/provider-pods.mts';
 import { readProviderStatus } from '../../lib/provider-status.mts';
 import { providerInvitationRedis } from '../../utils/provider-invitations.mts';
+import { RedisLockUnavailableError, withRedisLock } from '../../utils/redis-lock.mts';
+import type { LockRedis } from '../../utils/redis-lock.mts';
 import { podCreationDates } from '../../lib/pod-created-at.mts';
 import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
@@ -769,6 +771,8 @@ const READ_FEEDS = 'read:feeds';
 const WRITE_FEEDS = 'write:feeds';
 const MAY_READ_FEEDS = [READ_FEEDS, 'read:moderation'];
 const MAY_WRITE_FEEDS = [WRITE_FEEDS, 'write:moderation'];
+/** What a request to make or change one of the owner's own feeds may give (lib/custom-feeds.mts). */
+const OWN_FEED_FIELDS = ['name', 'description', 'onHome', 'include', 'exclude'];
 
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
@@ -819,6 +823,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
   _followedHashtagsChains?: Map<string, Promise<unknown>>;
   _featuredHashtagsChains?: Map<string, Promise<unknown>>;
+  _followedTagsSyncChains?: Map<string, Promise<unknown>>;
   _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
 type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
@@ -1329,6 +1334,11 @@ export const UserSettingsApiService = {
           'PUT /hashtags/featured': 'user-settings-api.updateFeaturedHashtags',
           'GET /feeds/saved': 'user-settings-api.listSavedFeeds',
           'POST /feeds/saved': 'user-settings-api.updateSavedFeed',
+          'GET /feeds/mine': 'user-settings-api.listOwnFeeds',
+          'POST /feeds/mine': 'user-settings-api.createOwnFeed',
+          'GET /feeds/mine/:id': 'user-settings-api.getOwnFeed',
+          'PATCH /feeds/mine/:id': 'user-settings-api.updateOwnFeed',
+          'DELETE /feeds/mine/:id': 'user-settings-api.removeOwnFeed',
           'GET /app-consents': 'user-settings-api.listAppConsents',
           'POST /app-consents': 'user-settings-api.createAppConsent',
           // OIDC app-facing moderation filters API (delegated access via app-consents)
@@ -4169,6 +4179,41 @@ export const UserSettingsApiService = {
       };
     },
 
+    // The feeds the owner made (services/custom-feeds.service.mts), for the owner or an app they let read or change
+    // their feeds.
+
+    async listOwnFeeds(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnFeeds(ctx, MAY_READ_FEEDS, 'listMine', {});
+    },
+
+    async getOwnFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnFeeds(ctx, MAY_READ_FEEDS, 'getMine', { id: ctx.params.id });
+    },
+
+    async createOwnFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnFeeds(ctx, MAY_WRITE_FEEDS, 'createFeed', this.listRequestFields(ctx.params, OWN_FEED_FIELDS));
+    },
+
+    async updateOwnFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnFeeds(ctx, MAY_WRITE_FEEDS, 'updateFeed', {
+        ...this.listRequestFields(ctx.params, OWN_FEED_FIELDS),
+        id: ctx.params.id
+      });
+    },
+
+    async removeOwnFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnFeeds(ctx, MAY_WRITE_FEEDS, 'removeFeed', { id: ctx.params.id });
+    },
+
+    /** Internal (custom-feeds): the hashtags of this person's feeds changed, so the sidecar is told their list again. */
+    syncFollowedTags: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+        this.syncFollowedTagsToSidecar(String(ctx.params.webId));
+      }
+    },
+
     /**
      * Followed hashtags are one entry of the owner's preferences, so an app reaches them with the scopes that open the
      * preferences (/apps/moderation/preferences): read:moderation to read, write:moderation to change. They are always
@@ -5120,6 +5165,18 @@ export const UserSettingsApiService = {
       params: JsonObject
     ) {
       return ctx.call(`moderation-lists.${action}`, params, { meta: { webId: delegated.ownerWebId } });
+    },
+
+    /** A custom-feeds action, run as the owner, for a caller that holds one of these permissions. */
+    async callOwnFeeds(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      permissions: string[],
+      action: string,
+      params: JsonObject
+    ) {
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, permissions);
+      return ctx.call(`custom-feeds.${action}`, params, { meta: { webId: ownerWebId } });
     },
 
     /** Whether a subscription entry names this list (as typed, or in its canonical form). */
@@ -8965,7 +9022,7 @@ export const UserSettingsApiService = {
           webId
         });
         await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
-        this.syncFollowedTagsToSidecar(webId, nextHashtags);
+        this.syncFollowedTagsToSidecar(webId);
         return nextHashtags;
       }
 
@@ -8973,7 +9030,7 @@ export const UserSettingsApiService = {
         category: HASHTAG_FOLLOWS_PREF_CATEGORY,
         value: encodePreferenceObject(value)
       });
-      this.syncFollowedTagsToSidecar(webId, nextHashtags);
+      this.syncFollowedTagsToSidecar(webId);
       return nextHashtags;
     },
 
@@ -9053,31 +9110,62 @@ export const UserSettingsApiService = {
     },
 
     /**
-     * Tells the sidecar this person's whole followed-tag list, so it follows a fedi.buzz tag relay for each
-     * followed tag and takes in ATProto posts with them. Runs in the background and never fails the save:
-     * the list is sent whole each time, so the next change sets it right.
+     * Tells the sidecar this person's whole followed-tag list, with the hashtags of the feeds they made, so it follows
+     * a fedi.buzz tag relay for each tag and takes in ATProto posts with them. Runs in the background and never fails
+     * the save: the list is sent whole each time, so the next change sets it right.
      */
-    syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string, hashtags: FollowedHashtag[]) {
+    syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string) {
       const { followedTagsSidecarUrl, followedTagsSidecarToken, followedTagsSidecarSync } = this.settings;
       if (!followedTagsSidecarSync || !followedTagsSidecarUrl || !followedTagsSidecarToken) return;
-      const tags = [...new Set(hashtags.map(item => String(item.tag || '').toLowerCase()).filter(Boolean))];
-      const send = () =>
-        fetch(`${followedTagsSidecarUrl}/internal/followed-tags`, {
+      const send = () => this.sendFollowedTags(webId);
+      if (!this._followedTagsSyncChains) this._followedTagsSyncChains = new Map();
+      runInChain(this._followedTagsSyncChains, webId, () =>
+        send().catch(() => new Promise(resolve => setTimeout(resolve, 1000)).then(send))
+      ).catch((error: unknown) => {
+        this.logger.warn('[hashtag-follows] Could not tell the sidecar the followed tags', {
+          error: error instanceof Error ? error.message : String(error)
+        });
+      });
+    },
+
+    followedTagsLockRedis(): Promise<LockRedis> {
+      return providerInvitationRedis();
+    },
+
+    /**
+     * Reads the list as it is now and sends it, one at a time for each person on all the provider's cells: whichever
+     * is sent last was read last, so an older list never replaces a newer one. Without the lock store it is sent all
+     * the same.
+     */
+    async sendFollowedTags(this: UserSettingsApiServiceThis, webId: string): Promise<void> {
+      const { followedTagsSidecarUrl, followedTagsSidecarToken } = this.settings;
+      const caller: UserSettingsCaller = {
+        meta: { webId },
+        call: <T,>(...args: Parameters<CallAction>) => this.broker.call<T>(...args)
+      };
+      const send = async () => {
+        const [followed, ofFeeds] = await Promise.all([
+          this.getFollowedHashtags(caller, webId),
+          this.broker.call<string[]>('custom-feeds.tagsOf', { webId })
+        ]);
+        const tags = followed.map(item => String(item.tag || '').toLowerCase()).filter(Boolean);
+        const response = await fetch(`${followedTagsSidecarUrl}/internal/followed-tags`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${followedTagsSidecarToken}` },
-          body: JSON.stringify({ webId, tags }),
+          body: JSON.stringify({ webId, tags: [...new Set([...tags, ...ofFeeds])] }),
           signal: AbortSignal.timeout(5000)
-        }).then(response => {
-          if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
         });
-      Promise.resolve()
-        .then(send)
-        .catch(() => new Promise(resolve => setTimeout(resolve, 1000)).then(send))
-        .catch((error: unknown) => {
-          this.logger.warn('[hashtag-follows] Could not tell the sidecar the followed tags', {
-            error: error instanceof Error ? error.message : String(error)
-          });
+        if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+      };
+      try {
+        await withRedisLock(() => this.followedTagsLockRedis(), webId, send, {
+          waitMs: 15_000,
+          prefix: 'apods:followed-tags-lock:'
         });
+      } catch (error) {
+        if (!(error instanceof RedisLockUnavailableError)) throw error;
+        await send();
+      }
     },
 
     async upsertFollowedHashtag(

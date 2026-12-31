@@ -26,7 +26,9 @@ describe('user-settings hashtag follows', () => {
         info: jest.fn(),
         error: jest.fn()
       },
-      ...serviceDefinition.methods
+      ...serviceDefinition.methods,
+      followedTagsLockRedis: async () => ({ eval: async () => 1 }),
+      broker: { call: jest.fn() }
     };
 
     let preferenceResource: PreferenceResource | null = null;
@@ -129,6 +131,8 @@ describe('user-settings hashtag follows', () => {
     service.settings.followedTagsSidecarUrl = 'http://sidecar:8080';
     service.settings.followedTagsSidecarToken = 'secret';
     service.settings.followedTagsSidecarSync = true;
+    // With the hashtags of the feeds the person made, which don't become followed ones.
+    service.broker.call.mockResolvedValue(['nier', 'ai']);
     fetch.mockReset();
     fetch.mockResolvedValue({ ok: true, status: 200 });
 
@@ -142,8 +146,14 @@ describe('user-settings hashtag follows', () => {
     expect(init).toMatchObject({ method: 'PUT', headers: { authorization: 'Bearer secret' } });
     expect(JSON.parse(init.body)).toEqual({
       webId: 'http://localhost:3000/alice/profile/card#me',
-      tags: ['ai', 'artificialintelligence']
+      tags: ['ai', 'artificialintelligence', 'nier']
     });
+    expect(service.broker.call).toHaveBeenCalledWith('custom-feeds.tagsOf', {
+      webId: 'http://localhost:3000/alice/profile/card#me'
+    });
+    ctx.params = {};
+    const { data } = await serviceDefinition.actions.listFollowedHashtags.call(service, ctx);
+    expect(data.hashtags.map((item: FollowedHashtag) => item.tag)).toEqual(['ai', 'artificialintelligence']);
 
     // A sidecar that is down costs one retry and a log line, never the person's change.
     fetch.mockReset();
@@ -153,6 +163,50 @@ describe('user-settings hashtag follows', () => {
     await new Promise(resolve => setTimeout(resolve, 1100));
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(service.logger.warn).toHaveBeenCalled();
+  });
+
+  test('two servers of the provider send one person one after the other, and the last sent is the newest', async () => {
+    const webId = 'http://localhost:3000/alice/profile/card#me';
+    let holder: unknown = null;
+    const redis = {
+      eval: async (script: string, _keys: number, _key: string, token: string) => {
+        if (script.includes("'NX'")) return holder ? 0 : ((holder = token), 1);
+        if (script.includes("'DEL'") && holder === token) holder = null;
+        return 1;
+      }
+    };
+    let ofFeeds = ['old'];
+    const [one, other] = [createServiceContext(), createServiceContext()].map(({ service }) => {
+      Object.assign(service.settings, {
+        followedTagsSidecarUrl: 'http://sidecar:8080',
+        followedTagsSidecarToken: 'secret',
+        followedTagsSidecarSync: true
+      });
+      service.followedTagsLockRedis = async () => redis;
+      service.broker.call.mockImplementation(async () => ofFeeds);
+      return service;
+    });
+    const arrived: string[][] = [];
+    fetch.mockReset();
+    // The first list takes long to arrive.
+    fetch.mockImplementation(async (_url: string, init: { body: string }) => {
+      await new Promise(resolve => setTimeout(resolve, fetch.mock.calls.length === 1 ? 150 : 0));
+      arrived.push(JSON.parse(init.body).tags);
+      return { ok: true, status: 200 };
+    });
+
+    const first = one.sendFollowedTags(webId);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    ofFeeds = ['new'];
+    await Promise.all([first, other.sendFollowedTags(webId)]);
+    expect(arrived).toEqual([['old'], ['new']]);
+
+    // Without the lock store the list still goes out.
+    one.followedTagsLockRedis = async () => {
+      throw new Error('down');
+    };
+    await one.sendFollowedTags(webId);
+    expect(arrived).toHaveLength(3);
   });
 
   test('rejects oversized hashtag import payloads', async () => {

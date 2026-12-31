@@ -828,11 +828,11 @@ export default {
         'Peut enregistrer des réglages propres à une application, sans effet sur les règles communes de votre Pod',
       read_trust: 'Lire les sources de confiance',
       read_trust_help: 'Peut lire vos listes de modération de confiance et vos listes externes',
-      read_feeds: 'Lire les fils épinglés',
-      read_feeds_help: 'Peut voir les fils que vous avez enregistrés et épinglés',
-      write_feeds: 'Épingler des fils',
+      read_feeds: 'Lire vos fils',
+      read_feeds_help: 'Peut voir les fils que vous avez enregistrés, épinglés et créés, y compris les fils privés',
+      write_feeds: 'Modifier vos fils',
       write_feeds_help:
-        'Peut enregistrer, épingler, désépingler et supprimer des fils pour vous. Les applications Bluesky de votre compte affichent les mêmes fils épinglés',
+        'Peut enregistrer, épingler, désépingler et retirer des fils pour vous, et créer, modifier et supprimer les vôtres. Les applications Bluesky de votre compte affichent les mêmes fils épinglés',
       read_chat: 'Lire les discussions chiffrées',
       read_chat_help:
         'Peut récupérer vos discussions chiffrées et leur historique pour les déchiffrer sur votre appareil. Votre Pod ne garde que des copies verrouillées : il voit qui a écrit à qui et quand, jamais ce qui a été dit',

@@ -115,7 +115,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Captions (services/app-captions-api.service.mts): each request runs a speech model.
   captions_make: { windowSec: 3_600, max: 40 }, // 40 files / user / hour
   // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.
-  stories_post: { windowSec: 3_600, max: 60 } // 60 stories / user / hour
+  stories_post: { windowSec: 3_600, max: 60 }, // 60 stories / user / hour
+  // Private feeds (services/custom-feeds.service.mts): each change writes one feed.
+  custom_feed_write: { windowSec: 3_600, max: 300 } // 300 feed changes / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

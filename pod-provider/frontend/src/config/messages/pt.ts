@@ -815,11 +815,11 @@ export default {
       app_overrides_help: 'Pode guardar ajustes próprios que não afetam as regras compartilhadas do Pod',
       read_trust: 'Ler as fontes de confiança',
       read_trust_help: 'Pode ler seus pacotes de moderação confiáveis e listas externas',
-      read_feeds: 'Ler os feeds fixados',
-      read_feeds_help: 'Pode ver os feeds que você salvou e fixou',
-      write_feeds: 'Fixar feeds',
+      read_feeds: 'Ler os seus feeds',
+      read_feeds_help: 'Pode ver os feeds que você salvou, fixou e criou, inclusive os privados',
+      write_feeds: 'Alterar os seus feeds',
       write_feeds_help:
-        'Pode salvar, fixar, desafixar e remover feeds por você. Os aplicativos de Bluesky da sua conta mostram os mesmos feeds fixados',
+        'Pode salvar, fixar, desafixar e remover feeds por você, e criar, alterar e excluir os seus. Os aplicativos de Bluesky da sua conta mostram os mesmos feeds fixados',
       read_chat: 'Ler conversas criptografadas',
       read_chat_help:
         'Pode buscar suas conversas criptografadas e o histórico delas para decifrar no seu dispositivo. Seu Pod guarda apenas cópias trancadas: ele vê quem escreveu para quem e quando, nunca o que foi dito',

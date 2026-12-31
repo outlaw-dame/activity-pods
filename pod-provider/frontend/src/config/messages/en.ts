@@ -803,11 +803,11 @@ export default {
       app_overrides_help: 'Can store per-app settings that do not affect shared pod policy',
       read_trust: 'Read trust sources',
       read_trust_help: 'Can read your trusted moderation packs and external lists',
-      read_feeds: 'Read pinned feeds',
-      read_feeds_help: 'Can see the feeds you saved and pinned',
-      write_feeds: 'Pin feeds',
+      read_feeds: 'Read your feeds',
+      read_feeds_help: 'Can see the feeds you saved, pinned and made, private ones included',
+      write_feeds: 'Change your feeds',
       write_feeds_help:
-        'Can save, pin, unpin and remove feeds for you. Bluesky apps on your account show the same pins',
+        'Can save, pin, unpin and remove feeds for you, and make, change and delete your own. Bluesky apps on your account show the same pins',
       read_chat: 'Read encrypted chats',
       read_chat_help:
         'Can fetch your encrypted chats and their history to decrypt on your device. Your Pod holds only locked copies, so it sees who wrote to whom and when, never what was said',

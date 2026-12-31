@@ -199,7 +199,7 @@ describe('taking a repository in', () => {
       expectedBlobs: 1
     });
     expect(await here.writer.listRecordBlobs({ did })).toEqual({
-      blobs: [{ cid: PICTURE, recordUri: `at://${did}/${POST}/second` }]
+      blobs: [{ cid: PICTURE, recordUris: [`at://${did}/${POST}/second`] }]
     });
   });
 

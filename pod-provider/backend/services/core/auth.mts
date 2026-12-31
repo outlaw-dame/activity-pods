@@ -10,7 +10,7 @@ import { consumeCoordinatedSignup } from '../utils/atproto-account-coordinator-c
 import type { CoordinatorAdmission } from '../utils/atproto-account-coordinator-client.mts';
 import type { DatasetTicket } from '../utils/atproto-dataset-admin-delegation.mts';
 import { provisionSignupIdentity } from '../utils/signup-identity-provisioning.mts';
-import type { SignupIdentityContext, SignupIdentityService } from '../utils/signup-identity-provisioning.mts';
+import type { SignupIdentityContext, SignupIdentityService, SignupMoveIn } from '../utils/signup-identity-provisioning.mts';
 import { waitForControlledContainer } from '../utils/fast-container-wait.mts';
 import paperReleaseMode from '../../utils/paper-release-mode.mts';
 import {
@@ -55,6 +55,7 @@ interface SignupParams {
   datasetAdminTicket?: DatasetTicket;
   accountCoordinatorAdmission?: CoordinatorAdmission;
   invitationCode?: unknown;
+  moveInTicket?: unknown;
   [key: string]: unknown;
 }
 /** How far a signup got: the username of the account it created, once there is one. */
@@ -137,7 +138,7 @@ async function settleInvitation(
  * hosted staging, holding a reserved invitation use. Runs with the auth
  * service as this.
  */
-async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: SignupProgress = {}) {
+async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: SignupProgress = {}, moveIn?: SignupMoveIn) {
   // A signed dataset ticket is an operation-scoped bearer capability.
   // Never include it in rest: rest becomes account profile data,
   // WebID attributes and the auth.registered event payload.
@@ -241,8 +242,28 @@ async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: Signup
   progress.accountUsername = accountData?.username ?? username;
 
   return provisionSignupIdentity.call(this, ctx, {
-    accountData: accountData as NonNullable<typeof accountData>, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
+    accountData: accountData as NonNullable<typeof accountData>, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup,
+    ...(moveIn ? { moveIn } : {})
   });
+}
+
+/**
+ * The signup of someone who brings their ATProto account along: the ticket of their sign-in at the old server
+ * (services/core/atproto-move-in.service.mts) is used up by it, and comes back when it leaves no account behind.
+ */
+async function signupWithTicket(this: AuthThis, ctx: AuthContext, ticket: unknown, progress: SignupProgress = {}) {
+  if (ticket === undefined || ticket === null || ticket === '') return admittedSignup.call(this, ctx, progress);
+  const { did, keepHandle } = await ctx.call('atproto-move-in.takeTicket', { ticket }) as Omit<SignupMoveIn, 'ticket'>;
+  try {
+    return await admittedSignup.call(this, ctx, progress, { ticket: ticket as string, did, keepHandle });
+  } catch (error) {
+    if (await failedSignupLeftAccount(ctx, error, progress) === false) {
+      await ctx.call('atproto-move-in.returnTicket', { ticket }).catch(() => {
+        this.logger.warn('[Auth] A move-in ticket could not be given back after a failed signup');
+      });
+    }
+    throw error;
+  }
 }
 
 export const AuthService = {
@@ -372,9 +393,10 @@ export const AuthService = {
       // unexpired, unrevoked invitation is reserved before anything else runs,
       // counted once the account exists (or is kept for reconciliation), and
       // freed when the signup leaves no account behind.
-      const { invitationCode, ...signupParams } = (ctx.params || {}) as SignupParams;
+      // The same goes for the ticket of an account that moves in.
+      const { invitationCode, moveInTicket, ...signupParams } = (ctx.params || {}) as SignupParams;
       ctx.params = signupParams;
-      if (!signupInvitationRequired()) return admittedSignup.call(this, ctx);
+      if (!signupInvitationRequired()) return signupWithTicket.call(this, ctx, moveInTicket);
       const redeemer = createInvitationRedeemer({
         redis: this.invitationRedis || providerInvitationRedis,
         lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code }) as ReturnType<InvitationLookup>,
@@ -387,7 +409,7 @@ export const AuthService = {
       const progress: SignupProgress = {};
       let result: Awaited<ReturnType<typeof admittedSignup>>;
       try {
-        result = await admittedSignup.call(this, ctx, progress);
+        result = await signupWithTicket.call(this, ctx, moveInTicket, progress);
       } catch (error) {
         await settleInvitation(this, ctx, redeemer, reservation, await failedSignupLeftAccount(ctx, error, progress));
         throw error;

@@ -1,0 +1,38 @@
+name: Moving in from Bluesky's server
+
+# An account signs in on Bluesky's own server software and moves in (tests/live-pds/move-in.live.mts). Everything runs
+# on this runner: no real account, server or directory is touched.
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/lib/atproto-move-in*.mts'
+      - 'pod-provider/backend/lib/atproto-oauth-client.mts'
+      - 'pod-provider/backend/lib/atproto-plc-log.mts'
+      - 'pod-provider/backend/tests/live-pds/**'
+      - '.github/workflows/move-in-live.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: move-in-live-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  move-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the backend's libraries, without lifecycle scripts
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Install Bluesky's server
+        run: npm ci --prefix pod-provider/backend/tests/live-pds --no-audit --no-fund
+      - name: Move an account in
+        run: node --test pod-provider/backend/tests/live-pds/move-in.live.mts

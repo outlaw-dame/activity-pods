@@ -15,7 +15,7 @@
  *   An account that moves in from another server (repo-import.mts):
  *   POST /internal/atproto/repo/importRepo      ?did[&signingKey]   body application/vnd.ipld.car, streamed   {did, cid, rev, records}
  *   GET  /internal/atproto/repo/getImportState  ?did   the repository's part of checkAccountStatus
- *   GET  /internal/atproto/repo/listRecordBlobs ?did[&limit&cursor]   {blobs: [{cid, recordUri}], cursor?}
+ *   GET  /internal/atproto/repo/listRecordBlobs ?did[&limit&cursor]   {blobs: [{cid, recordUris}], cursor?}
  *   Permissioned spaces, member side (space-repo.mts; read methods take &acceptSignature and answer macHeaders):
  *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes, allowBlobs?}   {commit, results}
  *   POST /internal/atproto/repo/spaceClearRecords  JSON {did, space, keep?}    {commit} (commit null: nothing deleted)

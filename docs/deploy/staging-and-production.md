@@ -248,7 +248,24 @@ language has two, to and from English.
 Oxigraph is the default store. A provider still on Fuseki moves its Pods with the backend's triplestore mirror
 (`pod-provider/backend/mixins/triplestore-mirror.js`): Oxigraph runs beside Fuseki, Fuseki keeps serving every
 request, and the mirror does the rest. Staging went this way: Oxigraph became the main store on Dec 14 and
-Fuseki was removed on Dec 17. The mirror also runs the other way, Oxigraph to Fuseki, which CI proves.
+Fuseki was removed on Dec 17. The supported reverse mirror proof separates configured graceful shutdown from crash recovery.
+The exact vendor 3.17 image uses a PID 1 shell supervising Java without forwarding TERM. A 30-second Docker stop
+can fall through to SIGKILL; CI observed an incomplete TDB2 journal and a target that could no longer start
+(run 52961316872). Do not interpret that event as a graceful stop or retry it as a transient CI error.
+
+The disposable reverse-direction proof explicitly loads a test-only Jetty configuration with its JVM stop hook and
+bounded grace enabled, signals the actual Java PID, checks connector and webapp shutdown, and checks all original
+traffic and persistence assertions. This qualifies **only that configured variant**, not the stock vendor entrypoint
+or any deployed container. If Fuseki is used again, separately qualify the real deployment's signal forwarding,
+Jetty shutdown configuration and termination grace before relying on same-volume graceful restart.
+
+The separate stock-image forced-outage proof retains the stopped target and its original volume, creates a distinct
+empty target, and rebuilds from the unchanged authoritative primary while primary traffic continues. If the mirror
+crashes or its journal is corrupt, keep it isolated, retain the original volume for investigation, and do not repair,
+truncate, or promote it in place. Stop the previous single mirror broker before replacing the target, since the
+distinct-store probe and synced-dataset state are process-local. Start a fresh broker against the distinct target,
+force a full mirror copy and independently compare all primary and target datasets (including deletions and new
+datasets) before any rollback/promotion. Retain authority on the healthy primary until that qualification passes.
 
 - when the backend starts, it copies every Pod (and the `settings` dataset) to Oxigraph, two at a time, while
   Fuseki keeps serving; each copy is read back and compared quad for quad, and logged as a

@@ -308,10 +308,32 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
   }
   let scopes = 0;
   const rootScope: Scope = { id: scopes++, context: doc['@context'] };
-  const scopeOf = (node: JsonRecord, parent: Scope): Scope =>
-    node !== doc && '@context' in node
-      ? { id: scopes++, context: [...arrayOf(parent.context), ...arrayOf(node['@context'])] }
-      : parent;
+  const extend = (parent: Scope, added: unknown[]): Scope =>
+    added.length > 0 ? { id: scopes++, context: [...arrayOf(parent.context), ...added] } : parent;
+  // A scoped context written inline in a term definition ({ object: { '@id': 'as:object', '@context': {...} } }):
+  // the last inline definition of the term wins. Contexts loaded by URL are not inspected; a server that redefines
+  // its own types through one could just as well hand its data to the app without the owner's signature.
+  const scopedContextOf = (scope: Scope, term: string): unknown[] => {
+    for (const context of [...arrayOf(scope.context)].reverse()) {
+      if (!isNode(context) || !(term in context)) continue;
+      const definition = context[term];
+      return isNode(definition) && '@context' in definition ? arrayOf(definition['@context']) : [];
+    }
+    return [];
+  };
+  /** The context a node reached through `key` is read in: the property's scoped context, then the node's own. */
+  const scopeOf = (node: JsonRecord, parent: Scope, key?: string): Scope => {
+    const viaProperty = key ? extend(parent, scopedContextOf(parent, key)) : parent;
+    return node !== doc && '@context' in node ? extend(viaProperty, arrayOf(node['@context'])) : viaProperty;
+  };
+  /** The context a node's own properties are read in: its scope, then the scoped contexts of its type terms. */
+  const innerScopeOf = (node: JsonRecord, scope: Scope): Scope =>
+    extend(
+      scope,
+      (nodeTypes(node) as unknown[])
+        .filter((t): t is string => typeof t === 'string')
+        .flatMap((t: string) => scopedContextOf(scope, t))
+    );
   const expanded = new Map<string, unknown[]>();
   const expand = async (types: unknown[], scope: Scope) => {
     const key = scope.id + ' ' + JSON.stringify(types);
@@ -345,12 +367,12 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
   const asReference = (node: JsonRecord): unknown => (isBareReference(node) ? node : toReference(node));
 
   /** One embedded node: kept (and walked if it frames content), or reduced to a reference, or undefined. */
-  const limitNode = async (node: JsonRecord, scope: Scope, depth: number): Promise<unknown> => {
+  const limitNode = async (node: JsonRecord, scope: Scope, depth: number, key: string): Promise<unknown> => {
     if (depth >= MAX_PROXY_READ_DEPTH || nodeTypes(node).length === 0) return asReference(node);
-    const nodeScope = scopeOf(node, scope);
+    const nodeScope = scopeOf(node, scope, key);
     const { allowed, walk } = await classify(node, nodeScope);
     if (!allowed) return toReference(node);
-    if (walk) await walkFrame(node, nodeScope, depth + 1);
+    if (walk) await walkFrame(node, innerScopeOf(node, nodeScope), depth + 1);
     return node;
   };
   const limitValue = async (value: unknown, scope: Scope, depth: number, key: string): Promise<unknown> => {
@@ -373,7 +395,7 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
       // hold one (contentMap, nameMap, summaryMap): elsewhere an object whose keys look like language tags
       // ({ url: ... }) is a node like any other.
       if (LANGUAGE_MAP_KEYS.has(key) && isLanguageMap(value)) return value;
-      return limitNode(value, scope, depth);
+      return limitNode(value, scope, depth, key);
     }
     return value;
   };
@@ -398,7 +420,7 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
       const nodeScope = scopeOf(node, rootScope);
       const { allowed, walk } = await classify(node, nodeScope);
       if (!allowed) continue;
-      if (walk) await walkFrame(node, nodeScope, 0);
+      if (walk) await walkFrame(node, innerScopeOf(node, nodeScope), 0);
       kept.push(node);
     }
     if (!kept.some(node => isNode(node) && nodeTypes(node).length > 0)) {
@@ -421,7 +443,7 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
       `The type of the resource being fetched (${(await expand(nodeTypes(doc), rootScope)).join(', ')}) is not authorized`
     );
   }
-  if (walk) await walkFrame(doc, rootScope, 0);
+  if (walk) await walkFrame(doc, innerScopeOf(doc, rootScope), 0);
   return doc;
 };
 

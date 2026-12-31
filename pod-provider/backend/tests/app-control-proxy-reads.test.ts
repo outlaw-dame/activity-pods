@@ -45,13 +45,17 @@ const read = (answer: unknown, options: Record<string, unknown> = {}) => {
       if (name === 'app-registrations.isRegistered') return true;
       if (name === 'data-authorizations.getForApp') return [grant];
       if (name === 'jsonld.parser.expandTypes') {
-        // Resolves 'Post' through the contexts in order, the last mapping winning, as JSON-LD does.
-        const contexts = ([] as unknown[]).concat(args.context ?? []) as Record<string, string>[];
-        const post = contexts.reduce<string | undefined>(
-          (found, c) => (c && typeof c === 'object' && c.Post) || found,
-          undefined
-        );
-        return ([] as string[]).concat(args.types ?? []).map(t => (t === 'Post' && post ? post : t));
+        // Resolves a term through the contexts in order, the last definition winning, as JSON-LD does.
+        const contexts = ([] as unknown[]).concat(args.context ?? []) as Record<string, unknown>[];
+        const resolve = (term: string) =>
+          contexts.reduce<string>((found, c) => {
+            const def = c && typeof c === 'object' ? c[term] : undefined;
+            if (typeof def === 'string') return def;
+            if (def && typeof def === 'object' && typeof (def as { '@id'?: unknown })['@id'] === 'string')
+              return (def as { '@id': string })['@id'];
+            return found;
+          }, term);
+        return ([] as string[]).concat(args.types ?? []).map(resolve);
       }
       throw Error('Unexpected service call ' + name);
     })
@@ -354,6 +358,24 @@ describe('reads through the proxy', () => {
       [AS + 'object']: [{ '@id': 'https://remote.example/i/1' }],
       [AS + 'target']: [{ '@id': 'https://remote.example/x' }]
     });
+  });
+
+  test('reads an embedded node in the scoped context of the property that holds it', async () => {
+    const result = await read({
+      '@context': [{ Post: NOTE, object: { '@id': AS + 'object', '@context': { Post: IMAGE } } }],
+      type: CREATE,
+      object: { id: 'https://remote.example/i/1', type: 'Post', url: 'private.png' }
+    }).promise;
+    expect(result).toMatchObject({ object: 'https://remote.example/i/1' });
+  });
+
+  test("reads a node's own properties in its type's scoped context", async () => {
+    const result = await read({
+      '@context': [{ Post: NOTE, Wrap: { '@id': CREATE, '@context': { Post: IMAGE } } }],
+      type: 'Wrap',
+      object: { id: 'https://remote.example/i/1', type: 'Post', url: 'private.png' }
+    }).promise;
+    expect(result).toMatchObject({ object: 'https://remote.example/i/1' });
   });
 
   test('refuses an answer too large to check', async () => {

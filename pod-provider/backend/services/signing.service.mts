@@ -55,6 +55,8 @@ import {
 import type { DocumentLoader } from '../lib/ld-signature.mts';
 import { signStoredPublicRootCreateProof } from '../lib/activitypub-stored-create-proof.mts';
 import type { StoredPublicCreateProofResult } from '../lib/activitypub-stored-create-proof.mts';
+import { qualifyRootCreateAdmission, readRootCreateAdmission } from '../lib/activitypub-root-admission-receipt.mts';
+import type { RootAdmissionResult } from '../lib/activitypub-root-admission-receipt.mts';
 
 // dotenv-flow is CommonJS. None of the modules imported above reads the environment when it loads; the settings
 // below do, so .env* is loaded before them.
@@ -1928,6 +1930,28 @@ export const SigningService = {
       const authority = await this._validateLocalActor(ctx, actorUri);
       if (!authority.ok) return { ok: false, error: 'NOT_AUTHORIZED', retryable: authority.retryable === true };
       return signStoredPublicRootCreateProof(ctx, {
+        actorUri, rootUri, activityUri, account: authority.account, baseUrl: process.env.SEMAPPS_HOME_URL
+      });
+    },
+
+    /** Inactive local receipt qualification; never an action or admission emitter. */
+    async _qualifyRootCreateAdmission(
+      this: SigningThis, ctx: SigningContext, actorUri: string, rootUri: string, activityUri: string
+    ): Promise<RootAdmissionResult> {
+      const authority = await this._validateLocalActor(ctx, actorUri);
+      if (!authority.ok) return { ok: false, error: 'NOT_AUTHORIZED', retryable: authority.retryable === true };
+      return qualifyRootCreateAdmission(ctx, {
+        actorUri, rootUri, activityUri, account: authority.account, baseUrl: process.env.SEMAPPS_HOME_URL
+      });
+    },
+
+    /** Historical receipt read, still owner-account scoped; no delivery permission. */
+    async _readRootCreateAdmission(
+      this: SigningThis, ctx: SigningContext, actorUri: string, rootUri: string, activityUri: string
+    ) {
+      const authority = await this._validateLocalActor(ctx, actorUri);
+      if (!authority.ok) return null;
+      return readRootCreateAdmission(ctx, {
         actorUri, rootUri, activityUri, account: authority.account, baseUrl: process.env.SEMAPPS_HOME_URL
       });
     },

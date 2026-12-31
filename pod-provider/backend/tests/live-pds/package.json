@@ -1,0 +1,9 @@
+{
+  "name": "move-in-live-pds",
+  "private": true,
+  "description": "Bluesky's own server, for tests/live-pds/move-in.live.mts. Kept apart: it needs zod 3, the backend zod 4.",
+  "type": "module",
+  "dependencies": {
+    "@atproto/pds": "0.7.3"
+  }
+}

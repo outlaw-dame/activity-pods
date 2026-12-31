@@ -42,6 +42,13 @@ interface AtprotoProvisioning {
   atprotoPdsUrl?: unknown;
   repoInitialized?: unknown;
 }
+/** The ATProto account that someone signing up brings along, proven by the ticket of their sign-in at its server. */
+export interface SignupMoveIn {
+  ticket: string;
+  did: string;
+  /** A handle on a domain of their own; null when they get a name of this server. */
+  keepHandle: string | null;
+}
 /** An error as a failed RPC throws it. */
 interface ErrorLike {
   message?: string;
@@ -55,7 +62,7 @@ interface ErrorLike {
 // attachment callback and a reauthorization checkpoint. Not an RPC action.
 export async function provisionSignupIdentity(this: SignupIdentityService, ctx: SignupIdentityContext, {
   accountData, username, rest, coordinated, mustPreserveFailedSignup,
-  expectedWebId, attachWebId, checkpoint
+  expectedWebId, attachWebId, checkpoint, moveIn
 }: {
   accountData: AccountData;
   username: unknown;
@@ -65,7 +72,11 @@ export async function provisionSignupIdentity(this: SignupIdentityService, ctx: 
   expectedWebId?: string;
   attachWebId?: (input: { accountUri: string | undefined; webId: string }) => Promise<AccountData>;
   checkpoint?: () => Promise<void>;
+  moveIn?: SignupMoveIn;
 }) {
+  if (moveIn && (coordinated || !this.settings.atproto.autoProvisionOnSignup)) {
+    throw new MoleculerError('Accounts cannot move in here', 503, 'MOVE_IN_OFF', { retryable: false });
+  }
   if (checkpoint && (!coordinated || typeof attachWebId !== 'function' ||
       typeof expectedWebId !== 'string' || !this.settings.atproto.autoProvisionOnSignup ||
       this.settings.atproto.didMethod !== 'plc')) {
@@ -131,7 +142,23 @@ export async function provisionSignupIdentity(this: SignupIdentityService, ctx: 
         if (activityPubProvisioning?.actorId !== expectedWebId) throw Error('ActivityPub actor mismatch');
       }
       timing.lap('activitypub');
-      if (this.settings.atproto.autoProvisionOnSignup) {
+      if (moveIn) {
+        // Nothing outside this server changes here, so a failure is cleaned up like any other.
+        const prepared = await ctx.call('atproto-provisioning.prepareMoveIn', {
+          canonicalAccountId: webId,
+          webId,
+          did: moveIn.did,
+          ...(moveIn.keepHandle ? { keepHandle: moveIn.keepHandle } : {}),
+          requestedHandle: accountData.username || username,
+          activityPubActorId: activityPubProvisioning?.actorId || webId,
+          ...(activityPubProvisioning?.handle ? { activityPubHandle: activityPubProvisioning.handle } : {})
+        }) as AtprotoProvisioning;
+        await ctx.call('atproto-move-in.begin', {
+          canonicalAccountId: webId, ticket: moveIn.ticket, handle: prepared.handle
+        });
+        atprotoProvisioning = { ...prepared, repoInitialized: false };
+        timing.lap('moveIn');
+      } else if (this.settings.atproto.autoProvisionOnSignup) {
         // This RPC may create keys, a DID genesis or a PDS record before
         // the transport reports an error. Preserve recovery materials if
         // the service is configured for real external side effects.
@@ -203,7 +230,8 @@ export async function provisionSignupIdentity(this: SignupIdentityService, ctx: 
             atprotoDid: atprotoProvisioning.did,
             atprotoHandle: atprotoProvisioning.handle,
             atprotoPdsUrl: atprotoProvisioning.atprotoPdsUrl || null,
-            atprotoRepoInitialized: !!atprotoProvisioning.repoInitialized
+            atprotoRepoInitialized: !!atprotoProvisioning.repoInitialized,
+            ...(moveIn ? { movingIn: true } : {})
           }
         : {})
     };

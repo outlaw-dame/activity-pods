@@ -39,6 +39,7 @@ import { isLexMap, parseCid } from '@atproto/lex-data';
 import { KeyedMutex } from './repo-writer.mts';
 import { ACCOUNT_STATUSES } from './sequencer.mts';
 import type { EventSequencer, FrameKind, SequenceEvent } from './sequencer.mts';
+import { IMPORTING_STATUS } from './sqlite-repo-store.mts';
 import type { RepoStore } from './sqlite-repo-store.mts';
 
 export interface OutboxDrainerOptions {
@@ -507,6 +508,8 @@ export class OutboxDrainer {
   private async bootstrapDid(did: string, canonicalAccountId: string, listedStatus: string): Promise<boolean> {
     return this.mutex.run(did, async () => {
       if (await this.sequencer.hasEvents(did)) return false;
+      // An account that is moving in is announced when it is activated, not before.
+      if (this.store.indexEntry(did)?.status === IMPORTING_STATUS) return false;
       let state: {
         head: { cid: string; rev: string };
         commitBytes: Uint8Array;

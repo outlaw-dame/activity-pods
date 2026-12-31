@@ -16,6 +16,7 @@ import {
 } from '@mui/material';
 import DeleteIcon from '@mui/icons-material/Delete';
 import Header from '../../common/Header';
+import AtprotoMoveCard from './AtprotoMoveCard';
 import { dashboardApi } from './dashboardApi';
 
 type MoveStatus = {
@@ -84,8 +85,12 @@ const AccountMovePage = () => {
       <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
         {translate('app.fediverse_move.title')}
       </Typography>
+      <AtprotoMoveCard />
       <Box mt={1}>
         <Card sx={{ padding: 2 }}>
+          <Typography variant="h6" component="h2">
+            {translate('app.fediverse_move.section')}
+          </Typography>
           <Typography variant="body1">{translate('app.fediverse_move.intro')}</Typography>
 
           {loadError && (

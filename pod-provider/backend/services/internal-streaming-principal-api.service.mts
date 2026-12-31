@@ -4,6 +4,7 @@ import moleculerWeb from 'moleculer-web';
 import moleculer from 'moleculer';
 import { resolveOauthSessionSecret } from '../lib/oauth-session-secret.mts';
 import { solidDpopRequired } from '../utils/solid-dpop-policy.mts';
+import { isSolidIdTokenPayload } from '../utils/solid-id-token.mts';
 
 const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as { BASE_URL: string };
@@ -289,9 +290,11 @@ export const InternalStreamingPrincipalApiService = {
           .catch(() => null);
         return normalizeResolvedPrincipal(session);
       }
-      const payload = await ctx
+      const verified = await ctx
         .call<{ azp?: unknown; webid?: unknown; cnf?: unknown } | null>('jwk.verifyToken', { token })
         .catch(() => null);
+      // Only an ID token the Pod's provider issued to an app (utils/solid-id-token.mts), as solid-oidc checks.
+      const payload = isSolidIdTokenPayload(verified) ? verified : null;
       const app = typeof payload?.azp === 'string' ? payload.azp : '';
       const user = normalizePrincipal(typeof payload?.webid === 'string' ? payload.webid : '');
       if (!app || !user) return null;

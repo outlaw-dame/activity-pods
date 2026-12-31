@@ -332,7 +332,7 @@ export default {
       atproto_identity: 'Identité ATProto',
       atproto_identity_description: 'Les clés de votre DID et ses modifications récentes',
       move_account_here: 'Déménager un compte ici',
-      move_account_here_description: 'Récupérer vos abonné·es depuis un autre compte du Fédivers',
+      move_account_here_description: 'Amener un compte Bluesky, ou vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
       mastodon_import_description: 'Abonnements, blocages, masquages et domaines bloqués depuis les exports CSV',
       moderation: 'Modération',
@@ -594,7 +594,75 @@ export default {
       signed_by_other: 'Signée par une autre clé',
       notices: 'Notifications'
     },
+    move_in: {
+      title: 'Amenez votre compte Bluesky',
+      subtitle:
+        'Il garde son identité, ses abonné·es et ses publications. Les comptes d’autres serveurs ATProto peuvent aussi déménager.',
+      point_new_pod: 'Vous obtenez ici un nouveau Pod, construit autour de votre compte.',
+      point_email:
+        'Pour terminer, votre ancien serveur vous envoie un code par e-mail. Vérifiez d’abord que votre adresse y est confirmée et que vous avez accès à cette boîte.',
+      point_old:
+        'Vous approuvez le déménagement sur la page de votre ancien serveur : nous ne voyons jamais votre mot de passe. Votre ancien compte est seulement désactivé, pas supprimé.',
+      handle: 'Votre identifiant actuel',
+      handle_help: 'Par exemple vous.bsky.social',
+      continue: 'Continuer sur votre serveur',
+      start_fresh: 'Créer plutôt un nouveau compte',
+      bring_link: 'Vous avez un compte Bluesky ? Amenez-le ici',
+      bringing: '@%{handle} arrive ici',
+      keeps_handle: 'Votre identifiant ne change pas.',
+      new_handle: 'Votre identifiant sera votre nouveau nom d’utilisateur sur ce serveur. Vos abonné·es restent.',
+      confirm_email_first:
+        'Votre ancien serveur indique que votre adresse e-mail n’est pas confirmée. Confirmez-la d’abord, sinon le code qui termine le déménagement ne vous parviendra pas.',
+      card_title: 'Comptes ATProto, comme Bluesky',
+      card_none:
+        'Ce Pod a sa propre identité ATProto. Pour amener un autre compte ATProto, déconnectez-vous et choisissez « Amenez votre compte Bluesky » à l’inscription : chaque compte a son propre Pod.',
+      card_names: '%{old} devient %{handle}',
+      sign_in_again: 'Se reconnecter sur %{server}',
+      sign_in_again_unnamed: 'Se reconnecter sur votre ancien serveur',
+      copying:
+        'Vos publications, images et réglages sont en cours de copie. Vous pouvez fermer cette page. Rien ne change encore pour votre ancien compte.',
+      finishing: 'Votre identité déménage ici. Cela prend en général une à deux minutes.',
+      copied: 'Copié jusqu’ici : %{records} enregistrements, %{media} images et vidéos.',
+      needs_code: 'Tout est copié. Pour terminer, %{server} vous envoie un code par e-mail, à saisir ici.',
+      no_way_back:
+        'La saisie du code amène votre identité ici et désactive votre ancien compte. Revenir en arrière n’est pas simple.',
+      media_missing: '%{count} images ou vidéos n’ont pas pu être copiées jusqu’ici.',
+      send_code: 'M’envoyer le code',
+      send_code_again: 'Envoyer un nouveau code',
+      code: 'Code reçu par e-mail',
+      finish: 'Terminer le déménagement',
+      stop: 'Annuler le déménagement',
+      stopped: 'Vous avez annulé le déménagement. Votre ancien compte fonctionne comme avant.',
+      go_on: 'Reprendre le déménagement',
+      done: 'Votre compte vit maintenant ici, sous le nom @%{handle}.',
+      done_apps:
+        'Reconnectez-vous dans vos applications. Comme hébergeur, choisissez « Personnalisé » et saisissez %{server}.',
+      done_keys: 'Voir les clés de votre identité, y compris celles que vous aviez ajoutées',
+      old_off: 'Votre ancien compte sur %{server} est désactivé.',
+      old_on: 'Votre ancien compte sur %{server} est encore actif.',
+      turn_off_old: 'Désactiver quand même l’ancien compte',
+      problem: {
+        sign_in_again: 'Votre session sur l’ancien serveur est terminée. Reconnectez-vous là-bas pour continuer.',
+        permission_missing:
+          'Le déménagement a besoin de toutes les autorisations demandées par votre ancien serveur. Reconnectez-vous là-bas et approuvez-les.',
+        old_server_unavailable: 'Votre ancien serveur ne répond pas pour le moment. Nous continuons d’essayer.',
+        old_server_refused: 'Votre ancien serveur a refusé une étape du déménagement.',
+        code_wrong: 'Ce code est faux ou n’est plus valable. Demandez-en un nouveau.',
+        identity_changed: 'Votre identité a changé entre-temps. Demandez un nouveau code.',
+        repository_unusable: 'La copie de vos publications sur l’ancien serveur n’a pas pu être lue.',
+        unknown_handle: 'Aucun compte n’a cet identifiant. Vérifiez l’orthographe.',
+        not_approved: 'Le déménagement n’a pas été approuvé sur votre serveur.',
+        start_again: 'Cette connexion est terminée. Veuillez recommencer.',
+        already_here: 'Ce compte a déjà un Pod ici. Connectez-vous-y.',
+        another_account: 'Vous vous êtes connecté·e avec un autre compte. Utilisez celui qui déménage.',
+        too_many_tries: 'Trop d’essais. Attendez un peu, puis réessayez.',
+        off: 'Il n’est pas possible d’amener un compte ici pour le moment.',
+        busy: 'Le déménagement est occupé. Réessayez dans un instant.',
+        failed_here: 'Un problème est survenu ici. Réessayez dans quelques minutes.'
+      }
+    },
     fediverse_move: {
+      section: 'Comptes du Fédivers, comme Mastodon',
       title: 'Déménager un compte ici',
       intro:
         "Pour déménager depuis un autre compte du Fédivers (par exemple sur Mastodon), ajoutez d'abord cet ancien compte ci-dessous comme alias de celui-ci. Puis, sur votre ancien serveur, ouvrez les paramètres de migration du compte (« Déménager vers un compte différent »), indiquez ce compte et cliquez sur « Déménager les abonné·es ». Vos abonné·es suivront alors automatiquement ce compte.",
@@ -904,6 +972,7 @@ export default {
       home: 'Bienvenue - %{appName}',
       login: 'Connexion - %{appName}',
       signup: 'Inscription - %{appName}',
+      move_in: 'Inscription : amenez votre compte - %{appName}',
       applications: 'Mes applications - %{appName}',
       settings: 'Paramètres - %{appName}',
       network: 'Mon réseau - %{appName}',

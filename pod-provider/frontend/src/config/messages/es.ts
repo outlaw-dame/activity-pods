@@ -337,7 +337,7 @@ export default {
       atproto_identity: 'Identidad de ATProto',
       atproto_identity_description: 'Las claves de tu DID y sus cambios recientes',
       move_account_here: 'Mudar una cuenta aquí',
-      move_account_here_description: 'Trae a tus seguidores desde otra cuenta del fediverso',
+      move_account_here_description: 'Trae una cuenta de Bluesky o a tus seguidores desde otra cuenta del fediverso',
       mastodon_import: 'Importar desde Mastodon',
       mastodon_import_description: 'Seguidos, bloqueos, silencios y dominios bloqueados desde archivos CSV',
       moderation: 'Moderación',
@@ -591,7 +591,75 @@ export default {
       signed_by_other: 'Firmado con otra clave',
       notices: 'Avisos'
     },
+    move_in: {
+      title: 'Trae tu cuenta de Bluesky',
+      subtitle:
+        'Conserva su identidad, sus seguidores y sus publicaciones. También pueden mudarse cuentas de otros servidores de ATProto.',
+      point_new_pod: 'Aquí tendrás un Pod nuevo, creado en torno a tu cuenta.',
+      point_email:
+        'Para terminar, tu servidor antiguo te envía un código por correo. Comprueba antes que tu dirección está confirmada allí y que puedes abrir ese buzón.',
+      point_old:
+        'Apruebas la mudanza en la página de tu servidor antiguo, así que nunca vemos tu contraseña de allí. Tu cuenta antigua solo se desactiva, no se borra.',
+      handle: 'Tu identificador actual',
+      handle_help: 'Por ejemplo, tu.bsky.social',
+      continue: 'Continuar en tu servidor',
+      start_fresh: 'Mejor crear una cuenta nueva',
+      bring_link: '¿Tienes una cuenta de Bluesky? Tráela aquí',
+      bringing: 'Traemos @%{handle} aquí',
+      keeps_handle: 'Tu identificador no cambia.',
+      new_handle: 'Tu identificador será tu nuevo nombre de usuario en este servidor. Tus seguidores se quedan.',
+      confirm_email_first:
+        'Tu servidor antiguo dice que tu correo no está confirmado. Confírmalo allí primero; si no, no te llegará el código que termina la mudanza.',
+      card_title: 'Cuentas de ATProto, como Bluesky',
+      card_none:
+        'Este Pod tiene su propia identidad de ATProto. Para traer otra cuenta de ATProto, cierra la sesión y elige «Trae tu cuenta de Bluesky» al registrarte: cada cuenta tiene su propio Pod.',
+      card_names: '%{old} pasa a ser %{handle}',
+      sign_in_again: 'Volver a iniciar sesión en %{server}',
+      sign_in_again_unnamed: 'Volver a iniciar sesión en tu servidor antiguo',
+      copying:
+        'Se están copiando tus publicaciones, imágenes y ajustes. Puedes cerrar esta página. Tu cuenta antigua todavía no cambia.',
+      finishing: 'Tu identidad se está mudando aquí. Suele tardar uno o dos minutos.',
+      copied: 'Copiado hasta ahora: %{records} registros, %{media} imágenes y vídeos.',
+      needs_code: 'Todo está copiado. Para terminar, %{server} te envía un código por correo y tú lo escribes aquí.',
+      no_way_back:
+        'Al escribir el código, tu identidad se muda aquí y tu cuenta antigua se desactiva. No es fácil deshacerlo.',
+      media_missing: 'Hasta ahora no se han podido copiar %{count} imágenes o vídeos.',
+      send_code: 'Enviarme el código',
+      send_code_again: 'Enviar otro código',
+      code: 'Código del correo',
+      finish: 'Terminar la mudanza',
+      stop: 'Cancelar la mudanza',
+      stopped: 'Has cancelado la mudanza. Tu cuenta antigua funciona como antes.',
+      go_on: 'Seguir con la mudanza',
+      done: 'Tu cuenta ya vive aquí, como @%{handle}.',
+      done_apps:
+        'Vuelve a iniciar sesión en tus aplicaciones. Como proveedor de alojamiento, elige «Personalizado» y escribe %{server}.',
+      done_keys: 'Ver las claves de tu identidad, incluidas las que añadiste antes',
+      old_off: 'Tu cuenta antigua en %{server} está desactivada.',
+      old_on: 'Tu cuenta antigua en %{server} sigue activa.',
+      turn_off_old: 'Desactivar la cuenta antigua de todos modos',
+      problem: {
+        sign_in_again: 'Tu sesión en el servidor antiguo ha terminado. Inicia sesión allí otra vez para seguir.',
+        permission_missing:
+          'La mudanza necesita todos los permisos que pide tu servidor antiguo. Inicia sesión allí otra vez y apruébalos.',
+        old_server_unavailable: 'Tu servidor antiguo no responde ahora mismo. Seguiremos intentándolo.',
+        old_server_refused: 'Tu servidor antiguo rechazó un paso de la mudanza.',
+        code_wrong: 'El código es incorrecto o ya no es válido. Pide otro.',
+        identity_changed: 'Tu identidad ha cambiado mientras tanto. Pide otro código.',
+        repository_unusable: 'No se pudo leer la copia de tus publicaciones del servidor antiguo.',
+        unknown_handle: 'Ninguna cuenta tiene este identificador. Revisa cómo está escrito.',
+        not_approved: 'La mudanza no se aprobó en tu servidor.',
+        start_again: 'Esta sesión ha terminado. Empieza de nuevo.',
+        already_here: 'Esta cuenta ya tiene un Pod aquí. Inicia sesión en él.',
+        another_account: 'Has iniciado sesión con otra cuenta. Usa la que se está mudando.',
+        too_many_tries: 'Demasiados intentos. Espera un rato y vuelve a probar.',
+        off: 'Ahora mismo no se pueden traer cuentas aquí.',
+        busy: 'La mudanza está ocupada. Prueba de nuevo en un momento.',
+        failed_here: 'Algo ha fallado aquí. Prueba de nuevo en unos minutos.'
+      }
+    },
     fediverse_move: {
+      section: 'Cuentas del fediverso, como Mastodon',
       title: 'Mudar una cuenta aquí',
       intro:
         'Para mudarte desde otra cuenta del fediverso (por ejemplo, de Mastodon), primero añade abajo la cuenta antigua como alias de esta. Después, en tu servidor antiguo, abre los ajustes de migración de la cuenta («Mudarse a otra cuenta»), escribe esta cuenta y pulsa «Mover seguidores». Tus seguidores pasarán a seguir esta cuenta automáticamente.',
@@ -896,6 +964,7 @@ export default {
       home: 'Te damos la bienvenida - %{appName}',
       login: 'Iniciar sesión - %{appName}',
       signup: 'Crear cuenta - %{appName}',
+      move_in: 'Registro: trae tu cuenta - %{appName}',
       applications: 'Mis aplicaciones - %{appName}',
       settings: 'Ajustes - %{appName}',
       network: 'Mi red - %{appName}',

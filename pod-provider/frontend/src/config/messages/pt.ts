@@ -330,7 +330,7 @@ export default {
       atproto_identity: 'Identidade ATProto',
       atproto_identity_description: 'As chaves do seu DID e as mudanças recentes nele',
       move_account_here: 'Mover uma conta para cá',
-      move_account_here_description: 'Traga seus seguidores de outra conta do Fediverso',
+      move_account_here_description: 'Traga uma conta do Bluesky ou seus seguidores de outra conta do Fediverso',
       mastodon_import: 'Importar do Mastodon',
       mastodon_import_description:
         'Contas seguidas, bloqueadas e silenciadas e domínios bloqueados, a partir de arquivos CSV',
@@ -587,7 +587,75 @@ export default {
       signed_by_other: 'Assinada por outra chave',
       notices: 'Avisos'
     },
+    move_in: {
+      title: 'Traga sua conta do Bluesky',
+      subtitle:
+        'Ela mantém a identidade, os seguidores e as publicações. Contas de outros servidores ATProto também podem se mudar.',
+      point_new_pod: 'Você ganha um novo Pod aqui, criado em torno da sua conta.',
+      point_email:
+        'Para terminar, seu servidor antigo envia um código por e-mail. Antes, confira se seu e-mail está confirmado lá e se você consegue abrir essa caixa de entrada.',
+      point_old:
+        'Você aprova a mudança na página do seu servidor antigo, então nunca vemos sua senha de lá. Sua conta antiga é só desativada, não apagada.',
+      handle: 'Seu identificador atual',
+      handle_help: 'Por exemplo, voce.bsky.social',
+      continue: 'Continuar no seu servidor',
+      start_fresh: 'Criar uma conta nova',
+      bring_link: 'Tem uma conta do Bluesky? Traga para cá',
+      bringing: 'Trazendo @%{handle} para cá',
+      keeps_handle: 'Seu identificador continua o mesmo.',
+      new_handle: 'Seu identificador será seu novo nome de usuário neste servidor. Seus seguidores continuam.',
+      confirm_email_first:
+        'Seu servidor antigo diz que seu e-mail não está confirmado. Confirme lá primeiro; senão, o código que termina a mudança não chega até você.',
+      card_title: 'Contas ATProto, como Bluesky',
+      card_none:
+        'Este Pod tem sua própria identidade ATProto. Para trazer outra conta ATProto, saia e escolha “Traga sua conta do Bluesky” ao se cadastrar: cada conta tem seu próprio Pod.',
+      card_names: '%{old} passa a ser %{handle}',
+      sign_in_again: 'Entrar de novo em %{server}',
+      sign_in_again_unnamed: 'Entrar de novo no seu servidor antigo',
+      copying:
+        'Suas publicações, imagens e configurações estão sendo copiadas. Você pode fechar esta página. Nada muda ainda na sua conta antiga.',
+      finishing: 'Sua identidade está se mudando para cá. Costuma levar um ou dois minutos.',
+      copied: 'Copiado até agora: %{records} registros, %{media} imagens e vídeos.',
+      needs_code: 'Tudo foi copiado. Para terminar, %{server} envia um código por e-mail e você digita aqui.',
+      no_way_back:
+        'Ao digitar o código, sua identidade vem para cá e sua conta antiga é desativada. Não é simples desfazer.',
+      media_missing: '%{count} imagens ou vídeos não puderam ser copiados até agora.',
+      send_code: 'Enviar o código para mim',
+      send_code_again: 'Enviar um novo código',
+      code: 'Código do e-mail',
+      finish: 'Terminar a mudança',
+      stop: 'Cancelar a mudança',
+      stopped: 'Você cancelou a mudança. Sua conta antiga funciona como antes.',
+      go_on: 'Continuar a mudança',
+      done: 'Sua conta agora vive aqui, como @%{handle}.',
+      done_apps:
+        'Entre de novo nos seus aplicativos. Como provedor de hospedagem, escolha “Personalizado” e digite %{server}.',
+      done_keys: 'Ver as chaves da sua identidade, incluindo as que você adicionou antes',
+      old_off: 'Sua conta antiga em %{server} está desativada.',
+      old_on: 'Sua conta antiga em %{server} ainda está ativa.',
+      turn_off_old: 'Desativar a conta antiga mesmo assim',
+      problem: {
+        sign_in_again: 'Sua sessão no servidor antigo terminou. Entre lá de novo para continuar.',
+        permission_missing:
+          'A mudança precisa de todas as permissões que seu servidor antigo pede. Entre lá de novo e aprove.',
+        old_server_unavailable: 'Seu servidor antigo não está respondendo agora. Vamos continuar tentando.',
+        old_server_refused: 'Seu servidor antigo recusou uma etapa da mudança.',
+        code_wrong: 'O código está errado ou não vale mais. Peça outro.',
+        identity_changed: 'Sua identidade mudou nesse meio-tempo. Peça um novo código.',
+        repository_unusable: 'Não foi possível ler a cópia das suas publicações no servidor antigo.',
+        unknown_handle: 'Nenhuma conta tem este identificador. Confira a grafia.',
+        not_approved: 'A mudança não foi aprovada no seu servidor.',
+        start_again: 'Esta sessão terminou. Comece de novo.',
+        already_here: 'Esta conta já tem um Pod aqui. Entre nele.',
+        another_account: 'Você entrou com outra conta. Use a que está se mudando.',
+        too_many_tries: 'Tentativas demais. Espere um pouco e tente de novo.',
+        off: 'Não é possível trazer contas para cá agora.',
+        busy: 'A mudança está ocupada. Tente de novo daqui a pouco.',
+        failed_here: 'Algo deu errado aqui. Tente de novo em alguns minutos.'
+      }
+    },
     fediverse_move: {
+      section: 'Contas do Fediverso, como Mastodon',
       title: 'Mover uma conta para cá',
       intro:
         'Para mover outra conta do Fediverso (por exemplo, no Mastodon), primeiro adicione a conta antiga abaixo como alias desta. Depois, no servidor antigo, abra as configurações de migração ("Mudar para outra conta"), digite esta conta e toque em "Mover seguidores". Seus seguidores passarão a seguir esta conta automaticamente.',
@@ -889,6 +957,7 @@ export default {
       home: 'Boas-vindas - %{appName}',
       login: 'Entrar - %{appName}',
       signup: 'Criar conta - %{appName}',
+      move_in: 'Cadastro: traga sua conta - %{appName}',
       applications: 'Meus aplicativos - %{appName}',
       settings: 'Configurações - %{appName}',
       network: 'Minha rede - %{appName}',

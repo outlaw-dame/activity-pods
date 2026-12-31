@@ -12,8 +12,9 @@
  *    `contextHistory` on a top-level post; on a reply, the parent's `context` (FEP-7888 asks
  *    replies to copy it) when this provider can read it. Links the client sent are kept.
  * 2. Answers a GET for one of those collections that hasn't been made yet with what it would
- *    hold: `replies` and `contextHistory` empty, `context` the top-level post alone (FEP-f228
- *    requires at least that). Only for a reader who may read the post itself, and only for a
+ *    hold: `replies` empty, `context` the top-level post alone, and `contextHistory` the
+ *    original stored root Create when one is readable (FEP-f228). Only for a reader who may
+ *    read the post itself, and only for a
  *    post on this provider of a type that has these collections.
  * 3. Treats removing an item from one of those collections before it exists as done: there is
  *    nothing to remove.
@@ -174,8 +175,14 @@ export function linksToAdd(resource: JsonRecord, resourceUri: string, parentCont
 }
 
 /** The empty (or root-only) collection a not-yet-made lazy collection stands for. */
-export function placeholderCollection(collectionUri: string, kind: LazyKind, post: JsonRecord, postUri: string) {
-  const items = kind === 'context' ? [postUri] : [];
+export function placeholderCollection(
+  collectionUri: string,
+  kind: LazyKind,
+  post: JsonRecord,
+  postUri: string,
+  rootCreateUri?: string
+) {
+  const items = kind === 'context' ? [postUri] : kind === 'history' && rootCreateUri ? [rootCreateUri] : [];
   const collection: JsonRecord = {
     '@context': AS_JSONLD_CONTEXT,
     id: collectionUri,
@@ -188,6 +195,107 @@ export function placeholderCollection(collectionUri: string, kind: LazyKind, pos
     if (author) collection.attributedTo = author;
   }
   return collection;
+}
+
+/** Authority-bearing references are singular; never select the first of conflicting IDs. */
+function singularRef(value: unknown): string | null {
+  if (Array.isArray(value) && value.length !== 1) return null;
+  const object = Array.isArray(value) ? value[0] : value;
+  if (object && typeof object === 'object') {
+    const refs = object as JsonRecord;
+    if (refs.id !== undefined && refs['@id'] !== undefined && refs.id !== refs['@id']) return null;
+  }
+  return idOf(value);
+}
+
+/** A persisted resource in the exact actor's Pod, not another Pod on this host. */
+function isActorPodResource(uri: unknown, actor: unknown, baseUrl: unknown, dataset: string): uri is string {
+  if (!isSafeIri(uri) || !isSafeIri(actor) || !isLocalUri(uri, baseUrl) || !isLocalUri(actor, baseUrl)) return false;
+  if (podDatasetOf(uri, baseUrl) !== dataset || podDatasetOf(actor, baseUrl) !== dataset) return false;
+  const resource = new URL(uri);
+  const owner = new URL(actor);
+  return (
+    !resource.username && !resource.password && !resource.search && !resource.hash &&
+    !owner.username && !owner.password && !owner.search && !owner.hash &&
+    uri.startsWith(withSlash(actor)) && resource.pathname.startsWith(withSlash(owner.pathname))
+  );
+}
+
+/**
+ * Resolve the real Create already committed to the root owner's own outbox.
+ * The lookup names a local, unique outbox activity with exact actor and
+ * object edges. Return the ID only after reading the activity as the
+ * supplied viewer and rechecking its identity. No writes or remote fetches.
+ * The materializer can skip a candidate already in history, without another
+ * activity GET. The bounded query still checks the entire unique candidate
+ * set first: filtering present rows out could hide an ambiguous Create.
+ */
+export async function resolveStoredRootCreate(
+  ctx: { call: (action: string, params: Record<string, unknown>, opts?: { meta: Record<string, unknown> }) => Promise<unknown> },
+  { rootUri, ownerUri, dataset, webId, baseUrl, onlyIfMissingFromHistory = false }: {
+    rootUri: string; ownerUri: string; dataset: string; webId: string; baseUrl: unknown;
+    onlyIfMissingFromHistory?: boolean
+  }
+): Promise<string | null> {
+  if (!isActorPodResource(rootUri, ownerUri, baseUrl, dataset)) return null;
+  const membership = onlyIfMissingFromHistory
+    ? `OPTIONAL { <${lazyCollectionUris(rootUri).contextHistory}> as:items ?activity . BIND("present" AS ?historyMember) } `
+    : '';
+  const rows = await ctx.call('triplestore.query', {
+    query:
+      `PREFIX as: <${AS}> SELECT DISTINCT ?outbox ?activity${onlyIfMissingFromHistory ? ' ?historyMember' : ''} WHERE { ` +
+      `<${rootUri}> as:attributedTo <${ownerUri}> . ` +
+      `<${ownerUri}> as:outbox ?outbox . ?outbox as:items ?activity . ` +
+      `?activity a as:Create ; as:actor <${ownerUri}> ; as:object <${rootUri}> . ` +
+      membership +
+      `FILTER(isIRI(?outbox) && isIRI(?activity)) ` +
+      `FILTER NOT EXISTS { <${ownerUri}> as:outbox ?other . FILTER(?other != ?outbox) } } LIMIT 2`,
+    accept: 'application/sparql-results+json',
+    dataset,
+    webId: 'system'
+  });
+  if (!Array.isArray(rows) || rows.length !== 1) return null;
+  const outbox = rows[0]?.outbox?.value;
+  if (!isActorPodResource(outbox, ownerUri, baseUrl, dataset)) return null;
+  const candidate = rows[0]?.activity?.value;
+  if (!isActorPodResource(candidate, ownerUri, baseUrl, dataset)) return null;
+  if (onlyIfMissingFromHistory && rows[0]?.historyMember?.value === 'present') return null;
+  const activity = await ctx.call('ldp.resource.get', {
+    resourceUri: candidate,
+    accept: 'application/ld+json',
+    webId
+  }, { meta: { dataset, webId } }) as JsonRecord | null;
+  if (!activity || singularRef(activity) !== candidate || !typesOf(activity).includes('Create')) return null;
+  if (singularRef(readProperty(activity, 'actor', `${AS}actor`)) !== ownerUri) return null;
+  if (singularRef(readProperty(activity, 'object', `${AS}object`)) !== rootUri) return null;
+  const historyPointer = readProperty(activity, 'context', AS_CONTEXT);
+  if (historyPointer !== undefined && singularRef(historyPointer) !== lazyCollectionUris(rootUri).contextHistory) return null;
+  return candidate;
+}
+
+/** Link a new, unsigned, locally owned top-level Create in the existing
+ * activity write. Never override explicit contexts or modify signed input. */
+function withRootActivityContext(resource: JsonRecord, containerUri: unknown, baseUrl: unknown): JsonRecord {
+  if (resource.type !== 'Create' || resource.id !== undefined || resource['@id'] !== undefined ||
+      resource.proof !== undefined || resource.signature !== undefined ||
+      resource['https://w3id.org/security#proof'] !== undefined ||
+      resource['https://w3id.org/security#signature'] !== undefined ||
+      resource['sec:proof'] !== undefined || resource['sec:signature'] !== undefined ||
+      readProperty(resource, 'context', AS_CONTEXT) !== undefined) return resource;
+  const object = readProperty(resource, 'object', `${AS}object`);
+  if (!object || typeof object !== 'object' || Array.isArray(object)) return resource;
+  const root = object as JsonRecord;
+  const rootUri = singularRef(root);
+  const actor = singularRef(readProperty(resource, 'actor', `${AS}actor`));
+  const author = singularRef(readProperty(root, 'attributedTo', `${AS}attributedTo`));
+  const dataset = podDatasetOf(rootUri, baseUrl);
+  if (!rootUri || !actor || author !== actor || !dataset || !isPostResource(root) ||
+      idOf(readProperty(root, 'inReplyTo', AS_IN_REPLY_TO)) ||
+      !isActorPodResource(rootUri, actor, baseUrl, dataset) ||
+      !isActorPodResource(containerUri, actor, baseUrl, dataset)) return resource;
+  const history = lazyCollectionUris(rootUri).contextHistory;
+  if (singularRef(readProperty(root, 'contextHistory', F228_CONTEXT_HISTORY)) !== history) return resource;
+  return { ...resource, [AS_CONTEXT]: { '@id': history } };
 }
 
 const F228_TERM = { contextHistory: { '@id': F228_CONTEXT_HISTORY, '@type': '@id' } };
@@ -283,8 +391,19 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     };
   }
 
+  function wrapActivityStore(next: ActionHandler): ActionHandler {
+    return async ctx => {
+      const resource = ctx.params?.resource;
+      if (resource && typeof resource === 'object' && !Array.isArray(resource)) {
+        const linked = withRootActivityContext(resource as JsonRecord, ctx.params?.containerUri, baseUrl);
+        if (linked !== resource) ctx.params = { ...ctx.params, resource: linked };
+      }
+      return next(ctx);
+    };
+  }
+
   /** The placeholder for a lazy collection that hasn't been made, or null when none applies. */
-  async function placeholderFor(ctx: MiddlewareContext, action: ActionDefinition) {
+  async function placeholderFor(ctx: MiddlewareContext, action: ActionDefinition, webId: string) {
     const { username, slugParts } = (ctx.params || {}) as JsonRecord;
     let uri: string | null = null;
     try {
@@ -300,13 +419,15 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     if (exists !== false) return null;
 
     // The reader must be able to read the post itself: this is its own ACL check.
+    const rootDataset = podDatasetOf(parsed.postUri, baseUrl);
+    if (!rootDataset) return null;
     let post: JsonRecord | null = null;
     try {
       post = (await ctx.call('ldp.resource.get', {
         resourceUri: parsed.postUri,
         accept: 'application/ld+json',
-        webId: (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon'
-      })) as JsonRecord | null;
+        webId
+      }, { meta: { dataset: rootDataset, webId } })) as JsonRecord | null;
     } catch {
       return null;
     }
@@ -314,6 +435,19 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     // A reply's context belongs to its root: it has no `${reply}/context` of its own.
     const isReply = Boolean(idOf(readProperty(post, 'inReplyTo', AS_IN_REPLY_TO)));
     if (parsed.kind !== 'replies' && isReply) return null;
+    if (parsed.kind === 'history') {
+      const ownerUri = singularRef(readProperty(post, 'attributedTo', `${AS}attributedTo`));
+      if (singularRef(post) !== parsed.postUri) return null;
+      const dataset = rootDataset;
+      // Root visibility is already checked; the Create is checked separately.
+      // Missing, hidden and ambiguous histories must not be presented as empty.
+      if (!ownerUri || !dataset) return null;
+      const rootCreateUri = await resolveStoredRootCreate(ctx, {
+        rootUri: parsed.postUri, ownerUri, dataset, webId, baseUrl
+      });
+      if (!rootCreateUri) return null;
+      return placeholderCollection(uri, parsed.kind, post, parsed.postUri, rootCreateUri);
+    }
     return placeholderCollection(uri, parsed.kind, post, parsed.postUri);
   }
 
@@ -364,8 +498,67 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     return links ? decorateContextCollection(served, links) : result;
   }
 
+  /**
+   * Materialized history uses per-item ACLs, but an activity could remain
+   * readable after access to its root post was withdrawn. Match the lazy
+   * history gate even when a materialized collection/page is returned.
+   */
+  async function guardServedHistory(ctx: MiddlewareContext, action: ActionDefinition, result: unknown, webId: string) {
+    let requested: string | null = null;
+    try {
+      const { username, slugParts } = (ctx.params || {}) as JsonRecord;
+      requested = action.service?.getUriFromSlugParts?.call(action.service, slugParts, username) ?? null;
+    } catch {
+      requested = null;
+    }
+    const served = result && typeof result === 'object' && !Array.isArray(result) ? result as JsonRecord : null;
+    // Page links are usually query parameters on the same path; also recognize
+    // an explicitly returned partOf collection when present.
+    const identifiers = [requested, singularRef(served?.partOf), singularRef(served)];
+    let parsed: ReturnType<typeof parseLazyCollectionUri> = null;
+    for (const identifier of identifiers) {
+      if (!isSafeIri(identifier) || !isLocalUri(identifier, baseUrl)) continue;
+      const url = new URL(identifier);
+      if (url.hash) continue;
+      url.search = '';
+      const candidate = parseLazyCollectionUri(url.href);
+      if (candidate?.kind === 'history' && isSafeIri(candidate.postUri)) {
+        parsed = candidate;
+        break;
+      }
+    }
+    if (!parsed) return true;
+    const dataset = podDatasetOf(parsed.postUri, baseUrl);
+    if (!dataset) {
+      if (ctx.meta) { ctx.meta.$statusCode = 404; ctx.meta.$statusMessage = 'Not found'; }
+      return false;
+    }
+    let status = 404;
+    try {
+      const post = await ctx.call('ldp.resource.get', {
+        resourceUri: parsed.postUri,
+        accept: 'application/ld+json',
+        webId
+      }, { meta: { dataset, webId } }) as JsonRecord | null;
+      if (post && singularRef(post) === parsed.postUri && isPostResource(post) &&
+          !idOf(readProperty(post, 'inReplyTo', AS_IN_REPLY_TO))) return true;
+    } catch (error) {
+      const code = Number((error as CodedError | null)?.code);
+      // Do not disclose inaccessible roots; transient store failures remain retryable.
+      if (![401, 403, 404].includes(code)) status = 503;
+    }
+    if (ctx.meta) {
+      ctx.meta.$statusCode = status;
+      ctx.meta.$statusMessage = status === 404 ? 'Not found' : 'Service unavailable';
+    }
+    return false;
+  }
+
   function wrapApiGet(next: ActionHandler, action: ActionDefinition): ActionHandler {
     return async ctx => {
+      // Moleculer child-call meta may be merged back after a store read.
+      // Preserve the authenticated viewer at the HTTP boundary.
+      const webId = (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon';
       // SemApps' ldp.api.get answers a missing resource by setting the status (404, or 403 when
       // the reader has no rights on a URI with nothing behind it), not by throwing.
       let result: unknown;
@@ -379,9 +572,12 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
       const missing = status === 404 || status === 403 || status === '404' || status === '403';
       if (!missing || !wantsJson(ctx.meta)) {
         if (thrown) throw thrown;
-        return missing ? result : decorateServed(ctx, action, result);
+        if (missing) return result;
+        if ((status === undefined || status === 200 || status === '200') &&
+            !(await guardServedHistory(ctx, action, result, webId))) return undefined;
+        return decorateServed(ctx, action, result);
       }
-      const placeholder = await placeholderFor(ctx, action).catch(() => null);
+      const placeholder = await placeholderFor(ctx, action, webId).catch(() => null);
       if (!placeholder) {
         if (thrown) throw thrown;
         return result;
@@ -403,9 +599,11 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
 
   function wrapServedOnly(next: ActionHandler, action: ActionDefinition): ActionHandler {
     return async ctx => {
+      const webId = (typeof ctx.meta?.webId === 'string' && ctx.meta.webId) || 'anon';
       const result = await next(ctx);
       const status = ctx.meta?.$statusCode;
       if (status !== undefined && status !== 200 && status !== '200') return result;
+      if (!(await guardServedHistory(ctx, action, result, webId))) return undefined;
       return decorateServed(ctx, action, result);
     };
   }
@@ -434,6 +632,8 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
       // Collections made up front are served with their owner and history too.
       if (!enabled) return action.name === 'ldp.api.get' ? wrapServedOnly(next, action) : next;
       switch (action.name) {
+        case 'activitypub.activity.post':
+          return wrapActivityStore(next);
         case 'ldp.resource.create':
         case 'ldp.resource.put':
           return wrapStore(next);

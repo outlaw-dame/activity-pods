@@ -9,6 +9,7 @@ import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
 import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
 import { solidDpopMode, solidDpopRequired, streamProofOrigins } from '../../utils/solid-dpop-policy.mts';
+import { isSolidIdTokenPayload } from '../../utils/solid-id-token.mts';
 import { predatesFence, signInFenceAt } from '../../utils/credential-fence.mts';
 import { amrForPasskey, installOidcCredentialFence } from '../../utils/oidc-credential-fence.mts';
 import {
@@ -271,7 +272,9 @@ export const SolidOidcService = {
       // Extract token from authorization header (do not take the Bearer part)
       const token = req.headers.authorization && req.headers.authorization.split(' ')[1];
       if (token) {
-        const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+        const verified = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+        // Only an ID token the Pod's provider issued to an app (utils/solid-id-token.mts).
+        const payload = isSolidIdTokenPayload(verified) ? verified : null;
         if (payload) {
           // A token bound to the app's key needs a valid proof from that key (utils/solid-dpop-policy.mts).
           if (solidDpopRequired(payload)) {
@@ -320,7 +323,9 @@ export const SolidOidcService = {
       // Extract token from authorization header (do not take the Bearer part)
       const token = req.headers.authorization && req.headers.authorization.split(' ')[1];
       if (token) {
-        const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+        const verified = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+        // Only an ID token the Pod's provider issued to an app (utils/solid-id-token.mts).
+        const payload = isSolidIdTokenPayload(verified) ? verified : null;
         if (payload) {
           if (solidDpopRequired(payload)) {
             try {
@@ -396,7 +401,7 @@ export const SolidOidcService = {
           )
             return false;
           const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
-          if (!payload) return false;
+          if (!payload || !isSolidIdTokenPayload(payload)) return false;
           await verifySolidDpop({
             proof,
             idToken: token,

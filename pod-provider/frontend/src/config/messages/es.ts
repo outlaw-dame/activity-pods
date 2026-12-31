@@ -334,8 +334,10 @@ export default {
       export: 'Exportar todos mis datos',
       delete: 'Eliminar mi Pod',
       developer_mode: 'Modo de desarrollo',
+      own_domain: 'Tu propio dominio',
+      own_domain_description: 'Usa un dominio tuyo en Bluesky y en el fediverso',
       atproto_identity: 'Identidad de ATProto',
-      atproto_identity_description: 'Tu nombre de usuario, las claves de tu DID y sus cambios recientes',
+      atproto_identity_description: 'Las claves de tu DID y sus cambios recientes',
       move_account_here: 'Mudar una cuenta aquí',
       move_account_here_description: 'Trae una cuenta de Bluesky o a tus seguidores desde otra cuenta del fediverso',
       mastodon_import: 'Importar desde Mastodon',
@@ -567,35 +569,47 @@ export default {
       export_failed: 'La exportación falló: %{error}',
       profile_metadata_verification_summary: '%{verified} de %{total} enlaces verificados'
     },
-    handle: {
-      title: 'Tu nombre de usuario',
+    own_domain: {
+      title: 'Tu propio dominio',
       intro:
-        'Bluesky y otras aplicaciones de ATProto muestran este nombre. Puedes usar en su lugar un dominio tuyo. Tus seguidores, tus publicaciones y tu dirección del fediverso no cambian.',
+        'Si tienes un dominio, la gente puede encontrarte por él. Tus seguidores, publicaciones y datos no cambian, y los nombres que te dio este servidor siguen funcionando.',
       domain: 'Tu dominio',
       check: 'Comprobar el dominio',
       copy: 'Copiar',
       copied: 'Copiado',
-      add_record: 'Añade este registro donde gestionas el dominio y vuelve aquí.',
+      handle: {
+        title: 'En Bluesky y otras aplicaciones de ATProto',
+        intro: 'Tu nombre de usuario. El dominio necesita un registro DNS.'
+      },
+      fediverse: {
+        title: 'En Mastodon y el resto del fediverso',
+        intro:
+          'Tu dirección. El dominio necesita un sitio web que envíe una ruta a este servidor. Algunos servidores seguirán mostrando la dirección de este servidor.'
+      },
+      add_record: 'Añade este registro donde gestionas el dominio.',
       record_name: 'Nombre (algunos proveedores piden solo la parte anterior a tu dominio)',
       record_type: 'Tipo',
       record_value: 'Valor',
-      looking: 'Lo buscamos cada pocos segundos. Un registro nuevo puede tardar unos minutos, a veces más.',
       no_dns: '¿No tienes acceso al DNS? Pon un archivo en el sitio web',
       file_address: 'Dirección del archivo',
       file_content: 'Contenido del archivo',
-      ready: '%{domain} apunta a tu cuenta. Ya puedes usarlo.',
-      use: 'Usar %{domain}',
-      go_back: 'Volver a %{handle}',
-      changed: 'Tu nombre de usuario es ahora @%{handle}. Las aplicaciones pueden tardar unos minutos en mostrarlo.',
+      add_redirect: 'Añade esta redirección a tu sitio web y haz que conserve lo que sigue al signo de interrogación.',
+      redirect_from: 'Desde',
+      redirect_to: 'Hacia',
+      looking: 'Volvemos a mirar cada pocos segundos. Un cambio puede tardar unos minutos, a veces más.',
+      ready: '%{domain} lleva a tu cuenta.',
+      use: 'Usar @%{name}',
+      go_back: 'Volver a @%{name}',
+      changed: 'Tu nombre aquí es ahora @%{name}. Los demás pueden tardar un poco en mostrarlo.',
       pending:
-        'El cambio a @%{handle} todavía no se ha completado, porque el directorio de identidades no responde. Seguimos intentándolo, y tu nombre de usuario no cambia hasta entonces.',
-      failed: 'Tu nombre de usuario no se cambió: %{error}',
+        'El cambio a @%{name} todavía no se ha completado, porque el directorio de identidades no responde. Seguimos intentándolo, y tu nombre no cambia hasta entonces.',
+      failed: 'No se cambió nada: %{error}',
       problem: {
-        invalid: '%{domain} no se puede usar como nombre de usuario.',
-        not_found: '%{domain} todavía no apunta a tu cuenta.',
-        another_account: '%{domain} apunta a otra cuenta. Sustituye su registro por este.',
+        invalid: '%{domain} no se puede usar.',
+        not_found: '%{domain} todavía no lleva a tu cuenta.',
+        another_account: '%{domain} lleva a otra cuenta. Sustituye lo que hay por esto.',
         several_records: '%{domain} tiene registros de más de una cuenta. Deja solo este.',
-        unreachable: 'Ahora no podemos comprobar %{domain}. Seguimos intentándolo.'
+        unreachable: 'Ahora no podemos acceder a %{domain}. Seguimos intentándolo.'
       }
     },
     atproto_identity: {

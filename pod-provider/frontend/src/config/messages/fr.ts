@@ -329,8 +329,10 @@ export default {
       export: 'Exporter les données',
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
+      own_domain: 'Votre propre domaine',
+      own_domain_description: 'Utiliser un domaine à vous sur Bluesky et dans le fédivers',
       atproto_identity: 'Identité ATProto',
-      atproto_identity_description: 'Votre identifiant, les clés de votre DID et ses modifications récentes',
+      atproto_identity_description: 'Les clés de votre DID et ses modifications récentes',
       move_account_here: 'Déménager un compte ici',
       move_account_here_description: 'Amener un compte Bluesky, ou vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
@@ -570,37 +572,48 @@ export default {
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
       profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}'
     },
-    handle: {
-      title: 'Votre identifiant',
+    own_domain: {
+      title: 'Votre propre domaine',
       intro:
-        'Bluesky et les autres applications ATProto affichent ce nom. Vous pouvez utiliser à la place un domaine qui vous appartient. Vos abonné·es, vos publications et votre adresse dans le fédivers ne changent pas.',
+        'Si vous avez un domaine, on peut vous trouver grâce à lui. Vos abonné·es, vos publications et vos données ne changent pas, et les noms donnés par ce serveur continuent de fonctionner.',
       domain: 'Votre domaine',
       check: 'Vérifier le domaine',
       copy: 'Copier',
       copied: 'Copié',
-      add_record: 'Ajoutez cet enregistrement là où vous gérez le domaine, puis revenez ici.',
+      handle: {
+        title: 'Sur Bluesky et les autres applications ATProto',
+        intro: 'Votre identifiant. Le domaine a besoin d’un enregistrement DNS.'
+      },
+      fediverse: {
+        title: 'Sur Mastodon et le reste du fédivers',
+        intro:
+          'Votre adresse. Le domaine a besoin d’un site web qui renvoie un chemin vers ce serveur. Certains serveurs continueront d’afficher l’adresse de ce serveur.'
+      },
+      add_record: 'Ajoutez cet enregistrement là où vous gérez le domaine.',
       record_name: 'Nom (certains fournisseurs ne veulent que la partie avant votre domaine)',
       record_type: 'Type',
       record_value: 'Valeur',
-      looking:
-        'Nous le cherchons toutes les quelques secondes. Un nouvel enregistrement peut mettre quelques minutes, parfois plus.',
       no_dns: 'Pas d’accès au DNS ? Mettez plutôt un fichier sur le site',
       file_address: 'Adresse du fichier',
       file_content: 'Contenu du fichier',
-      ready: '%{domain} pointe vers votre compte. Vous pouvez l’utiliser.',
-      use: 'Utiliser %{domain}',
-      go_back: 'Revenir à %{handle}',
-      changed:
-        'Votre identifiant est maintenant @%{handle}. Les applications peuvent mettre quelques minutes à l’afficher.',
+      add_redirect: 'Ajoutez cette redirection à votre site, en gardant ce qui suit le point d’interrogation.',
+      redirect_from: 'De',
+      redirect_to: 'Vers',
+      looking:
+        'Nous regardons de nouveau toutes les quelques secondes. Un changement peut prendre quelques minutes, parfois plus.',
+      ready: '%{domain} mène à votre compte.',
+      use: 'Utiliser @%{name}',
+      go_back: 'Revenir à @%{name}',
+      changed: 'Votre nom ici est maintenant @%{name}. Les autres peuvent mettre un moment à l’afficher.',
       pending:
-        'Le passage à @%{handle} n’est pas encore fait, car l’annuaire des identités ne répond pas. Nous réessayons, et votre identifiant reste le même en attendant.',
-      failed: 'Votre identifiant n’a pas été modifié : %{error}',
+        'Le passage à @%{name} n’est pas encore fait, car l’annuaire des identités ne répond pas. Nous réessayons, et votre nom reste le même en attendant.',
+      failed: 'Rien n’a été modifié : %{error}',
       problem: {
-        invalid: '%{domain} ne peut pas servir d’identifiant.',
-        not_found: '%{domain} ne pointe pas encore vers votre compte.',
-        another_account: '%{domain} pointe vers un autre compte. Remplacez son enregistrement par celui-ci.',
+        invalid: '%{domain} ne peut pas être utilisé.',
+        not_found: '%{domain} ne mène pas encore à votre compte.',
+        another_account: '%{domain} mène à un autre compte. Remplacez ce qui s’y trouve par ceci.',
         several_records: '%{domain} a des enregistrements pour plusieurs comptes. Ne gardez que celui-ci.',
-        unreachable: 'Impossible de vérifier %{domain} pour l’instant. Nous réessayons.'
+        unreachable: 'Impossible de joindre %{domain} pour l’instant. Nous réessayons.'
       }
     },
     atproto_identity: {

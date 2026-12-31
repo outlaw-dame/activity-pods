@@ -1,3 +1,4 @@
+import { shownAddress } from './shown-address.mts';
 import sanitizeHtml from 'sanitize-html';
 import { getAttributionDomains, isAuthorizedAttributionDomain } from './author-attribution.mts';
 import { sanitizeLongFormContent } from './long-form-text.mts';
@@ -265,7 +266,7 @@ export const buildFediverseCreatorHandle = (actor: unknown): string | null => {
     const parsed = new URL(actorId);
     const host = parsed.hostname.toLowerCase();
     const authority = parsed.port ? `${host}:${parsed.port}` : host;
-    return `@${preferredUsername}@${authority}`;
+    return `@${shownAddress(preferredUsername, authority, record.webfinger)}`;
   } catch {
     return null;
   }

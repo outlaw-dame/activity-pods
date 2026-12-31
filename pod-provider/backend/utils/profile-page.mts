@@ -11,6 +11,7 @@
  * ActivityPub servers and Solid apps among them, goes to the gateway as before.
  * Off switch: APDM_PROFILE_PAGE=false.
  */
+import { shownAddress } from './shown-address.mts';
 import sanitizeHtml from 'sanitize-html';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hasActorType, normalizeLinkMetadata, normalizeNoteMetadata } from './actor-metadata.mts';
@@ -90,7 +91,7 @@ const imageUrl = (value: unknown): string | null => {
 export function renderProfilePage(actor: JsonRecord, actorUri: string): string {
   const { host } = new URL(actorUri);
   const username = text(actor.preferredUsername) || (new URL(actorUri).pathname.split('/').pop() ?? '');
-  const handle = `@${username}@${host}`;
+  const handle = `@${shownAddress(username, host, actor.webfinger)}`;
   const name = text(asArray(actor.name)[0]) || username;
   const bio = text(asArray(actor.summary)[0]);
   const icon = imageUrl(actor.icon);

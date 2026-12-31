@@ -773,6 +773,8 @@ const READ_FEEDS = 'read:feeds';
 const WRITE_FEEDS = 'write:feeds';
 const MAY_READ_FEEDS = [READ_FEEDS, 'read:moderation'];
 const MAY_WRITE_FEEDS = [WRITE_FEEDS, 'write:moderation'];
+/** What a request to make or change one of the owner's own lists may give (lib/people-lists.mts). */
+const OWN_LIST_FIELDS = ['name', 'description', 'isPublic', 'members'];
 /** What a request to make or change one of the owner's own feeds may give (lib/custom-feeds.mts). */
 const OWN_FEED_FIELDS = [
   'name',
@@ -1353,6 +1355,12 @@ export const UserSettingsApiService = {
           'GET /feeds/mine/:id/pictures/:kind': 'user-settings-api.getOwnFeedPicture',
           'PATCH /feeds/mine/:id': 'user-settings-api.updateOwnFeed',
           'DELETE /feeds/mine/:id': 'user-settings-api.removeOwnFeed',
+          'GET /lists/mine': 'user-settings-api.listOwnLists',
+          'POST /lists/mine': 'user-settings-api.createOwnList',
+          'GET /lists/mine/:id': 'user-settings-api.getOwnList',
+          'PATCH /lists/mine/:id': 'user-settings-api.updateOwnList',
+          'DELETE /lists/mine/:id': 'user-settings-api.removeOwnList',
+          'POST /lists/mine/:id/members': 'user-settings-api.changeOwnListMembers',
           'GET /app-consents': 'user-settings-api.listAppConsents',
           'POST /app-consents': 'user-settings-api.createAppConsent',
           // OIDC app-facing moderation filters API (delegated access via app-consents)
@@ -4223,6 +4231,39 @@ export const UserSettingsApiService = {
       return this.callOwnFeeds(ctx, MAY_WRITE_FEEDS, 'removeFeed', { id: ctx.params.id });
     },
 
+    // The lists of people the owner made (services/people-lists.service.mts), under the same permissions as feeds: they
+    // are what feeds are read from.
+
+    async listOwnLists(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnLists(ctx, MAY_READ_FEEDS, 'listMine', { member: ctx.params.member });
+    },
+
+    async getOwnList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnLists(ctx, MAY_READ_FEEDS, 'getMine', { id: ctx.params.id });
+    },
+
+    async createOwnList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnLists(ctx, MAY_WRITE_FEEDS, 'createList', this.listRequestFields(ctx.params, OWN_LIST_FIELDS));
+    },
+
+    async updateOwnList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnLists(ctx, MAY_WRITE_FEEDS, 'updateList', {
+        ...this.listRequestFields(ctx.params, OWN_LIST_FIELDS),
+        id: ctx.params.id
+      });
+    },
+
+    async removeOwnList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnLists(ctx, MAY_WRITE_FEEDS, 'removeList', { id: ctx.params.id });
+    },
+
+    async changeOwnListMembers(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnLists(ctx, MAY_WRITE_FEEDS, 'changeMembers', {
+        ...this.listRequestFields(ctx.params, ['add', 'remove']),
+        id: ctx.params.id
+      });
+    },
+
     /** Internal (custom-feeds): the hashtags of this person's feeds changed, so the sidecar is told their list again. */
     syncFollowedTags: {
       visibility: 'public',
@@ -5199,6 +5240,18 @@ export const UserSettingsApiService = {
         if (picture) await readableOwnFile(ctx, picture, ownerWebId);
       }
       return ctx.call(`custom-feeds.${action}`, params, { meta: { webId: ownerWebId } });
+    },
+
+    /** A people-lists action, run as the owner, for a caller that holds one of these permissions. */
+    async callOwnLists(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      permissions: string[],
+      action: string,
+      params: JsonObject
+    ) {
+      const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, permissions);
+      return ctx.call(`people-lists.${action}`, params, { meta: { webId: ownerWebId } });
     },
 
     /** Whether a subscription entry names this list (as typed, or in its canonical form). */

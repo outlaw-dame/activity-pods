@@ -804,7 +804,7 @@ export default {
       read_trust: 'Read trust sources',
       read_trust_help: 'Can read your trusted moderation packs and external lists',
       read_feeds: 'Read your feeds',
-      read_feeds_help: 'Can see the feeds you saved, pinned and made, private ones included',
+      read_feeds_help: 'Can see your lists and the feeds you saved, pinned and made, private ones included',
       write_feeds: 'Change your feeds',
       write_feeds_help:
         'Can save, pin, unpin and remove feeds for you, and make, change and delete your own. Bluesky apps on your account show the same pins',

@@ -113,6 +113,43 @@ export async function plcOperationSigner(op: PlcSignedOperation | Record<string,
   return null;
 }
 
+const LEGACY_GENESIS_KEYS = ['handle', 'prev', 'recoveryKey', 'service', 'sig', 'signingKey', 'type'];
+
+/**
+ * A `create` operation (the genesis format before `plc_operation`) as the directory reads it: its recovery key and its
+ * signing key are the rotation keys, in that order. Null when `op` is not one. Its CID, its signature and the DID are
+ * those of the operation as it was written, not of this reading of it.
+ */
+function legacyGenesisOperation(op: Record<string, unknown>): PlcSignedOperation | null {
+  if (op.type !== 'create') return null;
+  const { signingKey, recoveryKey, handle, service, prev, sig } = op;
+  if (
+    Object.keys(op).sort().join() !== LEGACY_GENESIS_KEYS.join() ||
+    typeof signingKey !== 'string' ||
+    typeof recoveryKey !== 'string' ||
+    typeof handle !== 'string' ||
+    typeof service !== 'string' ||
+    typeof sig !== 'string' ||
+    prev !== null
+  ) {
+    invalid('PLC audit log holds a malformed create operation');
+  }
+  return {
+    type: 'plc_operation',
+    rotationKeys: [recoveryKey, signingKey],
+    verificationMethods: { atproto: signingKey },
+    alsoKnownAs: [handle.startsWith('at://') ? handle : `at://${handle.replace(/^https?:\/\//, '')}`],
+    services: {
+      atproto_pds: {
+        type: 'AtprotoPersonalDataServer',
+        endpoint: /^https?:\/\//.test(service) ? service : `https://${service}`
+      }
+    },
+    prev,
+    sig
+  };
+}
+
 /** Checks an audit log and returns the DID's current state. Throws PLC_AUDIT_LOG_INVALID or PLC_DID_TOMBSTONED. */
 export async function validatePlcAuditLog(did: string, entries: unknown): Promise<PlcLogState> {
   if (!DID_PLC.test(did)) invalid('Not a did:plc');
@@ -156,17 +193,21 @@ export async function validatePlcAuditLog(did: string, entries: unknown): Promis
       }
       throw new MoleculerError('This DID has been tombstoned', 409, 'PLC_DID_TOMBSTONED', { retryable: false });
     }
-    try {
-      assertPlcSignedOperationShape(op);
-    } catch {
-      invalid('PLC audit log holds an operation this provider does not handle (only plc_operation)');
+    // Accounts from Bluesky's first months start with the older `create` operation.
+    const legacy = previous ? null : legacyGenesisOperation(op);
+    if (!legacy) {
+      try {
+        assertPlcSignedOperationShape(op);
+      } catch {
+        invalid('PLC audit log holds an operation this provider does not handle (only plc_operation)');
+      }
     }
-    const signed = op as unknown as PlcSignedOperation;
+    const signed = legacy ?? (op as unknown as PlcSignedOperation);
     let signedBy: string | null;
     if (!previous) {
       if (signed.prev !== null) invalid('The first valid PLC operation is not a genesis operation');
-      if (didForGenesisOperation(signed) !== did) invalid('The PLC genesis operation does not hash to the DID');
-      signedBy = await plcOperationSigner(signed, signed.rotationKeys);
+      if (didForGenesisOperation(op) !== did) invalid('The PLC genesis operation does not hash to the DID');
+      signedBy = await plcOperationSigner(op, signed.rotationKeys);
     } else {
       if (signed.prev !== previous.cid) invalid('A PLC operation does not point at the valid operation before it');
       signedBy = await plcOperationSigner(signed, previous.operation.rotationKeys);

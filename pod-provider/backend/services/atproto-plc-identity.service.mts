@@ -64,6 +64,7 @@ import {
   PLC_OPERATION_TOKEN_MAX_ATTEMPTS,
   PLC_OPERATION_TOKEN_TTL_MS
 } from '../lib/atproto-plc-operation-token.mts';
+import { MOVING_IN_STATUS } from '../lib/atproto-move-in.mts';
 import { callRepo, hasRepoService } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 import { plcSubmissionEnabled, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
@@ -163,7 +164,8 @@ interface IdentityServiceThis {
   signingMeta(): CallOptions;
   getHostedBinding(
     ctx: Pick<IdentityContext, 'call'>,
-    canonicalAccountId: string
+    canonicalAccountId: string,
+    options?: { movingIn?: boolean }
   ): Promise<Binding & { atprotoDid: string }>;
   providerKeys(ctx: Pick<IdentityContext, 'call'>, canonicalAccountId: string): Promise<PlcProviderKeys>;
   readState(did: string): Promise<PlcLogState>;
@@ -182,7 +184,7 @@ interface IdentityServiceThis {
     ctx: Pick<IdentityContext, 'call'>,
     canonicalAccountId: string,
     did: string,
-    options: { hostedPlc: boolean }
+    options: { hostedPlc: boolean; movingIn?: boolean }
   ): Promise<Binding & { atprotoDid: string }>;
   consumeOperationToken(canonicalAccountId: string, did: string, token: unknown): Promise<void>;
   tokenKey(canonicalAccountId: string): string;
@@ -574,7 +576,11 @@ export const AtprotoPlcIdentityService = {
         const canonicalAccountId = ctx.params.canonicalAccountId as string;
         const did = ctx.params.did as string;
         await enforceUserRateLimit(ctx, 'atproto_plc_submit', canonicalAccountId, this.logger);
-        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: true });
+        // The operation that brings an account here is submitted while it is still moving in.
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, {
+          hostedPlc: true,
+          movingIn: true
+        });
         const invalidRequest = (message: string): never => {
           throw new MoleculerError(message, 400, 'InvalidRequest');
         };
@@ -769,7 +775,12 @@ export const AtprotoPlcIdentityService = {
       return { meta: { $headers: { authorization: `Bearer ${this.settings.internalBearerToken}` } } };
     },
 
-    async getHostedBinding(this: IdentityServiceThis, ctx: Pick<IdentityContext, 'call'>, canonicalAccountId: string) {
+    async getHostedBinding(
+      this: IdentityServiceThis,
+      ctx: Pick<IdentityContext, 'call'>,
+      canonicalAccountId: string,
+      { movingIn = false }: { movingIn?: boolean } = {}
+    ) {
       const binding = await ctx.call<Binding | null>('identitybindings.getByCanonicalAccountId', {
         canonicalAccountId
       });
@@ -782,7 +793,7 @@ export const AtprotoPlcIdentityService = {
       ) {
         throw new MoleculerError('This account has no did:plc hosted here', 404, 'ATPROTO_NO_PLC_IDENTITY');
       }
-      if (binding.status && binding.status !== 'active') {
+      if (binding.status && binding.status !== 'active' && !(movingIn && binding.status === MOVING_IN_STATUS)) {
         throw new MoleculerError('This identity is not active', 409, 'ATPROTO_IDENTITY_INACTIVE');
       }
       return binding as Binding & { atprotoDid: string };
@@ -894,7 +905,7 @@ export const AtprotoPlcIdentityService = {
       ctx: Pick<IdentityContext, 'call'>,
       canonicalAccountId: string,
       did: string,
-      { hostedPlc }: { hostedPlc: boolean }
+      { hostedPlc, movingIn = false }: { hostedPlc: boolean; movingIn?: boolean }
     ) {
       if (hostedPlc && !DID_PLC.test(did)) {
         throw new MoleculerError('This account has no did:plc hosted here', 400, 'InvalidRequest');
@@ -902,7 +913,7 @@ export const AtprotoPlcIdentityService = {
       let binding: Binding & { atprotoDid: string };
       if (hostedPlc) {
         try {
-          binding = await this.getHostedBinding(ctx, canonicalAccountId);
+          binding = await this.getHostedBinding(ctx, canonicalAccountId, { movingIn });
         } catch (error) {
           const type = (error as { type?: string }).type;
           if (type === 'ATPROTO_NO_PLC_IDENTITY' || type === 'ATPROTO_IDENTITY_INACTIVE') {

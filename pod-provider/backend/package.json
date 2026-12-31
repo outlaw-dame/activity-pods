@@ -136,7 +136,7 @@
     "**/optimist/minimist": "0.2.4",
     "**/moleculer-mail/nodemailer": "10.0.6",
     "**/@digitalbazaar/http-client/undici": "6.29.1",
-    "**/node-forge": "1.4.6",
+    "**/node-forge": "1.7.0",
     "**/xmldom": "npm:@xmldom/xmldom@0.9.12",
     "**/@comunica/actor-http-native/parse-link-header": "2.0.0",
     "**/external-editor/tmp": "0.2.7",
@@ -209,7 +209,7 @@
     "@digitalbazaar/http-client": {
       "undici": "6.29.1"
     },
-    "node-forge": "1.4.6",
+    "node-forge": "1.7.0",
     "xmldom": "$xmldom",
     "@comunica/actor-http-native": {
       "parse-link-header": "2.0.0"

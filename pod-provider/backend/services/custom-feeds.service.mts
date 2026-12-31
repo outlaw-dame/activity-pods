@@ -95,7 +95,8 @@ interface Methods {
   dropPictures(ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed): Promise<void>;
   checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
   usedElsewhere(ctx: FeedsContext, owner: string, url: string, feedUri: string): Promise<boolean>;
-  showPictures(ctx: FeedsContext, owner: string, feed: CustomFeed): Promise<void>;
+  saveShown(ctx: FeedsContext, owner: string, feed: CustomFeed, save: () => Promise<unknown>): Promise<void>;
+  closePicture(ctx: FeedsContext, owner: string, url: string): Promise<void>;
   hidePictures(ctx: FeedsContext, owner: string, feed: CustomFeed): Promise<void>;
   ownFeed(ctx: FeedsContext, owner: string, id: unknown): Promise<CustomFeed>;
   tellTags(ctx: FeedsContext, owner: string, before: CustomFeed[], after: CustomFeed[]): Promise<void>;
@@ -208,17 +209,18 @@ export const CustomFeedsService = {
             createdAt: now,
             updatedAt: now
           };
-          if (feed.publishedAs) await this.showPictures(ctx, owner, feed);
-          await ctx.call(
-            'ldp.container.post',
-            {
-              containerUri,
-              resource: feedToResource({ ...feed, uri: null }),
-              contentType: MIME_TYPES.JSON,
-              webId: 'system',
-              forcedResourceUri: feed.uri
-            },
-            opts
+          await this.saveShown(ctx, owner, feed, () =>
+            ctx.call(
+              'ldp.container.post',
+              {
+                containerUri,
+                resource: feedToResource({ ...feed, uri: null }),
+                contentType: MIME_TYPES.JSON,
+                webId: 'system',
+                forcedResourceUri: feed.uri
+              },
+              opts
+            )
           );
           await this.tellTags(ctx, owner, feeds, [...feeds, feed]);
           return { data: feedView(feed) };
@@ -238,11 +240,12 @@ export const CustomFeedsService = {
           const feeds = await this.readFeeds(ctx, owner);
           const old = await this.ownFeed(ctx, owner, id);
           const feed: CustomFeed = { ...old, ...fields, updatedAt: new Date().toISOString() };
-          if (feed.publishedAs) await this.showPictures(ctx, owner, feed);
-          await ctx.call(
-            'ldp.resource.put',
-            { resource: feedToResource(feed), contentType: MIME_TYPES.JSON, webId: 'system' },
-            this.systemOpts(owner)
+          await this.saveShown(ctx, owner, feed, () =>
+            ctx.call(
+              'ldp.resource.put',
+              { resource: feedToResource(feed), contentType: MIME_TYPES.JSON, webId: 'system' },
+              this.systemOpts(owner)
+            )
           );
           await this.dropPictures(ctx, owner, old, feed);
           if (old.publishedAs && !feed.publishedAs) await this.hidePictures(ctx, owner, feed);
@@ -387,19 +390,48 @@ export const CustomFeedsService = {
       return answer !== false;
     },
 
-    /** A published feed's pictures can be read by anyone. Before the save, so that one that fails publishes nothing. */
-    async showPictures(this: Self, ctx: FeedsContext, owner: string, feed: CustomFeed) {
-      for (const url of new Set([feed.avatar, feed.banner])) {
-        if (!url) continue;
+    /**
+     * Saves a feed. A published one's pictures can be read by anyone, first, so that they are there with it. When that
+     * or the save fails, the ones opened here are closed again: nobody was told of a feed that they belong to.
+     */
+    async saveShown(this: Self, ctx: FeedsContext, owner: string, feed: CustomFeed, save: () => Promise<unknown>) {
+      const opened: string[] = [];
+      const opts = this.systemOpts(owner);
+      try {
+        for (const picture of feed.publishedAs ? new Set([feed.avatar, feed.banner]) : []) {
+          if (!picture) continue;
+          const resourceUri = validateOwnFile(picture, owner);
+          const rights = await ctx.call<{ read?: unknown } | null>(
+            'webacl.resource.hasRights',
+            { resourceUri, rights: { read: true }, webId: 'anon' },
+            opts
+          );
+          if (rights?.read === true) continue;
+          // Noted before the call: one that fails may have opened it all the same.
+          opened.push(resourceUri);
+          await ctx.call(
+            'webacl.resource.addRights',
+            { resourceUri, additionalRights: { anon: { read: true } }, webId: 'system' },
+            opts
+          );
+        }
+        await save();
+      } catch (error) {
+        for (const url of opened) await this.closePicture(ctx, owner, url);
+        throw error;
+      }
+    },
+
+    /** Never fails the change it is part of. */
+    async closePicture(this: Self, ctx: FeedsContext, owner: string, url: string) {
+      try {
         await ctx.call(
-          'webacl.resource.addRights',
-          {
-            resourceUri: validateOwnFile(url, owner),
-            additionalRights: { anon: { read: true } },
-            webId: 'system'
-          },
+          'webacl.resource.removeRights',
+          { resourceUri: validateOwnFile(url, owner), rights: { anon: { read: true } }, webId: 'system' },
           this.systemOpts(owner)
         );
+      } catch (error) {
+        this.logger.warn('[custom-feeds] a picture can still be read by anyone', { error: (error as Error).message });
       }
     },
 
@@ -408,12 +440,7 @@ export const CustomFeedsService = {
       for (const url of new Set([feed.avatar, feed.banner])) {
         if (!url) continue;
         try {
-          if (await this.usedElsewhere(ctx, owner, url, feed.uri!)) continue;
-          await ctx.call(
-            'webacl.resource.removeRights',
-            { resourceUri: validateOwnFile(url, owner), rights: { anon: { read: true } }, webId: 'system' },
-            this.systemOpts(owner)
-          );
+          if (!(await this.usedElsewhere(ctx, owner, url, feed.uri!))) await this.closePicture(ctx, owner, url);
         } catch (error) {
           this.logger.warn('[custom-feeds] a picture can still be read by anyone', { error: (error as Error).message });
         }

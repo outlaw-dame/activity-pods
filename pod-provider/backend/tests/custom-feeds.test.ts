@@ -32,8 +32,16 @@ function pod(files: Record<string, Record<string, unknown>> = {}) {
   const store = new Map<string, Record<string, unknown>>();
   const told: unknown[] = [];
   const open = new Set<string>();
+  /** An action that fails, and for which resource, after doing what it does. */
+  const broken: { action?: string; uri?: string } = {};
   const call = jest.fn(async (action: string, params: Record<string, any>): Promise<unknown> => {
+    if (action === broken.action && (!broken.uri || broken.uri === params.resourceUri)) {
+      if (action === 'webacl.resource.addRights') open.add(params.resourceUri);
+      throw new Error('Store unavailable');
+    }
     switch (action) {
+      case 'webacl.resource.hasRights':
+        return { read: open.has(params.resourceUri) };
       case 'rate-limiter.check':
         return { allowed: true };
       case 'ldp.container.exist':
@@ -88,7 +96,7 @@ function pod(files: Record<string, Record<string, unknown>> = {}) {
   };
   const act = (action: string, params: Record<string, unknown> = {}, webId = ALICE, meta = {}) =>
     definition.actions[action].handler.call(service, { params, meta: Object.assign(meta, { webId }), call });
-  return { store, told, act, service, open };
+  return { store, told, act, service, open, broken };
 }
 
 describe('feed rules', () => {
@@ -263,7 +271,7 @@ describe('custom-feeds service', () => {
       [at('c.svg')]: file('c.svg', 'image/svg+xml'),
       [at('d.png')]: file('d.png', 'image/png', '/etc/hostname')
     };
-    const { act, service, open } = pod(files);
+    const { act, service, open, broken } = pod(files);
     service.settings.uploadsRoot = root;
     try {
       const feed = { name: 'Games', include: [word('NieR')] };
@@ -285,6 +293,23 @@ describe('custom-feeds service', () => {
       // While it is published, anyone may read them; not one of another feed that shows it, once it isn't.
       const publishedAs = `at://${DID}/app.bsky.feed.generator/3k`;
       expect([made.publishedAs, open.size]).toEqual([null, 0]);
+      // One that can't be published leaves its pictures private, but for one that anyone could read before.
+      open.add(at('a.webp'));
+      for (const failing of [
+        { action: 'webacl.resource.addRights', uri: at('b.png') },
+        { action: 'ldp.resource.put', uri: undefined },
+        { action: 'ldp.container.post', uri: undefined }
+      ]) {
+        Object.assign(broken, failing);
+        const change =
+          failing.action === 'ldp.container.post'
+            ? act('createFeed', { ...feed, avatar: at('a.webp'), banner: at('b.png'), publishedAs })
+            : act('updateFeed', { id: made.id, publishedAs });
+        await expect(change).rejects.toThrow('unavailable');
+        expect([...open]).toEqual([at('a.webp')]);
+      }
+      Object.assign(broken, { action: undefined, uri: undefined });
+      open.clear();
       expect((await act('updateFeed', { id: made.id, publishedAs })).data.publishedAs).toBe(publishedAs);
       expect((await act('getMine', { id: made.id })).data.publishedAs).toBe(publishedAs);
       expect([...open]).toEqual([at('a.webp'), at('b.png')]);

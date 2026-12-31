@@ -33,7 +33,7 @@ test('takes a picture, also after a redirect', async () => {
   expect(await fetchOldMedia(ADDRESS)).toEqual({
     bytes: Buffer.from('bytes'),
     mimeType: 'image/png',
-    fileName: 'old-post.png'
+    fileName: expect.stringMatching(/^[0-9a-f-]{36}\.png$/)
   });
   expect(fetchMock.mock.calls[1]![0]).toBe('https://files.example/a');
 });

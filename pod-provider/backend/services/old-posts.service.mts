@@ -27,6 +27,7 @@ import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { MIME_TYPES } from '@semapps/mime-types';
 import moleculer from 'moleculer';
 import { isSparqlSafeIri } from '../lib/actor-binding.mts';
 import { namesAccount, oldPost, onSameServer, outboxPage, postOf } from '../lib/fediverse-old-posts.mts';
@@ -96,14 +97,18 @@ const reasonOf = (error: unknown) => (error as { data?: { reason?: string } } | 
 const refusal = (message: string, code: number, type: string, reason: string) =>
   new MoleculerError(message, code, type, { reason });
 
-/** What an earlier, broken-off try at a post left in the Pod, and whether it reached the outbox. */
+/**
+ * What an earlier, broken-off try at a post left in the Pod, and whether it reached the outbox. An activity keeps a copy
+ * of its post under no address of its own (SemApps, objectIdToCurrent), which names the post with as:current.
+ */
 export const earlierTriesQuery = (outbox: string, original: string): string => sanitizeSparqlQuery`
   PREFIX as: <${AS_NAMESPACE}>
   SELECT DISTINCT ?post ?activity ?listed
   WHERE {
     ?post <${PREVIOUSLY_PREDICATE}> <${original}> .
+    FILTER(isIRI(?post))
     OPTIONAL {
-      ?activity as:object ?post ;
+      ?activity as:object|(as:object/as:current) ?post ;
                 a as:Create .
       OPTIONAL { ?listed as:items ?activity . FILTER(?listed = <${outbox}>) }
     }
@@ -460,6 +465,7 @@ export const OldPostsService = {
                   encoding: '7bit',
                   readableStream: Readable.from([media.bytes])
                 },
+                contentType: MIME_TYPES.JSON,
                 webId: account
               },
               { meta: { webId: account, dataset: getDatasetFromUri(account) } }

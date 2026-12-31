@@ -4,6 +4,7 @@
  * The address comes from another server's post, so it may lead anywhere: only https to public addresses is asked, each
  * redirect is checked again, and only media of a bounded size is taken.
  */
+import { randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import fetch from 'node-fetch';
 import type { Response } from 'node-fetch';
@@ -14,6 +15,7 @@ import { assertSafeTarget, guardedAgent } from '../utils/oauth-http.mts';
 export interface FetchedMedia {
   bytes: Buffer;
   mimeType: string;
+  /** Unlike any other: for a name that is taken the container tries one after another. */
   fileName: string;
 }
 
@@ -73,7 +75,7 @@ async function fetchOnce(address: string): Promise<FetchedMedia | null> {
       return null;
     }
     const bytes = await response.buffer();
-    return bytes.length > 0 ? { bytes, mimeType, fileName: `old-post.${extension}` } : null;
+    return bytes.length > 0 ? { bytes, mimeType, fileName: `${randomUUID()}.${extension}` } : null;
   }
   return null;
 }

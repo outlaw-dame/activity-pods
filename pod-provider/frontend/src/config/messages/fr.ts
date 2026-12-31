@@ -722,7 +722,7 @@ export default {
       left_out:
         '%{count} publications ont été laissées de côté : sondages, publications vides ou impossibles à ajouter.',
       not_proven:
-        'Votre ancien compte ne mentionne pas encore celui-ci. Sur l’ancien serveur, déménagez vers ce compte ou ajoutez-le comme un autre de vos comptes, puis réessayez.'
+        'Votre ancien compte ne mentionne pas encore celui-ci. Sur l’ancien serveur, déménagez vers ce compte ou ajoutez-le comme un autre de vos comptes, puis réessayez. L’ancien serveur peut mettre quelques minutes à montrer le changement.'
     },
     fediverse_move: {
       section: 'Comptes du Fédivers, comme Mastodon',

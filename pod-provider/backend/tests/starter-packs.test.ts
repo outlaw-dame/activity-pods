@@ -582,6 +582,7 @@ interface StarterPacksMethods {
   readPack(ctx: unknown, uri: string): Promise<unknown>;
   withPackLock(packUri: string, task: () => Promise<unknown>): Promise<unknown>;
   listMembers(...args: unknown[]): Promise<unknown>;
+  atprotoSyncBody(...args: unknown[]): Promise<{ members: string[] }>;
 }
 
 function harness({
@@ -1518,6 +1519,19 @@ describe('starter packs service', () => {
     consent[BSKY2] = 'hidden_from_logged_out';
     h.self.signedOutAnswers.clear();
     expect(names(await h.get('anon', data.uri))).toEqual([ALICE]);
+  });
+
+  test('the public Bluesky copy of a pack leaves out who hides from signed-out viewers', async () => {
+    const consent: Record<string, true | string> = { [BSKY]: 'hidden_from_logged_out' };
+    const h = harness({ consent });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', discoverable: true, members: [BSKY, BSKY2] });
+    const body = (attempt?: number) => h.self.atprotoSyncBody(h.ctxFor(ALICE), ALICE, data.uri, attempt);
+    expect((await body()).members.sort()).toEqual([ALICE, BSKY2].sort());
+    // Not known just now: tried again before anyone is taken out.
+    consent[BSKY2] = 'unreadable';
+    h.self.signedOutAnswers.clear();
+    await expect(body()).rejects.toThrow('could not check');
+    expect((await body(2)).members).toEqual([ALICE]);
   });
 
   test('an ATProto account that cannot be asked about just now is not shown to signed-out viewers', async () => {

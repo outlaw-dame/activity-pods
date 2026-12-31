@@ -433,7 +433,7 @@ interface Methods {
   inboundAllowed(ctx: StarterPacksContext, memberUri: string, actorUri: string): Promise<boolean>;
   serverBlockedDomains(fresh?: boolean): Promise<Set<string>>;
   queueAtprotoSync(curatorUri: string, packUri: string): void;
-  atprotoSyncBody(ctx: StarterPacksContext, curatorUri: string, packUri: string): Promise<JsonObject>;
+  atprotoSyncBody(ctx: StarterPacksContext, curatorUri: string, packUri: string, attempt?: number): Promise<JsonObject>;
   serverBlocksHost(actorUri: string, domains: Set<string>): boolean;
   findDeclined(ctx: StarterPacksContext, memberUri: string, packUri: string): Promise<string[]>;
   rememberDeclined(ctx: StarterPacksContext, curatorUri: string, memberUri: string, packUri: string): Promise<void>;
@@ -999,7 +999,7 @@ export const StarterPacksService = {
             async () => {
               let body: JsonObject;
               try {
-                body = await this.atprotoSyncBody(ctx, curatorUri, packUri);
+                body = await this.atprotoSyncBody(ctx, curatorUri, packUri, attempt);
               } catch (error) {
                 return { retry: (error as Error)?.message || 'pack unreadable' };
               }
@@ -2325,16 +2325,24 @@ export const StarterPacksService = {
 
     /**
      * What the sidecar is sent for a pack: its ATProto form when it is public (its accepted members, the curator
-     * among them), or its removal when it is gone or private. Read as it is when the sync runs.
+     * among them), or its removal when it is gone or private. Read as it is when the sync runs. Its records are
+     * public, and Bluesky's app shows signed-out visitors the handle of an account that hides from them: such an
+     * account is left out. When one cannot be asked about, the first attempts wait for the next rather than take
+     * someone out for a moment; after that the pack goes out without it.
      */
-    async atprotoSyncBody(this: Self, ctx: StarterPacksContext, curatorUri: string, packUri: string) {
+    async atprotoSyncBody(this: Self, ctx: StarterPacksContext, curatorUri: string, packUri: string, attempt = 0) {
       const pack = await this.readPack(ctx, packUri);
       if (!pack || !pack.discoverable || !sameIri(pack.curator, curatorUri)) {
         return { curatorWebId: curatorUri, packUri, deleted: true };
       }
-      const members = (await this.listMembers(ctx, pack))
-        .filter(member => member.state === 'accepted')
-        .map(member => member.actorUri);
+      const accepted = (await this.listMembers(ctx, pack)).filter(member => member.state === 'accepted');
+      const shown = await this.shownSignedOut(accepted);
+      const unasked = accepted.some(
+        member =>
+          isAtprotoMember(member.actorUri) && !shown.includes(member) && !this.signedOutAnswers.has(member.actorUri)
+      );
+      if (unasked && attempt < 2) throw new Error('could not check who hides from signed-out viewers');
+      const members = shown.map(member => member.actorUri);
       const body: JsonObject = {
         curatorWebId: curatorUri,
         packUri,
@@ -3226,7 +3234,10 @@ export const StarterPacksService = {
       for (let i = 0; i < missing.length; i += CONSENT_BATCH) batches.push(missing.slice(i, i + CONSENT_BATCH));
       if (this.signedOutAnswers.size > SIGNED_OUT_ANSWERS_MAX) this.signedOutAnswers.clear();
       const shown = new Set(asked.filter(did => this.signedOutAnswers.get(did)?.shown));
-      for (const did of missing) shown.delete(did);
+      for (const did of missing) {
+        shown.delete(did);
+        this.signedOutAnswers.delete(did);
+      }
       await Promise.all(
         batches.map(async dids => {
           try {

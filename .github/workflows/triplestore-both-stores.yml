@@ -23,6 +23,7 @@ on:
       - 'pod-provider/backend/lib/activitypub-managed-birth-identity.mts'
       - 'pod-provider/backend/lib/activitypub-managed-birth-reservation.mts'
       - 'pod-provider/backend/scripts/proof-managed-birth-store.mts'
+      - 'pod-provider/backend/scripts/proof-managed-provider-materialization.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
       - 'pod-provider/backend/lib/activitypub-root-admission-receipt.mts'
       - 'pod-provider/backend/scripts/proof-root-create-admission.mts'
@@ -147,6 +148,17 @@ jobs:
       - name: Posts, exact root Create, scoped keys, owner receipt and inactive managed birth proof
         run: node scripts/proof-ldp-store-terms.js
 
+      - name: Actual ProviderLdpService managed birth atomic materialization and scoped reader (disposable only)
+        env:
+          NODE_ENV: test
+          PAPER_LOCAL_POD_DATA_PASSWORD: ${{ env.STORE_PASSWORD }}
+          SEMAPPS_HOME_URL: http://localhost:3000/
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-provider-birth.json
+        run: node scripts/proof-managed-provider-materialization.mts
+
       - name: Queries the application SPARQL sandbox sends
         run: node scripts/proof-app-sparql-store-queries.js
 
@@ -192,6 +204,17 @@ jobs:
 
       - name: Verify withdrawn owner and managed birth receipts after store replacement
         run: node scripts/proof-ldp-store-terms.js verify-root-admission
+
+      - name: Verify actual managed materialization and exact raw proofs after store replacement
+        env:
+          NODE_ENV: test
+          PAPER_LOCAL_POD_DATA_PASSWORD: ${{ env.STORE_PASSWORD }}
+          SEMAPPS_HOME_URL: http://localhost:3000/
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-provider-birth.json
+        run: node scripts/proof-managed-provider-materialization.mts verify
 
       - name: Store logs on failure
         if: failure()

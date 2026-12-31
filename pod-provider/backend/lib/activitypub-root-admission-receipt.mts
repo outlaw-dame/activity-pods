@@ -186,9 +186,9 @@ function directPublicRead(uri: string) {
     'accessTo> ' + term(uri) + ' ; <' + ACL + 'mode> <' + ACL + 'Read> ; <' + ACL +
     'agentClass> <http://xmlns.com/foaf/0.1/Agent> . } }';
 }
-function keyGuard(ids: Identity, witness: StoredCreateProofWitness) {
+export function storedOwnerAssertionKeyWhere(ids: Pick<Identity,'owner'>, witness: StoredCreateProofWitness) {
   const owner = term(ids.owner), pub = term(witness.publicKeyId), priv = term(witness.privateKeyId);
-  if (!isSafeIri(witness.publicKeyId) || !isSafeIri(witness.privateKeyId) ||
+  if (!isSafeIri(ids.owner) || !isSafeIri(witness.publicKeyId) || !isSafeIri(witness.privateKeyId) ||
       !/^z[1-9A-HJ-NP-Za-km-z]{1,80}$/u.test(witness.publicMaterial)) throw Error('Invalid observation');
   const key = '<urn:ed25519-key>', assertion = term(SEC + 'assertionMethod'), material = term(SEC + 'publicKeyMultibase');
   const pair = [pub, priv].flatMap(id => [
@@ -232,7 +232,7 @@ function updateQuery(ids: Identity, receipt: Receipt, triples: Triple[], witness
     'FILTER NOT EXISTS { ' + graph(term(ids.receiptId) + ' ?p ?o .') + ' }\n' +
     'FILTER NOT EXISTS { ' + term(ids.addId) + ' ?addP ?addO . }\n' +
     'FILTER NOT EXISTS { ' + graph('?otherReceipt ' + p('add') + ' ' + term(ids.addId) + ' .') + ' }\n' +
-    currentRootGuard(ids, triples) + '\n' + keyGuard(ids, witness) + ' }';
+    currentRootGuard(ids, triples) + '\n' + storedOwnerAssertionKeyWhere(ids, witness) + ' }';
 }
 
 /** No caller-supplied proof, proof boolean, author or target; genuine local

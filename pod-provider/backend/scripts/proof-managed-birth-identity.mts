@@ -6,7 +6,7 @@ import { rootAdmissionIdentity } from '../lib/activitypub-root-admission-receipt
 import { deriveManagedBirthIdentity, matchesManagedBirthPointers } from '../lib/activitypub-managed-birth-identity.mts';
 
 const baseUrl='https://provider.example/terms/';
-const owner=`${baseUrl}owner`,root=`${owner}/posts/root`,create=`${owner}/activities/create`;
+const owner=`${baseUrl}owner`,root=`${owner}/data/root`,create=`${owner}/data/create`;
 const input={actorUri:owner,rootUri:root,activityUri:create,baseUrl,account:{username:'owner',webId:owner,group:false}};
 const old=rootAdmissionIdentity(input);
 const proposed=deriveManagedBirthIdentity(input);
@@ -30,13 +30,13 @@ test('same canonical root identity derives structurally separate versioned manag
   assert.deepEqual(JSON.parse(contextBytes.toString())['@context'].contextHistory,{'@id':'https://w3id.org/fep/171b/contextHistory','@type':'@id'});
   assert.deepEqual(deriveManagedBirthIdentity(input),proposed);
   assert.deepEqual(rootAdmissionIdentity(input),old);
-  const different=deriveManagedBirthIdentity({...input,activityUri:`${owner}/activities/other`});
+  const different=deriveManagedBirthIdentity({...input,activityUri:`${owner}/data/other`});
   assert.ok(different);assert.notEqual(different.birthReceiptId,proposed.birthReceiptId);
   assert.equal(different.scopeId,proposed.scopeId);
   assert.notEqual(different.draftRoot,proposed.draftRoot);
   assert.notEqual(different.draftCreate,proposed.draftCreate);
-  assert.ok(proposed.draftRoot.startsWith(`${owner}/managed-private-staging/draft-note-`));
-  assert.ok(proposed.draftCreate.startsWith(`${owner}/managed-private-staging/draft-create-`));
+  assert.ok(proposed.draftRoot.startsWith(`${owner}/data/managed-draft-note-`));
+  assert.ok(proposed.draftCreate.startsWith(`${owner}/data/managed-draft-create-`));
 });
 
 test('pure managed birth pointer relation never treats ordinary old root/history/Create as managed',()=>{

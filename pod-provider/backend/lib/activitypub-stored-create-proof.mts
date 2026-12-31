@@ -240,7 +240,7 @@ export interface StoredCreateProofWitness {
 
 // Private shared implementation of the existing provider-key proof authority.
 async function signWithCurrentOwnerKey(ctx:ProofContext,actorUri:string,account:Account,baseUrl:unknown,activity:RecordValue,
-  checkCurrent:()=>Promise<boolean>):Promise<{activity:RecordValue;witness:StoredCreateProofWitness}>{
+  checkCurrent:()=>Promise<boolean>,wrapSigned?:(inner:RecordValue)=>RecordValue):Promise<{activity:RecordValue;witness:StoredCreateProofWitness;wrapper?:RecordValue;wrapperDigest?:string}>{
   const dataset=account.username as string;
   const read = async (uri: string, viewer: string, fixedContext = false, action = 'ldp.resource.get') => {
     const value = asRecord(await ctx.call(action, {
@@ -269,6 +269,7 @@ async function signWithCurrentOwnerKey(ctx:ProofContext,actorUri:string,account:
       singleRef(field(privateKey, ['rdfs:seeAlso', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'seeAlso'])) !== binding.publicKeyId ||
       exactLiteral(secField(privateKey, 'publicKeyMultibase')) !== publicMaterial || !privateMaterial) deny('INVALID_KEY');
   const signed = await signAndVerify(activity, actorUri, binding.publicKeyId, publicMaterial, privateMaterial);
+  const wrapped=wrapSigned?await signAndVerify(wrapSigned(signed.activity),actorUri,binding.publicKeyId,publicMaterial,privateMaterial):null;
 
   // Inactive qualification only: catch in-flight revocation/rotation, audience
   // change or stored representation change without ever repeating a secret read.
@@ -276,7 +277,8 @@ async function signWithCurrentOwnerKey(ctx:ProofContext,actorUri:string,account:
   const currentBinding = await resolveStoredAssertionKeyBinding(ctx, { actorUri, account, baseUrl });
   if (!isDeepStrictEqual(currentBinding, binding) || await readPublished() !== publicMaterial ||
       !await checkCurrent()) deny('AUTHORITY_CHANGED');
-  return { activity: signed.activity, witness: { ...binding, publicMaterial, createDigest: signed.createDigest } };
+  return { activity: signed.activity, witness: { ...binding, publicMaterial, createDigest: signed.createDigest },
+    ...(wrapped?{wrapper:wrapped.activity,wrapperDigest:wrapped.createDigest}:{}) };
 
 }
 
@@ -345,5 +347,33 @@ export async function signReviewedManagedBirthCreateProof(
   }catch(error){
     if(error instanceof Refusal)return {ok:false,error:error.code,retryable:error.code==='AUTHORITY_CHANGED'};
     return {ok:false,error:'UNAVAILABLE',retryable:true};
+  }
+}
+
+// Inactive same-Pod materialization candidate: create both exact proof maps
+// under one existing key read, then recheck current reviewed authority. No
+// caller supplies wrapper, actor, target, context, key or raw content.
+export async function signReviewedManagedBirthBundle(
+  ctx:Parameters<typeof readReviewedManagedBirthForProof>[0],
+  input:Parameters<typeof readReviewedManagedBirthForProof>[1],baseUrl:unknown
+){
+  try{
+    const {readReviewedManagedBirthForProof}=await import('./activitypub-managed-birth-reservation.mts');
+    const candidate=await readReviewedManagedBirthForProof(ctx,input,baseUrl);
+    if(!candidate||!unsigned(candidate.activity)||!exactAsContext(candidate.activity))deny();
+    const {ids}=candidate;
+    const published=new Date().toISOString();
+    const activity={...candidate.activity,published,object:{...candidate.activity.object as RecordValue,published}};
+    const account={webId:ids.owner,username:ids.dataset,group:false};
+    const signed=await signWithCurrentOwnerKey(ctx,ids.owner,account,baseUrl,activity,async()=>
+      isDeepStrictEqual(await readReviewedManagedBirthForProof(ctx,input,baseUrl),candidate),inner=>({
+        '@context':ACTIVITYSTREAMS,id:ids.rootAddId,type:'Add',actor:ids.owner,to:PUBLIC,context:ids.managedHistory,published,
+        target:{id:ids.managedHistory,type:'OrderedCollection',attributedTo:ids.owner},object:inner
+      }));
+    if(!signed.wrapper||!signed.wrapperDigest||!isDeepStrictEqual(signed.wrapper.object,signed.activity))deny('PROOF_FAILED');
+    return {ok:true as const,ids,epoch:candidate.epoch,digest:candidate.digest,activity:signed.activity,
+      add:signed.wrapper,addDigest:signed.wrapperDigest,witness:signed.witness};
+  }catch(error){
+    return {ok:false as const,error:error instanceof Refusal?error.code:'UNAVAILABLE'};
   }
 }

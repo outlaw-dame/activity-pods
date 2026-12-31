@@ -3,6 +3,11 @@
 // An account that moves here with its DID (lib/atproto-move-in.mts): what provisioning does at the start and at the end
 // of the move, what the account may sign meanwhile, and reading the identity log of an account from Bluesky's first months.
 
+let mockHostedStaging = false;
+jest.mock('../utils/paper-release-mode.mts', () => ({
+  ...jest.requireActual('../utils/paper-release-mode.mts'),
+  isHostedStagingProvider: () => mockHostedStaging
+}));
 const { Secp256k1Keypair }: typeof import('@atproto/crypto') = require('@atproto/crypto');
 const {
   AtprotoProvisioningService
@@ -17,9 +22,6 @@ const {
   plcOperationCid,
   validatePlcAuditLog
 }: typeof import('../lib/atproto-plc-log.mts') = require('../lib/atproto-plc-log.mts');
-
-const paperReleaseMode: typeof import('../utils/paper-release-mode.mts').default =
-  require('../utils/paper-release-mode.mts').default;
 
 const WEB_ID = 'https://pod.example/alice';
 const PDS = 'https://pod.example';
@@ -174,7 +176,7 @@ describe('preparing a move in', () => {
         PAPER_RELEASE_MODE: 'hosted-staging',
         APODS_ATPROTO_HANDLE_DOMAIN: 'pod.example.com'
       });
-      jest.spyOn(paperReleaseMode, 'isHostedStagingProvider').mockReturnValue(true);
+      mockHostedStaging = true;
       const { did, run, called } = await harness();
       expect(
         await run('prepareMoveIn', { did, keepHandle: 'alice.example.com', requestedHandle: 'alice' })
@@ -185,6 +187,7 @@ describe('preparing a move in', () => {
         other.run('prepareMoveIn', { did: other.did, requestedHandle: 'alice.example.com' })
       ).rejects.toMatchObject({ type: 'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN' });
     } finally {
+      mockHostedStaging = false;
       for (const name of ['NODE_ENV', 'PAPER_RELEASE_MODE', 'APODS_ATPROTO_HANDLE_DOMAIN']) {
         if (env[name] === undefined) delete process.env[name];
         else process.env[name] = env[name];

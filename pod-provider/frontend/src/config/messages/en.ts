@@ -572,6 +572,8 @@ export default {
       use: 'Use %{domain}',
       go_back: 'Go back to %{handle}',
       changed: 'Your handle is now @%{handle}. Apps can take a few minutes to show it.',
+      pending:
+        'The change to @%{handle} has not gone through yet, because the identity directory does not answer. We keep trying, and your handle stays as it is until then.',
       failed: 'Your handle was not changed: %{error}',
       problem: {
         invalid: '%{domain} can’t be used as a handle.',

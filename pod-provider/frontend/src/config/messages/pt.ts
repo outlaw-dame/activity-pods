@@ -583,6 +583,8 @@ export default {
       use: 'Usar %{domain}',
       go_back: 'Voltar para %{handle}',
       changed: 'Seu nome de usuário agora é @%{handle}. Os aplicativos podem levar alguns minutos para mostrá-lo.',
+      pending:
+        'A mudança para @%{handle} ainda não foi concluída, porque o diretório de identidades não responde. Continuamos tentando, e seu nome de usuário não muda até lá.',
       failed: 'Seu nome de usuário não foi alterado: %{error}',
       problem: {
         invalid: '%{domain} não pode ser usado como nome de usuário.',

@@ -592,6 +592,8 @@ export default {
       go_back: 'Revenir à %{handle}',
       changed:
         'Votre identifiant est maintenant @%{handle}. Les applications peuvent mettre quelques minutes à l’afficher.',
+      pending:
+        'Le passage à @%{handle} n’est pas encore fait, car l’annuaire des identités ne répond pas. Nous réessayons, et votre identifiant reste le même en attendant.',
       failed: 'Votre identifiant n’a pas été modifié : %{error}',
       problem: {
         invalid: '%{domain} ne peut pas servir d’identifiant.',

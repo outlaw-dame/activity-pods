@@ -573,6 +573,8 @@ export default {
       use: '%{domain}を使う',
       go_back: '%{handle}に戻す',
       changed: 'ハンドルは@%{handle}になりました。アプリに表示されるまで数分かかることがあります。',
+      pending:
+        'IDのディレクトリが応答しないため、@%{handle}への変更はまだ完了していません。引き続き試みます。それまでハンドルは変わりません。',
       failed: 'ハンドルを変更できませんでした: %{error}',
       problem: {
         invalid: '%{domain}はハンドルとして使えません。',

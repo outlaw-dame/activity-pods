@@ -4,8 +4,8 @@
 
 const dns: typeof import('node:dns') = require('node:dns');
 
-jest.mock('node-fetch', () => ({ __esModule: true, default: jest.fn() }));
-const fetchMock = (require('node-fetch') as { default: jest.Mock }).default;
+jest.mock('node-fetch', () => jest.fn());
+const fetchMock: jest.Mock = require('node-fetch');
 const {
   isPublicHandle,
   lookUpHandle,

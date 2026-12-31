@@ -58,6 +58,8 @@ const HandleCard = ({ onChanged }: { onChanged?: () => void }) => {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [changedTo, setChangedTo] = useState<string | null>(null);
+  /** Asked for, but the identity directory has not taken it yet. */
+  const [pending, setPending] = useState<string | null>(null);
 
   useEffect(() => {
     dashboardApi
@@ -81,6 +83,24 @@ const HandleCard = ({ onChanged }: { onChanged?: () => void }) => {
     return () => clearInterval(timer);
   }, [waitingFor, look]);
 
+  // The directory was out of reach, so the server keeps trying: show the new handle only once it is the account's.
+  useEffect(() => {
+    if (!pending) return undefined;
+    const timer = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const known = (await dashboardApi.getAtprotoHandle()) as unknown as Handles;
+        if (known.handle !== pending) return;
+        setHandles(known);
+        setPending(null);
+        setChangedTo(pending);
+      } catch (_error) {
+        // Asked again next time.
+      }
+    }, LOOK_AGAIN_MS);
+    return () => clearInterval(timer);
+  }, [pending]);
+
   const act = async (step: () => Promise<void>) => {
     setBusy(true);
     setFailure(null);
@@ -101,9 +121,15 @@ const HandleCard = ({ onChanged }: { onChanged?: () => void }) => {
 
   const use = (handle: string) =>
     act(async () => {
-      await dashboardApi.changeAtprotoHandle(handle);
-      setHandles(known => known && { ...known, handle });
-      setChangedTo(handle);
+      const { status } = (await dashboardApi.changeAtprotoHandle(handle)) as { status?: string };
+      if (status === 'confirmed') {
+        setHandles(known => known && { ...known, handle });
+        setChangedTo(handle);
+        setPending(null);
+      } else {
+        setChangedTo(null);
+        setPending(handle);
+      }
       setCheck(null);
       setDomain('');
       onChanged?.();
@@ -128,6 +154,11 @@ const HandleCard = ({ onChanged }: { onChanged?: () => void }) => {
         {changedTo && (
           <Alert severity="success" sx={{ mt: 2 }}>
             {translate('app.handle.changed', { handle: changedTo })}
+          </Alert>
+        )}
+        {pending && (
+          <Alert severity="info" sx={{ mt: 2 }}>
+            {translate('app.handle.pending', { handle: pending })}
           </Alert>
         )}
         {failure && (

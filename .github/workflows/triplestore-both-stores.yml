@@ -26,6 +26,8 @@ on:
       - 'pod-provider/backend/scripts/proof-managed-provider-materialization.mts'
       - 'pod-provider/backend/scripts/proof-managed-birth-delivery.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
+      - 'pod-provider/backend/tests/fixtures/w3c-multikey-v1-context.json'
+      - 'pod-provider/backend/tests/fixtures/managed-sidecar-transport-proof.ts.fixture'
       - 'pod-provider/backend/lib/activitypub-root-admission-receipt.mts'
       - 'pod-provider/backend/scripts/proof-root-create-admission.mts'
       - 'pod-provider/backend/scripts/proof-stored-create-signing.mts'
@@ -149,6 +151,28 @@ jobs:
       - name: Posts, exact root Create, scoped keys, owner receipt and inactive managed birth proof
         run: node scripts/proof-ldp-store-terms.js
 
+      # The full cross-repository worker boundary uses the public exact
+      # reviewed sidecar source on a single genuine store lane; the provider
+      # scope/signing/withdrawal proof itself still runs on every engine.
+      - name: Checkout exact sidecar transport source for controlled proof
+        if: matrix.store == 'oxigraph'
+        uses: actions/checkout@v4
+        with:
+          repository: outlaw-dame/mastopod-federation-architecture
+          ref: 76a4b5af35428b36b23edee4232598baf9caaaf2
+          path: managed-sidecar-fixture
+          persist-credentials: false
+
+      - name: Install pinned sidecar dependencies and type-check transport fixture
+        if: matrix.store == 'oxigraph'
+        working-directory: managed-sidecar-fixture/fedify-sidecar
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 76a4b5af35428b36b23edee4232598baf9caaaf2
+          cp "$GITHUB_WORKSPACE/pod-provider/backend/tests/fixtures/managed-sidecar-transport-proof.ts.fixture" src/delivery/tests/ManagedProviderTransportLoopbackProof.ts
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/tsc --noEmit
+
       - name: Start isolated pinned Valkey AOF broker for managed delivery proof
         run: |
           set -euo pipefail
@@ -177,6 +201,7 @@ jobs:
           MANAGED_DELIVERY_VALKEY_URL: redis://:disposable-managed-delivery@127.0.0.1:30501
           MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
           MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
+          MANAGED_SIDECAR_PROOF_DIR: ${{ matrix.store == 'oxigraph' && format('{0}/managed-sidecar-fixture/fedify-sidecar', github.workspace) || '' }}
         run: node scripts/proof-managed-provider-materialization.mts
 
       - name: Queries the application SPARQL sandbox sends
@@ -253,6 +278,7 @@ jobs:
           MANAGED_DELIVERY_VALKEY_URL: redis://:disposable-managed-delivery@127.0.0.1:30501
           MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
           MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
+          MANAGED_SIDECAR_PROOF_DIR: ${{ matrix.store == 'oxigraph' && format('{0}/managed-sidecar-fixture/fedify-sidecar', github.workspace) || '' }}
         run: node scripts/proof-managed-provider-materialization.mts verify
 
       - name: Store logs on failure

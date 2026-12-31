@@ -7,7 +7,7 @@ async function main(){
   const vc = from('vc-js');
   const legacy = ['crypto-ld','jsonld-signatures','rdf-canonize'].map(name=>createRequire(vc.resolve(name)));
   for(const resolve of legacy){
-    assert.equal(resolve('node-forge/package.json').version,'1.4.1');
+    assert.equal(resolve('node-forge/package.json').version,'1.4.6');
     const forge=resolve('node-forge');
     assert.equal(forge.md.sha256.create().update('abc').digest().toHex(),
       'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
@@ -24,6 +24,6 @@ async function main(){
   const canonical=await rdf.canonize(rdf.NQuads.parse(fixture),{algorithm:'URDNA2015',format:'application/n-quads'});
   assert.equal(canonical,'_:c14n0 <urn:p> "proof" .\n');
   assert.equal(typeof vc('jsonld-signatures').verify,'function');
-  console.log('LEGACY_RDF_CRYPTO_COMPATIBILITY forge=1.4.1 rsaSignVerify=true tamperDenied=true canonicalization=true');
+  console.log('LEGACY_RDF_CRYPTO_COMPATIBILITY forge=1.4.6 rsaSignVerify=true tamperDenied=true canonicalization=true');
 }
 main().catch(e=>{console.error(e?.code||e?.name||'LEGACY_RDF_CRYPTO_FAILED');process.exitCode=1});

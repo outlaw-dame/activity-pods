@@ -194,7 +194,7 @@ export async function validatePlcAuditLog(did: string, entries: unknown): Promis
       throw new MoleculerError('This DID has been tombstoned', 409, 'PLC_DID_TOMBSTONED', { retryable: false });
     }
     // Accounts from Bluesky's first months start with the older `create` operation.
-    const legacy = previous ? null : legacyGenesisOperation(op);
+    const legacy: PlcSignedOperation | null = previous ? null : legacyGenesisOperation(op);
     if (!legacy) {
       try {
         assertPlcSignedOperationShape(op);
@@ -202,7 +202,7 @@ export async function validatePlcAuditLog(did: string, entries: unknown): Promis
         invalid('PLC audit log holds an operation this provider does not handle (only plc_operation)');
       }
     }
-    const signed = legacy ?? (op as unknown as PlcSignedOperation);
+    const signed: PlcSignedOperation = legacy ?? (op as unknown as PlcSignedOperation);
     let signedBy: string | null;
     if (!previous) {
       if (signed.prev !== null) invalid('The first valid PLC operation is not a genesis operation');

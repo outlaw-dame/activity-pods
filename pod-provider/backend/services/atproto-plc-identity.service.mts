@@ -651,6 +651,38 @@ export const AtprotoPlcIdentityService = {
       }
     },
 
+    /**
+     * Internal (no HTTP route): throws unless the DID's checked state in the directory names this server and the
+     * account's commit key here. An account that moves in goes live only then.
+     */
+    assertNamesThisServer: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, {
+          hostedPlc: true,
+          movingIn: true
+        });
+        const [{ operation }, provider] = await Promise.all([
+          this.readState(did),
+          this.providerKeys(ctx, canonicalAccountId)
+        ]);
+        const endpoint = normalizeOriginUrl(binding.atprotoPdsUrl);
+        if (
+          !endpoint ||
+          operation.services.atproto_pds?.endpoint !== endpoint ||
+          operation.verificationMethods.atproto !== provider.commitKey
+        ) {
+          throw new MoleculerError('The identity does not point to this server yet', 409, 'ATPROTO_IDENTITY_NOT_MOVED');
+        }
+        return { did, endpoint };
+      }
+    },
+
     /** com.atproto.identity.getRecommendedDidCredentials (internal, for the sidecar). */
     getRecommendedDidCredentials: {
       params: {

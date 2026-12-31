@@ -7,6 +7,9 @@ const { Secp256k1Keypair }: typeof import('@atproto/crypto') = require('@atproto
 const {
   AtprotoProvisioningService
 }: typeof import('../services/core/atproto-provisioning.mts') = require('../services/core/atproto-provisioning.mts');
+const {
+  AtprotoPlcIdentityService
+}: typeof import('../services/atproto-plc-identity.service.mts') = require('../services/atproto-plc-identity.service.mts');
 const { SigningService } = require('../services/signing.service.mts');
 const {
   didForGenesisOperation,
@@ -61,9 +64,18 @@ async function harness({ binding = null, others = [] }: { binding?: Binding | nu
   let current = binding;
   let keys = 0;
   const calls: [string, Record<string, unknown>][] = [];
-  const call = jest.fn(async (action: string, params: Record<string, unknown>) => {
+  const plcIdentity = {
+    ...AtprotoPlcIdentityService.methods,
+    settings: AtprotoPlcIdentityService.settings,
+    logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+  };
+  const call = jest.fn(async (action: string, params: Record<string, unknown>): Promise<unknown> => {
     calls.push([action, params]);
     switch (action) {
+      case 'atproto-plc-identity.assertNamesThisServer':
+        return (
+          AtprotoPlcIdentityService.actions.assertNamesThisServer.handler as (ctx: unknown) => Promise<unknown>
+        ).call(plcIdentity, { params, call });
       case 'identitybindings.getByCanonicalAccountId':
         return current;
       case 'identitybindings.getByDid':
@@ -256,7 +268,8 @@ describe('an identity that starts with the old create operation', () => {
       alsoKnownAs: ['at://alice.bsky.social'],
       services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://bsky.social' } }
     });
-    const { sig: _sig, ...unsigned } = first.operation;
+    const unsigned: Record<string, unknown> = { ...first.operation };
+    delete unsigned.sig;
     const update = await signed({ ...unsigned, alsoKnownAs: ['at://alice.example.com'], prev: first.cid }, recovery);
     const state = await validatePlcAuditLog(did, [entry(did, genesis), entry(did, update)]);
     expect(state.operation.alsoKnownAs).toEqual(['at://alice.example.com']);
@@ -269,7 +282,8 @@ describe('an identity that starts with the old create operation', () => {
     await expect(validatePlcAuditLog(did, [entry(did, { ...genesis, handle: 'eve.example' })])).rejects.toMatchObject(
       invalid
     );
-    const { sig: _sig, ...unsigned } = genesis as { sig: string };
+    const unsigned: Record<string, unknown> = { ...genesis };
+    delete unsigned.sig;
     const stranger = await signed(unsigned, await Secp256k1Keypair.create());
     const other = didForGenesisOperation(stranger);
     await expect(validatePlcAuditLog(other, [entry(other, stranger)])).rejects.toMatchObject(invalid);

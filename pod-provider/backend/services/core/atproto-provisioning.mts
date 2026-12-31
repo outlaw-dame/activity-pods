@@ -5,16 +5,15 @@ import {
   allowMockAtprotoIdentity,
   plcSubmissionEnabled
 } from '../../utils/atproto-plc-directory-policy.mts';
-import { fetchPlcAuditLog } from '../../utils/atproto-plc-submission.mts';
 import { requireVerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
 import type { VerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
-import { MOVING_IN_STATUS } from '../../lib/atproto-move-in.mts';
-import { validatePlcAuditLog } from '../../lib/atproto-plc-log.mts';
 import { callRepo } from '../../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
 import paperReleaseMode from '../../utils/paper-release-mode.mts';
 
 const { MoleculerError } = moleculer.Errors;
+/** The one in lib/atproto-move-in.mts, checked by its type: this file's runtime imports are kept to a few. */
+const MOVING_IN_STATUS: typeof import('../../lib/atproto-move-in.mts').MOVING_IN_STATUS = 'moving-in';
 
 /**
  * The production lock on new ATProto identities. Outside production it is open (development and tests). In production
@@ -211,7 +210,6 @@ interface ProvisioningServiceThis {
   _signingCallMeta: () => CallOptions;
   _isUnprovisionedManagedBinding: (binding: Binding | null | undefined) => boolean;
   _generateAtprotoKeys: (ctx: CallContext, webId: string) => Promise<{ commitKeyRef: string; rotationKeyRef: string }>;
-  _assertDidNamesThisServer: (ctx: CallContext, canonicalAccountId: string, binding: Binding) => Promise<void>;
   _isRecoverablePlcProvisioningBinding: (binding: Binding | null | undefined, didMethod: DidMethod) => boolean;
   _writeProvisionalAtprotoBinding: (ctx: CallContext, input: ProvisionalBindingInput) => Promise<void>;
   _completePendingPlcProvisioning: (
@@ -606,7 +604,7 @@ export const AtprotoProvisioningService = {
           throw new MoleculerError('This account is not moving in', 409, 'ATPROTO_NOT_MOVING_IN');
         }
         if (binding.status === MOVING_IN_STATUS) {
-          await this._assertDidNamesThisServer(ctx, canonicalAccountId, binding);
+          await ctx.call('atproto-plc-identity.assertNamesThisServer', { canonicalAccountId, did });
           const handle = binding.atprotoHandle;
           const head = await callRepo<RepoHeadResult>(this.broker, ctx, 'activateRepo', {
             did,
@@ -657,38 +655,6 @@ export const AtprotoProvisioningService = {
         throw new MoleculerError('Commit signing key and rotation key must be distinct', 500, 'ATPROTO_KEY_COLLISION');
       }
       return { commitKeyRef: commitKey.keyRef, rotationKeyRef: rotationKey.keyRef };
-    },
-
-    /** The DID's checked state in the directory must name this server and this account's commit key. */
-    async _assertDidNamesThisServer(
-      this: ProvisioningServiceThis,
-      ctx: CallContext,
-      canonicalAccountId: string,
-      binding: Binding
-    ) {
-      const did = binding.atprotoDid as string;
-      let log: unknown;
-      try {
-        log = await fetchPlcAuditLog({ directory: this.settings.plcDirectoryUrl, did, timeoutMs: 10_000 });
-      } catch {
-        throw new MoleculerError('The PLC directory could not be read', 503, 'PLC_DIRECTORY_UNAVAILABLE', {
-          retryable: true
-        });
-      }
-      const { operation } = await validatePlcAuditLog(did, log);
-      const key = await ctx.call<{ publicKeyMultibase?: string } | null>(
-        'signing.getAtprotoPublicKey',
-        { canonicalAccountId, purpose: 'commit' },
-        this._signingCallMeta()
-      );
-      if (
-        !key?.publicKeyMultibase ||
-        !binding.atprotoPdsUrl ||
-        operation.services.atproto_pds?.endpoint !== binding.atprotoPdsUrl ||
-        operation.verificationMethods.atproto !== `did:key:${key.publicKeyMultibase}`
-      ) {
-        throw new MoleculerError('The identity does not point to this server yet', 409, 'ATPROTO_IDENTITY_NOT_MOVED');
-      }
     },
 
     _signingCallMeta(this: ProvisioningServiceThis) {

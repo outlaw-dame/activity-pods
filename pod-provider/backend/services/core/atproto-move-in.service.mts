@@ -32,7 +32,7 @@ import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import fetch from 'node-fetch';
 import type { RequestInit, Response } from 'node-fetch';
-import { MOVING_IN_STATUS } from '../../lib/atproto-move-in.mts';
+import { mayChangeIdentity, MOVE_IN_SCOPE, MOVING_IN_STATUS } from '../../lib/atproto-move-in.mts';
 import { MoveInError, MoveInRunner } from '../../lib/atproto-move-in-runner.mts';
 import type { MoveInState, NewServer, OldServer, PlcCredentials } from '../../lib/atproto-move-in-runner.mts';
 import { AtprotoOAuthClient, AtprotoOAuthError } from '../../lib/atproto-oauth-client.mts';
@@ -57,16 +57,6 @@ const CONFIG = require('../../config/config.js') as {
   FRONTEND_URL?: string;
   INSTANCE_NAME?: string;
 };
-
-const APPVIEW = 'did:web:api.bsky.app#bsky_appview';
-/** Only what the move needs: the change of identity, turning the old account off, its mail state, its settings. */
-export const MOVE_IN_SCOPE = [
-  'atproto',
-  'account:email',
-  'account:status?action=manage',
-  'identity:*',
-  `rpc:app.bsky.actor.getPreferences?aud=${encodeURIComponent(APPVIEW)}`
-].join(' ');
 
 const PUBLIC_PATH = '/api/move-in';
 const OWNER_PATH = '/api/account-move';
@@ -174,11 +164,6 @@ export function tidyHandle(input: unknown): string {
     .replace(/^(?:at:\/\/|@)/u, '')
     .replace(/\/.*$/u, '')
     .toLowerCase();
-}
-
-/** Whether a session may do what a move can't do without. Scopes come back as the server writes them. */
-export function mayChangeIdentity(scope: string): boolean {
-  return scope.split(' ').some(item => item === 'identity:*' || item === 'identity?attr=*');
 }
 
 /** A request to a server of someone's choosing: https only, no private addresses, no redirects, limited in time. */
@@ -831,14 +816,17 @@ export const AtprotoMoveInService = {
             const { body, headers } = await accepted(response);
             return { body, mimeType: headers.get('content-type') || 'application/octet-stream' };
           }),
-        recommendedRotationKeys: () =>
+        ownKeys: () =>
           reading(async () => {
-            const { rotationKeys } = await jsonOf(
+            const { rotationKeys, verificationMethods } = await jsonOf(
               await asAccount('com.atproto.identity.getRecommendedDidCredentials', { method: 'GET' })
             );
-            return Array.isArray(rotationKeys)
-              ? rotationKeys.filter((item): item is string => typeof item === 'string')
-              : [];
+            return {
+              rotationKeys: Array.isArray(rotationKeys)
+                ? rotationKeys.filter((item): item is string => typeof item === 'string')
+                : [],
+              verificationMethods: Object.keys(Object(verificationMethods))
+            };
           }),
         requestCode: async () => {
           discard(await asAccount('com.atproto.identity.requestPlcOperationSignature', { method: 'POST' }));

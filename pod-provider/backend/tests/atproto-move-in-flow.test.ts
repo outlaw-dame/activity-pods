@@ -16,7 +16,9 @@ const {
 }: typeof import('../lib/atproto-move-in-runner.mts') = require('../lib/atproto-move-in-runner.mts');
 const {
   MOVE_IN_SCOPE,
-  mayChangeIdentity,
+  mayChangeIdentity
+}: typeof import('../lib/atproto-move-in.mts') = require('../lib/atproto-move-in.mts');
+const {
   tidyHandle
 }: typeof import('../services/core/atproto-move-in.service.mts') = require('../services/core/atproto-move-in.service.mts');
 
@@ -184,7 +186,11 @@ const operation = (change: Partial<Operation> = {}) =>
   ({
     type: 'plc_operation',
     rotationKeys: ['did:key:mine', 'did:key:old-1', 'did:key:old-2'],
-    verificationMethods: { atproto: 'did:key:old-commit', atproto_label: 'did:key:label' },
+    verificationMethods: {
+      atproto: 'did:key:old-commit',
+      atproto_kem: 'did:key:old-kem',
+      atproto_label: 'did:key:label'
+    },
     alsoKnownAs: ['at://alice.old.example', 'https://alice.example'],
     services: {
       atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: PDS },
@@ -200,7 +206,7 @@ const ours = {
   verificationMethods: { atproto: 'did:key:pod-commit' },
   services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://pod.example' } }
 };
-const OLD_KEYS = ['did:key:old-1', 'did:key:old-2'];
+const OLD_KEYS = { rotationKeys: ['did:key:old-1', 'did:key:old-2'], verificationMethods: ['atproto', 'atproto_kem'] };
 
 /** A whole move against two servers in memory. */
 function move(change: Partial<State> = {}) {
@@ -231,7 +237,7 @@ function move(change: Partial<State> = {}) {
       ['cid-1', 'ok'],
       ['cid-2', 'ok']
     ]),
-    keys: OLD_KEYS,
+    keys: OLD_KEYS.rotationKeys,
     sign: (asked: object, prev: string): unknown => operation({ ...asked, prev } as Partial<Operation>)
   };
   const directory = { ops: [operation()] };
@@ -265,7 +271,7 @@ function move(change: Partial<State> = {}) {
           if (found === 'fails') throw new Error('timeout');
           return found === 'ok' ? { body: Readable.from([cid]), mimeType: 'image/jpeg' } : null;
         },
-        recommendedRotationKeys: async () => old.keys,
+        ownKeys: async () => ({ ...OLD_KEYS, rotationKeys: old.keys }),
         requestCode: async () => {
           log.push('code mailed');
         },

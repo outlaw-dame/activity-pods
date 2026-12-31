@@ -80,6 +80,13 @@ export interface PlcCredentials {
   services: Record<string, { type: string; endpoint: string }>;
 }
 
+/** The keys an identity has from its old server: what is left of an identity without them is the person's own. */
+export interface OldServerKeys {
+  rotationKeys: string[];
+  /** The names of its keys for signing and the like (`atproto`, `atproto_kem`). */
+  verificationMethods: string[];
+}
+
 /** The old server, as the account. Errors are MoveInErrors. */
 export interface OldServer {
   latestRev(): Promise<string>;
@@ -87,8 +94,8 @@ export interface OldServer {
   preferences(): Promise<unknown[]>;
   /** Null when the old server does not have the blob. */
   blob(cid: string): Promise<{ body: NodeJS.ReadableStream; mimeType: string } | null>;
-  /** The keys and services the old server itself gives its accounts. */
-  recommendedRotationKeys(): Promise<string[]>;
+  /** The keys the old server itself gives this account. */
+  ownKeys(): Promise<OldServerKeys>;
   requestCode(): Promise<void>;
   signOperation(code: string, credentials: PlcCredentials): Promise<unknown>;
   isActive(): Promise<boolean>;
@@ -146,13 +153,16 @@ const COMPLETE_ATTEMPTS = 6;
 export function credentialsForMove(
   current: PlcSignedOperation,
   ours: PlcCredentials,
-  oldServerKeys: readonly string[]
+  old: OldServerKeys
 ): PlcCredentials {
-  const own = current.rotationKeys.filter(key => !oldServerKeys.includes(key) && !ours.rotationKeys.includes(key));
-  const without = <T,>(entries: Record<string, T>, name: string): Record<string, T> =>
-    Object.fromEntries(Object.entries(entries).filter(([key]) => key !== name));
-  const otherServices = without(current.services as PlcCredentials['services'], 'atproto_pds');
-  const otherKeys = without(current.verificationMethods as Record<string, string>, 'atproto');
+  const own = current.rotationKeys.filter(key => !old.rotationKeys.includes(key) && !ours.rotationKeys.includes(key));
+  const without = <T,>(entries: Record<string, T>, names: readonly string[]): Record<string, T> =>
+    Object.fromEntries(Object.entries(entries).filter(([key]) => !names.includes(key)));
+  const otherServices = without(current.services as PlcCredentials['services'], ['atproto_pds']);
+  const otherKeys = without(current.verificationMethods as Record<string, string>, [
+    'atproto',
+    ...old.verificationMethods
+  ]);
   return {
     rotationKeys: [...own, ...ours.rotationKeys],
     alsoKnownAs: [...ours.alsoKnownAs, ...current.alsoKnownAs.filter(name => !name.startsWith('at://'))],
@@ -229,9 +239,10 @@ export class MoveInRunner {
     this.requirePhase('needs-code');
     const { oldServer, newServer, record } = this.deps;
     const identity = await newServer.identity(this.state.did);
-    const oldKeys = await oldServer.recommendedRotationKeys();
+    const oldKeys = await oldServer.ownKeys();
     // Without the old server's own keys, a key the person added can't be told from them, and would be lost.
-    if (oldKeys.length === 0) throw new MoveInError('old-server-refused', 'The old server does not name its keys');
+    if (oldKeys.rotationKeys.length === 0)
+      throw new MoveInError('old-server-refused', 'The old server does not name its keys');
     const ours = await newServer.recommendedCredentials(this.state);
     const asked = credentialsForMove(identity.operation, ours, oldKeys);
     const signed = await oldServer.signOperation(code, asked);

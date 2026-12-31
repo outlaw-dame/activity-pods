@@ -17,8 +17,10 @@ The idle broker completed every service stop, but the stock PM2 launcher was for
 with the supervisor IPC connection. That is a distinct launcher process-lifetime issue, not evidence of a
 failed broker drain. A separate forced test with an intentionally held fixture stop hook took 3.4 seconds,
 retained the lease, and did not advance the cursor; the successor resumed after disposable lease expiry.
-This does not claim that the deployed launcher always exits gracefully, that the platform guarantees a particular
-shutdown grace, or that the synthetic handoff proves end-to-end delivery exactly once.
+The later corrected reconciler runtime test used the same unchanged launcher and observed an idle stop in 1115 ms
+without force, while fd 3 was still captured. Thus idle supervisor forcing is intermittent, not universal. This does
+not claim that the deployed launcher always exits gracefully, that the platform guarantees a particular shutdown
+grace, or that the synthetic handoff proves end-to-end delivery exactly once.
 
 ## Reconciler contract
 
@@ -42,6 +44,14 @@ shutdown grace, or that the synthetic handoff proves end-to-end delivery exactly
 - Existing per-activity failures, cursor wrap, concurrency and lookback behavior are unchanged; the existing
   durable delivery handoff boundary must remain idempotent. This is checkpoint ownership, not exactly-once
   network delivery, and no second queue is introduced.
+
+The first successful corrected runtime proof on exact `3b6893b`, job
+[164054507816](https://github.com/outlaw-dame/activity-pods/actions/runs/52985388650/job/164054507816),
+rejected both stale advance and stale deletion, retained the successor token, rejected stale renewal, extended the
+current token's actual Valkey TTL from 99,874 ms to 119,803 ms, and coalesced three simultaneous service stops into
+the real graceful drain. The separate forced stop took 3402 ms without a completed service drain; its durable cursor
+did not advance, and the successor resumed after controlled fixture lease expiry. These are actual exact-runtime
+measurements, not a claim of live external-mode traffic, receiver delivery, or complete production rollout.
 
 The qualification workflow uses the exact pinned runtime image, isolated private Valkey and actual launcher,
 reconciler run/account loop and lease/cursor operations. Its controlled RDF/planner/handoff stubs deliberately

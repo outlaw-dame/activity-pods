@@ -37,7 +37,8 @@ function createServiceContext(overrides = {}) {
     renewDistributedLease: jest.fn(async () => true),
     releaseDistributedLease: jest.fn(async () => true),
     getAccountCursor: jest.fn(async () => accountCursor),
-    setAccountCursor: jest.fn(async (next: unknown, _token: string) => {
+    setAccountCursor: jest.fn(async (next: unknown, token: string) => {
+      expect(token).toBe('lease-token');
       accountCursor = next;
       return true;
     }),

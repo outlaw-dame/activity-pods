@@ -38,6 +38,7 @@ interface ReceiveAnswer {
 interface OutboxPost {
   params: any;
   webId: string;
+  quiet?: boolean;
 }
 
 interface StoredPut {
@@ -194,7 +195,7 @@ async function start({ stored, post, standing = [], liked }: StartOptions = {}) 
     name: 'activitypub.outbox',
     actions: {
       async post(ctx) {
-        posted.push({ params: ctx.params, webId: ctx.meta.webId });
+        posted.push({ params: ctx.params, webId: ctx.meta.webId, quiet: ctx.meta.quietPost });
         if (post) await post(ctx);
         // eslint-disable-next-line @typescript-eslint/no-unused-vars -- taken off the activity
         const { collectionUri, ...activity } = ctx.params;
@@ -249,6 +250,21 @@ test('a new post goes to the outbox with ids and addresses of our own', async ()
   });
   // Another activity set off in the same call is not the post.
   expect(events.find(event => event.activityType === 'QuoteRequest')!.meta.protocolBridge).toBeUndefined();
+});
+
+test('a post from before the account moved here is added quietly, and nothing else can be', async () => {
+  const { posted, receive } = await start();
+  const quietly = (type: string, object: unknown, letter: string) => {
+    const { bridge, ...rest } = body(type, object);
+    return receive({ ...rest, bridge: { ...bridge, canonicalIntentId: intent(letter), quiet: true } });
+  };
+  expect(await quietly('Create', note(), 'a')).toMatchObject({ status: 200, objectId: POST });
+  expect(posted[0]!.quiet).toBe(true);
+  expect(posted[0]!.params.object.published).toBe('2026-12-25T10:00:00.000Z');
+  expect(await quietly('Like', 'https://remote.example/notes/1', 'b')).toMatchObject({ status: 400 });
+  await receive(body('Create', note(), { bridge: { ...body().bridge, canonicalIntentId: intent('c') } }));
+  expect(posted).toHaveLength(2);
+  expect(posted[1]!.quiet).toBeUndefined();
 });
 
 test('a post dated in the future is published now', async () => {

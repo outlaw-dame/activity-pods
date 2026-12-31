@@ -12,8 +12,10 @@
  *   { "type": "account", "value": <actor URI or DID>, "handle"? } an account on either network
  *   { "type": "list", "value": <at:// list>, "name"? }            everyone on a public ATProto list
  *   { "type": "pack", "value": <at:// or https URI>, "name"? }    everyone in a starter pack of either network
- * The last two only go in, and name the list itself: who is on it is read when the feed is, so it keeps up. With
- * "together": true beside the entries, a post must have one of the words and be by one of the people.
+ *   { "type": "community", "value": <actor URI>, "name"? }        what people post to a fediverse group
+ * The last three only go in. A list or pack is named itself: who is on it is read when the feed is, so it keeps up.
+ * With "together": true beside the entries, a post must have one of the words and be by one of the people or in one
+ * of the communities.
  * An app that finds a type it doesn't know leaves the entry as it is. What stays out always wins over what goes in.
  */
 import {
@@ -40,7 +42,7 @@ export const ENTRIES_MAX = 50;
 export const NAME_MAX_GRAPHEMES = 24;
 export const WORD_MAX_LENGTH = 100;
 export const HANDLE_MAX_LENGTH = 320;
-/** Lists and starter packs in one feed: each is read whenever the feed is. */
+/** Lists, starter packs and communities in one feed: each is read whenever the feed is. */
 export const SOURCES_MAX = 10;
 export const SOURCE_NAME_MAX_LENGTH = 100;
 /** Hashtags of one person's feeds that the sidecar is told, on top of the ones they follow. */
@@ -58,9 +60,9 @@ export interface FeedAccount {
   /** How the account was called when it was added, for when its profile can't be read. */
   handle?: string;
 }
-/** A list or starter pack: everyone in it. */
+/** A list or starter pack: everyone in it. A community: what is posted to it. */
 export interface FeedSource {
-  type: 'list' | 'pack';
+  type: 'list' | 'pack' | 'community';
   value: string;
   /** How it was called when it was added, for when it can't be read. */
   name?: string;
@@ -70,7 +72,7 @@ export type FeedEntry = FeedWord | FeedAccount | FeedSource;
 export interface FeedRules {
   include: FeedEntry[];
   exclude: FeedEntry[];
-  /** Only posts that have one of the words and are by one of the people; otherwise either is enough. */
+  /** Only posts that have one of the words and are by one of the people or in one of the communities; otherwise either is enough. */
   together: boolean;
 }
 
@@ -137,12 +139,12 @@ export const entryKey = (entry: FeedEntry): string =>
 const AT_RECORD =
   /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/app\.bsky\.graph\.(list|starterpack)\/[A-Za-z0-9._:~-]{1,512}$/;
 
-/** The address of a list or starter pack, or null when it can't be one. */
+/** The address of a list, starter pack or community, or null when it can't be one. */
 function sourceAddress(type: FeedSource['type'], raw: unknown): string | null {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (value.length > 2048) return null;
   const record = AT_RECORD.exec(value);
-  if (record) return record[1] === (type === 'list' ? 'list' : 'starterpack') ? value : null;
+  if (record) return record[1] === { list: 'list', pack: 'starterpack', community: null }[type] ? value : null;
   if (type === 'list') return null;
   try {
     const url = new URL(value);
@@ -172,15 +174,18 @@ function normalizeEntry(raw: unknown, field: string, localOrigin: string | null)
     const handle = typeof entry.handle === 'string' ? oneLine(entry.handle).slice(0, HANDLE_MAX_LENGTH) : '';
     return { type: 'account', value, ...(handle ? { handle } : {}) };
   }
-  if (entry.type === 'list' || entry.type === 'pack') {
-    if (field !== 'include') throw new FeedInputError(field, 'a list or starter pack can only go in');
+  if (entry.type === 'list' || entry.type === 'pack' || entry.type === 'community') {
+    if (field !== 'include') throw new FeedInputError(field, 'a list, starter pack or community can only go in');
     const value = sourceAddress(entry.type, entry.value);
     if (!value)
-      throw new FeedInputError(field, 'a list needs its at:// address, a starter pack its at:// or https one');
+      throw new FeedInputError(
+        field,
+        'a list needs its at:// address, a starter pack its at:// or https one, a community its https one'
+      );
     const name = typeof entry.name === 'string' ? oneLine(entry.name).slice(0, SOURCE_NAME_MAX_LENGTH).trim() : '';
     return { type: entry.type, value, ...(name ? { name } : {}) };
   }
-  throw new FeedInputError(field, 'type must be word, account, list or pack');
+  throw new FeedInputError(field, 'type must be word, account, list, pack or community');
 }
 
 function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigin: string | null): FeedEntry[] {
@@ -196,8 +201,8 @@ function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigi
     );
     if (!known) entries.push(entry);
   }
-  if (entries.filter(({ type }) => type === 'list' || type === 'pack').length > SOURCES_MAX) {
-    throw new FeedInputError(field, `a feed can have at most ${SOURCES_MAX} lists and starter packs`);
+  if (entries.filter(({ type }) => type !== 'word' && type !== 'account').length > SOURCES_MAX) {
+    throw new FeedInputError(field, `a feed can have at most ${SOURCES_MAX} lists, starter packs and communities`);
   }
   return entries;
 }

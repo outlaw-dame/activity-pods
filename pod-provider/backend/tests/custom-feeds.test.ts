@@ -114,16 +114,19 @@ describe('feed rules', () => {
         { type: 'list', value: list, name: ' Game \n composers ' },
         { type: 'list', value: list },
         { type: 'pack', value: pack },
-        { type: 'pack', value: 'https://social.example/collections/7', name: '' }
+        { type: 'pack', value: 'https://social.example/collections/7', name: '' },
+        { type: 'community', value: 'https://lemmy.example/c/games', name: 'Games' }
       ]).include
     ).toEqual([
       { type: 'list', value: list, name: 'Game composers' },
       { type: 'pack', value: pack },
-      { type: 'pack', value: 'https://social.example/collections/7' }
+      { type: 'pack', value: 'https://social.example/collections/7' },
+      { type: 'community', value: 'https://lemmy.example/c/games', name: 'Games' }
     ]);
     for (const wrong of [
       { type: 'list', value: pack },
       { type: 'pack', value: list },
+      { type: 'community', value: list },
       { type: 'list', value: 'https://social.example/lists/7' },
       { type: 'pack', value: 'http://social.example/collections/7' },
       { type: 'pack', value: 'https://me:secret@social.example/7' }

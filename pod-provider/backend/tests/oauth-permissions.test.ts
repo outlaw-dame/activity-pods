@@ -85,6 +85,8 @@ describe('the approval page', () => {
     ]);
     expect(describePermissions('atproto transition:generic')[1]).toMatch('any of my public records');
     expect(describePermissions('atproto account:email')[1]).toMatch('does not let apps');
+    // This one does something, so the person must not read that it doesn't.
+    expect(describePermissions('atproto identity:handle')[1]).toMatch(/^Change my handle, to a domain/);
   });
 
   test("says what people know in the words of the Pod's Solid-OIDC approval screen", () => {

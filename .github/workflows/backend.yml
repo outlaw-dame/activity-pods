@@ -159,6 +159,9 @@ jobs:
               --roots=pod-provider/backend/tests \
               --testPathIgnorePatterns='hashtag-conformance-matrix.test.ts|create-unified-account.test.ts'
 
+      - name: Native Node stored-public-Create proof cryptography and refusal tests
+        run: node --test scripts/proof-stored-public-create-unit.mts
+
       - name: Audit dataset names against Oxigraph and the legacy Fuseki image
         # The audit must read both stores' dataset listing and flag a name Oxigraph refuses (here one with +, which
         # Fuseki accepts) without flagging valid ones.

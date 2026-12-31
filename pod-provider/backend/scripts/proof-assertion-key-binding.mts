@@ -90,7 +90,9 @@ export async function proveAssertionKeyBinding(broker: Broker, { baseUrl, datase
   await change('a conflicting controller is refused', `<${privateKeyId}> sec:controller <${foreignActor}> .`);
   await change('a conflicting owner is refused', `<${publicKeyId}> sec:owner <${foreignActor}> .`);
   await change('a revoked current verification method is refused', `<${publicKeyId}> sec:revoked true .`);
-  await change('expiry metadata is refused until a lifecycle policy is qualified', `<${privateKeyId}> sec:expires "2030-01-01" .`);
+  await change('legacy expiry alias is refused until a lifecycle policy is qualified', `<${privateKeyId}> sec:expires "2030-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`);
+  await change('canonical expired public key date is refused', `<${publicKeyId}> sec:expiration "2000-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`);
+  await change('canonical future expiry is also refused until lifecycle is qualified', `<${privateKeyId}> sec:expiration "2099-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`);
   await change('conflicting typed public material on the private record is refused (sameTerm)',
     `<${privateKeyId}> sec:publicKeyMultibase "${OTHER_MATERIAL}"^^sec:multibase .`);
   await change('conflicting typed public material on the public record is refused (sameTerm)',

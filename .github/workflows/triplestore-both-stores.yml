@@ -19,6 +19,9 @@ on:
       - 'pod-provider/backend/scripts/proof-ldp-store-terms.js'
       - 'pod-provider/backend/scripts/proof-assertion-key-binding.mts'
       - 'pod-provider/backend/lib/activitypub-assertion-key-binding.mts'
+      - 'pod-provider/backend/lib/activitypub-stored-create-proof.mts'
+      - 'pod-provider/backend/scripts/proof-stored-create-signing.mts'
+      - 'pod-provider/backend/tests/fixtures/fep-171b-multikey-context.json'
       - 'pod-provider/backend/utils/media-jsonld-terms.mts'
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
@@ -135,7 +138,7 @@ jobs:
       - name: LDP write checks
         run: node scripts/proof-ldp-write-permissions.js
 
-      - name: Posts, exact root Create and scoped assertion-key bindings are stored and read correctly
+      - name: Posts, exact root Create, scoped key binding and inactive stored-Create proof
         run: node scripts/proof-ldp-store-terms.js
 
       - name: Queries the application SPARQL sandbox sends

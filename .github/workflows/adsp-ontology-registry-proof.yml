@@ -1,0 +1,66 @@
+name: Disposable configured ontology registry proof
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/scripts/proof-adsp-ontology-registry.mts'
+      - 'pod-provider/backend/services/core/ontologies.mts'
+      - 'pod-provider/backend/services/core/ontologies-registry.mts'
+      - 'pod-provider/backend/utils/webfinger-jsonld-terms.mts'
+      - '.github/workflows/adsp-ontology-registry-proof.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  configured-registry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ADSP_ONTOLOGY_STORE_PASSWORD: 'adsp-ontology-proof-${{ github.run_id }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18.0'
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Prepare backend dependencies
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g' yarn.lock
+          sed -i 's#git+ssh://git@github.com/#git+https://github.com/#g' yarn.lock
+          sed -i 's#git@github.com:#https://github.com/#g' yarn.lock
+          yarn install
+      - name: Start disposable configured registry store
+        run: |
+          set -euo pipefail
+          docker run --detach --name "adsp-ontology-proof-$GITHUB_RUN_ID" \
+            --publish 127.0.0.1:3042:3030 --env ADMIN_PASSWORD="$ADSP_ONTOLOGY_STORE_PASSWORD" \
+            semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+          for attempt in $(seq 1 120); do
+            if curl -fsS --max-time 2 -u "admin:$ADSP_ONTOLOGY_STORE_PASSWORD" 'http://127.0.0.1:3042/$/datasets' >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Qualify actual configured ontology registry on separate store
+        working-directory: pod-provider/backend
+        env:
+          NODE_ENV: test
+          ADSP_ONTOLOGY_REGISTRY_DISPOSABLE: confirmed
+          SEMAPPS_HOME_URL: 'http://localhost:3000/'
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_DEFAULT_LOCALE: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          SEMAPPS_SPARQL_ENDPOINT: 'http://127.0.0.1:3042/'
+          SEMAPPS_AUTH_ACCOUNTS_DATASET: adsp-ontology-proof-alt
+          SEMAPPS_JENA_USER: admin
+          SEMAPPS_JENA_PASSWORD: ${{ env.ADSP_ONTOLOGY_STORE_PASSWORD }}
+        run: node scripts/proof-adsp-ontology-registry.mts
+      - name: Remove disposable registry store
+        if: always()
+        run: docker rm -f "adsp-ontology-proof-$GITHUB_RUN_ID" || true

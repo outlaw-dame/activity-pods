@@ -16,11 +16,9 @@ const {
 }: typeof import('../lib/atproto-move-in-runner.mts') = require('../lib/atproto-move-in-runner.mts');
 const {
   MOVE_IN_SCOPE,
-  mayChangeIdentity
-}: typeof import('../lib/atproto-move-in.mts') = require('../lib/atproto-move-in.mts');
-const {
+  mayChangeIdentity,
   tidyHandle
-}: typeof import('../services/core/atproto-move-in.service.mts') = require('../services/core/atproto-move-in.service.mts');
+}: typeof import('../lib/atproto-move-in.mts') = require('../lib/atproto-move-in.mts');
 
 type State = import('../lib/atproto-move-in-runner.mts').MoveInState;
 type Operation = import('../lib/atproto-signing-policy.mts').PlcSignedOperation;

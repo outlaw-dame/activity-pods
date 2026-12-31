@@ -32,7 +32,7 @@ import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import fetch from 'node-fetch';
 import type { RequestInit, Response } from 'node-fetch';
-import { mayChangeIdentity, MOVE_IN_SCOPE, MOVING_IN_STATUS } from '../../lib/atproto-move-in.mts';
+import { mayChangeIdentity, MOVE_IN_SCOPE, MOVING_IN_STATUS, tidyHandle } from '../../lib/atproto-move-in.mts';
 import { MoveInError, MoveInRunner } from '../../lib/atproto-move-in-runner.mts';
 import type { MoveInState, NewServer, OldServer, PlcCredentials } from '../../lib/atproto-move-in-runner.mts';
 import { AtprotoOAuthClient, AtprotoOAuthError } from '../../lib/atproto-oauth-client.mts';
@@ -154,17 +154,6 @@ interface MoveInServiceThis {
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
 const key = (kind: string, id: string): string => `atproto:move-in:${kind}:${digest(id)}`;
 const ACTIVE_SET = 'atproto:move-in:active';
-
-/** A name as people paste it: with an @, a link's prefix, or characters that do not show. */
-export function tidyHandle(input: unknown): string {
-  return String(input ?? '')
-    .normalize('NFKC')
-    .replace(/[\p{Cc}\p{Cf}\s]/gu, '')
-    .replace(/^(?:https?:\/\/)?(?:bsky\.app|blacksky\.community)\/profile\//iu, '')
-    .replace(/^(?:at:\/\/|@)/u, '')
-    .replace(/\/.*$/u, '')
-    .toLowerCase();
-}
 
 /** A request to a server of someone's choosing: https only, no private addresses, no redirects, limited in time. */
 function guardedFetch(url: string, init: RequestInit = {}, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {

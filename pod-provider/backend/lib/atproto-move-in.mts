@@ -22,3 +22,14 @@ export const MOVE_IN_SCOPE = [
 export function mayChangeIdentity(scope: string): boolean {
   return scope.split(' ').some(item => item === 'identity:*' || item === 'identity?attr=*');
 }
+
+/** A name as people paste it: with an @, a link's prefix, or characters that do not show. */
+export function tidyHandle(input: unknown): string {
+  return String(input ?? '')
+    .normalize('NFKC')
+    .replace(/[\p{Cc}\p{Cf}\s]/gu, '')
+    .replace(/^(?:https?:\/\/)?(?:bsky\.app|blacksky\.community)\/profile\//iu, '')
+    .replace(/^(?:at:\/\/|@)/u, '')
+    .replace(/\/.*$/u, '')
+    .toLowerCase();
+}

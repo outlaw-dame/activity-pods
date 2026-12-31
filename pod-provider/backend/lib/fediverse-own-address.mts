@@ -13,6 +13,8 @@ import { guardedAgent } from '../utils/oauth-http.mts';
 const TIMEOUT_MS = 10_000;
 const MAX_HOPS = 4;
 const MAX_BYTES = 64 * 1024;
+/** Development only, the same switch as services/fediverse-move.service.mts: a domain on a private network. */
+const privateTargets = () => process.env.FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS === 'true';
 const ACTIVITY_TYPES = [
   'application/activity+json',
   'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
@@ -53,7 +55,7 @@ export async function ownAddressProblem(user: string, domain: string, webId: str
         headers: { Accept: 'application/jrd+json, application/json' },
         size: MAX_BYTES,
         redirect: 'manual',
-        agent: guardedAgent,
+        ...(privateTargets() ? {} : { agent: guardedAgent }),
         signal
       });
       const next = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;

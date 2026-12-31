@@ -243,11 +243,11 @@ describe('the routes of own feeds', () => {
   const service = { settings: {}, logger: { warn: jest.fn() }, ...settings.methods };
 
   test('an app that may change feeds acts for the owner, with only the fields of a feed', async () => {
-    const ctx = appCtx('openid webid read:feeds write:feeds', { id: 'f1', name: 'B', webId: 'https://evil.example/' });
+    const ctx = appCtx('openid webid read:feeds write:feeds', { id: 'f1', name: 'B', together: true, webId: 'https://evil.example/' });
     await settings.actions.updateOwnFeed.call(service, ctx);
     expect(ctx.call).toHaveBeenCalledWith(
       'custom-feeds.updateFeed',
-      { id: 'f1', name: 'B' },
+      { id: 'f1', name: 'B', together: true },
       { meta: { webId: ALICE } }
     );
   });

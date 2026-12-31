@@ -772,7 +772,7 @@ const WRITE_FEEDS = 'write:feeds';
 const MAY_READ_FEEDS = [READ_FEEDS, 'read:moderation'];
 const MAY_WRITE_FEEDS = [WRITE_FEEDS, 'write:moderation'];
 /** What a request to make or change one of the owner's own feeds may give (lib/custom-feeds.mts). */
-const OWN_FEED_FIELDS = ['name', 'description', 'onHome', 'include', 'exclude'];
+const OWN_FEED_FIELDS = ['name', 'description', 'onHome', 'include', 'exclude', 'together'];
 
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;

@@ -3,9 +3,9 @@
  * (services/dashboard/user-settings-api.service.mts): the input rules, what is stored and read back, the limit, who may
  * act, and the hashtags passed on. The store and the lock are doubles.
  */
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 jest.mock('@semapps/ldp', () => ({
   ControlledContainerMixin: {},

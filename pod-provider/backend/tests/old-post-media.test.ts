@@ -33,7 +33,7 @@ test('takes a picture, also after a redirect', async () => {
   expect(await fetchOldMedia(ADDRESS)).toEqual({
     bytes: Buffer.from('bytes'),
     mimeType: 'image/png',
-    fileName: 'old-post.png'
+    fileName: expect.stringMatching(/^[0-9a-f-]{36}\.png$/)
   });
   expect(fetchMock.mock.calls[1]![0]).toBe('https://files.example/a');
 });
@@ -70,4 +70,16 @@ test('asks no address inside the network', async () => {
   fetchMock.mockResolvedValue(answer('', { status: 302, headers: { location: 'https://inside.example/' } }));
   expect(await fetchOldMedia(ADDRESS)).toBeNull();
   expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test('asks one only on a development machine that allows it', async () => {
+  mockUnsafe.add(ADDRESS);
+  fetchMock.mockResolvedValue(answer('image/png'));
+  process.env.FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS = 'true';
+  try {
+    expect(await fetchOldMedia(ADDRESS)).not.toBeNull();
+  } finally {
+    delete process.env.FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS;
+  }
+  expect(await fetchOldMedia(ADDRESS)).toBeNull();
 });

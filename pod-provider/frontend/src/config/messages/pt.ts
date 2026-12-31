@@ -714,7 +714,7 @@ export default {
       left_out:
         '%{count} publicações ficaram de fora: enquetes, publicações vazias ou que não puderam ser adicionadas.',
       not_proven:
-        'Sua conta antiga ainda não menciona esta. No servidor antigo, mude para esta conta ou adicione-a como outra conta sua e tente de novo.'
+        'Sua conta antiga ainda não menciona esta. No servidor antigo, mude para esta conta ou adicione-a como outra conta sua e tente de novo. O servidor antigo pode levar alguns minutos para mostrar a mudança.'
     },
     fediverse_move: {
       section: 'Contas do Fediverso, como Mastodon',

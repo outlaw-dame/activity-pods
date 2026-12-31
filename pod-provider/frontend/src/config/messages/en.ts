@@ -700,7 +700,7 @@ export default {
       failed: 'It could not be finished. %{added} posts are here, and you can start it again.',
       left_out: '%{count} posts were left out: polls, empty posts, or ones that could not be added.',
       not_proven:
-        'Your old account does not name this one yet. On the old server, move to this account or add it as another account of yours, then try again.'
+        'Your old account does not name this one yet. On the old server, move to this account or add it as another account of yours, then try again. The old server can take a few minutes to show the change.'
     },
     fediverse_move: {
       section: 'Fediverse accounts, such as Mastodon',

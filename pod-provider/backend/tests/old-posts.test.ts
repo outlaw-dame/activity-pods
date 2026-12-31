@@ -234,6 +234,8 @@ function setUp({ oldActor = { movedTo: ALICE } as Record<string, unknown>, alias
       case 'triplestore.query':
         return found.rows;
       case 'files.post':
+        // The container refuses an upload that doesn't say what describes it.
+        if (params.contentType !== 'application/ld+json') throw new Error('Parameters validation error!');
         return `${ALICE}/files/${params.slug}`;
       case 'ldp.resource.delete':
         return deleted.push(params.resourceUri);

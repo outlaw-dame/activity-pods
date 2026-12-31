@@ -167,7 +167,7 @@ function keyBytes(value: string, base58: Base58, header: [number, number], lengt
 /** All crypto inputs are obtained from exact local published/stored records; the returned value contains only a proof. */
 async function signAndVerify(
   activity: RecordValue, actorUri: string, publicKeyId: string, publicMaterial: string, privateMaterial: string
-): Promise<RecordValue> {
+): Promise<{ activity: RecordValue; createDigest: string }> {
   const packages = cryptoPackages();
   const pub = keyBytes(publicMaterial, packages.base58, [0xed, 1], [32]);
   const secret = keyBytes(privateMaterial, packages.base58, [0x80, 0x26], [32, 64]);
@@ -200,7 +200,9 @@ async function signAndVerify(
     // Import the published public key independently. Never accept proof creation
     // alone: an inconsistent 32-byte seed or fabricated legacy suffix must fail.
     if (!(await verifier.verifier().verify({ data, signature }))) deny('INVALID_KEY');
-    return result;
+    if (data.length !== 64) deny('PROOF_FAILED');
+    // W3C eddsa-jcs-2022 verify data is proof-options SHA-256 || document SHA-256.
+    return { activity: result, createDigest: Buffer.from(data.subarray(32)).toString('hex') };
   } catch (error) {
     if (error instanceof Refusal) throw error;
     return deny('PROOF_FAILED');
@@ -226,10 +228,19 @@ function actorNamesKey(actor: RecordValue, actorUri: string, publicKeyId: string
   return refs.every(ref => ref !== null) && refs.filter(ref => ref === publicKeyId).length === 1;
 }
 
+/** Ephemeral, non-secret observation for the inactive receipt kernel only.
+ * It is derived by this method; no external caller-supplied proof/flag is trusted. */
+export interface StoredCreateProofWitness {
+  publicKeyId: string;
+  privateKeyId: string;
+  publicMaterial: string;
+  createDigest: string;
+}
+
 /** Internal only. Input contains IDs and an already validated local account, never caller-supplied activity JSON or key data. */
 export async function signStoredPublicRootCreateProof(ctx: ProofContext, input: {
   actorUri: string; rootUri: string; activityUri: string; account: Account; baseUrl: unknown;
-}): Promise<StoredPublicCreateProofResult> {
+}, onVerified?: (witness: StoredCreateProofWitness) => void): Promise<StoredPublicCreateProofResult> {
   try {
     const { actorUri, rootUri, activityUri, account, baseUrl } = input;
     const dataset = account.username;
@@ -286,7 +297,8 @@ export async function signStoredPublicRootCreateProof(ctx: ProofContext, input: 
     const currentBinding = await resolveStoredAssertionKeyBinding(ctx, { actorUri, account, baseUrl });
     if (!isDeepStrictEqual(currentBinding, binding) || await readPublished() !== publicMaterial ||
         !isDeepStrictEqual(await readCreate(), activity) || !isDeepStrictEqual(await read(rootUri, 'anon', true), root)) deny('AUTHORITY_CHANGED');
-    return { ok: true, activity: signed };
+    onVerified?.({ ...binding, publicMaterial, createDigest: signed.createDigest });
+    return { ok: true, activity: signed.activity };
   } catch (error) {
     if (error instanceof Refusal) return { ok: false, error: error.code, retryable: error.code === 'AUTHORITY_CHANGED' };
     // Never return a raw broker/library error which might carry key material or context.

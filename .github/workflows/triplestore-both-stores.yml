@@ -20,6 +20,8 @@ on:
       - 'pod-provider/backend/scripts/proof-assertion-key-binding.mts'
       - 'pod-provider/backend/lib/activitypub-assertion-key-binding.mts'
       - 'pod-provider/backend/lib/activitypub-stored-create-proof.mts'
+      - 'pod-provider/backend/lib/activitypub-root-admission-receipt.mts'
+      - 'pod-provider/backend/scripts/proof-root-create-admission.mts'
       - 'pod-provider/backend/scripts/proof-stored-create-signing.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-multikey-context.json'
       - 'pod-provider/backend/utils/media-jsonld-terms.mts'
@@ -138,7 +140,7 @@ jobs:
       - name: LDP write checks
         run: node scripts/proof-ldp-write-permissions.js
 
-      - name: Posts, exact root Create, scoped key binding and inactive stored-Create proof
+      - name: Posts, exact root Create, scoped keys, inactive proof and owner receipt
         run: node scripts/proof-ldp-store-terms.js
 
       - name: Queries the application SPARQL sandbox sends
@@ -183,6 +185,9 @@ jobs:
 
       - name: Verify atomic SAI mutation after store replacement
         run: node scripts/proof-sai-resource-atomicity.js verify
+
+      - name: Verify withdrawn historical owner receipt after store replacement
+        run: node scripts/proof-ldp-store-terms.js verify-root-admission
 
       - name: Store logs on failure
         if: failure()

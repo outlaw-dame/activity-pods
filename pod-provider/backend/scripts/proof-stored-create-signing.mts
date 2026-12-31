@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { SigningService } from '../services/signing.service.mts';
+import { proveRootCreateAdmission } from './proof-root-create-admission.mts';
 
 const require = createRequire(import.meta.url);
 const AS = 'https://www.w3.org/ns/activitystreams';
@@ -238,6 +239,9 @@ export async function proveStoredCreateSigning(broker: Broker, { baseUrl, datase
     await update('DELETE', `<${rootUri}> <${AS}#to> <${actorUri}> .`);
     await update('INSERT', `<${rootUri}> <${AS}#to> <${publicAudience}> .`);
     await checkProof(first);
+    await proveRootCreateAdmission(broker, { baseUrl, dataset }, {
+      firstPublicKeyId: first.publicKeyId, rotatedPublicKeyId: rotated.publicKeyId
+    });
   } finally {
     if (priorBase === undefined) delete process.env.SEMAPPS_HOME_URL;
     else process.env.SEMAPPS_HOME_URL = priorBase;

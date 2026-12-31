@@ -19,6 +19,7 @@ const { WebAclService, WebAclMiddleware } = require('@semapps/webacl');
 const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 const { proveAssertionKeyBinding } = require('./proof-assertion-key-binding.mts');
 const { installStoredCreateProofServices, proveStoredCreateSigning } = require('./proof-stored-create-signing.mts');
+const { verifyRootCreateAdmissionAfterRestart } = require('./proof-root-create-admission.mts');
 
 const BASE = 'http://localhost:3000/';
 const STORE_URL = process.env.STORE_URL || 'http://localhost:3030/';
@@ -96,9 +97,14 @@ const expectEqual = (label, actual, expected) => {
 };
 
 const main = async () => {
-  await resetDataset();
+  const verifyReceiptOnly = process.argv[2] === 'verify-root-admission';
+  if (!verifyReceiptOnly) await resetDataset();
   const broker = await startBroker();
   try {
+    if (verifyReceiptOnly) {
+      await verifyRootCreateAdmissionAfterRestart(broker, { baseUrl: BASE, dataset: DATASET });
+      return;
+    }
     const context = await broker.call('jsonld.context.get');
     const uri = await broker.call('ldp.container.post', {
       containerUri: `${BASE}terms`,

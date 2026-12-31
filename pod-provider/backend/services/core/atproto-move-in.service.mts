@@ -2,6 +2,7 @@
  * People bring their ATProto account (a Bluesky account, say) here, with its identity, followers and posts.
  *
  * In the browser, before there is a Pod:
+ *   GET  /api/move-in                      whether accounts can move in here now
  *   GET  /api/move-in/start?handle=        to the old server's own page, where the person approves the move
  *   GET  /api/move-in/callback             back from it, on to the frontend with a one-time ticket
  *   POST /api/move-in/ticket {ticket}      what the sign-up page shows about the account
@@ -83,6 +84,8 @@ const REQUEST_TIMEOUT_MS = 20_000;
 /** A repository is up to 1 GiB, a video up to 99 MB. */
 const REPO_TIMEOUT_MS = 30 * MINUTE * 1000;
 const BLOB_TIMEOUT_MS = 5 * MINUTE * 1000;
+/** No answer that is read whole (as text or JSON) is larger. Repositories and pictures are streamed, past this limit. */
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 const HANDLE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DID_PLC = /^did:plc:[a-z2-7]{24}$/;
 
@@ -108,6 +111,7 @@ interface PendingStart {
 interface Binding {
   atprotoDid?: string | null;
   atprotoHandle?: string | null;
+  atprotoPdsUrl?: string | null;
   status?: string | null;
 }
 interface MoveInContext {
@@ -131,6 +135,7 @@ interface MoveInServiceThis {
   /** The moves this process works on now, for a clean stop. */
   working: Set<Promise<unknown>>;
   stopping: boolean;
+  isOpen(): boolean;
   requireOpen(): void;
   publicError(error: unknown): string;
   owner(ctx: MoveInContext): Promise<string>;
@@ -178,6 +183,7 @@ export function mayChangeIdentity(scope: string): boolean {
 /** A request to a server of someone's choosing: https only, no private addresses, no redirects, limited in time. */
 function guardedFetch(url: string, init: RequestInit = {}, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {
   return fetch(url, {
+    size: MAX_ANSWER_BYTES,
     ...init,
     redirect: 'error',
     agent: guardedAgent,
@@ -198,6 +204,8 @@ async function jsonOf(response: Response): Promise<Record<string, unknown>> {
 function discard(response: Response): void {
   (response.body as Readable | null)?.resume?.();
 }
+
+const unknownHandle = () => new MoleculerError('No account has this handle', 404, 'MOVE_IN_UNKNOWN_HANDLE');
 
 const busy = () =>
   new MoveInError('old-server-unavailable', 'The old server is not answering right now', { transient: true });
@@ -326,6 +334,7 @@ export const AtprotoMoveInService = {
         path: PUBLIC_PATH,
         bodyParsers: { json: { strict: true, limit: '4kb' } },
         aliases: {
+          'GET /': 'atproto-move-in.availability',
           'GET /client-metadata.json': 'atproto-move-in.clientMetadata',
           'GET /start': 'atproto-move-in.start',
           'GET /callback': 'atproto-move-in.callback',
@@ -372,6 +381,11 @@ export const AtprotoMoveInService = {
   },
 
   actions: {
+    /** For the sign-up page: whether to offer it at all. */
+    availability(this: MoveInServiceThis) {
+      return { open: this.isOpen() };
+    },
+
     clientMetadata(this: MoveInServiceThis) {
       return this.oauth.metadata(CONFIG.INSTANCE_NAME || new URL(this.settings.baseUrl).host);
     },
@@ -555,10 +569,13 @@ export const AtprotoMoveInService = {
     async status(this: MoveInServiceThis, ctx: MoveInContext) {
       const account = await this.owner(ctx);
       const state = await this.loadState(account);
-      if (state) return publicState(state);
+      if (state && state.phase !== 'done') return publicState(state);
       const binding = await ctx.call<Binding | null>('identitybindings.getByCanonicalAccountId', {
         canonicalAccountId: account
       });
+      // The address to sign in at from now on, which apps ask for.
+      if (state)
+        return { ...publicState(state), server: binding?.atprotoPdsUrl ? new URL(binding.atprotoPdsUrl).host : null };
       // The state is lost, but the move is not: signing in at the old server again takes it up.
       return binding?.status === MOVING_IN_STATUS
         ? { phase: 'copying', problem: 'sign-in-again', handle: binding.atprotoHandle }
@@ -608,9 +625,13 @@ export const AtprotoMoveInService = {
   },
 
   methods: {
+    isOpen(this: MoveInServiceThis) {
+      const usable = this.settings.enabled && this.encKey !== null && this.settings.baseUrl.startsWith('https://');
+      return usable && atprotoProvisioningReleased();
+    },
+
     requireOpen(this: MoveInServiceThis) {
-      const usable = this.settings.enabled && this.encKey && this.settings.baseUrl.startsWith('https://');
-      if (!usable || !atprotoProvisioningReleased()) {
+      if (!this.isOpen()) {
         throw new MoleculerError('Accounts cannot move in here right now', 503, 'MOVE_IN_OFF');
       }
     },
@@ -628,6 +649,7 @@ export const AtprotoMoveInService = {
       const type = (error as { type?: string }).type;
       if (type === 'RATE_LIMITED') return 'too-many-tries';
       if (type === 'MOVE_IN_OFF') return 'off';
+      if (type === 'MOVE_IN_UNKNOWN_HANDLE') return 'unknown-handle';
       this.logger.warn(`[move-in] a sign-in failed: ${(error as Error)?.message}`);
       return 'failed-here';
     },
@@ -636,10 +658,10 @@ export const AtprotoMoveInService = {
     async resolveAccount(this: MoveInServiceThis, input: string) {
       let did = DID_PLC.test(input) ? input : null;
       if (!did) {
-        if (!HANDLE.test(input) || input.length > 253) throw new MoveInError('old-server-refused', 'Not a handle');
+        if (!HANDLE.test(input) || input.length > 253) throw unknownHandle();
         did = await didOfHandle(input);
       }
-      if (!did) throw new MoveInError('old-server-refused', 'No account has this handle');
+      if (!did) throw unknownHandle();
       const { operation } = await identityOf(did);
       const claimed = operation.alsoKnownAs.find(name => name.startsWith('at://'))?.slice('at://'.length) ?? '';
       const pdsUrl = operation.services.atproto_pds?.endpoint;
@@ -736,8 +758,8 @@ export const AtprotoMoveInService = {
       if (!force && before.expiresAt - MINUTE * 1000 > Date.now()) return before;
       const lock = key('renewing', account);
       const token = randomBytes(16).toString('hex');
-      for (let tries = 0; tries < 60; tries += 1) {
-        if (await this.redis.set(lock, token, 'PX', 30_000, 'NX')) {
+      for (let tries = 0; tries < 130; tries += 1) {
+        if (await this.redis.set(lock, token, 'PX', 60_000, 'NX')) {
           try {
             const current = await load();
             // Someone else renewed it meanwhile.
@@ -1015,7 +1037,10 @@ export const AtprotoMoveInService = {
           state.phase !== 'needs-code' &&
           !['sign-in-again', 'permission-missing', 'repository-unusable'].includes(state.problem ?? '')
         ) {
-          await this.work(account);
+          // One move that breaks must not keep the others waiting.
+          await this.work(account).catch((error: Error) =>
+            this.logger.error(`[move-in] a move broke off: ${error.message}`)
+          );
         }
       }
     },

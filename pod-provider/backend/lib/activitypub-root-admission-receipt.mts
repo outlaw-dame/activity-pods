@@ -7,6 +7,7 @@ import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
 import { isSafeIri, readStoredRootCreate } from '../middlewares/lazy-post-collections.mts';
 import { signStoredPublicRootCreateProof } from './activitypub-stored-create-proof.mts';
+import { CAN_REPLY_IRI, describeReplyPolicy } from '../utils/reply-policies.mts';
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import type { StoredCreateProofWitness } from './activitypub-stored-create-proof.mts';
 
@@ -83,14 +84,18 @@ async function select(ctx: Context, ids: Identity, query: string): Promise<Row[]
   if (!Array.isArray(rows)) throw Error('Unexpected store read');
   return rows as Row[];
 }
-async function optIn(ctx: Context, ids: Identity): Promise<string | null> {
-  const rows = await select(ctx, ids, 'SELECT ?epoch WHERE { ' + graph(exactSubject(term(ids.scopeId),
-    scopeTriples(ids, '?epoch')) + '\nFILTER(DATATYPE(?epoch) = <' + XSD + 'string>) ' +
+function currentScopePattern(ids: Identity) {
+  return graph(exactSubject(term(ids.scopeId), scopeTriples(ids, '?epoch')) +
+    '\nFILTER(DATATYPE(?epoch) = <' + XSD + 'string>) ' +
     'BIND(IRI(CONCAT(' + str(ids.scopeId + ':withdrawn:') + ', STR(?epoch))) AS ?withdrawal) ' +
-    'FILTER NOT EXISTS { ?withdrawal ?wp ?wo . }') + ' } LIMIT 2');
+    'FILTER NOT EXISTS { ?withdrawal ?wp ?wo . }');
+}
+async function scopeEpoch(ctx: Context, ids: Identity, additionalGuard = ''): Promise<string | null> {
+  const rows = await select(ctx, ids, 'SELECT ?epoch WHERE { ' + currentScopePattern(ids) + '\n' + additionalGuard + ' } LIMIT 2');
   const epoch = rows[0]?.epoch?.value;
   return rows.length === 1 && bindingKind(rows[0]?.epoch, 'literal') && typeof epoch === 'string' && hex.test(epoch) ? epoch : null;
 }
+async function optIn(ctx: Context, ids: Identity): Promise<string | null> { return scopeEpoch(ctx, ids); }
 function receiptTriples(ids: Identity, receipt: Receipt): Triple[] {
   const r = term(ids.receiptId);
   return [[r, term(RDF + 'type'), p('RootCreateReceipt')], [r, p('scope'), term(ids.scopeId)],
@@ -374,4 +379,84 @@ export async function mutateOwnerRootAdmissionEpoch(ctx: LifecycleContext, input
       ' FILTER NOT EXISTS { ' + graph(term(ids.scopeId + ':withdrawn:' + epoch) + ' ?wp ?wo .') + ' } }');
     return await withdrawn(ctx, ids, epoch) ? { ok: true, status: 'withdrawn', epoch } : { ok: false, error: 'CONFLICT' };
   } catch { return { ok: false, error: 'UNAVAILABLE' }; }
+}
+
+/** Inactive read-only observation for a *trusted already routed* local inbox.
+ * Root is derived from the immediate parent, never a caller's claimed root.
+ * The candidate's proof is not verified here and the result is not admission. */
+export interface RoutedManagedScopeObservation {
+  ownerUri: string; rootUri: string; rootCreateUri: string; historyUri: string; parentUri: string;
+  authorUri: string; activityUri: string; objectUri: string; epoch: string;
+}
+export async function observeRoutedManagedRootScope(ctx: Context, input: {
+  /** Exact canonical inbox resolved by the existing provider recipient routing.
+   * Shared/alias inboxes are not accepted without that per-owner resolution. */
+  routedInboxUri: string; transportActorUri: string; activity: unknown; baseUrl: unknown;
+}): Promise<RoutedManagedScopeObservation | null> {
+  try {
+    const { routedInboxUri, transportActorUri, activity, baseUrl } = input;
+    if (!canonicalUri(routedInboxUri) || !routedInboxUri.endsWith('/inbox') || typeof baseUrl !== 'string') return null;
+    const owner = routedInboxUri.slice(0, -'/inbox'.length);
+    if (!canonicalUri(owner) || new URL(owner).origin !== new URL(baseUrl).origin) return null;
+    const row = (value: unknown): Record<string, unknown> | null =>
+      value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+    const bare = (value: unknown): unknown => {
+      if (typeof value === 'string') return value;
+      const ref = row(value);
+      return ref && Object.keys(ref).length === 1 ? ref.id : null;
+    };
+    const publicOnly = (value: Record<string, unknown>) => {
+      const to = Array.isArray(value.to) ? value.to : [value.to];
+      return to.length === 1 && [AS + 'Public', 'as:Public', 'Public'].includes(String(to[0])) &&
+        ['cc', 'bto', 'bcc', 'audience'].every(name => value[name] === undefined);
+    };
+    const candidate = row(activity), note = row(candidate?.object), proof = row(candidate?.proof);
+    if (!candidate || !note || !proof || candidate.type !== 'Create' || note.type !== 'Note' ||
+        proof.type !== 'DataIntegrityProof' || proof.cryptosuite !== 'eddsa-jcs-2022' || proof.proofPurpose !== 'assertionMethod' ||
+        typeof proof.proofValue !== 'string' || proof.proofValue.length > 128 || !isSafeIri(proof.verificationMethod) || !publicOnly(candidate) || !publicOnly(note)) return null;
+    const author = bare(candidate.actor), create = candidate.id, object = note.id, root = bare(note.inReplyTo);
+    if (!canonicalUri(author) || !canonicalUri(create) || !canonicalUri(object) || !canonicalUri(root) ||
+        new URL(author).protocol !== 'https:' || new URL(author).origin === new URL(owner).origin || author !== transportActorUri || bare(note.attributedTo) !== author ||
+        new URL(create).origin !== new URL(author).origin || new URL(object).origin !== new URL(author).origin ||
+        !root.startsWith(owner + '/') || bare(candidate.context) !== root + '/context/history') return null;
+    const proofKey = new URL(proof.verificationMethod);
+    if (proofKey.origin !== new URL(author).origin || proofKey.username || proofKey.password || proofKey.search) return null;
+    // This is routed-recipient identity, not owner impersonation. Never forge
+    // native owner session metadata or scan all accounts.
+    const account = row(await ctx.call('auth.account.findByWebId', { webId: owner }));
+    if (!account || account.webId !== owner || typeof account.username !== 'string' ||
+        !/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(account.username) || ['settings', 'system'].includes(account.username) ||
+        account.disabled === true || account.deleted === true || account.deletedAt != null || account.suspendedAt != null ||
+        ['suspended','deleted'].includes(String(account.status)) || (account.group !== undefined && account.group !== false)) return null;
+    const dataset = account.username;
+    const readPublic = async (resourceUri: string) => row(await ctx.call('ldp.resource.get', {
+      resourceUri, webId: 'anon', accept: 'application/ld+json', jsonContext: AS_CONTEXT
+    }, { meta: { dataset, webId: 'anon', $cache: false } }));
+    const actor = await readPublic(owner), rootDoc = await readPublic(root);
+    if (!actor || actor.id !== owner || actor.type !== 'Person' || bare(actor.inbox) !== routedInboxUri ||
+        !rootDoc || rootDoc.id !== root || rootDoc.type !== 'Note' || bare(rootDoc.attributedTo) !== owner ||
+        rootDoc.inReplyTo !== undefined) return null;
+    // Existing pure reply-policy evaluator over the actual local root. The
+    // first gate only admits its explicit positive no-policy case; an
+    // existing explicit policy requiring approval remains unqualified, never bypassed.
+    const policy = describeReplyPolicy(rootDoc, author);
+    if (!policy.mayReply || policy.requiresApproval || policy.reason !== 'no_policy' || policy.authorityUri !== owner) return null;
+    const rootCreate = await readStoredRootCreate(ctx, { rootUri: root, ownerUri: owner, dataset,
+      webId: 'anon', baseUrl, jsonContext: AS_CONTEXT, fresh: true });
+    if (!rootCreate) return null;
+    const ids = rootAdmissionIdentity({ actorUri: owner, rootUri: root, activityUri: rootCreate.activityUri, account, baseUrl });
+    if (!ids) return null;
+    const triples = await createTriples(ctx, ids, rootCreate.activity);
+    // Check current exact scope+root/Create+direct ACL+absence of an explicit
+    // reply policy in one actual store read, not an earlier success snapshot.
+    const epoch = await scopeEpoch(ctx, ids, directPublicRead(owner) + '\n' +
+      exactObjects(term(owner), term(AS + 'inbox'), [term(routedInboxUri)]) + '\n' +
+      term(owner) + ' a ' + term(AS + 'Person') + ' . ' +
+      'FILTER NOT EXISTS { ' + term(owner) + ' a ?otherType . VALUES ?otherType { ' +
+      ['Group', 'Service', 'Application', 'Organization'].map(t => term(AS + t)).join(' ') + ' } }\n' +
+      currentRootGuard(ids, triples) +
+      '\nFILTER NOT EXISTS { ' + term(root) + ' ' + term(CAN_REPLY_IRI) + ' ?policy . }');
+    return epoch ? { ownerUri: owner, rootUri: root, rootCreateUri: ids.create, historyUri: ids.history,
+      parentUri: root, authorUri: author, activityUri: create, objectUri: object, epoch } : null;
+  } catch { return null; }
 }

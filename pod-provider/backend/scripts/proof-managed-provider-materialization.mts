@@ -61,8 +61,16 @@ if(proveDelivery){
 const collectionSchema=require(path.join(path.dirname(require.resolve('@semapps/activitypub')),'services/activitypub/subservices/collection/index.js')).default;
 broker.createService({name:'activitypub.collection',settings:{podProvider:true},actions:{get:collectionSchema.actions.get},methods:{getCollectionDataset:collectionSchema.methods.getCollectionDataset}});
 broker.createService({name:'keys.container',actions:{get:keyActions.get}});
+if(proveDelivery){
+ const keys=require('@semapps/crypto').KeysService.actions,webid=require('@semapps/webid').WebIdService;
+ const dereference=webid.mixins.find((x:{methods?:Record<string,unknown>})=>x.methods?.handleAfterGet);
+ assert.ok(dereference);
+ broker.createService({name:'webid',mixins:[dereference],settings:{podProvider:true,accept:'application/ld+json',dereferencePlan:webid.settings.dereferencePlan},actions:{get:webid.actions.get}});
+ broker.createService({name:'keys',actions:{getOrCreateWebIdKeys:keys.getOrCreateWebIdKeys,findPrivateKeyUri:keys.findPrivateKeyUri,createKeyForActor:{handler(){throw Error('Disposable transport fixture must not create an implicit RSA key');}}}});
+}
+
 broker.createService({name:'auth.account',actions:{findByWebId:{handler:(ctx:{params:{webId:unknown}})=>ctx.params.webId===owner?{webId:owner,username:DATASET,group:false}:null}}});
-broker.createService({mixins:[JsonLdService],settings:{baseUri:BASE,cachedContextFiles:[{uri:AS,file:path.resolve(import.meta.dirname,'../config/context-as.json')},{uri:'https://w3id.org/fep/171b',file:path.resolve(import.meta.dirname,'../tests/fixtures/fep-171b-conversation-context.json')}]}});
+broker.createService({mixins:[JsonLdService],settings:{baseUri:BASE,cachedContextFiles:[{uri:AS,file:path.resolve(import.meta.dirname,'../config/context-as.json')},{uri:'https://w3id.org/fep/171b',file:path.resolve(import.meta.dirname,'../tests/fixtures/fep-171b-conversation-context.json')},{uri:'https://w3id.org/security/multikey/v1',file:path.resolve(import.meta.dirname,'../tests/fixtures/w3c-multikey-v1-context.json')}]}});
 broker.createService({mixins:[OntologiesService],settings:{ontologies:[as,dc,pair,sec,mediaTerms]}});
 broker.createService({mixins:[TripleStoreService],settings:{url:STORE_URL,user:STORE_USER,password:STORE_PASSWORD,mainDataset:DATASET}});
 broker.createService({mixins:[WebAclService],settings:{baseUrl:BASE,podProvider:true}});
@@ -183,11 +191,13 @@ try{
    }
    return native.call(name,params,opts);
  }};
- const assertUnpublished=async()=>Promise.all([ids.root,ids.create,ids.rootAddId,ids.posts,ids.replies,ids.managedHistory].map(async uri=>{
+ const assertUnpublished=async()=>{
+   const scopes=await call('triplestore.query',{query:`SELECT ?p WHERE { GRAPH <urn:apods:managed-conversation:v2> { <${ids.scopeId}> ?p ?o . } }`,dataset:DATASET,webId:'system',accept:'application/sparql-results+json'});assert.deepEqual(scopes,[]);
+   return Promise.all([ids.root,ids.create,ids.rootAddId,ids.posts,ids.replies,ids.managedHistory].map(async uri=>{
    assert.equal(await call('ldp.resource.exist',{resourceUri:uri,webId:'system'}),false);
    const rows=await call('triplestore.query',{query:`SELECT ?a WHERE { GRAPH <http://semapps.org/webacl> { ?a <http://www.w3.org/ns/auth/acl#accessTo> <${uri}> } }`,dataset:DATASET,webId:'system',accept:'application/sparql-results+json'});
    assert.deepEqual(rows,[]);
- }));
+ }));};
  assert.equal(await qualifyManagedBirthMaterialization(revokeAtCommit,review,BASE),null);
  await assertUnpublished();
  await call('triplestore.update',{query:`DELETE DATA { ${revoked} }`,dataset:DATASET,webId:'system'});

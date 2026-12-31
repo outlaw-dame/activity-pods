@@ -254,7 +254,10 @@ describe('custom-feeds service', () => {
   test('a feed whose rules cannot be read is not shown as an empty one, and can be deleted', async () => {
     const { act, store } = pod();
     store.set(`${CONTAINER}bad`, { name: 'Bad', feedRules: '{"version":9}', published: '2026-01-01' });
-    expect((await act('listMine')).data.feeds).toEqual([]);
+    // Named without rules, so that no app takes it for deleted.
+    expect((await act('listMine')).data.feeds).toEqual([
+      { id: 'bad', uri: `${CONTAINER}bad`, name: 'Bad', publishedAs: null }
+    ]);
     await expect(act('updateFeed', { id: 'bad', name: 'Good' })).rejects.toMatchObject({ code: 404 });
     await act('removeFeed', { id: 'bad' });
     expect(store.size).toBe(0);

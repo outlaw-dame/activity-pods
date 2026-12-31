@@ -64,6 +64,8 @@ export const LOCK_PREFIX = 'apods:custom-feeds-lock:';
 
 type JsonObject = Record<string, unknown>;
 type SparqlRow = Record<string, { value?: string } | undefined>;
+/** A stored feed whose rules can't be read, as the list names it. */
+type UnreadableFeed = Pick<CustomFeed, 'uri' | 'name' | 'publishedAs'> & { id: string };
 interface CallOpts {
   meta?: Record<string, unknown>;
 }
@@ -90,7 +92,7 @@ interface Methods {
   lockRedis(): Promise<LockRedis>;
   withOwnerLock<T>(owner: string, task: () => Promise<T>): Promise<T>;
   containerUriOf(ctx: FeedsContext, owner: string): Promise<string>;
-  readFeeds(ctx: FeedsContext, owner: string): Promise<CustomFeed[]>;
+  readFeeds(ctx: FeedsContext, owner: string, unreadable?: UnreadableFeed[]): Promise<CustomFeed[]>;
   pictureFile(ctx: FeedsContext, owner: string, url: string): Promise<{ path: string; mimeType: string } | null>;
   dropPictures(ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed): Promise<void>;
   checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
@@ -156,8 +158,10 @@ export const CustomFeedsService = {
 
     listMine: {
       async handler(this: Self, ctx: FeedsContext) {
-        const feeds = await this.readFeeds(ctx, this.requireOwner(ctx));
-        return { data: { max: this.settings.maxFeedsPerOwner, feeds: feeds.map(feedView) } };
+        // A feed whose rules can't be read is named all the same: an app would take one that is missing for deleted.
+        const unreadable: UnreadableFeed[] = [];
+        const feeds = await this.readFeeds(ctx, this.requireOwner(ctx), unreadable);
+        return { data: { max: this.settings.maxFeedsPerOwner, feeds: [...feeds.map(feedView), ...unreadable] } };
       }
     },
 
@@ -495,7 +499,7 @@ export const CustomFeedsService = {
     },
 
     /** This person's feeds, oldest first, in one query: those directly in their feeds container. */
-    async readFeeds(this: Self, ctx: FeedsContext, owner: string) {
+    async readFeeds(this: Self, ctx: FeedsContext, owner: string, unreadable: UnreadableFeed[] = []) {
       const containerUri = await this.containerUriOf(ctx, owner);
       const rows = await ctx.call<SparqlRow[]>(
         'triplestore.query',
@@ -527,6 +531,10 @@ export const CustomFeedsService = {
         const rules = rulesFromText(valueOf(row, 'rules'));
         if (!rules) {
           this.logger.warn('[custom-feeds] a feed has rules that cannot be read', { uri });
+          const id = uri.slice(containerUri.length);
+          if (!unreadable.some(feed => feed.id === id)) {
+            unreadable.push({ id, uri, name: valueOf(row, 'name'), publishedAs: valueOf(row, 'as') || null });
+          }
           continue;
         }
         const createdAt = valueOf(row, 'published');

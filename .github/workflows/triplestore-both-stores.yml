@@ -13,6 +13,7 @@ on:
       - 'pod-provider/backend/middlewares/**'
       - 'pod-provider/backend/mixins/**'
       - 'pod-provider/backend/scripts/proof-triplestore-mirror.js'
+      - 'pod-provider/fuseki/jetty-mirror-proof-graceful.xml'
       - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/config/**'
       - 'pod-provider/backend/scripts/proof-ldp-write-permissions.js'
@@ -26,6 +27,8 @@ on:
       - 'pod-provider/backend/scripts/proof-managed-provider-materialization.mts'
       - 'pod-provider/backend/scripts/proof-managed-birth-delivery.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
+      - 'pod-provider/backend/tests/fixtures/w3c-multikey-v1-context.json'
+      - 'pod-provider/backend/tests/fixtures/managed-sidecar-transport-proof.ts.fixture'
       - 'pod-provider/backend/lib/activitypub-root-admission-receipt.mts'
       - 'pod-provider/backend/scripts/proof-root-create-admission.mts'
       - 'pod-provider/backend/scripts/proof-stored-create-signing.mts'
@@ -149,6 +152,28 @@ jobs:
       - name: Posts, exact root Create, scoped keys, owner receipt and inactive managed birth proof
         run: node scripts/proof-ldp-store-terms.js
 
+      # The full cross-repository worker boundary uses the public exact
+      # reviewed sidecar source on a single genuine store lane; the provider
+      # scope/signing/withdrawal proof itself still runs on every engine.
+      - name: Checkout exact sidecar transport source for controlled proof
+        if: matrix.store == 'oxigraph'
+        uses: actions/checkout@v4
+        with:
+          repository: outlaw-dame/mastopod-federation-architecture
+          ref: 76a4b5af35428b36b23edee4232598baf9caaaf2
+          path: managed-sidecar-fixture
+          persist-credentials: false
+
+      - name: Install pinned sidecar dependencies and type-check transport fixture
+        if: matrix.store == 'oxigraph'
+        working-directory: managed-sidecar-fixture/fedify-sidecar
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 76a4b5af35428b36b23edee4232598baf9caaaf2
+          cp "$GITHUB_WORKSPACE/pod-provider/backend/tests/fixtures/managed-sidecar-transport-proof.ts.fixture" src/delivery/tests/ManagedProviderTransportLoopbackProof.ts
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/tsc --noEmit
+
       - name: Start isolated pinned Valkey AOF broker for managed delivery proof
         run: |
           set -euo pipefail
@@ -177,6 +202,7 @@ jobs:
           MANAGED_DELIVERY_VALKEY_URL: redis://:disposable-managed-delivery@127.0.0.1:30501
           MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
           MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
+          MANAGED_SIDECAR_PROOF_DIR: ${{ matrix.store == 'oxigraph' && format('{0}/managed-sidecar-fixture/fedify-sidecar', github.workspace) || '' }}
         run: node scripts/proof-managed-provider-materialization.mts
 
       - name: Queries the application SPARQL sandbox sends
@@ -253,6 +279,7 @@ jobs:
           MANAGED_DELIVERY_VALKEY_URL: redis://:disposable-managed-delivery@127.0.0.1:30501
           MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
           MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
+          MANAGED_SIDECAR_PROOF_DIR: ${{ matrix.store == 'oxigraph' && format('{0}/managed-sidecar-fixture/fedify-sidecar', github.workspace) || '' }}
         run: node scripts/proof-managed-provider-materialization.mts verify
 
       - name: Store logs on failure
@@ -284,16 +311,20 @@ jobs:
         direction:
           - primary: Fuseki
             mirror: our Oxigraph
-            primary_image: semapps/jena-fuseki-webacl
+            primary_image: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
             primary_data: /fuseki
             mirror_image: activitypods-oxigraph:check
             mirror_data: /data
+            mirror_engine: oxigraph
+            force_rebuild: '0'
           - primary: our Oxigraph
             mirror: Fuseki
             primary_image: activitypods-oxigraph:check
             primary_data: /data
-            mirror_image: semapps/jena-fuseki-webacl
+            mirror_image: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
             mirror_data: /fuseki
+            mirror_engine: fuseki
+            force_rebuild: '1'
     env:
       PRIMARY_URL: http://127.0.0.1:3040/
       MIRROR_URL: http://127.0.0.1:3041/
@@ -362,14 +393,29 @@ jobs:
           PRIMARY_DATA: ${{ matrix.direction.primary_data }}
           MIRROR_IMAGE: ${{ matrix.direction.mirror_image }}
           MIRROR_DATA: ${{ matrix.direction.mirror_data }}
+          MIRROR_FIXTURE_ENGINE: ${{ matrix.direction.mirror_engine }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/mirror-primary /tmp/mirror-target
           docker run --detach --name mirror-primary --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$PRIMARY_PASSWORD" \
+            --label io.papel.mirror-proof.role=primary --label io.papel.mirror-proof.run="$GITHUB_RUN_ID" \
             -v /tmp/mirror-primary:"$PRIMARY_DATA" --publish 127.0.0.1:3040:3030 "$PRIMARY_IMAGE"
-          # A volume, so that the restart mid-run keeps the mirror's data, as a real restart would
+          # Only the configured graceful variant loads a Jetty stop hook.
+          # INFO logging exposes actual connector/webapp shutdown events.
+          mirror_options=()
+          mirror_command=()
+          if [ "$MIRROR_FIXTURE_ENGINE" = fuseki ]; then
+            docker run --rm --entrypoint sh "$MIRROR_IMAGE" -c 'cat /jena-fuseki/log4j2.properties' > "$RUNNER_TEMP/mirror-log4j2.original"
+            grep -Eq '^logger.jetty.level[[:space:]]*=[[:space:]]*WARN[[:space:]]*$' "$RUNNER_TEMP/mirror-log4j2.original"
+            sed -E 's/^logger.jetty.level[[:space:]]*=[[:space:]]*WARN[[:space:]]*$/logger.jetty.level = INFO/' "$RUNNER_TEMP/mirror-log4j2.original" > "$RUNNER_TEMP/mirror-log4j2.properties"
+            grep -Eq '^logger.jetty.level[[:space:]]*=[[:space:]]*INFO[[:space:]]*$' "$RUNNER_TEMP/mirror-log4j2.properties"
+            mirror_options=(-v "$(realpath ../fuseki/jetty-mirror-proof-graceful.xml):/mirror-proof/jetty-graceful.xml:ro" -v "$RUNNER_TEMP/mirror-log4j2.properties:/jena-fuseki/log4j2.properties:ro")
+            mirror_command=(/jena-fuseki/fuseki-server --jetty-config=/mirror-proof/jetty-graceful.xml)
+          fi
+          # A volume, so the configured graceful restart keeps the mirror's data.
           docker run --detach --name mirror-target --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$MIRROR_PASSWORD" \
-            -v /tmp/mirror-target:"$MIRROR_DATA" --publish 127.0.0.1:3041:3030 "$MIRROR_IMAGE"
+            --label io.papel.mirror-proof.role=target --label io.papel.mirror-proof.run="$GITHUB_RUN_ID" \
+            -v /tmp/mirror-target:"$MIRROR_DATA" --publish 127.0.0.1:3041:3030 "${mirror_options[@]}" "$MIRROR_IMAGE" "${mirror_command[@]}"
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$PRIMARY_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
           FUSEKI_URL=http://127.0.0.1:3041 FUSEKI_PASSWORD="$MIRROR_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 
@@ -379,6 +425,8 @@ jobs:
           SECONDS: '120'
           WORKERS: '16'
           MIRROR_CONTAINER: mirror-target
+          MIRROR_FIXTURE_ENGINE: ${{ matrix.direction.mirror_engine }}
+          MIRROR_FORCE_REBUILD_PROOF: ${{ matrix.direction.force_rebuild }}
           DIRECTION: ${{ matrix.direction.primary }} to ${{ matrix.direction.mirror }}
           OUT: ${{ runner.temp }}/mirror.json
         run: |
@@ -401,7 +449,8 @@ jobs:
         run: |
           docker logs --tail 150 mirror-primary || true
           docker logs --tail 150 mirror-target || true
+          docker logs --tail 150 mirror-target-quarantine || true
 
       - name: Remove the stores
         if: always()
-        run: docker rm -f mirror-primary mirror-target || true
+        run: docker rm -f mirror-primary mirror-target mirror-target-quarantine || true

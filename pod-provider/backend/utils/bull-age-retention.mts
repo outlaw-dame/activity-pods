@@ -25,7 +25,7 @@ export const DEFAULT_MAX_BATCHES = 20;
 type FinishedStatus = 'completed' | 'failed';
 
 interface RetentionRedisClient {
-  eval(script: string, numberOfKeys: number, ...args: Array<string | number>): Promise<unknown>;
+  eval(script: string, numberOfKeys: number, ...args: (string | number)[]): Promise<unknown>;
 }
 
 /** The parts of a Bull 3 queue this module uses. */

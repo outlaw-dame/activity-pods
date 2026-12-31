@@ -6,6 +6,7 @@ on:
       - 'pod-provider/backend/**'
       # The approval page's words are kept equal to these (tests/approval-page.test.ts).
       - 'pod-provider/frontend/src/config/messages/**'
+      - 'pod-provider/frontend/src/App.tsx'
       - 'pod-provider/independent-authority/**'
       - 'tests/**'
       - 'jest.config.js'

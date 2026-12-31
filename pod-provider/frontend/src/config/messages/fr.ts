@@ -707,6 +707,23 @@ export default {
         failed_here: 'Un problème est survenu ici. Réessayez dans quelques minutes.'
       }
     },
+    old_posts: {
+      title: 'Récupérer vos anciennes publications',
+      intro:
+        'Vos publications publiques d’un ancien compte peuvent être ajoutées à ce profil, chacune à sa date. Personne n’est averti. Les images et les vidéos sont copiées aussi, jusqu’à 40 Mo chacune ; les plus lourdes restent sur l’ancien serveur. Les sondages ne sont pas repris.',
+      start: 'Récupérer les publications',
+      again: 'Chercher d’autres publications',
+      stop: 'Arrêter',
+      reading: 'Lecture de vos anciennes publications : %{found} trouvées pour l’instant.',
+      adding: 'Ajout de vos publications : %{added} sur %{found}. Vous pouvez fermer cette page.',
+      done: 'Terminé : %{added} publications sur %{found} sont ici.',
+      stopped: 'Arrêté. %{added} publications sont ici.',
+      failed: 'L’opération n’a pas pu être terminée. %{added} publications sont ici, et vous pouvez recommencer.',
+      left_out:
+        '%{count} publications ont été laissées de côté : sondages, publications vides ou impossibles à ajouter.',
+      not_proven:
+        'Votre ancien compte ne mentionne pas encore celui-ci. Sur l’ancien serveur, déménagez vers ce compte ou ajoutez-le comme un autre de vos comptes, puis réessayez.'
+    },
     fediverse_move: {
       section: 'Comptes du Fédivers, comme Mastodon',
       title: 'Déménager un compte ici',

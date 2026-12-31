@@ -236,6 +236,15 @@ export const ManagementService = {
             );
         }
 
+        // Where bringing in their old posts stands.
+        if (this.broker.registry.hasService('old-posts')) {
+          await ctx
+            .call('old-posts.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(`[management] old posts not cleared for a deleted account: ${(error as Error)?.message}`)
+            );
+        }
+
         // Delete uploads.
         const uploadsPath = path.join('./uploads/', username);
         await fs.promises.rm(uploadsPath, { recursive: true, force: true });

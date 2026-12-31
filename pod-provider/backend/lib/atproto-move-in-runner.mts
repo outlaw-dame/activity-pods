@@ -121,6 +121,8 @@ export interface NewServer {
   submitOperation(state: MoveInState, operation: PlcSignedOperation): Promise<boolean>;
   /** Make the account live here. False while the directory does not name this server yet. */
   complete(state: MoveInState): Promise<boolean>;
+  /** Pictures that were missing when the account went live are here now. */
+  mediaArrived(state: MoveInState): Promise<void>;
 }
 
 /** Where the state of one move is kept. */
@@ -362,7 +364,13 @@ export class MoveInRunner {
   /** The account lives here now: fetch what is still missing, then turn the old account off. */
   private async afterwards(): Promise<void> {
     if (this.state.oldAccountOff) return;
-    if (this.waitingFor('later')) await this.copyBlobs();
+    if (this.waitingFor('later')) {
+      const before = Object.keys(this.state.blobs?.missing ?? {}).length;
+      await this.copyBlobs();
+      // The fediverse profile was made without them.
+      if (Object.keys(this.state.blobs?.missing ?? {}).length < before)
+        await this.deps.newServer.mediaArrived(this.state);
+    }
     if (this.waitingFor('later') || this.waitingFor('refused')) return;
     await this.turnOffOldAccount();
   }

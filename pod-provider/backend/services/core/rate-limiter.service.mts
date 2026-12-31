@@ -124,6 +124,8 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   stories_post: { windowSec: 3_600, max: 60 }, // 60 stories / user / hour
   // Private feeds (services/custom-feeds.service.mts): each change writes one feed.
   custom_feed_write: { windowSec: 3_600, max: 300 }, // 300 feed changes / user / hour
+  // Old fediverse posts (services/old-posts.service.mts): each start reads the old account's whole outbox again.
+  old_posts_start: { windowSec: 86_400, max: 20 }, // 20 starts / user / day
   // Accounts that move here (services/core/atproto-move-in.service.mts): a start asks servers of someone's choosing.
   move_in_start: { windowSec: 3_600, max: 30 }, // 30 sign-ins at old servers started / address / hour
   move_in_step: { windowSec: 3_600, max: 60 } // 60 steps of a move / user / hour

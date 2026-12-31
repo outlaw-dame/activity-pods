@@ -190,6 +190,15 @@ export const dashboardApi = {
 
   resetFediverseAddress: () => apiReq('/api/fediverse-address', { method: 'DELETE' }),
 
+  // Posts of an old fediverse account (backend: services/old-posts.service.mts)
+  getOldPostImports: () => apiReq('/api/old-posts'),
+
+  startOldPostImport: (account: string) =>
+    apiReq('/api/old-posts', { method: 'POST', body: JSON.stringify({ account }) }),
+
+  stopOldPostImport: (account: string) =>
+    apiReq('/api/old-posts/stop', { method: 'POST', body: JSON.stringify({ account }) }),
+
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>
     apiReq('/api/mastodon-import', {

@@ -67,7 +67,7 @@ interface FediverseMoveCaller {
 }
 /** The parts of a Moleculer Context the actions use. */
 interface FediverseMoveContext extends FediverseMoveCaller {
-  params: { alias: string; target: string; identifier: string; signAs?: string };
+  params: { alias: string; target: string; identifier: string; url: string; signAs?: string };
   meta: { webId?: string };
 }
 interface FediverseMoveLogger {
@@ -588,6 +588,18 @@ export const FediverseMoveService = {
         return this.resolveActorIdentifier(ctx, ctx.params.identifier, ctx.params.signAs).catch(error => {
           throw this.publicResolveError(error, ctx.params.identifier, 'ACTOR_NOT_RESOLVABLE');
         });
+      }
+    },
+
+    /** Reads a document of another server, signed as `signAs`, with the guards above (services/old-posts.service.mts). */
+    fetchDocument: {
+      visibility: 'public',
+      params: {
+        url: { type: 'string', max: 2048 },
+        signAs: { type: 'string', optional: true }
+      },
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
+        return this.safeFetchJson(ctx, ctx.params.url, { accept: ACTIVITY_ACCEPT, signAs: ctx.params.signAs });
       }
     }
   },

@@ -699,6 +699,23 @@ export default {
         failed_here: 'Algo deu errado aqui. Tente de novo em alguns minutos.'
       }
     },
+    old_posts: {
+      title: 'Traga suas publicações antigas',
+      intro:
+        'Suas publicações públicas de uma conta antiga podem ser adicionadas a este perfil, cada uma na sua data. Ninguém é avisado. Imagens e vídeos também são copiados, até 40 MB cada; os maiores ficam no servidor antigo. Enquetes ficam de fora.',
+      start: 'Trazer publicações',
+      again: 'Procurar mais publicações',
+      stop: 'Parar',
+      reading: 'Lendo suas publicações antigas: %{found} encontradas até agora.',
+      adding: 'Adicionando suas publicações: %{added} de %{found}. Você pode fechar esta página.',
+      done: 'Pronto: %{added} de %{found} publicações estão aqui.',
+      stopped: 'Parado. %{added} publicações estão aqui.',
+      failed: 'Não foi possível terminar. %{added} publicações estão aqui, e você pode começar de novo.',
+      left_out:
+        '%{count} publicações ficaram de fora: enquetes, publicações vazias ou que não puderam ser adicionadas.',
+      not_proven:
+        'Sua conta antiga ainda não menciona esta. No servidor antigo, mude para esta conta ou adicione-a como outra conta sua e tente de novo.'
+    },
     fediverse_move: {
       section: 'Contas do Fediverso, como Mastodon',
       title: 'Mover uma conta para cá',

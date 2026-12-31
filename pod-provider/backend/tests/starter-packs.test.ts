@@ -699,8 +699,10 @@ function harness({
       if (!String(url).endsWith('/internal/discovery/consent')) throw new Error(`unexpected fetch ${url}`);
       if (consentDown) return { ok: false, status: 503, json: async () => ({}) };
       const { accounts, allowHiddenFromLoggedOut } = JSON.parse(init.body);
-      expect(allowHiddenFromLoggedOut).toBe(true);
-      consentAsked.push(...accounts);
+      // Adding someone allows it; showing a pack to everyone asks who hides, about ATProto accounts only.
+      if (allowHiddenFromLoggedOut !== true)
+        expect(accounts.every((account: ConsentAccount) => account.did)).toBe(true);
+      else consentAsked.push(...accounts);
       return {
         ok: true,
         status: 200,
@@ -708,7 +710,8 @@ function harness({
           results: accounts.map((account: ConsentAccount) => {
             // Each account is named by its DID or its actor URI.
             const id = (account.did || account.actorUri)!;
-            const answer = id in consent ? consent[id] : true;
+            const said = id in consent ? consent[id] : true;
+            const answer = said === 'hidden_from_logged_out' && allowHiddenFromLoggedOut ? true : said;
             return answer === true ? { ...account, ok: true } : { ...account, ok: false, reason: answer };
           })
         })
@@ -744,6 +747,7 @@ function harness({
     knownContainers: new Set(),
     knownCollections: new Set(),
     atprotoRechecks: new Map(),
+    signedOutAnswers: new Map(),
     retryTimers: new Set<ReturnType<typeof setTimeout>>(),
     announcements: new Map(),
     answersInFlight: new Set(),
@@ -1484,6 +1488,48 @@ describe('starter packs service', () => {
       featuredObject: BSKY,
       published: expect.any(String)
     });
+  });
+
+  test('who hides from signed-out viewers is in the pack for people signed in, and never shown to anyone else', async () => {
+    const consent: Record<string, true | string> = { [BSKY]: 'hidden_from_logged_out' };
+    const h = harness({ consent, federation: true });
+    const { data, members } = await h.run('createPack', ALICE, {
+      name: 'P',
+      discoverable: true,
+      members: [BSKY, BSKY2]
+    });
+    expect(members.map((m: { result: string }) => m.result)).toEqual(['accepted', 'accepted']);
+    const names = (pack: { orderedItems: ServedItem[] }) => pack.orderedItems.map(item => item.featuredObject).sort();
+    for (const reader of ['anon', REMOTE]) {
+      const served = await h.get(reader, data.uri);
+      expect(names(served)).toEqual([ALICE, BSKY2].sort());
+      expect(served.totalItems).toBe(2);
+    }
+    expect(names(await h.get(ALICE, data.uri))).toEqual([ALICE, BSKY, BSKY2].sort());
+    const { data: view } = await h.run('viewPack', BOB, { uri: data.uri });
+    expect(view.members.map((m: { id: string }) => m.id)).toEqual(expect.arrayContaining([BSKY, BSKY2]));
+    // Told to other servers without them, and no ATProto member's item can be read on its own.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(h.sent.some(activity => JSON.stringify(activity).includes(BSKY2))).toBe(true);
+    expect(JSON.stringify(h.sent)).not.toContain(BSKY);
+    for (const did of [BSKY, BSKY2]) expect(h.anon.has(h.itemOf(data.uri, did)![0])).toBe(false);
+
+    // Hiding later takes them out of what everyone sees, once the kept answer has run out.
+    consent[BSKY2] = 'hidden_from_logged_out';
+    h.self.signedOutAnswers.clear();
+    expect(names(await h.get('anon', data.uri))).toEqual([ALICE]);
+  });
+
+  test('an ATProto account that cannot be asked about just now is not shown to signed-out viewers', async () => {
+    const consent: Record<string, true | string> = {};
+    const h = harness({ consent });
+    const { data } = await h.run('createPack', ALICE, { name: 'P', discoverable: true, members: [BSKY] });
+    consent[BSKY] = 'unreadable';
+    h.self.signedOutAnswers.clear();
+    expect((await h.get('anon', data.uri)).orderedItems).toHaveLength(1);
+    // Not kept: shown again as soon as it can be checked.
+    consent[BSKY] = true;
+    expect((await h.get('anon', data.uri)).orderedItems).toHaveLength(2);
   });
 
   test('a bridged copy is added as the person: a fediverse account is asked on its own server', async () => {

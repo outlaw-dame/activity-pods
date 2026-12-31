@@ -24,6 +24,7 @@ import {
   FEATURED_ITEM_TYPE,
   ITEMS_PATH,
   ITEMS_SERVICE,
+  isAtprotoMember,
   memberFromItem,
   publicItemDocument,
   refuseDirectWrites,
@@ -72,7 +73,8 @@ export const StarterPackItemsService = {
         if (sameIri(resource?.attributedTo, reader)) return resource;
         const member = memberFromItem(resource);
         // Rights should already keep any other item from anyone else; this does not rely on them alone.
-        if (!member || member.state !== 'accepted') throw notFound();
+        // An ATProto member may hide from signed-out viewers: the pack says who is shown, their item never does.
+        if (!member || member.state !== 'accepted' || isAtprotoMember(member.actorUri)) throw notFound();
         return publicItemDocument(member);
       }
     },

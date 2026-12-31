@@ -105,6 +105,47 @@ describe('feed rules', () => {
     expect(() => lib.prepareFeed({}, { partial: true })).toThrow(/nothing to change/);
   });
 
+  test('lists and starter packs go in by their address, up to ten, and never stay out', () => {
+    const list = `at://${DID}/app.bsky.graph.list/3k`;
+    const pack = `at://${DID}/app.bsky.graph.starterpack/3k`;
+    const feed = (include: unknown[], more = {}) => lib.prepareFeed({ name: 'Games', include, ...more });
+    expect(
+      feed([
+        { type: 'list', value: list, name: ' Game \n composers ' },
+        { type: 'list', value: list },
+        { type: 'pack', value: pack },
+        { type: 'pack', value: 'https://social.example/collections/7', name: '' }
+      ]).include
+    ).toEqual([
+      { type: 'list', value: list, name: 'Game composers' },
+      { type: 'pack', value: pack },
+      { type: 'pack', value: 'https://social.example/collections/7' }
+    ]);
+    for (const wrong of [
+      { type: 'list', value: pack },
+      { type: 'pack', value: list },
+      { type: 'list', value: 'https://social.example/lists/7' },
+      { type: 'pack', value: 'http://social.example/collections/7' },
+      { type: 'pack', value: 'https://me:secret@social.example/7' }
+    ]) {
+      expect(() => feed([wrong])).toThrow(expect.objectContaining({ field: 'include' }));
+    }
+    const many = Array.from({ length: 11 }, (_, i) => ({ type: 'list', value: `${list}${i}` }));
+    expect(feed(many.slice(0, 10)).include).toHaveLength(10);
+    expect(() => feed(many)).toThrow(/at most 10/);
+    expect(() => feed([word('NieR')], { exclude: [{ type: 'list', value: list }] })).toThrow(/only go in/);
+    expect(lib.tagsOfFeeds([feed([{ type: 'list', value: list }, word('NieR')])])).toEqual(['nier']);
+  });
+
+  test('whether words and people must come together is kept with the rules', () => {
+    const feed = lib.prepareFeed({ name: 'Games', include: [word('NieR')], together: true });
+    const stored = lib.feedToResource({ ...feed, uri: null, owner: ALICE, createdAt: '', updatedAt: '' });
+    expect(lib.rulesFromText(stored.feedRules)).toMatchObject({ include: [word('NieR')], together: true });
+    // Rules from before there was a choice.
+    expect(lib.rulesFromText('{"version":1,"include":[],"exclude":[]}').together).toBe(false);
+    expect(() => lib.prepareFeed({ together: 'yes' }, { partial: true })).toThrow(/true or false/);
+  });
+
   test('a hashtag with a dot or joiner inside stays as it is written', () => {
     const tag = (value: string) => lib.tagsOfFeeds([{ include: [word(value)], exclude: [] }])[0];
     expect(tag('初音ミク・ライブ')).toBe('初音ミク・ライブ');

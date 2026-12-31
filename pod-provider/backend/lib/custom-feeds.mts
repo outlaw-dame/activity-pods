@@ -10,6 +10,10 @@
  *   { "type": "word", "value": "NieR" }                          a name, word, phrase or hashtag: one entry finds both
  *                                                                the word and the #
  *   { "type": "account", "value": <actor URI or DID>, "handle"? } an account on either network
+ *   { "type": "list", "value": <at:// list>, "name"? }            everyone on a public ATProto list
+ *   { "type": "pack", "value": <at:// or https URI>, "name"? }    everyone in a starter pack of either network
+ * The last two only go in, and name the list itself: who is on it is read when the feed is, so it keeps up. With
+ * "together": true beside the entries, a post must have one of the words and be by one of the people.
  * An app that finds a type it doesn't know leaves the entry as it is. What stays out always wins over what goes in.
  */
 import {
@@ -36,6 +40,9 @@ export const ENTRIES_MAX = 50;
 export const NAME_MAX_GRAPHEMES = 24;
 export const WORD_MAX_LENGTH = 100;
 export const HANDLE_MAX_LENGTH = 320;
+/** Lists and starter packs in one feed: each is read whenever the feed is. */
+export const SOURCES_MAX = 10;
+export const SOURCE_NAME_MAX_LENGTH = 100;
 /** Hashtags of one person's feeds that the sidecar is told, on top of the ones they follow. */
 export const FEED_TAGS_MAX = 200;
 
@@ -51,11 +58,20 @@ export interface FeedAccount {
   /** How the account was called when it was added, for when its profile can't be read. */
   handle?: string;
 }
-export type FeedEntry = FeedWord | FeedAccount;
+/** A list or starter pack: everyone in it. */
+export interface FeedSource {
+  type: 'list' | 'pack';
+  value: string;
+  /** How it was called when it was added, for when it can't be read. */
+  name?: string;
+}
+export type FeedEntry = FeedWord | FeedAccount | FeedSource;
 
 export interface FeedRules {
   include: FeedEntry[];
   exclude: FeedEntry[];
+  /** Only posts that have one of the words and are by one of the people; otherwise either is enough. */
+  together: boolean;
 }
 
 export interface FeedFields extends FeedRules {
@@ -114,9 +130,27 @@ export const tagOfWord = (word: string): string | null =>
 
 /** What two entries for the same thing share: "NieR", "#nier" and "nier" are one. */
 export const entryKey = (entry: FeedEntry): string =>
-  entry.type === 'account'
-    ? `account:${entry.value}`
-    : `word:${tagOfWord(entry.value) ?? lettersOf(entry.value).toLowerCase()}`;
+  entry.type === 'word'
+    ? `word:${tagOfWord(entry.value) ?? lettersOf(entry.value).toLowerCase()}`
+    : `${entry.type}:${entry.value}`;
+
+const AT_RECORD =
+  /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/app\.bsky\.graph\.(list|starterpack)\/[A-Za-z0-9._:~-]{1,512}$/;
+
+/** The address of a list or starter pack, or null when it can't be one. */
+function sourceAddress(type: FeedSource['type'], raw: unknown): string | null {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (value.length > 2048) return null;
+  const record = AT_RECORD.exec(value);
+  if (record) return record[1] === (type === 'list' ? 'list' : 'starterpack') ? value : null;
+  if (type === 'list') return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
 
 function normalizeEntry(raw: unknown, field: string, localOrigin: string | null): FeedEntry {
   const entry = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as JsonObject;
@@ -138,7 +172,15 @@ function normalizeEntry(raw: unknown, field: string, localOrigin: string | null)
     const handle = typeof entry.handle === 'string' ? oneLine(entry.handle).slice(0, HANDLE_MAX_LENGTH) : '';
     return { type: 'account', value, ...(handle ? { handle } : {}) };
   }
-  throw new FeedInputError(field, 'type must be word or account');
+  if (entry.type === 'list' || entry.type === 'pack') {
+    if (field !== 'include') throw new FeedInputError(field, 'a list or starter pack can only go in');
+    const value = sourceAddress(entry.type, entry.value);
+    if (!value)
+      throw new FeedInputError(field, 'a list needs its at:// address, a starter pack its at:// or https one');
+    const name = typeof entry.name === 'string' ? oneLine(entry.name).slice(0, SOURCE_NAME_MAX_LENGTH).trim() : '';
+    return { type: entry.type, value, ...(name ? { name } : {}) };
+  }
+  throw new FeedInputError(field, 'type must be word, account, list or pack');
 }
 
 function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigin: string | null): FeedEntry[] {
@@ -154,10 +196,13 @@ function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigi
     );
     if (!known) entries.push(entry);
   }
+  if (entries.filter(({ type }) => type === 'list' || type === 'pack').length > SOURCES_MAX) {
+    throw new FeedInputError(field, `a feed can have at most ${SOURCES_MAX} lists and starter packs`);
+  }
   return entries;
 }
 
-const FIELDS = ['name', 'description', 'onHome', 'include', 'exclude'] as const;
+const FIELDS = ['name', 'description', 'onHome', 'include', 'exclude', 'together'] as const;
 
 /**
  * The fields of a new feed (name and what goes in are required), or with `partial` the ones a change gives. Unknown
@@ -196,6 +241,12 @@ export function prepareFeed(
     if (feed.include.length === 0) throw new FeedInputError('include', 'a feed needs something that goes in');
   }
   if (!partial || given('exclude')) feed.exclude = normalizeEntries(data.exclude ?? [], 'exclude', localOrigin);
+  if (!partial || given('together')) {
+    if (given('together') && typeof data.together !== 'boolean') {
+      throw new FeedInputError('together', 'together must be true or false');
+    }
+    feed.together = data.together === true;
+  }
   if (Object.keys(feed).length === 0) throw new FeedInputError('body', 'nothing to change');
   return feed;
 }
@@ -216,7 +267,12 @@ export function feedToResource(feed: CustomFeed): JsonObject {
     name: feed.name,
     ...(feed.description ? { summary: feed.description } : {}),
     feedOnHome: feed.onHome,
-    feedRules: JSON.stringify({ version: RULES_VERSION, include: feed.include, exclude: feed.exclude }),
+    feedRules: JSON.stringify({
+      version: RULES_VERSION,
+      include: feed.include,
+      exclude: feed.exclude,
+      ...(feed.together ? { together: true } : {})
+    }),
     published: feed.createdAt,
     updated: feed.updatedAt
   };
@@ -225,11 +281,20 @@ export function feedToResource(feed: CustomFeed): JsonObject {
 /** Stored rules, read back; null when they can't be (never taken for a feed without rules, which an edit would save). */
 export function rulesFromText(text: unknown): FeedRules | null {
   try {
-    const stored = JSON.parse(String(text)) as { version?: unknown; include?: unknown; exclude?: unknown };
+    const stored = JSON.parse(String(text)) as {
+      version?: unknown;
+      include?: unknown;
+      exclude?: unknown;
+      together?: unknown;
+    };
     if (stored.version !== RULES_VERSION || !Array.isArray(stored.include) || !Array.isArray(stored.exclude)) {
       return null;
     }
-    return { include: stored.include as FeedEntry[], exclude: stored.exclude as FeedEntry[] };
+    return {
+      include: stored.include as FeedEntry[],
+      exclude: stored.exclude as FeedEntry[],
+      together: stored.together === true
+    };
   } catch {
     return null;
   }
@@ -237,7 +302,7 @@ export function rulesFromText(text: unknown): FeedRules | null {
 
 /** A feed as the API answers it. */
 export function feedView(feed: CustomFeed) {
-  const { uri, name, description, onHome, include, exclude, createdAt, updatedAt } = feed;
+  const { uri, name, description, onHome, include, exclude, together, createdAt, updatedAt } = feed;
   return {
     id: (uri || '').split('/').pop() || '',
     uri,
@@ -246,13 +311,14 @@ export function feedView(feed: CustomFeed) {
     onHome,
     include,
     exclude,
+    together,
     createdAt,
     updatedAt
   };
 }
 
 /** The hashtags of what goes into these feeds, each feed in turn, so that no feed is left without when there are many. */
-export function tagsOfFeeds(feeds: readonly FeedRules[]): string[] {
+export function tagsOfFeeds(feeds: readonly Pick<FeedRules, 'include'>[]): string[] {
   const perFeed = feeds.map(feed =>
     feed.include.flatMap(entry => (entry.type === 'word' ? (tagOfWord(entry.value) ?? []) : []))
   );

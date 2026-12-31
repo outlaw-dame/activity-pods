@@ -12,6 +12,10 @@
  *   GET  /internal/atproto/repo/getRecord     ?did&collection&rkey[&cid]
  *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
  *   GET  /internal/atproto/repo/describeRepo  ?did
+ *   An account that moves in from another server (repo-import.mts):
+ *   POST /internal/atproto/repo/importRepo      ?did[&signingKey]   body application/vnd.ipld.car, streamed   {did, cid, rev, records}
+ *   GET  /internal/atproto/repo/getImportState  ?did   the repository's part of checkAccountStatus
+ *   GET  /internal/atproto/repo/listRecordBlobs ?did[&limit&cursor]   {blobs: [{cid, recordUri}], cursor?}
  *   Permissioned spaces, member side (space-repo.mts; read methods take &acceptSignature and answer macHeaders):
  *   POST /internal/atproto/repo/spaceApplyWrites   JSON {did, space, writes, allowBlobs?}   {commit, results}
  *   POST /internal/atproto/repo/spaceClearRecords  JSON {did, space, keep?}    {commit} (commit null: nothing deleted)
@@ -309,6 +313,14 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         );
         return;
       }
+      if (req.method === 'POST' && method === 'importRepo') {
+        const did = query(url, 'did') as string;
+        if (!/^application\/vnd\.ipld\.car\b/i.test(String(req.headers['content-type'] || ''))) {
+          throw new HttpError(415, 'InvalidRequest', 'Content-Type must be application/vnd.ipld.car');
+        }
+        sendJson(res, 200, await writer.importRepo({ did, car: req, signingKey: query(url, 'signingKey', false) }));
+        return;
+      }
       if (req.method === 'POST' && method === 'spaceClearRecords') {
         const body = await readJsonBody(req, maxBodyBytes);
         sendJson(res, 200, (await writer.spaceClearRecords(body as never)) ?? { commit: null });
@@ -326,6 +338,20 @@ export function repoHttpHandler(options: RepoHttpOptions) {
       }
       const did = query(url, 'did') as string;
       switch (method) {
+        case 'getImportState':
+          sendJson(res, 200, await writer.getImportState({ did }));
+          return;
+        case 'listRecordBlobs':
+          sendJson(
+            res,
+            200,
+            await writer.listRecordBlobs({
+              did,
+              limit: intParam(url, 'limit', undefined, 1000),
+              cursor: query(url, 'cursor', false)
+            })
+          );
+          return;
         case 'getRepoStatus':
           sendJson(res, 200, await writer.getRepoStatus({ did }));
           return;

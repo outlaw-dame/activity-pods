@@ -297,7 +297,11 @@ const main = async () => {
         // Without blocking: traffic keeps running while the mirror is down for a few seconds
         restartTask = (async () => {
           console.log(`stopping ${MIRROR_CONTAINER} for 5 s mid-run`);
-          await docker('stop', '--timeout', '1', MIRROR_CONTAINER);
+          // Time for a clean stop. Killed after 1 s, Fuseki 3.17 could be left with a half-written journal, and it then
+          // refuses to start at all: a fault of the killed store that no mirror can repair.
+          const stopping = Date.now();
+          await docker('stop', '--timeout', '30', MIRROR_CONTAINER);
+          console.log(`${MIRROR_CONTAINER} stopped after ${Date.now() - stopping} ms`);
           await sleep(5000);
           await docker('start', MIRROR_CONTAINER);
           console.log(`${MIRROR_CONTAINER} started again`);

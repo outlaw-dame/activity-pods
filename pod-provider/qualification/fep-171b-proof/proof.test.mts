@@ -2,6 +2,7 @@
  * the repository-wide lint job does not populate this package's node_modules. */
 /* eslint import-x/no-unresolved: ["error", {"commonjs":true,"amd":true,"ignore":["^@digitalbazaar/(data-integrity|ed25519-multikey|eddsa-jcs-2022-cryptosuite)$","^@fedify/(fedify/sig|vocab|vocab-runtime)$","^jsonld-signatures$"]}] */
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { test } from 'node:test';
 import * as Multi from '@digitalbazaar/ed25519-multikey';
 import { DataIntegrityProof } from '@digitalbazaar/data-integrity';
@@ -158,4 +159,39 @@ test('valid signatures never substitute for exact target, root or canonical inne
   assert.equal((await verifyObject(Create, differentRoot, f.options))?.id?.href, CREATE_ID);
   const wrongRoot = await f.sign(f.wrap(differentRoot), f.ownerKey);
   assert.throws(() => assertExpectedPlacement(wrongRoot));
+});
+
+// W3C Data Integrity EdDSA Cryptosuites v1.0, Appendix B.3 examples 30-38.
+// https://www.w3.org/TR/vc-di-eddsa/#representation-eddsa-jcs-2022
+// Public conformance vector only: no private key or generated account data.
+test('matches the W3C Appendix B.3 JCS hash and verifies its published Ed25519 signature', async () => {
+  const publicKeyMultibase = 'z6MkrJVnaZkeFzdQyMZu1cgjg7k1pZZ6pvBQ7XJPt4swbTQ2';
+  const document = {
+    '@context': ['https://www.w3.org/ns/credentials/v2', 'https://www.w3.org/ns/credentials/examples/v2'],
+    id: 'urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc33',
+    type: ['VerifiableCredential', 'AlumniCredential'],
+    name: 'Alumni Credential',
+    description: 'A minimum viable example of an Alumni Credential.',
+    issuer: 'https://vc.example/issuers/5678',
+    validFrom: '2023-01-01T00:00:00Z',
+    credentialSubject: { id: 'did:example:abcdefgh', alumniOf: 'The School of Examples' }
+  };
+  const controller = `did:key:${publicKeyMultibase}`;
+  const id = `${controller}#${publicKeyMultibase}`;
+  const proof = { type: 'DataIntegrityProof', cryptosuite: 'eddsa-jcs-2022',
+    created: '2023-02-24T23:36:38Z', verificationMethod: id, proofPurpose: 'assertionMethod',
+    '@context': document['@context'] };
+  const expected = '66ab154f5c2890a140cb8388a22a160454f80575f6eae09e5a097cabe539a1db59b7cb6251b8991add1ce0bc83107e3db9dbbab5bd2c28f687db1a03abc92f19';
+  const signature = Buffer.from('407cd12654b33d718ecbb99179a1506daaa849450bf3fc523cce3e1c96f8b80351da3f253d725c6f00b07c9e5448d50b3ef78012b9ab54255116d069c6dd2808', 'hex');
+  const key = await Multi.from({ '@context': MK, type: 'Multikey', controller, id, publicKeyMultibase });
+  for (const suite of [createSignCryptosuite(), createVerifyCryptosuite()]) {
+    const data = await suite.createVerifyData({ cryptosuite: suite, document: globalThis.structuredClone(document),
+      proof: globalThis.structuredClone(proof) });
+    assert.equal(Buffer.from(data).toString('hex'), expected);
+    assert.equal(await key.verifier().verify({ data, signature }), true);
+    const changed = await suite.createVerifyData({ cryptosuite: suite,
+      document: { ...globalThis.structuredClone(document), name: 'Changed fixture' },
+      proof: globalThis.structuredClone(proof) });
+    assert.equal(await key.verifier().verify({ data: changed, signature }), false);
+  }
 });

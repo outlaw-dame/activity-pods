@@ -19,6 +19,7 @@
  *   ATPROTO_REPO_MAX_OPEN     open Pod files kept (default 2000, about 3 file descriptors each)
  *   ATPROTO_REPO_IDLE_CLOSE_MS  close a Pod file unused this long (default 600000)
  *   ATPROTO_REPO_CACHE_KIB    SQLite page cache per open file (default 512)
+ *   ATPROTO_REPO_IMPORT_MAX_BYTES  largest repository taken in from another server (default 1 GiB)
  *   ATPROTO_REPO_HTTP_PORT    internal HTTP endpoint for the sidecar (off when unset); ATPROTO_REPO_HTTP_HOST its address
  *   ATPROTO_SEQUENCER         `false` turns off the firehose sequencer and the outbox drainers (default on)
  *   ATPROTO_SEQUENCER_SHARD   the shard whose process owns the sequencer (`sequencer.sqlite` in its directory; default "0")
@@ -38,6 +39,7 @@ import { createRepoHttpServer } from '../../lib/atproto-repo/repo-http.mts';
 import { repoError, vshardOf } from '../../lib/atproto-repo/repo-paths.mts';
 import { parseShardMap, REPO_SERVICE_NAME } from '../../lib/atproto-repo/repo-router.mts';
 import type { RepoServiceMetadata, ShardEntry } from '../../lib/atproto-repo/repo-router.mts';
+import { DEFAULT_MAX_IMPORT_BYTES } from '../../lib/atproto-repo/repo-import.mts';
 import { RepoWriter } from '../../lib/atproto-repo/repo-writer.mts';
 import type { CommitSigner } from '../../lib/atproto-repo/repo-writer.mts';
 import { SqliteRepoStore } from '../../lib/atproto-repo/sqlite-repo-store.mts';
@@ -57,6 +59,8 @@ export interface RepoServiceConfig {
   maxOpen: number;
   idleCloseMs: number;
   cacheKib: number;
+  /** Bytes of one repository taken in from another server, at most. */
+  maxImportBytes: number;
   httpPort: number | null;
   httpHost: string;
   sequencer: SequencerConfig;
@@ -97,6 +101,11 @@ export function readRepoServiceConfig(env: NodeJS.ProcessEnv = process.env): Rep
     maxOpen: positiveInt(env.ATPROTO_REPO_MAX_OPEN, 'ATPROTO_REPO_MAX_OPEN', 2000),
     idleCloseMs: positiveInt(env.ATPROTO_REPO_IDLE_CLOSE_MS, 'ATPROTO_REPO_IDLE_CLOSE_MS', 10 * 60 * 1000),
     cacheKib: positiveInt(env.ATPROTO_REPO_CACHE_KIB, 'ATPROTO_REPO_CACHE_KIB', 512),
+    maxImportBytes: positiveInt(
+      env.ATPROTO_REPO_IMPORT_MAX_BYTES,
+      'ATPROTO_REPO_IMPORT_MAX_BYTES',
+      DEFAULT_MAX_IMPORT_BYTES
+    ),
     httpPort: port ? positiveInt(port, 'ATPROTO_REPO_HTTP_PORT', 3100) : null,
     httpHost: (env.ATPROTO_REPO_HTTP_HOST || '127.0.0.1').trim(),
     sequencer,
@@ -179,7 +188,8 @@ export const AtprotoRepoService = {
     this.writer = new RepoWriter({
       store: this.store,
       signer: this.createSigner(),
-      ownsDid: did => owned.has(vshardOf(did))
+      ownsDid: did => owned.has(vshardOf(did)),
+      maxImportBytes: this.config.maxImportBytes
     });
     this.startFirehose();
     if (this.config.httpPort) {
@@ -233,6 +243,26 @@ export const AtprotoRepoService = {
       params: { did: 'string', canonicalAccountId: 'string', handle: { type: 'string', optional: true } },
       handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
         return this.requireWriter().createRepo(ctx.params as never);
+      }
+    },
+    /** Make room for an account that moves here with its DID; nothing is announced until activateRepo. */
+    beginImport: {
+      params: { did: 'string', canonicalAccountId: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().beginImport(ctx.params as never);
+      }
+    },
+    /** Announce the account once its DID document names this server. */
+    activateRepo: {
+      params: { did: 'string', handle: { type: 'string', optional: true } },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().activateRepo(ctx.params as never);
+      }
+    },
+    getImportState: {
+      params: { did: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().getImportState(ctx.params as never);
       }
     },
     applyWrites: {

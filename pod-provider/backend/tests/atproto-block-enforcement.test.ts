@@ -186,6 +186,43 @@ describe('ATProto block relationships', () => {
     expect(result).toEqual({ blocked: [ALICE, BOB], unknown: [] });
   });
 
+  test('many accounts are checked a few at a time, never more than the sidecar can read', async () => {
+    const dids = Array.from(
+      { length: 40 },
+      (_, index) => `did:plc:${'a'.repeat(22)}${String.fromCharCode(97 + (index % 26))}${index < 26 ? 'b' : 'c'}`
+    );
+    const service = createService(createSidecar({ relationships: { [ALICE]: {} } }));
+    let running = 0;
+    let most = 0;
+    service.relationshipOf = async (_ctx: unknown, _owner: string, did: string) => {
+      running += 1;
+      most = Math.max(most, running);
+      await new Promise(resolve => {
+        setTimeout(resolve, 2);
+      });
+      running -= 1;
+      return { blocking: did === dids[39], blockedBy: did === dids[0] };
+    };
+    const answers = await serviceDefinition.actions.relationships.handler.call(service, {
+      ...createCtx(),
+      params: { ownerUri: ALICE, dids: [...dids, dids[0]] }
+    });
+    expect(Object.keys(answers).sort()).toEqual([...dids].sort());
+    expect(answers[dids[0]!]).toEqual({ blocking: false, blockedBy: true });
+    expect(answers[dids[39]!]).toEqual({ blocking: true, blockedBy: false });
+    expect(most).toBe(10);
+
+    service.relationshipOf = async () => {
+      throw new Error('not read');
+    };
+    await expect(
+      serviceDefinition.actions.relationships.handler.call(service, {
+        ...createCtx(),
+        params: { ownerUri: ALICE, dids, complete: true }
+      })
+    ).rejects.toThrow('not read');
+  });
+
   test('an ATProto entry in Settings blocks even when the sidecar knows no record', async () => {
     const sidecar = createSidecar({ relationships: { [ALICE]: {} } });
     const service = createService(sidecar);

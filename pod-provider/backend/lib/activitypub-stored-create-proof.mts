@@ -14,6 +14,7 @@ import { isSafeIri, readStoredRootCreate } from '../middlewares/lazy-post-collec
 import { presentActivityStreamsActor } from '../utils/activitypub-main-key.mts';
 import { ACTIVITYSTREAMS, MAX_SIGNABLE_BYTES } from './ld-signature.mts';
 import { resolveStoredAssertionKeyBinding } from './activitypub-assertion-key-binding.mts';
+import type { readReviewedManagedBirthForProof } from './activitypub-managed-birth-reservation.mts';
 
 const require = createRequire(import.meta.url);
 const AS = ACTIVITYSTREAMS + '#';
@@ -237,6 +238,48 @@ export interface StoredCreateProofWitness {
   createDigest: string;
 }
 
+// Private shared implementation of the existing provider-key proof authority.
+async function signWithCurrentOwnerKey(ctx:ProofContext,actorUri:string,account:Account,baseUrl:unknown,activity:RecordValue,
+  checkCurrent:()=>Promise<boolean>):Promise<{activity:RecordValue;witness:StoredCreateProofWitness}>{
+  const dataset=account.username as string;
+  const read = async (uri: string, viewer: string, fixedContext = false, action = 'ldp.resource.get') => {
+    const value = asRecord(await ctx.call(action, {
+      resourceUri: uri, accept: JSON_LD, webId: viewer,
+      ...(fixedContext ? { jsonContext: ACTIVITYSTREAMS } : {})
+    }, { meta: { dataset, webId: viewer, $cache: false } }));
+    if (!value || reference(value) !== uri) deny();
+    return value;
+  };
+  const binding = await resolveStoredAssertionKeyBinding(ctx, { actorUri, account, baseUrl });
+  if (!binding) deny('KEY_UNAVAILABLE');
+  const readPublished = async () => {
+    const actor = await read(actorUri, 'anon');
+    if (!actorNamesKey(actor, actorUri, binding.publicKeyId)) deny('KEY_UNAVAILABLE');
+    const key = await read(binding.publicKeyId, 'anon', false, 'keys.container.get');
+    const material = exactLiteral(secField(key, 'publicKeyMultibase'));
+    if (!keyIsCurrent(key, actorUri, binding.publicKeyId) || !material ||
+        secField(key, 'secretKeyMultibase') !== undefined || secField(key, 'privateKeyPem') !== undefined ||
+        secField(key, 'privateKey') !== undefined) deny('KEY_UNAVAILABLE');
+    return material;
+  };
+  const publicMaterial = await readPublished();
+  const privateKey = await read(binding.privateKeyId, actorUri, false, 'keys.container.get');
+  const privateMaterial = exactLiteral(secField(privateKey, 'secretKeyMultibase'));
+  if (!keyIsCurrent(privateKey, actorUri, binding.privateKeyId) ||
+      singleRef(field(privateKey, ['rdfs:seeAlso', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'seeAlso'])) !== binding.publicKeyId ||
+      exactLiteral(secField(privateKey, 'publicKeyMultibase')) !== publicMaterial || !privateMaterial) deny('INVALID_KEY');
+  const signed = await signAndVerify(activity, actorUri, binding.publicKeyId, publicMaterial, privateMaterial);
+
+  // Inactive qualification only: catch in-flight revocation/rotation, audience
+  // change or stored representation change without ever repeating a secret read.
+  // A future delivery must still bind its durable receipt to a current revision.
+  const currentBinding = await resolveStoredAssertionKeyBinding(ctx, { actorUri, account, baseUrl });
+  if (!isDeepStrictEqual(currentBinding, binding) || await readPublished() !== publicMaterial ||
+      !await checkCurrent()) deny('AUTHORITY_CHANGED');
+  return { activity: signed.activity, witness: { ...binding, publicMaterial, createDigest: signed.createDigest } };
+
+}
+
 /** Internal only. Input contains IDs and an already validated local account, never caller-supplied activity JSON or key data. */
 export async function signStoredPublicRootCreateProof(ctx: ProofContext, input: {
   actorUri: string; rootUri: string; activityUri: string; account: Account; baseUrl: unknown;
@@ -271,33 +314,9 @@ export async function signStoredPublicRootCreateProof(ctx: ProofContext, input: 
         singleRef(asField(activity, 'actor')) !== actorUri || singleRef(asField(root, 'attributedTo')) !== actorUri ||
         !rootReferenceOnly(asField(activity, 'object'), rootUri) || !audience || publicAudience(root) !== audience) deny();
 
-    const binding = await resolveStoredAssertionKeyBinding(ctx, { actorUri, account, baseUrl });
-    if (!binding) deny('KEY_UNAVAILABLE');
-    const readPublished = async () => {
-      const actor = await read(actorUri, 'anon');
-      if (!actorNamesKey(actor, actorUri, binding.publicKeyId)) deny('KEY_UNAVAILABLE');
-      const key = await read(binding.publicKeyId, 'anon', false, 'keys.container.get');
-      const material = exactLiteral(secField(key, 'publicKeyMultibase'));
-      if (!keyIsCurrent(key, actorUri, binding.publicKeyId) || !material ||
-          secField(key, 'secretKeyMultibase') !== undefined || secField(key, 'privateKeyPem') !== undefined ||
-          secField(key, 'privateKey') !== undefined) deny('KEY_UNAVAILABLE');
-      return material;
-    };
-    const publicMaterial = await readPublished();
-    const privateKey = await read(binding.privateKeyId, actorUri, false, 'keys.container.get');
-    const privateMaterial = exactLiteral(secField(privateKey, 'secretKeyMultibase'));
-    if (!keyIsCurrent(privateKey, actorUri, binding.privateKeyId) ||
-        singleRef(field(privateKey, ['rdfs:seeAlso', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'seeAlso'])) !== binding.publicKeyId ||
-        exactLiteral(secField(privateKey, 'publicKeyMultibase')) !== publicMaterial || !privateMaterial) deny('INVALID_KEY');
-    const signed = await signAndVerify(activity, actorUri, binding.publicKeyId, publicMaterial, privateMaterial);
-
-    // Inactive qualification only: catch in-flight revocation/rotation, audience
-    // change or stored representation change without ever repeating a secret read.
-    // A future delivery must still bind its durable receipt to a current revision.
-    const currentBinding = await resolveStoredAssertionKeyBinding(ctx, { actorUri, account, baseUrl });
-    if (!isDeepStrictEqual(currentBinding, binding) || await readPublished() !== publicMaterial ||
-        !isDeepStrictEqual(await readCreate(), activity) || !isDeepStrictEqual(await read(rootUri, 'anon', true), root)) deny('AUTHORITY_CHANGED');
-    onVerified?.({ ...binding, publicMaterial, createDigest: signed.createDigest });
+    const signed = await signWithCurrentOwnerKey(ctx,actorUri,account,baseUrl,activity,async()=>
+      isDeepStrictEqual(await readCreate(),activity)&&isDeepStrictEqual(await read(rootUri,'anon',true),root));
+    onVerified?.(signed.witness);
     return { ok: true, activity: signed.activity };
   } catch (error) {
     if (error instanceof Refusal) return { ok: false, error: error.code, retryable: error.code === 'AUTHORITY_CHANGED' };
@@ -306,5 +325,25 @@ export async function signStoredPublicRootCreateProof(ctx: ProofContext, input: 
     return [401, 403, 404].includes(Number(code))
       ? { ok: false, error: 'NOT_AUTHORIZED', retryable: false }
       : { ok: false, error: 'UNAVAILABLE', retryable: true };
+  }
+}
+
+// Inactive newborn managed root scoped to the reviewed exact persisted draft; no route or arbitrary activity input.
+export async function signReviewedManagedBirthCreateProof(
+  ctx:Parameters<typeof readReviewedManagedBirthForProof>[0],
+  input:Parameters<typeof readReviewedManagedBirthForProof>[1],baseUrl:unknown
+):Promise<StoredPublicCreateProofResult>{
+  try{
+    const {readReviewedManagedBirthForProof}=await import('./activitypub-managed-birth-reservation.mts');
+    const candidate=await readReviewedManagedBirthForProof(ctx,input,baseUrl);
+    if(!candidate||!unsigned(candidate.activity)||!exactAsContext(candidate.activity))deny();
+    const {ids,activity}=candidate;
+    const account={webId:ids.owner,username:ids.dataset,group:false};
+    const signed=await signWithCurrentOwnerKey(ctx,ids.owner,account,baseUrl,activity,async()=>
+      isDeepStrictEqual(await readReviewedManagedBirthForProof(ctx,input,baseUrl),candidate));
+    return {ok:true,activity:signed.activity};
+  }catch(error){
+    if(error instanceof Refusal)return {ok:false,error:error.code,retryable:error.code==='AUTHORITY_CHANGED'};
+    return {ok:false,error:'UNAVAILABLE',retryable:true};
   }
 }

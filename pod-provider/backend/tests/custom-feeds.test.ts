@@ -49,8 +49,12 @@ function pod(files: Record<string, Record<string, unknown>> = {}) {
       case 'ldp.resource.exist':
         return store.has(params.resourceUri);
       case 'ldp.resource.delete':
-        return store.delete(params.resourceUri);
+        return store.delete(params.resourceUri) || delete files[params.resourceUri];
       case 'triplestore.query':
+        if (params.query.includes('ASK')) {
+          const [, file, self] = /<([^>]+)> \.\s+FILTER\(\?subject NOT IN \(<([^>]+)>/.exec(params.query)!;
+          return [...store].some(([uri, r]) => uri !== self && (r.icon === file || r.image === file));
+        }
         return [...store].map(([uri, r]) => ({
           feed: { value: uri },
           name: { value: r.name },
@@ -247,12 +251,13 @@ describe('custom-feeds service', () => {
       return { 'semapps:localPath': at, 'semapps:mimeType': mimeType };
     };
     const at = (name: string) => `${ALICE}/data/semapps/file/${name}`;
-    const { act, service } = pod({
+    const files: Record<string, Record<string, unknown>> = {
       [at('a.webp')]: file('a.webp', 'image/webp'),
       [at('b.png')]: file('b.png', 'image/png'),
       [at('c.svg')]: file('c.svg', 'image/svg+xml'),
       [at('d.png')]: file('d.png', 'image/png', '/etc/hostname')
-    });
+    };
+    const { act, service } = pod(files);
     service.settings.uploadsRoot = root;
     try {
       const feed = { name: 'Games', include: [word('NieR')] };
@@ -275,14 +280,22 @@ describe('custom-feeds service', () => {
       await act('updateFeed', { id: made.id, name: 'JRPGs' });
       const { data: changed } = await act('updateFeed', { id: made.id, avatar: null });
       expect(changed).toMatchObject({ avatar: null, banner: at('b.png') });
+      // Its file goes with it, but not one that another feed has too.
+      expect(Object.keys(files)).toEqual([at('b.png'), at('c.svg'), at('d.png')]);
+      const { data: other } = await act('createFeed', { ...feed, avatar: at('b.png'), banner: at('b.png') });
+      await act('removeFeed', { id: made.id });
+      await act('updateFeed', { id: other.id, avatar: null });
+      expect(files[at('b.png')]).toBeDefined();
 
       for (const wrong of [at('c.svg'), at('d.png'), at('gone.png')]) {
-        await expect(act('updateFeed', { id: made.id, avatar: wrong })).rejects.toMatchObject({ code: 400 });
+        await expect(act('updateFeed', { id: other.id, avatar: wrong })).rejects.toMatchObject({ code: 400 });
       }
       for (const wrong of ['https://pods.example.org/bob/data/semapps/file/a.webp', `${ALICE}/../bob/x.png`]) {
-        await expect(act('updateFeed', { id: made.id, banner: wrong })).rejects.toMatchObject({ code: 403 });
+        await expect(act('updateFeed', { id: other.id, banner: wrong })).rejects.toMatchObject({ code: 403 });
       }
-      await expect(act('updateFeed', { id: made.id, banner: 7 })).rejects.toMatchObject({ code: 400 });
+      await expect(act('updateFeed', { id: other.id, banner: 7 })).rejects.toMatchObject({ code: 400 });
+      await act('removeFeed', { id: other.id });
+      expect(files[at('b.png')]).toBeUndefined();
     } finally {
       fs.rmSync(root, { recursive: true });
     }

@@ -12,7 +12,8 @@
  *    changing a feed at once each keep their change and nobody passes the limit.
  *
  *  - A feed's own picture and banner are image files the owner put on the Pod. They stay private: only the owner gets
- *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind.
+ *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind. One that a feed no longer has is deleted, unless
+ *    something else on the Pod names the file.
  *
  * Which posts a feed has is worked out by the app that shows it, from the rules.
  */
@@ -44,6 +45,7 @@ import {
 } from '../lib/custom-feeds.mts';
 import type { CustomFeed, FeedFields } from '../lib/custom-feeds.mts';
 import { IMAGE_MEDIA_TYPES } from '../lib/starter-packs.mts';
+import { fileUsedElsewhereQuery } from '../lib/stories.mts';
 import { validateOwnFile } from '../utils/own-file.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import { RedisLockBusyError, RedisLockUnavailableError, withRedisLock } from '../utils/redis-lock.mts';
@@ -88,6 +90,7 @@ interface Methods {
   containerUriOf(ctx: FeedsContext, owner: string): Promise<string>;
   readFeeds(ctx: FeedsContext, owner: string): Promise<CustomFeed[]>;
   pictureFile(ctx: FeedsContext, owner: string, url: string): Promise<{ path: string; mimeType: string } | null>;
+  dropPictures(ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed): Promise<void>;
   checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
   ownFeed(ctx: FeedsContext, owner: string, id: unknown): Promise<CustomFeed>;
   tellTags(ctx: FeedsContext, owner: string, before: CustomFeed[], after: CustomFeed[]): Promise<void>;
@@ -232,6 +235,7 @@ export const CustomFeedsService = {
             { resource: feedToResource(feed), contentType: MIME_TYPES.JSON, webId: 'system' },
             this.systemOpts(owner)
           );
+          await this.dropPictures(ctx, owner, old, feed);
           await this.tellTags(
             ctx,
             owner,
@@ -255,6 +259,8 @@ export const CustomFeedsService = {
           const opts = this.systemOpts(owner);
           if (!(await ctx.call('ldp.resource.exist', { resourceUri: uri, webId: 'system' }, opts))) throw notFound();
           await ctx.call('ldp.resource.delete', { resourceUri: uri, webId: 'system' }, opts);
+          const old = feeds.find(feed => feed.uri === uri);
+          if (old) await this.dropPictures(ctx, owner, old);
           await this.tellTags(
             ctx,
             owner,
@@ -338,6 +344,31 @@ export const CustomFeedsService = {
           });
         }
         fields[kind] = url;
+      }
+    },
+
+    /** After a change: deletes the files of pictures the feed no longer has. Never fails the change. */
+    async dropPictures(this: Self, ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed) {
+      const opts = this.systemOpts(owner);
+      for (const url of new Set([old.avatar, old.banner])) {
+        if (!url || url === now?.avatar || url === now?.banner) continue;
+        try {
+          const usedElsewhere = await ctx.call<unknown>(
+            'triplestore.query',
+            {
+              query: fileUsedElsewhereQuery(url, old.uri!),
+              accept: MIME_TYPES.JSON,
+              dataset: getDatasetFromUri(owner),
+              webId: 'system'
+            },
+            opts
+          );
+          if (usedElsewhere === false) {
+            await ctx.call('ldp.resource.delete', { resourceUri: validateOwnFile(url, owner), webId: 'system' }, opts);
+          }
+        } catch (error) {
+          this.logger.warn('[custom-feeds] an old picture stays on the Pod', { error: (error as Error).message });
+        }
       }
     },
 

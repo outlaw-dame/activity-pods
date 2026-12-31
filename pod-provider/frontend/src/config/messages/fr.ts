@@ -743,6 +743,8 @@ export default {
       fill_all_fields: 'Veuillez remplir tous les champs',
       login_unreachable: 'Connexion impossible pour le moment. Vérifiez votre connexion internet et réessayez.',
       login_invalid: 'Identifiant, e-mail ou mot de passe incorrect.',
+      login_not_finished:
+        'Vous êtes bien identifié, mais le retour à l’application a échoué. Revenez à l’application et recommencez la connexion.',
       enter_password_to_continue: 'Entrez votre mot de passe pour continuer.',
       continue_as: 'Continuer en tant que %{username}',
       or_other_account: 'ou utilisez un autre compte',

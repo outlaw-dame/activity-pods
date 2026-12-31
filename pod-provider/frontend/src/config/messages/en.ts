@@ -721,6 +721,8 @@ export default {
       fill_all_fields: 'Please fill in all fields',
       login_unreachable: 'Unable to log in right now. Check your connection and try again.',
       login_invalid: 'Invalid username/email or password.',
+      login_not_finished:
+        'You were signed in, but could not be sent back to the app. Go back to the app and start signing in again.',
       enter_password_to_continue: 'Please enter your password to continue.',
       continue_as: 'Continue as %{username}',
       or_other_account: 'or use another account',

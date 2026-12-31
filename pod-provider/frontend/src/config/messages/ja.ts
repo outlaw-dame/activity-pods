@@ -722,6 +722,7 @@ export default {
       fill_all_fields: 'すべての項目を入力してください',
       login_unreachable: '現在サインインできません。接続を確認して、もう一度お試しください。',
       login_invalid: 'ユーザー名、メールアドレス、またはパスワードが正しくありません。',
+      login_not_finished: 'サインインはできましたが、アプリに戻れませんでした。アプリに戻って、もう一度サインインしてください。',
       enter_password_to_continue: '続けるにはパスワードを入力してください。',
       continue_as: '%{username}として続ける',
       or_other_account: 'または別のアカウントを使う',

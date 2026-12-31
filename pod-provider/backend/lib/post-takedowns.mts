@@ -192,7 +192,7 @@ async function reportFor(svc: TakedownService, ctx: Ctx, moderator: string, inpu
     const found = svc.findStoredModerationCaseById(caseId);
     if (!found) throw new MoleculerError('Report not found', 404, 'NOT_FOUND');
     if (!caseNames(found.subject, target)) throw bad('That report is about something else', 'CASE_MISMATCH');
-    refuseOwnCase(found, moderator);
+    await refuseOwnCase(ctx, found, moderator);
     return found.id;
   }
   const reasonType = REASON_TYPES.has(String(input.reasonType)) ? String(input.reasonType) : 'other';
@@ -511,7 +511,7 @@ export async function setSpaceTakedown(svc: TakedownService, ctx: Ctx) {
   if (caseId) {
     const found = svc.findStoredModerationCaseById(caseId);
     if (!found) throw new MoleculerError('Report not found', 404, 'NOT_FOUND');
-    refuseOwnCase(found, moderator.webId);
+    await refuseOwnCase(ctx, found, moderator.webId);
   }
   const upstream = await sidecar(svc, moderator.webId, 'POST', '/internal/admin/moderation/space-takedowns', {
     space,

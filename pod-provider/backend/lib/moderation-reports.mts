@@ -97,6 +97,7 @@ export function categoryOfCase({ category, reasonType }: { category?: unknown; r
 
 const FETCH_TIMEOUT_MS = 5000;
 const APPVIEW = 'https://public.api.bsky.app/xrpc';
+const BRIDGE = 'https://bsky.brid.gy';
 
 async function readAppView(path: string): Promise<Json | null> {
   try {
@@ -494,23 +495,42 @@ export function forwardsUsedUp(
   );
 }
 
-/** Whether a case is about this account, or about a post kept under its address. */
-export function isCaseAbout({ subject }: Pick<ReportCase, 'subject'>, webId: string): boolean {
+/** A moderator with every account that is theirs: a Bluesky account hosted elsewhere is as much theirs as their Pod. */
+export interface Moderator {
+  webId: string;
+  did: string | null;
+}
+
+/** Throws when the linked account can't be looked up: without it, a case about the moderator could pass as another's. */
+export async function moderatorWithAccounts(ctx: Ctx, webId: string): Promise<Moderator> {
+  const binding = (await ctx.call('identitybindings.getByCanonicalAccountId', {
+    canonicalAccountId: webId
+  })) as Binding | null;
+  return { webId, did: binding?.atprotoDid || null };
+}
+
+/** Whether a case is about one of these accounts, or about a post kept under their address. */
+export function isCaseAbout({ subject }: Pick<ReportCase, 'subject'>, { webId, did }: Moderator): boolean {
   const about = subject.kind === 'account' ? subject.actor : subject.owner;
+  const object = subject.kind === 'account' ? null : subject.object;
   const plain = (uri: unknown) => String(uri ?? '').split('#')[0]!;
   const account = plain(webId);
+  const addresses = [about?.webId, about?.activityPubActorUri];
+  const posts = [object?.canonicalObjectId, object?.activityPubObjectId, object?.atUri];
   return (
-    [about?.webId, about?.activityPubActorUri].some(uri => uri && plain(uri) === account) ||
-    (subject.kind !== 'account' &&
-      [subject.object?.canonicalObjectId, subject.object?.activityPubObjectId].some(uri =>
-        uri?.startsWith(`${account}/`)
-      ))
+    addresses.some(uri => uri && plain(uri) === account) ||
+    posts.some(uri => uri?.startsWith(`${account}/`)) ||
+    (did !== null &&
+      (about?.did === did ||
+        // The copy of a Bluesky account that the bridge shows the fediverse.
+        addresses.some(uri => uri && plain(uri) === `${BRIDGE}/ap/${did}`) ||
+        posts.some(uri => uri?.startsWith(`at://${did}/`) || uri?.startsWith(`${BRIDGE}/convert/ap/at://${did}/`))))
   );
 }
 
 /** A moderator doesn't decide a case about themself, in whichever way it would be closed. */
-export function refuseOwnCase(entry: unknown, moderatorWebId: string): void {
-  if (entry && isCaseAbout(entry as ReportCase, moderatorWebId)) {
+export async function refuseOwnCase(ctx: Ctx, entry: unknown, moderatorWebId: string): Promise<void> {
+  if (entry && isCaseAbout(entry as ReportCase, await moderatorWithAccounts(ctx, moderatorWebId))) {
     throw new MoleculerError('This case is about you. Another moderator has to decide it.', 403, 'MODERATION_OWN_CASE');
   }
 }
@@ -518,11 +538,9 @@ export function refuseOwnCase(entry: unknown, moderatorWebId: string): void {
 /** A case as this moderator may see it: one that is about themself doesn't say who reported them. */
 export function caseForModerator<C extends Pick<ReportCase, 'subject' | 'reporter' | 'source'>>(
   entry: C,
-  moderatorWebId: string
+  moderator: Moderator
 ): C {
-  return entry.source === 'local-user-report' && isCaseAbout(entry, moderatorWebId)
-    ? { ...entry, reporter: null }
-    : entry;
+  return entry.source === 'local-user-report' && isCaseAbout(entry, moderator) ? { ...entry, reporter: null } : entry;
 }
 
 /** Ends the dedupe of a closed case: the same report made again after it is a new one. */

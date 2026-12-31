@@ -2015,7 +2015,7 @@ export const UserSettingsApiService = {
       let targetAtDid = typeof input.targetAtDid === 'string' ? input.targetAtDid.trim() : undefined;
       const targetHandle = typeof input.targetHandle === 'string' ? input.targetHandle.trim() : undefined;
       const sourceCaseId = typeof input.sourceCaseId === 'string' ? input.sourceCaseId.trim() : undefined;
-      if (sourceCaseId) reports.refuseOwnCase(this.findStoredModerationCaseById(sourceCaseId), webId);
+      if (sourceCaseId) await reports.refuseOwnCase(ctx, this.findStoredModerationCaseById(sourceCaseId), webId);
 
       if (!targetWebId && !targetActorUri && !targetAtDid && !targetHandle) {
         throw new MoleculerError(
@@ -2198,7 +2198,11 @@ export const UserSettingsApiService = {
 
       const query = this.pickModerationQuery(ctx.meta.$query || {});
       const page = this.buildModerationCaseCachePage(query);
-      return { ...page, data: page.data.map(entry => reports.caseForModerator(entry as reports.ReportCase, webId)) };
+      const moderator = await reports.moderatorWithAccounts(ctx, webId);
+      return {
+        ...page,
+        data: page.data.map(entry => reports.caseForModerator(entry as reports.ReportCase, moderator))
+      };
     },
 
     async updateModerationCaseStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2211,7 +2215,7 @@ export const UserSettingsApiService = {
       if (typeof input.status !== 'string' || !VALID_STATUS.has(input.status)) {
         throw new MoleculerError('status must be open or dismissed', 400, 'VALIDATION_ERROR');
       }
-      reports.refuseOwnCase(this.findStoredModerationCaseById(id), webId);
+      await reports.refuseOwnCase(ctx, this.findStoredModerationCaseById(id), webId);
 
       const upstream = await this.mrfProxy(ctx, {
         method: 'PATCH',
@@ -2225,9 +2229,7 @@ export const UserSettingsApiService = {
         this.recordAuditEvent(webId, 'moderation_case_status_update', { caseId: id, status: input.status });
       }
 
-      return upstream?.case
-        ? { ...upstream, case: reports.caseForModerator(upstream.case as reports.ReportCase, webId) }
-        : upstream;
+      return upstream;
     },
 
     async retryModerationCaseForwarding(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2236,6 +2238,8 @@ export const UserSettingsApiService = {
 
       const id = this.sanitizePathSegment(ctx.params.id, 'id');
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+
+      const moderator = await reports.moderatorWithAccounts(ctx, webId);
 
       return this.enqueueModerationCaseOperation(id, async () => {
         const existingCase = this.findStoredModerationCaseById(id);
@@ -2295,7 +2299,7 @@ export const UserSettingsApiService = {
             enableRemoteForwarding
           });
           return {
-            data: reports.caseForModerator(caseRecord as reports.ReportCase, webId),
+            data: reports.caseForModerator(caseRecord as reports.ReportCase, moderator),
             results: currentResults,
             changed: false
           };
@@ -2323,7 +2327,7 @@ export const UserSettingsApiService = {
           });
 
           return {
-            data: reports.caseForModerator(refreshedCase as reports.ReportCase, webId),
+            data: reports.caseForModerator(refreshedCase as reports.ReportCase, moderator),
             results,
             changed: true
           };

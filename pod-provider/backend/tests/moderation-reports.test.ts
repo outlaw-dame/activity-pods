@@ -47,6 +47,9 @@ function setup({ allowed = true, limited = false }: { allowed?: boolean; limited
   const call = jest.fn(async (action: string, params: Json) => {
     calls.push([action, params]);
     if (action === 'identitybindings.getByCanonicalAccountId') {
+      if (params.canonicalAccountId === `${HOME}/moderator`)
+        return { canonicalAccountId: `${HOME}/moderator`, atprotoDid: LINKED, atprotoSource: 'external' };
+      if (params.canonicalAccountId !== ALICE) return null;
       return {
         canonicalAccountId: ALICE,
         activityPubActorUri: ALICE,
@@ -299,6 +302,9 @@ describe('what keeps a report private and fair', () => {
     service.providerActors = new Set([`${HOME}/moderator`]);
     await report({ kind: 'account', uri: `${HOME}/moderator` });
     await report({ kind: 'account', uri: `${HOME}/bob` });
+    // Their Bluesky account, hosted elsewhere, and the bridge's copy of it.
+    await report({ kind: 'account', uri: LINKED });
+    await report({ kind: 'account', uri: `https://bsky.brid.gy/ap/${LINKED}` });
     service.requireProvider = jest.fn();
     const { data } = await definition.actions.listModerationCases.call(service, {
       params: {},
@@ -309,6 +315,7 @@ describe('what keeps a report private and fair', () => {
       data.find((entry: Json) => entry.subject.actor.webId === `${HOME}/${name}`).reporter?.webId ?? null;
     expect(reporterOf('moderator')).toBeNull();
     expect(reporterOf('bob')).toBe(ALICE);
+    expect(data.filter((entry: Json) => entry.reporter)).toHaveLength(1);
     expect(JSON.stringify(service.recordAuditEvent.mock.calls)).not.toContain(ALICE);
   });
 
@@ -325,7 +332,9 @@ describe('what keeps a report private and fair', () => {
     for (const subject of [
       { kind: 'account', uri: `${HOME}/moderator` },
       // Also when nobody said whose post it is.
-      { kind: 'post', uri: `${HOME}/moderator/data/as/note/1` }
+      { kind: 'post', uri: `${HOME}/moderator/data/as/note/1` },
+      { kind: 'account', uri: LINKED },
+      { kind: 'post', uri: `at://${LINKED}/app.bsky.feed.post/3kabc` }
     ]) {
       await report(subject);
       await expect(close(`${HOME}/moderator`)).rejects.toMatchObject({ code: 403, type: 'MODERATION_OWN_CASE' });

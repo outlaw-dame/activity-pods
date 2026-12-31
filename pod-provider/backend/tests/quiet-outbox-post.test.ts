@@ -2,6 +2,8 @@
 
 // A post from before its author moved here lands on the profile under its own date, and nobody is told of it.
 
+jest.mock('../config/config.js', () => ({ BASE_URL: 'https://pods.example/' }));
+
 const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy.mts');
 const { ActivityPubConversationContextService } = require('../services/activitypub-conversation-context.service.mts');
 

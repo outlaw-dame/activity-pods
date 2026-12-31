@@ -181,8 +181,9 @@ export const CustomFeedsService = {
         const owner = this.requireOwner(ctx);
         const fields = this.fieldsFrom(ctx.params, owner, false) as FeedFields;
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
-        await this.checkPictures(ctx, owner, fields);
         return this.withOwnerLock(owner, async () => {
+          // In the lock: another change could delete the file between this look and the save.
+          await this.checkPictures(ctx, owner, fields);
           const feeds = await this.readFeeds(ctx, owner);
           const max = this.settings.maxFeedsPerOwner;
           if (feeds.length >= max) {
@@ -225,8 +226,9 @@ export const CustomFeedsService = {
         const { id, ...changes } = ctx.params;
         const fields = this.fieldsFrom(changes, owner, true);
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
-        await this.checkPictures(ctx, owner, fields);
         return this.withOwnerLock(owner, async () => {
+          // In the lock: another change could delete the file between this look and the save.
+          await this.checkPictures(ctx, owner, fields);
           const feeds = await this.readFeeds(ctx, owner);
           const old = await this.ownFeed(ctx, owner, id);
           const feed: CustomFeed = { ...old, ...fields, updatedAt: new Date().toISOString() };

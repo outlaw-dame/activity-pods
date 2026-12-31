@@ -294,6 +294,20 @@ describe('custom-feeds service', () => {
         await expect(act('updateFeed', { id: other.id, banner: wrong })).rejects.toMatchObject({ code: 403 });
       }
       await expect(act('updateFeed', { id: other.id, banner: 7 })).rejects.toMatchObject({ code: 400 });
+      // The change that had the lock first took the file away: the one that waited finds it gone.
+      const lock = service.withOwnerLock;
+      service.withOwnerLock = async (owner: string, task: () => Promise<unknown>) => {
+        delete files[at('a2.png')];
+        return lock(owner, task);
+      };
+      for (const [action, params] of [
+        ['updateFeed', { id: other.id }],
+        ['createFeed', feed]
+      ] as const) {
+        files[at('a2.png')] = file('a2.png', 'image/png');
+        await expect(act(action, { ...params, avatar: at('a2.png') })).rejects.toMatchObject({ code: 400 });
+      }
+      service.withOwnerLock = lock;
       await act('removeFeed', { id: other.id });
       expect(files[at('b.png')]).toBeUndefined();
     } finally {

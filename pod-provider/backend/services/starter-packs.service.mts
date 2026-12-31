@@ -21,7 +21,8 @@
  *    FeatureAuthorizations and its avatar and banner. Pending, rejected and revoked items, and everything of an
  *    undiscoverable pack, are the curator's (and the member's) only.
  *  - Anyone but the curator is served the pack in Mastodon's shape (orderedItems of the accepted members, without
- *    their state; built when served, never stored).
+ *    their state; built when served, never stored). ATProto accounts that hide from signed-out viewers are left out
+ *    of it, and an ATProto member's item is never readable by all: only people signed in here see them in a pack.
  *
  * Consent (the product owner's rule): a local member is added and accepted at once, unless their moderation
  * preference starter-pack-features is "manual": then it is a request, which they accept or decline. Turning that
@@ -247,6 +248,11 @@ export const FORGET_MAX_RECORDS = 2000;
 export const APPROVAL_CHANGED_EVENT = 'starter-packs.approval-changed';
 /** How long a member's approval setting is kept for their actor document (it is dropped on change). */
 const APPROVAL_CACHE_MS = 60_000;
+/** Accounts asked about in one consent check (the sidecar's limit). */
+const CONSENT_BATCH = 50;
+/** How long an answer to "may signed-out viewers see this account" is used, and how many are kept. */
+const SIGNED_OUT_ANSWER_MS = 10 * 60_000;
+const SIGNED_OUT_ANSWERS_MAX = 10_000;
 const APPROVAL_CACHE_MAX = 10_000;
 
 /** What a pack's change tells the curator's followers (ActivityPub): nothing, or one of these. */
@@ -329,6 +335,8 @@ interface StarterPacksThis {
   knownContainers: Set<string>;
   knownCollections: Set<string>;
   atprotoRechecks: Map<string, ReturnType<typeof setTimeout>>;
+  /** Whether an ATProto account may be shown to signed-out viewers, as last answered. */
+  signedOutAnswers: Map<string, { shown: boolean; until: number }>;
   retryTimers: Set<ReturnType<typeof setTimeout>>;
   announcements: Map<
     string,
@@ -425,7 +433,7 @@ interface Methods {
   inboundAllowed(ctx: StarterPacksContext, memberUri: string, actorUri: string): Promise<boolean>;
   serverBlockedDomains(fresh?: boolean): Promise<Set<string>>;
   queueAtprotoSync(curatorUri: string, packUri: string): void;
-  atprotoSyncBody(ctx: StarterPacksContext, curatorUri: string, packUri: string): Promise<JsonObject>;
+  atprotoSyncBody(ctx: StarterPacksContext, curatorUri: string, packUri: string, attempt?: number): Promise<JsonObject>;
   serverBlocksHost(actorUri: string, domains: Set<string>): boolean;
   findDeclined(ctx: StarterPacksContext, memberUri: string, packUri: string): Promise<string[]>;
   rememberDeclined(ctx: StarterPacksContext, curatorUri: string, memberUri: string, packUri: string): Promise<void>;
@@ -449,6 +457,7 @@ interface Methods {
   originalsAmong(members: StarterPackMember[]): Promise<{ people: Map<string, string>; unknown: boolean }>;
   originalOf(did: string): Promise<string | null>;
   askOriginals(accounts: string[]): Promise<OriginalsAnswer>;
+  shownSignedOut(members: StarterPackMember[]): Promise<StarterPackMember[]>;
   checkConsent(actorUris: string[]): Promise<Map<string, true | string>>;
   removeFromCuratorPacks(
     ctx: StarterPacksContext,
@@ -632,6 +641,7 @@ export const StarterPacksService = {
     this.knownContainers = new Set();
     this.knownCollections = new Set();
     this.atprotoRechecks = new Map();
+    this.signedOutAnswers = new Map();
     this.retryTimers = new Set();
     this.announcements = new Map();
     this.answersInFlight = new Set();
@@ -746,7 +756,8 @@ export const StarterPacksService = {
         const everyone = sameIri(pack.curator, reader);
         // Rights should already keep an undiscoverable pack from anyone else; this does not rely on them alone.
         if (!everyone && !pack.discoverable) throw httpError('Not found', 404, 'NOT_FOUND');
-        const members = await this.listMembers(ctx, pack);
+        const all = await this.listMembers(ctx, pack);
+        const members = everyone ? all : await this.shownSignedOut(all);
         return packDocument(pack, members, {
           baseUrl: this.settings.baseUrl,
           everyone,
@@ -988,7 +999,7 @@ export const StarterPacksService = {
             async () => {
               let body: JsonObject;
               try {
-                body = await this.atprotoSyncBody(ctx, curatorUri, packUri);
+                body = await this.atprotoSyncBody(ctx, curatorUri, packUri, attempt);
               } catch (error) {
                 return { retry: (error as Error)?.message || 'pack unreadable' };
               }
@@ -2314,16 +2325,24 @@ export const StarterPacksService = {
 
     /**
      * What the sidecar is sent for a pack: its ATProto form when it is public (its accepted members, the curator
-     * among them), or its removal when it is gone or private. Read as it is when the sync runs.
+     * among them), or its removal when it is gone or private. Read as it is when the sync runs. Its records are
+     * public, and Bluesky's app shows signed-out visitors the handle of an account that hides from them: such an
+     * account is left out. When one cannot be asked about, the first attempts wait for the next rather than take
+     * someone out for a moment; after that the pack goes out without it.
      */
-    async atprotoSyncBody(this: Self, ctx: StarterPacksContext, curatorUri: string, packUri: string) {
+    async atprotoSyncBody(this: Self, ctx: StarterPacksContext, curatorUri: string, packUri: string, attempt = 0) {
       const pack = await this.readPack(ctx, packUri);
       if (!pack || !pack.discoverable || !sameIri(pack.curator, curatorUri)) {
         return { curatorWebId: curatorUri, packUri, deleted: true };
       }
-      const members = (await this.listMembers(ctx, pack))
-        .filter(member => member.state === 'accepted')
-        .map(member => member.actorUri);
+      const accepted = (await this.listMembers(ctx, pack)).filter(member => member.state === 'accepted');
+      const shown = await this.shownSignedOut(accepted);
+      const unasked = accepted.some(
+        member =>
+          isAtprotoMember(member.actorUri) && !shown.includes(member) && !this.signedOutAnswers.has(member.actorUri)
+      );
+      if (unasked && attempt < 2) throw new Error('could not check who hides from signed-out viewers');
+      const members = shown.map(member => member.actorUri);
       const body: JsonObject = {
         curatorWebId: curatorUri,
         packUri,
@@ -3196,8 +3215,67 @@ export const StarterPacksService = {
     },
 
     /**
+     * The members anyone may be shown, signed in or not: without the ATProto accounts that hide from signed-out
+     * viewers on Bluesky, and without those that could not be asked about just now. People signed in to this
+     * server see everyone (`viewPack`).
+     */
+    async shownSignedOut(this: Self, members: StarterPackMember[]) {
+      // Before anything is read from it, so that everyone here is either known or asked about.
+      if (this.signedOutAnswers.size > SIGNED_OUT_ANSWERS_MAX) this.signedOutAnswers.clear();
+      const now = Date.now();
+      const asked = [
+        ...new Set(
+          members
+            .filter(member => member.state === 'accepted' && isAtprotoMember(member.actorUri))
+            .map(member => member.actorUri)
+        )
+      ];
+      const missing = asked.filter(did => !((this.signedOutAnswers.get(did)?.until ?? 0) > now));
+      const { consentSidecarUrl, consentSidecarToken, consentTimeoutMs } = this.settings;
+      const batches: string[][] = [];
+      for (let i = 0; i < missing.length; i += CONSENT_BATCH) batches.push(missing.slice(i, i + CONSENT_BATCH));
+      const shown = new Set(asked.filter(did => this.signedOutAnswers.get(did)?.shown));
+      for (const did of missing) {
+        shown.delete(did);
+        this.signedOutAnswers.delete(did);
+      }
+      await Promise.all(
+        batches.map(async dids => {
+          try {
+            if (!consentSidecarUrl || !consentSidecarToken) throw new Error('no sidecar token');
+            // Without allowHiddenFromLoggedOut, hiding from signed-out viewers is the first reason it gives.
+            const response = await fetch(`${consentSidecarUrl}/internal/discovery/consent`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
+              body: JSON.stringify({ accounts: dids.map(did => ({ did })) }),
+              signal: AbortSignal.timeout(consentTimeoutMs)
+            });
+            if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+            const body = (await response.json()) as { results?: unknown } | null;
+            for (const entry of Array.isArray(body?.results) ? body.results : []) {
+              const row = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+              const did = row.did;
+              if (typeof did !== 'string' || !dids.includes(did)) continue;
+              // Not checked just now: left out, and asked about again next time.
+              if (row.ok !== true && (typeof row.reason !== 'string' || row.reason === 'unreadable')) continue;
+              const visible = row.reason !== 'hidden_from_logged_out';
+              this.signedOutAnswers.set(did, { shown: visible, until: now + SIGNED_OUT_ANSWER_MS });
+              if (visible) shown.add(did);
+            }
+          } catch (error) {
+            this.logger.warn('[starter-packs] could not check who hides from signed-out viewers', {
+              error: (error as Error)?.message
+            });
+          }
+        })
+      );
+      return members.filter(member => !isAtprotoMember(member.actorUri) || shown.has(member.actorUri));
+    },
+
+    /**
      * Whether accounts elsewhere asked to be found, from the sidecar's discovery consent check (the one
-     * suggestions use): true, or the reason it said no ("unreadable" when it could not be checked just now).
+     * suggestions use, except that hiding from logged-out viewers on Bluesky is no reason): true, or the reason it
+     * said no ("unreadable" when it could not be checked just now).
      * When the sidecar cannot be asked at all, nothing is added (503).
      */
     async checkConsent(this: Self, actorUris: string[]) {
@@ -3219,7 +3297,10 @@ export const StarterPacksService = {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
           body: JSON.stringify({
-            accounts: actorUris.map(uri => (isAtprotoMember(uri) ? { did: uri } : { actorUri: uri }))
+            accounts: actorUris.map(uri => (isAtprotoMember(uri) ? { did: uri } : { actorUri: uri })),
+            // An account that hides from logged-out viewers can be added, as on Bluesky, and stays hidden from them
+            // in the pack (`shownSignedOut`). No-search tags still keep it out.
+            allowHiddenFromLoggedOut: true
           }),
           signal: AbortSignal.timeout(consentTimeoutMs)
         });
@@ -3721,9 +3802,12 @@ export const StarterPacksService = {
       }
     },
 
-    /** An accepted member of a discoverable pack: their item and their FeatureAuthorization are readable by all. */
+    /**
+     * An accepted member of a discoverable pack: their item and their FeatureAuthorization are readable by all. An
+     * ATProto member's item never is: they may hide from signed-out viewers (`shownSignedOut`), now or later.
+     */
     async setMemberPublic(this: Self, ctx: StarterPacksContext, member: StarterPackMember, readable: boolean) {
-      if (member.itemUri) await this.setAnonRead(ctx, member.itemUri, readable);
+      if (member.itemUri) await this.setAnonRead(ctx, member.itemUri, readable && !isAtprotoMember(member.actorUri));
       if (member.featureAuthorization && this.isLocal(member.featureAuthorization)) {
         await this.setAnonRead(ctx, member.featureAuthorization, readable);
       }
@@ -3989,7 +4073,7 @@ export const StarterPacksService = {
       }
       if (!pack || !pack.discoverable) return [];
       members = await this.listMembers(ctx, pack);
-      const document = packDocument(pack, members, {
+      const document = packDocument(pack, await this.shownSignedOut(members), {
         baseUrl: this.settings.baseUrl,
         pageUrl: this.settings.pageUrl
       });

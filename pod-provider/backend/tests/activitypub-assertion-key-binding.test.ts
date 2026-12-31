@@ -16,7 +16,11 @@ const authority = { actorUri: ACTOR, baseUrl: BASE, account: { webId: ACTOR, use
 
 describe('stored personal Ed25519 assertion key lookup (not signing authorization)', () => {
   test('uses one bounded actor-dataset SELECT and returns only key resource IDs', async () => {
-    const call = jest.fn(async (_action: string, _params: Record<string, unknown>) => [row]);
+    const call = jest.fn(async (action: string, params: Record<string, unknown>) => {
+      expect(action).toBe('triplestore.query');
+      expect(params).toMatchObject({ dataset: DATASET, webId: 'system' });
+      return [row];
+    });
     const result = await resolveStoredAssertionKeyBinding({ call }, authority);
     expect(result).toEqual({ publicKeyId: PUBLIC_KEY, privateKeyId: PRIVATE_KEY });
     expect(call).toHaveBeenCalledTimes(1);

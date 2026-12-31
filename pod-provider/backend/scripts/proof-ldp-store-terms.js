@@ -64,7 +64,7 @@ const startBroker = async () => {
       baseUri: BASE,
       cachedContextFiles: [
         { uri: 'https://www.w3.org/ns/activitystreams', file: path.resolve(__dirname, '../config/context-as.json') },
-        { uri: 'https://w3id.org/security/multikey/v1', file: path.resolve(__dirname, '../tests/fixtures/fep-171b-multikey-context.json') }
+        { uri: 'https://w3id.org/security/multikey/v1', file: path.resolve(__dirname, '../config/context-multikey-v1.json') }
       ]
     }
   });

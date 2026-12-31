@@ -23,6 +23,17 @@ export const ProviderJsonLdService = {
       {
         uri: 'https://purl.archive.org/socialweb/mls',
         file: path.resolve(import.meta.dirname, '../../config/context-mls.json')
+      },
+      // Every sign-up reads the new account's keys with this context, so without a copy here nobody could sign up
+      // on a node that has just started while w3id.org doesn't answer.
+      {
+        uri: 'https://w3id.org/security/multikey/v1',
+        file: path.resolve(import.meta.dirname, '../../config/context-multikey-v1.json')
+      },
+      // Most actors and activities of other servers name this one.
+      {
+        uri: 'https://w3id.org/security/v1',
+        file: path.resolve(import.meta.dirname, '../../config/context-security-v1.json')
       }
     ]
   }

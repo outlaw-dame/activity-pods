@@ -37,7 +37,7 @@ on:
       - 'pod-provider/backend/lib/activitypub-root-admission-receipt.mts'
       - 'pod-provider/backend/scripts/proof-root-create-admission.mts'
       - 'pod-provider/backend/scripts/proof-stored-create-signing.mts'
-      - 'pod-provider/backend/tests/fixtures/fep-171b-multikey-context.json'
+      - 'pod-provider/backend/config/context-multikey-v1.json'
       - 'pod-provider/backend/utils/media-jsonld-terms.mts'
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'

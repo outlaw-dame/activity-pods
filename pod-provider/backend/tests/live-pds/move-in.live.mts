@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { Secp256k1Keypair } from '@atproto/crypto';
+import { cidForLex, decode } from '@atproto/lex-cbor';
 import { readCarWithRoot, verifyCommitSig } from '@atproto/repo';
 import * as plc from '@did-plc/lib';
 import { AtprotoOAuthClient } from '../../lib/atproto-oauth-client.mts';
@@ -33,9 +34,36 @@ const HERE = 'https://pod.new.test';
 const PASSWORD = 'not-a-real-password';
 const CALLBACK = 'http://127.0.0.1/callback';
 
+/** The parts of Bluesky's server this test reaches into. */
+interface OldPds {
+  ctx: {
+    mailer: { sendPlcOperation: (params: { token: string }) => Promise<void> };
+    plcClient: plc.Client;
+    plcRotationKey: Secp256k1Keypair;
+  };
+  server: http.Server;
+  start: () => Promise<unknown>;
+  destroy: () => Promise<void>;
+}
+/** The fields of the old server's answers that this test reads. */
+interface Answer {
+  did: string;
+  accessJwt: string;
+  blob: { ref: { $link: string } };
+  rev: string;
+  active: boolean;
+  emailConfirmed: boolean;
+  rotationKeys: string[];
+  verificationMethods: Record<string, string>;
+  operation: unknown;
+  ephemeralToken: string;
+  url: string;
+}
+const answerOf = async (response: Response) => (await response.json()) as Answer;
+
 /** A directory of identities in memory, as strict as the real one. */
 function directory() {
-  const logs = new Map<string, { did: string; operation: any; cid: string; nullified: boolean; createdAt: string }[]>();
+  const logs = new Map<string, plc.IndexedOperation[]>();
   const server = http.createServer(async (request, response) => {
     const send = (status: number, body: unknown) => {
       response.writeHead(status, { 'content-type': 'application/json' });
@@ -48,15 +76,20 @@ function directory() {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(chunk as Buffer);
         const operation = JSON.parse(Buffer.concat(chunks).toString());
-        await plc.assureValidNextOp(did, log as never, operation);
-        const cid = (await plc.cidForOp(operation)).toString();
-        logs.set(did, [...log, { did, operation, cid, nullified: false, createdAt: new Date().toISOString() }]);
+        const now = new Date();
+        await plc.assureValidNextOp(did, log, operation, now);
+        const cid = await cidForLex(operation);
+        logs.set(did, [...log, { did, operation, cid, nullified: false, createdAt: now }]);
         return send(200, {});
       }
       const last = log.at(-1);
       if (!last) return send(404, { message: 'DID not registered' });
       const what = view.join('/');
-      if (what === 'log/audit') return send(200, log);
+      if (what === 'log/audit')
+        return send(
+          200,
+          log.map(entry => ({ ...entry, cid: entry.cid.toString() }))
+        );
       if (what === 'log/last') return send(200, last.operation);
       const data = plc.opToData(did, last.operation)!;
       return send(200, what === 'data' ? data : await plc.formatDidDoc(data));
@@ -74,7 +107,7 @@ const listen = (server: http.Server) =>
 
 let plcServer: ReturnType<typeof directory>;
 let plcUrl = '';
-let pds: any;
+let pds: OldPds;
 let pdsUrl = '';
 let dataDir = '';
 let mailed = '';
@@ -160,7 +193,7 @@ async function approve(authorizeUrl: string, did: string): Promise<URL> {
       },
       json
     );
-    const answer = (await response.json()) as any;
+    const answer = await answerOf(response);
     assert.equal(response.status, 200, JSON.stringify(answer));
     return answer;
   };
@@ -182,7 +215,7 @@ test('an account on Bluesky’s own server moves in', async () => {
       headers: { 'content-type': type, ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body
     });
-    const answer = (await response.json()) as any;
+    const answer = await answerOf(response);
     assert.equal(response.status, 200, JSON.stringify(answer));
     return answer;
   };
@@ -211,7 +244,7 @@ test('an account on Bluesky’s own server moves in', async () => {
   const first = plcServer.logs.get(did)!.at(-1)!;
   await pds.ctx.plcClient.updateRotationKeys(did, pds.ctx.plcRotationKey, [
     mine.did(),
-    ...first.operation.rotationKeys
+    ...(first.operation as plc.Operation).rotationKeys
   ]);
 
   // Signing in, on the old server's own page. A client on this machine needs no document of its own.
@@ -237,7 +270,7 @@ test('an account on Bluesky’s own server moves in', async () => {
     const response = await client.request(session, `/xrpc/${nsid}`, init);
     const text = await response.text();
     assert.ok(response.ok, `${nsid}: ${response.status} ${text}`);
-    return text ? JSON.parse(text) : {};
+    return (text ? JSON.parse(text) : {}) as Answer;
   };
   assert.equal((await ask('com.atproto.server.getSession')).emailConfirmed, false);
 
@@ -281,7 +314,7 @@ test('an account on Bluesky’s own server moves in', async () => {
   const runner = new MoveInRunner({
     state,
     oldServer: {
-      latestRev: async () => ((await (await query('com.atproto.sync.getLatestCommit', { did })).json()) as any).rev,
+      latestRev: async () => (await answerOf(await query('com.atproto.sync.getLatestCommit', { did }))).rev,
       repo: async () => (await query('com.atproto.sync.getRepo', { did })).body as unknown as AsyncIterable<Uint8Array>,
       preferences: async () => [],
       blob: async cid => {
@@ -302,7 +335,7 @@ test('an account on Bluesky’s own server moves in', async () => {
             json: { token: code, ...credentials }
           })
         ).operation,
-      isActive: async () => ((await (await query('com.atproto.sync.getRepoStatus', { did })).json()) as any).active,
+      isActive: async () => (await answerOf(await query('com.atproto.sync.getRepoStatus', { did }))).active,
       turnOff: async () => {
         await ask('com.atproto.server.deactivateAccount', { method: 'POST', json: {} });
       }
@@ -312,7 +345,7 @@ test('an account on Bluesky’s own server moves in', async () => {
         const chunks: Uint8Array[] = [];
         for await (const chunk of car) chunks.push(chunk);
         const { root, blocks } = await readCarWithRoot(Buffer.concat(chunks));
-        const commit = (await import('@atproto/lex-cbor')).decode(blocks.get(root as never)!) as never;
+        const commit = decode(blocks.get(root as never)!) as never;
         assert.ok(await verifyCommitSig(commit, signingKey!), 'the commit is signed by the key of the identity');
         return { records: blocks.size };
       },
@@ -367,6 +400,6 @@ test('an account on Bluesky’s own server moves in', async () => {
   assert.deepEqual(operation.alsoKnownAs, ['at://alice.new.test']);
   assert.equal(operation.services.atproto_pds!.endpoint, HERE);
   assert.equal(state.oldAccountOff, true);
-  const { active } = (await (await query('com.atproto.sync.getRepoStatus', { did })).json()) as any;
+  const { active } = await answerOf(await query('com.atproto.sync.getRepoStatus', { did }));
   assert.equal(active, false, 'the old account is turned off, not deleted');
 });

@@ -51,6 +51,8 @@ export interface ModerationCase {
   } | null;
   inboxPath?: string;
   reasonType: 'spam' | 'harassment' | 'abuse' | 'impersonation' | 'copyright' | 'illegal' | 'safety' | 'other';
+  /** What the reporter chose in an app, finer than reasonType. */
+  category?: string;
   reason?: string;
   requestedForwarding?: { remote: boolean } | null;
   clientContext?: { app?: string | null; surface?: string | null } | null;

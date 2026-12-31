@@ -409,16 +409,18 @@ export const ActivityPubConversationContextService = {
         });
       }
       // Capture the same original, persisted root Create exposed by a lazy
-      // history GET. Resolve through the owner's outbox; never manufacture an
-      // activity ID or rewrite a historical/signed activity. Do this once,
-      // when materializing the history (including a previously missing one).
-      if (needsRootCreate) {
+      // history GET. A transient lookup failure must not strand the root:
+      // recheck missing membership during later admitted reply processing.
+      // A bounded owner/outbox query checks existing history membership
+      // before fetching the Create; a committed root needs no GET or write.
+      if (needsRootCreate || (this.settings.lazyCollections && materialize && !isRootPost && activityUri)) {
         const rootCreateUri = await resolveStoredRootCreate(ctx, {
           rootUri: rootObjectUri,
           ownerUri,
           dataset,
           webId: ownerUri,
-          baseUrl: CONFIG.BASE_URL
+          baseUrl: CONFIG.BASE_URL,
+          onlyIfMissingFromHistory: true
         }).catch(() => null);
         if (rootCreateUri && rootCreateUri !== activityUri) {
           await this.addCollectionItem(ctx, {

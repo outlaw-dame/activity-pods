@@ -9,7 +9,8 @@ const {
   isLocalUri,
   parseLazyCollectionUri,
   linksToAdd,
-  placeholderCollection
+  placeholderCollection,
+  resolveStoredRootCreate
 } = require('../middlewares/lazy-post-collections.mts');
 
 const BASE = 'https://pods.example/';
@@ -309,6 +310,26 @@ describe('reading a collection that has not been made yet', () => {
       resourceUri: CREATE, webId: 'https://viewer.example/u/v'
     }), { meta: { dataset: 'alice', webId: 'https://viewer.example/u/v' } });
     expect(ctx.meta.$statusCode).toBeUndefined();
+  });
+
+  test('a committed root skips the materializer read without filtering out ambiguous candidates', async () => {
+    const args = { rootUri: POST, ownerUri: ALICE, dataset: 'alice', webId: ALICE, baseUrl: BASE, onlyIfMissingFromHistory: true };
+    const present = { ...ROOT_CREATE_ROW, historyMember: { value: 'present' } };
+    for (const rows of [
+      [present],
+      [present, { ...ROOT_CREATE_ROW, activity: { value: OTHER_CREATE } }]
+    ]) {
+      const call = jest.fn(async (action: string) => {
+        expect(action).toBe('triplestore.query');
+        return rows;
+      });
+      expect(await resolveStoredRootCreate({ call }, args)).toBeNull();
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(call).toHaveBeenCalledWith('triplestore.query', expect.objectContaining({
+        query: expect.stringContaining('OPTIONAL'),
+        dataset: 'alice'
+      }));
+    }
   });
 
   test('an absent, ambiguous, cross-Pod or unreadable Create does not become a fake empty history', async () => {

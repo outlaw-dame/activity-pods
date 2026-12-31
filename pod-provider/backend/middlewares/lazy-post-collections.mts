@@ -226,20 +226,28 @@ function isActorPodResource(uri: unknown, actor: unknown, baseUrl: unknown, data
  * The lookup names a local, unique outbox activity with exact actor and
  * object edges. Return the ID only after reading the activity as the
  * supplied viewer and rechecking its identity. No writes or remote fetches.
+ * The materializer can skip a candidate already in history, without another
+ * activity GET. The bounded query still checks the entire unique candidate
+ * set first: filtering present rows out could hide an ambiguous Create.
  */
 export async function resolveStoredRootCreate(
   ctx: { call: (action: string, params: Record<string, unknown>, opts?: { meta: Record<string, unknown> }) => Promise<unknown> },
-  { rootUri, ownerUri, dataset, webId, baseUrl }: {
-    rootUri: string; ownerUri: string; dataset: string; webId: string; baseUrl: unknown
+  { rootUri, ownerUri, dataset, webId, baseUrl, onlyIfMissingFromHistory = false }: {
+    rootUri: string; ownerUri: string; dataset: string; webId: string; baseUrl: unknown;
+    onlyIfMissingFromHistory?: boolean
   }
 ): Promise<string | null> {
   if (!isActorPodResource(rootUri, ownerUri, baseUrl, dataset)) return null;
+  const membership = onlyIfMissingFromHistory
+    ? `OPTIONAL { <${lazyCollectionUris(rootUri).contextHistory}> as:items ?activity . BIND("present" AS ?historyMember) } `
+    : '';
   const rows = await ctx.call('triplestore.query', {
     query:
-      `PREFIX as: <${AS}> SELECT DISTINCT ?outbox ?activity WHERE { ` +
+      `PREFIX as: <${AS}> SELECT DISTINCT ?outbox ?activity${onlyIfMissingFromHistory ? ' ?historyMember' : ''} WHERE { ` +
       `<${rootUri}> as:attributedTo <${ownerUri}> . ` +
       `<${ownerUri}> as:outbox ?outbox . ?outbox as:items ?activity . ` +
       `?activity a as:Create ; as:actor <${ownerUri}> ; as:object <${rootUri}> . ` +
+      membership +
       `FILTER(isIRI(?outbox) && isIRI(?activity)) ` +
       `FILTER NOT EXISTS { <${ownerUri}> as:outbox ?other . FILTER(?other != ?outbox) } } LIMIT 2`,
     accept: 'application/sparql-results+json',
@@ -251,6 +259,7 @@ export async function resolveStoredRootCreate(
   if (!isActorPodResource(outbox, ownerUri, baseUrl, dataset)) return null;
   const candidate = rows[0]?.activity?.value;
   if (!isActorPodResource(candidate, ownerUri, baseUrl, dataset)) return null;
+  if (onlyIfMissingFromHistory && rows[0]?.historyMember?.value === 'present') return null;
   const activity = await ctx.call('ldp.resource.get', {
     resourceUri: candidate,
     accept: 'application/ld+json',

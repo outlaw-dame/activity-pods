@@ -46,6 +46,8 @@ import { sameIri } from '../../lib/actor-binding.mts';
 import { cannotDisable, countOpenIncidents } from '../../lib/provider-pods.mts';
 import { readProviderStatus } from '../../lib/provider-status.mts';
 import { providerInvitationRedis } from '../../utils/provider-invitations.mts';
+import { RedisLockUnavailableError, withRedisLock } from '../../utils/redis-lock.mts';
+import type { LockRedis } from '../../utils/redis-lock.mts';
 import { podCreationDates } from '../../lib/pod-created-at.mts';
 import type { PodDateCache } from '../../lib/pod-created-at.mts';
 import { clearPodDisabled, listDisabledPods, markPodDisabled } from '../../utils/disabled-pods.mts';
@@ -4207,9 +4209,8 @@ export const UserSettingsApiService = {
     syncFollowedTags: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 } },
-      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
-        const webId = String(ctx.params.webId);
-        this.syncFollowedTagsToSidecar(webId, await this.getFollowedHashtags(ctx, webId));
+      handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+        this.syncFollowedTagsToSidecar(String(ctx.params.webId));
       }
     },
 
@@ -9021,7 +9022,7 @@ export const UserSettingsApiService = {
           webId
         });
         await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
-        this.syncFollowedTagsToSidecar(webId, nextHashtags);
+        this.syncFollowedTagsToSidecar(webId);
         return nextHashtags;
       }
 
@@ -9029,7 +9030,7 @@ export const UserSettingsApiService = {
         category: HASHTAG_FOLLOWS_PREF_CATEGORY,
         value: encodePreferenceObject(value)
       });
-      this.syncFollowedTagsToSidecar(webId, nextHashtags);
+      this.syncFollowedTagsToSidecar(webId);
       return nextHashtags;
     },
 
@@ -9111,23 +9112,12 @@ export const UserSettingsApiService = {
     /**
      * Tells the sidecar this person's whole followed-tag list, with the hashtags of the feeds they made, so it follows
      * a fedi.buzz tag relay for each tag and takes in ATProto posts with them. Runs in the background and never fails
-     * the save: the list is sent whole each time, so the next change sets it right. One person's lists are sent one
-     * after the other, so an older one never arrives last.
+     * the save: the list is sent whole each time, so the next change sets it right.
      */
-    syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string, hashtags: FollowedHashtag[]) {
+    syncFollowedTagsToSidecar(this: UserSettingsApiServiceThis, webId: string) {
       const { followedTagsSidecarUrl, followedTagsSidecarToken, followedTagsSidecarSync } = this.settings;
       if (!followedTagsSidecarSync || !followedTagsSidecarUrl || !followedTagsSidecarToken) return;
-      const followed = hashtags.map(item => String(item.tag || '').toLowerCase()).filter(Boolean);
-      const send = async () => {
-        const ofFeeds = await this.broker.call<string[]>('custom-feeds.tagsOf', { webId });
-        const response = await fetch(`${followedTagsSidecarUrl}/internal/followed-tags`, {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${followedTagsSidecarToken}` },
-          body: JSON.stringify({ webId, tags: [...new Set([...followed, ...ofFeeds])] }),
-          signal: AbortSignal.timeout(5000)
-        });
-        if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
-      };
+      const send = () => this.sendFollowedTags(webId);
       if (!this._followedTagsSyncChains) this._followedTagsSyncChains = new Map();
       runInChain(this._followedTagsSyncChains, webId, () =>
         send().catch(() => new Promise(resolve => setTimeout(resolve, 1000)).then(send))
@@ -9136,6 +9126,46 @@ export const UserSettingsApiService = {
           error: error instanceof Error ? error.message : String(error)
         });
       });
+    },
+
+    followedTagsLockRedis(): Promise<LockRedis> {
+      return providerInvitationRedis();
+    },
+
+    /**
+     * Reads the list as it is now and sends it, one at a time for each person on all the provider's cells: whichever
+     * is sent last was read last, so an older list never replaces a newer one. Without the lock store it is sent all
+     * the same.
+     */
+    async sendFollowedTags(this: UserSettingsApiServiceThis, webId: string): Promise<void> {
+      const { followedTagsSidecarUrl, followedTagsSidecarToken } = this.settings;
+      const caller: UserSettingsCaller = {
+        meta: { webId },
+        call: <T,>(...args: Parameters<CallAction>) => this.broker.call<T>(...args)
+      };
+      const send = async () => {
+        const [followed, ofFeeds] = await Promise.all([
+          this.getFollowedHashtags(caller, webId),
+          this.broker.call<string[]>('custom-feeds.tagsOf', { webId })
+        ]);
+        const tags = followed.map(item => String(item.tag || '').toLowerCase()).filter(Boolean);
+        const response = await fetch(`${followedTagsSidecarUrl}/internal/followed-tags`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${followedTagsSidecarToken}` },
+          body: JSON.stringify({ webId, tags: [...new Set([...tags, ...ofFeeds])] }),
+          signal: AbortSignal.timeout(5000)
+        });
+        if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
+      };
+      try {
+        await withRedisLock(() => this.followedTagsLockRedis(), webId, send, {
+          waitMs: 15_000,
+          prefix: 'apods:followed-tags-lock:'
+        });
+      } catch (error) {
+        if (!(error instanceof RedisLockUnavailableError)) throw error;
+        await send();
+      }
     },
 
     async upsertFollowedHashtag(

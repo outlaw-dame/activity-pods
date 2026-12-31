@@ -27,6 +27,7 @@ describe('user-settings hashtag follows', () => {
         error: jest.fn()
       },
       ...serviceDefinition.methods,
+      followedTagsLockRedis: async () => ({ eval: async () => 1 }),
       broker: { call: jest.fn() }
     };
 
@@ -162,6 +163,50 @@ describe('user-settings hashtag follows', () => {
     await new Promise(resolve => setTimeout(resolve, 1100));
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(service.logger.warn).toHaveBeenCalled();
+  });
+
+  test('two servers of the provider send one person one after the other, and the last sent is the newest', async () => {
+    const webId = 'http://localhost:3000/alice/profile/card#me';
+    let holder: unknown = null;
+    const redis = {
+      eval: async (script: string, _keys: number, _key: string, token: string) => {
+        if (script.includes("'NX'")) return holder ? 0 : ((holder = token), 1);
+        if (script.includes("'DEL'") && holder === token) holder = null;
+        return 1;
+      }
+    };
+    let ofFeeds = ['old'];
+    const [one, other] = [createServiceContext(), createServiceContext()].map(({ service }) => {
+      Object.assign(service.settings, {
+        followedTagsSidecarUrl: 'http://sidecar:8080',
+        followedTagsSidecarToken: 'secret',
+        followedTagsSidecarSync: true
+      });
+      service.followedTagsLockRedis = async () => redis;
+      service.broker.call.mockImplementation(async () => ofFeeds);
+      return service;
+    });
+    const arrived: string[][] = [];
+    fetch.mockReset();
+    // The first list takes long to arrive.
+    fetch.mockImplementation(async (_url: string, init: { body: string }) => {
+      await new Promise(resolve => setTimeout(resolve, fetch.mock.calls.length === 1 ? 150 : 0));
+      arrived.push(JSON.parse(init.body).tags);
+      return { ok: true, status: 200 };
+    });
+
+    const first = one.sendFollowedTags(webId);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    ofFeeds = ['new'];
+    await Promise.all([first, other.sendFollowedTags(webId)]);
+    expect(arrived).toEqual([['old'], ['new']]);
+
+    // Without the lock store the list still goes out.
+    one.followedTagsLockRedis = async () => {
+      throw new Error('down');
+    };
+    await one.sendFollowedTags(webId);
+    expect(arrived).toHaveLength(3);
   });
 
   test('rejects oversized hashtag import payloads', async () => {

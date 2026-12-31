@@ -9,13 +9,19 @@ const {
   isLocalUri,
   parseLazyCollectionUri,
   linksToAdd,
-  placeholderCollection
+  placeholderCollection,
+  resolveStoredRootCreate
 } = require('../middlewares/lazy-post-collections.mts');
 
 const BASE = 'https://pods.example/';
 const ALICE = 'https://pods.example/alice';
 const POST = `${ALICE}/data/notes/1`;
 const REPLY = 'https://pods.example/bob/data/notes/7';
+const CREATE = `${ALICE}/data/activities/root-create`;
+const OTHER_CREATE = `${ALICE}/data/activities/other-create`;
+const OUTBOX = `${ALICE}/outbox`;
+const ROOT_ACTIVITY = { id: CREATE, type: 'Create', actor: ALICE, object: POST, context: `${POST}/context/history` };
+const ROOT_CREATE_ROW = { activity: { value: CREATE }, outbox: { value: OUTBOX } };
 
 /** A SPARQL SELECT result row: each variable's bound term. */
 type SparqlRow = Record<string, { value: string }>;
@@ -44,6 +50,9 @@ interface GetCtxOptions {
   exists?: boolean;
   post?: Record<string, unknown>;
   postError?: Error;
+  createRows?: SparqlRow[];
+  create?: Record<string, unknown>;
+  createError?: Error;
 }
 
 function handlerFor(name: string, next: NextHandler, extra = {}) {
@@ -179,6 +188,35 @@ describe('storing a post', () => {
     expect(stored[AS_CONTEXT]).toBeUndefined();
   });
 
+  test('a new local root Create carries the history pointer in its existing activity write', async () => {
+    const next = jest.fn(async ctx => ctx.params.resource);
+    const handler = handlerFor('activitypub.activity.post', next);
+    const root = { id: POST, type: 'Note', attributedTo: ALICE, contextHistory: `${POST}/context/history` };
+    const resource = { type: 'Create', actor: ALICE, object: root };
+    const ctx = { params: { resource, containerUri: `${ALICE}/data/activities` }, meta: {}, call: jest.fn() };
+    const result = await handler(ctx);
+    expect(result).toEqual({ ...resource, [AS_CONTEXT]: { '@id': `${POST}/context/history` } });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(ctx.call).not.toHaveBeenCalled();
+    expect(resource).not.toHaveProperty(AS_CONTEXT);
+    for (const unchanged of [
+      { ...resource, id: CREATE },
+      { ...resource, context: 'https://example.com/existing-context' },
+      { ...resource, proof: { type: 'DataIntegrityProof' } },
+      { ...resource, signature: { type: 'RsaSignature2017' } },
+      { ...resource, actor: 'https://pods.example/bob' },
+      { ...resource, object: { ...root, inReplyTo: REPLY } },
+      { ...resource, object: { ...root, contextHistory: 'https://elsewhere.example/history' } },
+      { ...resource, object: POST }
+    ]) {
+      expect(await handler({ ...ctx, params: { ...ctx.params, resource: unchanged } })).toBe(unchanged);
+    }
+    expect(await handler({
+      ...ctx,
+      params: { ...ctx.params, resource, containerUri: 'https://pods.example/bob/data/activities' }
+    })).toBe(resource);
+  });
+
   test('other resources, remote posts and non-JSON writes are left alone', async () => {
     const next = jest.fn(async ctx => ctx.params.resource);
     const handler = handlerFor('ldp.resource.create', next);
@@ -205,7 +243,10 @@ describe('reading a collection that has not been made yet', () => {
     webId = 'anon',
     exists = false,
     post = { id: POST, type: 'Note', attributedTo: ALICE },
-    postError
+    postError,
+    createRows = [],
+    create = ROOT_ACTIVITY,
+    createError
   }: GetCtxOptions) {
     const meta: ReadMeta = { webId, dataset: 'alice', headers: { accept: 'application/activity+json' } };
     return {
@@ -213,9 +254,14 @@ describe('reading a collection that has not been made yet', () => {
       meta,
       call: jest.fn(async (action, params) => {
         if (action === 'ldp.resource.exist') return exists;
+        if (action === 'triplestore.query') return createRows;
         if (action === 'ldp.resource.get') {
-          if (postError) throw postError;
           expect(params.webId).toBe(webId);
+          if (params.resourceUri !== POST) {
+            if (createError) throw createError;
+            return create;
+          }
+          if (postError) throw postError;
           return post;
         }
         throw new Error(`unexpected call ${action}`);
@@ -247,6 +293,106 @@ describe('reading a collection that has not been made yet', () => {
     );
     const result = await handler(getCtx({ slug: 'data/notes/1/context' }));
     expect(result).toMatchObject({ orderedItems: [POST], attributedTo: ALICE });
+  });
+
+  test('a missing history returns the real unique root Create, under the reader ACL, without writes', async () => {
+    const handler = handlerFor('ldp.api.get', async ctx => { ctx.meta.webId = 'system'; notFound(ctx); }, { service });
+    const ctx = getCtx({ slug: 'data/notes/1/context/history', webId: 'https://viewer.example/u/v', createRows: [ROOT_CREATE_ROW] });
+    const result = await handler(ctx);
+    expect(result).toMatchObject({ id: `${POST}/context/history`, totalItems: 1, orderedItems: [CREATE] });
+    expect(ctx.call.mock.calls.map(([action]) => action)).toEqual([
+      'ldp.resource.exist', 'ldp.resource.get', 'triplestore.query', 'ldp.resource.get'
+    ]);
+    expect(ctx.call).toHaveBeenCalledWith('triplestore.query', expect.objectContaining({
+      query: expect.stringContaining(`as:actor <${ALICE}> ; as:object <${POST}>`), dataset: 'alice'
+    }));
+    expect(ctx.call).toHaveBeenCalledWith('ldp.resource.get', expect.objectContaining({
+      resourceUri: CREATE, webId: 'https://viewer.example/u/v'
+    }), { meta: { dataset: 'alice', webId: 'https://viewer.example/u/v' } });
+    expect(ctx.meta.$statusCode).toBeUndefined();
+  });
+
+  test('a committed root skips the materializer read without filtering out ambiguous candidates', async () => {
+    const args = { rootUri: POST, ownerUri: ALICE, dataset: 'alice', webId: ALICE, baseUrl: BASE, onlyIfMissingFromHistory: true };
+    const present = { ...ROOT_CREATE_ROW, historyMember: { value: 'present' } };
+    for (const rows of [
+      [present],
+      [present, { ...ROOT_CREATE_ROW, activity: { value: OTHER_CREATE } }]
+    ]) {
+      const call = jest.fn(async (action: string) => {
+        expect(action).toBe('triplestore.query');
+        return rows;
+      });
+      expect(await resolveStoredRootCreate({ call }, args)).toBeNull();
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(call).toHaveBeenCalledWith('triplestore.query', expect.objectContaining({
+        query: expect.stringContaining('OPTIONAL'),
+        dataset: 'alice'
+      }));
+    }
+  });
+
+  test('an absent, ambiguous, cross-Pod or unreadable Create does not become a fake empty history', async () => {
+    const handler = handlerFor('ldp.api.get', async ctx => notFound(ctx), { service });
+    const base = { slug: 'data/notes/1/context/history' };
+    for (const options of [
+      { createRows: [] },
+      { createRows: [ROOT_CREATE_ROW, { ...ROOT_CREATE_ROW, activity: { value: OTHER_CREATE } }] },
+      { createRows: [{ ...ROOT_CREATE_ROW, activity: { value: 'https://pods.example/bob/data/activities/1' } }] },
+      { createRows: [{ ...ROOT_CREATE_ROW, outbox: { value: 'https://pods.example/bob/outbox' } }] },
+      { createRows: [ROOT_CREATE_ROW], create: { ...ROOT_ACTIVITY, actor: 'https://pods.example/bob' } },
+      { createRows: [ROOT_CREATE_ROW], create: { ...ROOT_ACTIVITY, actor: [ALICE, 'https://pods.example/bob'] } },
+      { createRows: [ROOT_CREATE_ROW], create: { ...ROOT_ACTIVITY, object: REPLY } },
+      { createRows: [ROOT_CREATE_ROW], create: { ...ROOT_ACTIVITY, type: 'Update' } },
+      { createRows: [ROOT_CREATE_ROW], create: { ...ROOT_ACTIVITY, context: 'https://elsewhere.example/history' } },
+      { createRows: [ROOT_CREATE_ROW], createError: Object.assign(new Error('Forbidden'), { code: 403 }) },
+      { createRows: [ROOT_CREATE_ROW], postError: Object.assign(new Error('Forbidden'), { code: 403 }) }
+    ]) {
+      const ctx = getCtx({ ...base, ...options });
+      expect(await handler(ctx)).toBeUndefined();
+      expect(ctx.meta.$statusCode).toBe(404);
+    }
+    const unreadable = getCtx({
+      ...base,
+      createRows: [ROOT_CREATE_ROW],
+      postError: Object.assign(new Error('Forbidden'), { code: 403 })
+    });
+    await handler(unreadable);
+    expect(unreadable.call.mock.calls.map(([action]) => action)).toEqual(['ldp.resource.exist', 'ldp.resource.get']);
+  });
+
+  test('materialized history and pages retain the same current root ACL', async () => {
+    const collection = { id: `${POST}/context/history`, type: 'OrderedCollection', orderedItems: [CREATE], totalItems: 1 };
+    const page = {
+      id: `${POST}/context/history?page=1`, type: 'OrderedCollectionPage',
+      partOf: collection.id, orderedItems: [CREATE]
+    };
+    for (const enabled of [true, false]) {
+      const middleware = LazyPostCollectionsMiddleware({ baseUrl: BASE, enabled });
+      for (const result of [collection, page]) {
+        const handler = middleware.localAction(async (ctx: NextContext) => {
+          ctx.meta.webId = 'system';
+          return result;
+        }, { name: 'ldp.api.get', service });
+        const allowed = getCtx({ slug: 'data/notes/1/context/history', exists: true });
+        expect(await handler(allowed)).toEqual(result);
+        expect(allowed.call.mock.calls.map(([action]) => action)).toEqual(['ldp.resource.get']);
+
+        const withdrawn = getCtx({
+          slug: 'data/notes/1/context/history',
+          exists: true, postError: Object.assign(new Error('Forbidden'), { code: 403 })
+        });
+        expect(await handler(withdrawn)).toBeUndefined();
+        expect(withdrawn.meta.$statusCode).toBe(404);
+
+        const unavailable = getCtx({
+          slug: 'data/notes/1/context/history',
+          exists: true, postError: Object.assign(new Error('store down'), { code: 503 })
+        });
+        expect(await handler(unavailable)).toBeUndefined();
+        expect(unavailable.meta.$statusCode).toBe(503);
+      }
+    }
   });
 
   test('a collection that exists answers for itself', async () => {

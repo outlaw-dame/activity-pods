@@ -97,6 +97,87 @@ describe("replies others send into a conversation are added by the root's Pod (F
     );
   });
 
+  test('the first reply materializes history with the same stored root Create exposed before any reply', async () => {
+    const { resolveStoredRootCreate } = require('../middlewares/lazy-post-collections.mts');
+    const ROOT_CREATE = `${ALICE}/data/activities/root-create`;
+    const rootActivity = { id: ROOT_CREATE, type: 'Create', actor: ALICE, object: ROOT, context: `${ROOT}/context/history` };
+    const self = buildService({ resources: { [ROOT]: rootNote } });
+    const reply = { id: BOB_REPLY, type: 'Note', attributedTo: BOB, inReplyTo: ROOT };
+    const replyActivity = `${BOB}/data/activities/1`;
+    const ctx = receivedCtx({ id: replyActivity, type: 'Create', actor: BOB, object: reply });
+    const originalCall = ctx.call.getMockImplementation()!;
+    ctx.call.mockImplementation(async (action, params, opts) => {
+      if (action === 'triplestore.query') return [
+        { outbox: { value: `${ALICE}/outbox` }, activity: { value: ROOT_CREATE } }
+      ];
+      if (action === 'ldp.resource.get') {
+        expect(params.resourceUri).toBe(ROOT_CREATE);
+        expect(['anon', ALICE]).toContain(params.webId);
+        return rootActivity;
+      }
+      return originalCall(action, params, opts);
+    });
+    const before = await resolveStoredRootCreate(ctx, {
+      rootUri: ROOT, ownerUri: ALICE, dataset: 'alice', webId: 'anon', baseUrl: 'https://pods.example/'
+    });
+    expect(before).toBe(ROOT_CREATE);
+    expect(self.addCollectionItem).not.toHaveBeenCalled();
+    await handler.call(self, ctx);
+    expect(itemsAdded(self)).toEqual([
+      `${ROOT}/context ${ROOT}`,
+      `${ROOT}/context ${BOB_REPLY}`,
+      `${ROOT}/context/history ${before}`,
+      `${ROOT}/context/history ${replyActivity}`
+    ]);
+  });
+
+  test('a failed root Create lookup remains retryable after collections exist, without fetching it again once present', async () => {
+    const ROOT_CREATE = `${ALICE}/data/activities/root-create`;
+    const rootActivity = { id: ROOT_CREATE, type: 'Create', actor: ALICE, object: ROOT, context: `${ROOT}/context/history` };
+    const rootRow = { outbox: { value: `${ALICE}/outbox` }, activity: { value: ROOT_CREATE } };
+    const existing: string[] = [];
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing });
+    self.ensureConversationCollections.mockImplementation(async () => {
+      existing.push(`${ROOT}/context`, `${ROOT}/context/history`);
+    });
+    const stages = ['lookup-failed', 'activity-denied', 'available', 'present'] as const;
+    let rootReads = 0;
+    for (const [index, stage] of stages.entries()) {
+      const uri = `${BOB}/data/notes/retry-${index}`;
+      const activityId = `${BOB}/data/activities/retry-${index}`;
+      const ctx = receivedCtx({
+        id: activityId, type: 'Create', actor: BOB,
+        object: { id: uri, type: 'Note', attributedTo: BOB, inReplyTo: ROOT }
+      });
+      const originalCall = ctx.call.getMockImplementation()!;
+      ctx.call.mockImplementation(async (action, params, opts) => {
+        if (action === 'triplestore.query') {
+          expect(params.query).toContain(`OPTIONAL { <${ROOT}/context/history> as:items ?activity`);
+          if (stage === 'lookup-failed') throw Object.assign(new Error('store unavailable'), { code: 503 });
+          return [stage === 'present' ? { ...rootRow, historyMember: { value: 'present' } } : rootRow];
+        }
+        if (action === 'ldp.resource.get') {
+          // This call must not occur once the same root Create is present.
+          rootReads++;
+          expect(params.resourceUri).toBe(ROOT_CREATE);
+          expect(params.webId).toBe(ALICE);
+          if (stage === 'activity-denied') throw Object.assign(new Error('Forbidden'), { code: 403 });
+          if (stage !== 'available') throw new Error('unexpected root activity read');
+          return rootActivity;
+        }
+        return originalCall(action, params, opts);
+      });
+      await handler.call(self, ctx);
+      expect(itemsAdded(self)).toContain(`${ROOT}/context ${uri}`);
+      expect(itemsAdded(self)).toContain(`${ROOT}/context/history ${activityId}`);
+      expect(itemsAdded(self).filter(item => item === `${ROOT}/context/history ${ROOT_CREATE}`)).toHaveLength(
+        index < 2 ? 0 : 1
+      );
+    }
+    expect(self.ensureConversationCollections).toHaveBeenCalledTimes(1);
+    expect(rootReads).toBe(2);
+  });
+
   test("a reply deeper in the thread follows its parent's context to the root", async () => {
     const aliceReply = {
       id: ALICE_REPLY,

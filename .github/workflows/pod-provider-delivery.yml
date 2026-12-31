@@ -149,11 +149,22 @@ jobs:
       - name: Verify fixed backend and supervisor packages on the actual runtime image
         run: |
           set -euo pipefail
-          docker run --rm --network none --entrypoint sh pod-backend-candidate:proof -ec 'version="$(apk info -v sqlite-libs | sed -n "s/^sqlite-libs-//p")"; test -n "$version"; test "$(apk version -t "$version" 3.54.1-r2)" != "<"; printf "sqlite-libs=%s\n" "$version"'
           timeout 30s docker run --rm -i --network none --entrypoint node pod-backend-candidate:proof - <<'NODE'
           const assert = require('node:assert/strict');
           const { once } = require('node:events');
           const { createRequire } = require('node:module');
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          // Inspect the exact APK installed database used by the scanner, not
+          // a package-description command whose output differs across APK versions.
+          const records = fs.readFileSync('/lib/apk/db/installed','utf8').split(/\r?\n\r?\n/);
+          const sqlite = records.filter(record=>record.split(/\r?\n/).includes('P:sqlite-libs'));
+          assert.equal(sqlite.length,1);
+          const version = sqlite[0].split(/\r?\n/).find(line=>line.startsWith('V:'))?.slice(2);
+          assert(version,'sqlite-libs version missing');
+          const order = execFileSync('apk',['version','-t',version,'3.54.1-r2'],{encoding:'utf8'}).trim();
+          assert(['=','>'].includes(order),'sqlite-libs fixed minimum not installed: '+version);
+          console.log('sqlite-libs='+version);
           const pm2 = createRequire('/opt/pod-supervisor/node_modules/pm2/package.json');
           const api = createRequire('/opt/pod-supervisor/node_modules/@pm2/js-api/package.json');
           async function smoke(label, req) {

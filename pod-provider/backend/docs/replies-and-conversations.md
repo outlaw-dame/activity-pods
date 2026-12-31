@@ -38,7 +38,7 @@ Principles kept: pull from the origin, ActivityPub and ATProto both first class,
 2. **`context` and `contextHistory` per FEP-7888 and FEP-f228, owned by the root's author.** A
    top-level post advertises `context` and `contextHistory` from the start, and both are made on
    the first reply. Until then, `context` serves the root alone (f228 requires at least the root),
-   and history is empty. The root's Pod adds each reply it receives, whether it comes from another
+   and history should expose the original, readable root Create (not an empty success). New local root Create activities with an advertised history receive the history `context` pointer in their normal activity write, before any delivery. On first reply the same exact stored Create ID is added to the materialized history; lookup is limited to the author's own outbox in the root Pod and checked against the requesting reader's ACL. An ambiguous, missing or inaccessible original activity is not synthesized. Historical activities lacking the pointer are not rewritten, and already-materialized histories missing their root Create still require separately qualified repair. The root's Pod adds each reply it receives, whether it comes from another
    Pod on this provider or from another server. Before adding, it checks that the reply's chain
    leads to a root in its own Pod, by reading its own data. It also checks reply policies. Today
    only the owner's own replies get in. `attributedTo` on the context is the root's author.

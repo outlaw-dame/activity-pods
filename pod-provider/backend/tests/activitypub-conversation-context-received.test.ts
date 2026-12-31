@@ -97,6 +97,40 @@ describe("replies others send into a conversation are added by the root's Pod (F
     );
   });
 
+  test('the first reply materializes history with the same stored root Create exposed before any reply', async () => {
+    const { resolveStoredRootCreate } = require('../middlewares/lazy-post-collections.mts');
+    const ROOT_CREATE = `${ALICE}/data/activities/root-create`;
+    const rootActivity = { id: ROOT_CREATE, type: 'Create', actor: ALICE, object: ROOT, context: `${ROOT}/context/history` };
+    const self = buildService({ resources: { [ROOT]: rootNote } });
+    const reply = { id: BOB_REPLY, type: 'Note', attributedTo: BOB, inReplyTo: ROOT };
+    const replyActivity = `${BOB}/data/activities/1`;
+    const ctx = receivedCtx({ id: replyActivity, type: 'Create', actor: BOB, object: reply });
+    const originalCall = ctx.call.getMockImplementation()!;
+    ctx.call.mockImplementation(async (action, params, opts) => {
+      if (action === 'triplestore.query') return [
+        { outbox: { value: `${ALICE}/outbox` }, activity: { value: ROOT_CREATE } }
+      ];
+      if (action === 'ldp.resource.get') {
+        expect(params.resourceUri).toBe(ROOT_CREATE);
+        expect(['anon', ALICE]).toContain(params.webId);
+        return rootActivity;
+      }
+      return originalCall(action, params, opts);
+    });
+    const before = await resolveStoredRootCreate(ctx, {
+      rootUri: ROOT, ownerUri: ALICE, dataset: 'alice', webId: 'anon', baseUrl: 'https://pods.example/'
+    });
+    expect(before).toBe(ROOT_CREATE);
+    expect(self.addCollectionItem).not.toHaveBeenCalled();
+    await handler.call(self, ctx);
+    expect(itemsAdded(self)).toEqual([
+      `${ROOT}/context ${ROOT}`,
+      `${ROOT}/context ${BOB_REPLY}`,
+      `${ROOT}/context/history ${before}`,
+      `${ROOT}/context/history ${replyActivity}`
+    ]);
+  });
+
   test("a reply deeper in the thread follows its parent's context to the root", async () => {
     const aliceReply = {
       id: ALICE_REPLY,

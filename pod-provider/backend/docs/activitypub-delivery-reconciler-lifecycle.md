@@ -31,6 +31,9 @@ shutdown grace, or that the synthetic handoff proves end-to-end delivery exactly
   multi-slot claim or key migration is made.
 - Stop admission closes synchronously, scheduled runs are cancelled, and the service waits for the actual admitted
   batch (including concurrent workers and any pending renewal) before releasing its own lease and quitting Redis.
+  Concurrent stop signals share the exact same service stop promise and one captured Redis connection close.
+  The first corrected runtime test exposed this genuine double-signal race: two broker stops attempted to close
+  the same client and the second failure path dereferenced a nulled client (job 164053121671).
   An already-admitted network action may finish; the scanner does not start another account or handoff after it
   observes shutdown/lost lease. The scanner must not checkpoint an interrupted batch.
 - The stock PM2 7.1.4 configuration defaults to SIGINT and 1600 ms before force-kill. A blocked account or another

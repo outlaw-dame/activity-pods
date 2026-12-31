@@ -19,6 +19,7 @@ const repo = resolve(import.meta.dirname, '../../..');
 const temp = mkdtempSync(join(tempRoot, 'recon-proof-'));
 const workers = new Set<string>();
 const diagnostics = new Map<string, { pid: string; directory: string }>();
+const brokerPids = new Map<string, string>();
 const expectedAccount = 'urn:recon-proof:account:001';
 const key = (suffix: string) => `${prefix}:${suffix}`;
 const nodeKey = (node: string, suffix: string) => key(`${node}:${suffix}`);
@@ -79,7 +80,11 @@ async function startWorker(node: string, wrap = false) {
   assert.match(cmd, /pm2-runtime.*ecosystem.config.js/);
   const processes = (await docker('exec', container, 'ps', '-o', 'pid,ppid,args')).stdout;
   assert.match(processes, /run-moleculer-fabric.js/);
-  assert.match(processes, /moleculer-runner.js/);
+  const brokerRows = processes.split('\n').filter(line => /node .*moleculer-runner\.js/.test(line));
+  assert.equal(brokerRows.length, 1, 'could not identify actual broker process');
+  const brokerPid = brokerRows[0]!.trim().split(/\s+/)[0]!;
+  assert.match(brokerPid, /^[1-9]\d*$/);
+  brokerPids.set(container, brokerPid);
   if (diagnosticDirectory) {
     const launcherRows = processes.split('\n').filter(line => /node .*run-moleculer-fabric\.js/.test(line));
     assert.equal(launcherRows.length, 1, 'could not identify launcher for diagnostic report');
@@ -106,6 +111,12 @@ async function stopWorker(container: string, node: string, releaseBarrierDuringS
   if (releaseBarrierDuringStop) {
     await wait('actual reconciler stop admission closed', async () => (await valkey('GET', nodeKey(node, 'reconciler-stop-entered'))) === '1', 1000);
     assert(await lease(), 'active lease released before admitted work settled');
+    const brokerPid = brokerPids.get(container);
+    assert(brokerPid);
+    // A second signal to the verified broker process while the first service
+    // stop is pending must enter the exact same coalesced stop promise.
+    await docker('exec', container, 'kill', '-TERM', brokerPid);
+    await wait('simultaneous service stop invocation', async () => Number(await valkey('GET', nodeKey(node, 'reconciler-stop-invocations'))) >= 2, 1000);
     await unblock(node);
   }
   // Once the broker has actually stopped, inspect only the remaining launcher
@@ -143,10 +154,11 @@ async function stopWorker(container: string, node: string, releaseBarrierDuringS
   const stopFinished = Boolean(await valkey('GET', nodeKey(node, 'stop-finished')));
   const reconcilerStopEntered = Boolean(await valkey('GET', nodeKey(node, 'reconciler-stop-entered')));
   const reconcilerDrained = Boolean(await valkey('GET', nodeKey(node, 'reconciler-stop-drained')));
+  const reconcilerStopInvocations = Number(await valkey('GET', nodeKey(node, 'reconciler-stop-invocations')) || 0);
   assert.equal(state.Running, false);
   assert.equal(state.OOMKilled, false);
   assert.equal(Number(stdout.trim()), state.ExitCode);
-  return { elapsedMs, forced, brokerStopped, stopEntered, stopFinished, reconcilerStopEntered, reconcilerDrained, exitCode: state.ExitCode, activeReferencedHandles };
+  return { elapsedMs, forced, brokerStopped, stopEntered, stopFinished, reconcilerStopEntered, reconcilerDrained, reconcilerStopInvocations, exitCode: state.ExitCode, activeReferencedHandles };
 }
 
 async function expireDisposableLease(expected: string) {
@@ -261,6 +273,7 @@ async function main() {
   await authorizeRun('draining');
   const gracefulDrain = await stopWorker(draining, 'draining', true);
   assert(gracefulDrain.reconcilerDrained && gracefulDrain.brokerStopped && gracefulDrain.stopFinished);
+  assert(gracefulDrain.reconcilerStopInvocations >= 2, 'real simultaneous stops were not exercised');
   assert(!(await lease()), 'drained run did not release its own lease');
   assert(!(await accountCursor()), 'shutdown advanced an interrupted checkpoint');
   assert.equal(await valkey('SCARD', key('handoff-ids')), '0');

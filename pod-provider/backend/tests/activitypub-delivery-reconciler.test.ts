@@ -44,6 +44,7 @@ function createServiceContext(overrides = {}) {
     reconciliationRunning: false,
     reconciliationStopping: false,
     reconciliationTask: null,
+    reconciliationStopTask: null,
     reconciliationTimer: null,
     reconciliationStartTimer: null,
     reconciliationStats: {
@@ -421,6 +422,8 @@ describe('APDM Phase 4 delivery reconciliation', () => {
     await entered;
     const redis = context.reconciliationRedis;
     const stopped = service.stopped.call(context);
+    const concurrentStop = service.stopped.call(context);
+    expect(concurrentStop).toBe(stopped);
     expect(context.reconciliationStopping).toBe(true);
     expect(context.releaseDistributedLease).not.toHaveBeenCalled();
     expect(redis.quit).not.toHaveBeenCalled();
@@ -429,7 +432,7 @@ describe('APDM Phase 4 delivery reconciliation', () => {
     });
     finish();
     await expect(run).resolves.toEqual({ skipped: true, reason: 'reconciliation stopping before cursor checkpoint' });
-    await stopped;
+    await Promise.all([stopped, concurrentStop]);
     expect(context.setAccountCursor).not.toHaveBeenCalled();
     expect(context.releaseDistributedLease).toHaveBeenCalledTimes(1);
     expect(redis.quit).toHaveBeenCalledTimes(1);
@@ -505,6 +508,18 @@ describe('APDM Phase 4 delivery reconciliation', () => {
     await rejection;
     expect(context.setAccountCursor).not.toHaveBeenCalled();
     expect(context.releaseDistributedLease).toHaveBeenCalledTimes(1);
+  });
+
+  test('concurrent shutdown shares the captured Redis close even when quit fails', async () => {
+    const redis = { quit: jest.fn(async () => { throw new Error('fixture close failed'); }), disconnect: jest.fn() };
+    const context = { ...createServiceContext(), reconciliationRedis: redis };
+    const first = service.stopped.call(context);
+    const second = service.stopped.call(context);
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+    expect(redis.quit).toHaveBeenCalledTimes(1);
+    expect(redis.disconnect).toHaveBeenCalledTimes(1);
+    expect(context.reconciliationRedis).toBeNull();
   });
 
 });

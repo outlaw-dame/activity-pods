@@ -16,6 +16,10 @@ const control = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1, ena
 let timer: ReturnType<typeof setInterval> | null = null;
 let invoked = false;
 let runningTask: Promise<void> | null = null;
+let observedStopTask: Promise<void> | null = null;
+let fixtureStopTask: Promise<void> | null = null;
+let controllerStopTask: Promise<void> | null = null;
+let stopInvocations = 0;
 
 const actual = ActivityPubDeliveryReconcilerService;
 const account = { '@id': 'urn:recon-proof:account:001', webId: 'https://recon-proof.invalid/account', username: 'proof' };
@@ -52,12 +56,24 @@ const fixtureReconciler = {
       return { activityId: 'urn:recon-proof:activity:001' };
     }
   },
-  async stopped(this: ThisParameterType<typeof actual.stopped>) {
-    // Observe the actual service stop promise without replacing its behavior.
+  stopped(this: ThisParameterType<typeof actual.stopped>) {
+    // Pass each actual stop invocation through to the service. Simultaneous
+    // signals must coalesce to the same promise; only observer writes are
+    // serialized here so they cannot introduce a second Redis close race.
     const draining = actual.stopped.call(this);
-    await control.set(nodeKey('reconciler-stop-entered'), '1');
-    await draining;
-    await control.set(nodeKey('reconciler-stop-drained'), '1');
+    stopInvocations += 1;
+    if (observedStopTask && observedStopTask !== draining) throw new Error('real service did not coalesce stop');
+    observedStopTask = draining;
+    if (!fixtureStopTask) {
+      fixtureStopTask = (async () => {
+        await control.set(nodeKey('reconciler-stop-entered'), '1');
+        await draining;
+        await control.set(nodeKey('reconciler-stop-drained'), '1');
+      })();
+    }
+    if (control.status !== 'ready') return fixtureStopTask;
+    return control.set(nodeKey('reconciler-stop-invocations'), String(stopInvocations))
+      .then(() => fixtureStopTask);
   }
 };
 
@@ -87,15 +103,19 @@ const controller = {
       }).catch(() => undefined);
     }, 20);
   },
-  async stopped() {
+  stopped() {
+    if (controllerStopTask) return controllerStopTask;
     if (timer) clearInterval(timer);
-    await control.set(nodeKey('stop-entered'), '1');
-    // This fixture keeps its own observer client available until the actual
-    // service's drain settles. In the forced test no synthetic delay is added.
-    while (!(await control.get(nodeKey('reconciler-stop-drained')))) await sleep(20);
-    if (runningTask) await runningTask.catch(() => undefined);
-    await control.set(nodeKey('stop-finished'), '1');
-    await control.quit();
+    controllerStopTask = (async () => {
+      await control.set(nodeKey('stop-entered'), '1');
+      // Keep the observer available until the actual service drain settles.
+      // No synthetic delay is added in the forced test.
+      while (!(await control.get(nodeKey('reconciler-stop-drained')))) await sleep(20);
+      if (runningTask) await runningTask.catch(() => undefined);
+      await control.set(nodeKey('stop-finished'), '1');
+      await control.quit();
+    })();
+    return controllerStopTask;
   }
 };
 

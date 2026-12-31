@@ -125,6 +125,7 @@ interface ActivityPubDeliveryReconcilerServiceThis {
   reconciliationRunning: boolean;
   reconciliationStopping: boolean;
   reconciliationTask: Promise<ReconciliationRunResult> | null;
+  reconciliationStopTask: Promise<void> | null;
   reconciliationStats: ReconciliationStats;
   loadBlindRecipientSnapshot: (activity: Activity) => Promise<BlindSnapshot | null>;
   acquireDistributedLease: () => Promise<string | null>;
@@ -403,6 +404,7 @@ export const ActivityPubDeliveryReconcilerService = {
     this.reconciliationRunning = false;
     this.reconciliationStopping = false;
     this.reconciliationTask = null;
+    this.reconciliationStopTask = null;
     this.reconciliationStats = {
       runs: 0,
       accountsScanned: 0,
@@ -424,6 +426,7 @@ export const ActivityPubDeliveryReconcilerService = {
   async started(this: ActivityPubDeliveryReconcilerServiceThis) {
     if (!this.settings.enabled) return;
     this.reconciliationStopping = false;
+    this.reconciliationStopTask = null;
     if (typeof this.settings.baseUri !== 'string' || this.settings.baseUri.length === 0) {
       throw new Error('ActivityPub delivery reconciliation requires a configured provider base URI');
     }
@@ -459,7 +462,10 @@ export const ActivityPubDeliveryReconcilerService = {
     this.reconciliationTimer = setInterval(run, intervalMs);
   },
 
-  async stopped(this: ActivityPubDeliveryReconcilerServiceThis) {
+  stopped(this: ActivityPubDeliveryReconcilerServiceThis) {
+    // PM2's process-tree signal and launcher forwarding may both reach the
+    // broker. All stop invocations must share one drain and connection close.
+    if (this.reconciliationStopTask) return this.reconciliationStopTask;
     // Close new run/work admission before clearing timers. Keep the existing
     // Redis client and token until every admitted account worker has settled.
     this.reconciliationStopping = true;
@@ -467,11 +473,14 @@ export const ActivityPubDeliveryReconcilerService = {
     if (this.reconciliationTimer) clearInterval(this.reconciliationTimer);
     this.reconciliationStartTimer = null;
     this.reconciliationTimer = null;
-    if (this.reconciliationTask) await this.reconciliationTask.catch(() => undefined);
-    if (this.reconciliationRedis) {
-      await this.reconciliationRedis.quit().catch(() => this.reconciliationRedis!.disconnect());
+    const stopping = (async () => {
+      if (this.reconciliationTask) await this.reconciliationTask.catch(() => undefined);
+      const redis = this.reconciliationRedis;
       this.reconciliationRedis = null;
-    }
+      if (redis) await redis.quit().catch(() => redis.disconnect());
+    })();
+    this.reconciliationStopTask = stopping;
+    return stopping;
   },
 
   actions: {

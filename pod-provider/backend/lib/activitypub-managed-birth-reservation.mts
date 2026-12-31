@@ -13,6 +13,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
 import { isSafeIri } from '../middlewares/lazy-post-collections.mts';
 import { resolveLocalFollowersUri } from '../utils/activitypub-delivery-planner.mts';
+import { CAN_REPLY_IRI,describeReplyPolicy } from '../utils/reply-policies.mts';
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import { storedOwnerAssertionKeyWhere } from './activitypub-root-admission-receipt.mts';
 import { deriveManagedBirthIdentity, type ManagedBirthIdentity } from './activitypub-managed-birth-identity.mts';
@@ -383,6 +384,86 @@ export async function allocateManagedBirthWithProvider(ctx:Context,input:{explic
 
 
 const materializationId=(ids:ManagedBirthIdentity)=>`${ids.birthReceiptId}:materialization`;
+// Current published membership authority is separate from immutable birth,
+// review and materialization evidence. A historical receipt alone never
+// becomes managed permission, and withdrawal never mutates signed content.
+type PublishedScopeState='active'|'withdrawn';
+interface PublishedScope {state:PublishedScopeState;epoch:string;rawSha:string}
+const publishedWithdrawalId=(ids:ManagedBirthIdentity,epoch:string)=>`${ids.scopeId}:withdrawal:${epoch}`;
+function publishedScopeEdges(ids:ManagedBirthIdentity,state:string,epoch:string,rawSha:string):Edge[]{
+  return [[term(RDF+'type'),property('PublishedManagedScope')],[property('owner'),term(ids.owner)],[property('root'),term(ids.root)],
+    [property('history'),term(ids.managedHistory)],[property('birth'),term(ids.birthReceiptId)],[property('materialization'),term(materializationId(ids))],
+    [property('state'),state],[property('epoch'),epoch],[property('rawSha'),rawSha]];
+}
+function publishedWithdrawalEdges(ids:ManagedBirthIdentity,epoch:string,rawSha:string):Edge[]{
+  return [[term(RDF+'type'),property('PublishedManagedWithdrawal')],[property('scope'),term(ids.scopeId)],[property('owner'),term(ids.owner)],
+    [property('root'),term(ids.root)],[property('history'),term(ids.managedHistory)],[property('epoch'),lit(epoch)],[property('rawSha'),lit(rawSha)]];
+}
+function publishedReceiptBinding(ids:ManagedBirthIdentity,epoch:string,rawSha:string){
+  return graph(`${term(materializationId(ids))} a ${property('BirthMaterialization')} ; ${property('birth')} ${term(ids.birthReceiptId)} ;
+    ${property('epoch')} ${epoch} ; ${property('rawSha')} ${rawSha} .
+    FILTER NOT EXISTS { ${term(materializationId(ids))} ${property('epoch')} ?otherEpoch . FILTER(!sameTerm(?otherEpoch,${epoch})) }
+    FILTER NOT EXISTS { ${term(materializationId(ids))} ${property('rawSha')} ?otherRaw . FILTER(!sameTerm(?otherRaw,${rawSha})) }`);
+}
+async function currentPublishedScope(ctx:Context,ids:ManagedBirthIdentity):Promise<PublishedScope|null>{
+  const rows=await ctx.call('triplestore.query',{query:`SELECT ?state ?epoch ?rawSha WHERE {
+      ${graph(exactResource(ids.scopeId,publishedScopeEdges(ids,'?state','?epoch','?rawSha')))}
+      ${publishedReceiptBinding(ids,'?epoch','?rawSha')}
+    } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+  if(!Array.isArray(rows)||rows.length!==1)return null;
+  const row=rows[0] as {state?:Binding;epoch?:Binding;rawSha?:Binding};
+  const state=stringBinding(row.state),epoch=stringBinding(row.epoch),rawSha=stringBinding(row.rawSha);
+  if((state!=='active'&&state!=='withdrawn')||!digestString(epoch)||!digestString(rawSha))return null;
+  const prior=await read(ctx,ids);
+  if(prior?.state!=='materialized'||prior.epoch!==epoch)return null;
+  const withdrawalId=publishedWithdrawalId(ids,epoch);
+  const withdrawals=await ctx.call('triplestore.query',{query:state==='withdrawn'
+    ?`SELECT ?p WHERE { ${graph(exactResource(withdrawalId,publishedWithdrawalEdges(ids,epoch,rawSha)))} BIND(${property('scope')} AS ?p) } LIMIT 2`
+    :`SELECT ?p WHERE { ${graph(`${term(withdrawalId)} ?p ?o .`)} } LIMIT 1`,
+    dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+  if(!Array.isArray(withdrawals)||(state==='withdrawn'?withdrawals.length!==1:withdrawals.length!==0))return null;
+  return {state,epoch,rawSha};
+}
+// Direct native owner only, not caller-supplied owner/dataset or an
+// application impersonating its user. Existing published root remains
+// historical and governed by WebACL; this closes membership/send authority.
+export async function readDisposablePublishedManagedScope(ctx:Context,input:Allocation,baseUrl:unknown):Promise<PublishedScope|null>{
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+      Object.keys(input).sort().join(',')!=='activityUri,rootUri')return null;
+    const ids=await ownerIdentity(ctx,input,baseUrl);if(!ids||ids.dataset!=='managedallocator')return null;
+    return currentPublishedScope(ctx,ids);
+  }catch{return null;}
+}
+export async function withdrawDisposablePublishedManagedScope(ctx:Context,input:Allocation&{expectedEpoch:string;explicitWithdrawChoice:true},baseUrl:unknown):Promise<PublishedScope|null>{
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+      Object.keys(input).sort().join(',')!=='activityUri,expectedEpoch,explicitWithdrawChoice,rootUri'||
+      input.explicitWithdrawChoice!==true||!digestString(input.expectedEpoch))return null;
+    const ids=await ownerIdentity(ctx,input,baseUrl);if(!ids||ids.dataset!=='managedallocator')return null;
+    const prior=await currentPublishedScope(ctx,ids);
+    if(!prior||prior.epoch!==input.expectedEpoch)return null;
+    if(prior.state==='withdrawn')return prior; // identical readback, never creates a second receipt
+    const birth=await read(ctx,ids);
+    if(birth?.state!=='materialized'||birth.epoch!==prior.epoch)return null;
+    const state=(value:string)=>graph(`${term(ids.scopeId)} ${property('state')} ${lit(value)} .`);
+    const withdrawal=publishedWithdrawalId(ids,prior.epoch);
+    // Revocation must remain possible despite lost actor public ACL or a
+    // revoked signing key; it only reduces membership/send authority.
+    await update(ctx,ids,`DELETE { ${state('active')} } INSERT { ${state('withdrawn')}
+      ${graph(triplesFor(withdrawal,publishedWithdrawalEdges(ids,prior.epoch,prior.rawSha)))}
+      } WHERE {
+      ${term(ids.owner)} a ${term(AS+'Person')} .
+      FILTER NOT EXISTS { ${term(ids.owner)} a ?otherType . VALUES ?otherType { ${['Group','Service','Application','Organization'].map(t=>term(AS+t)).join(' ')} } }
+      ${exact(ids,lit('materialized'),lit(birth.epoch),lit(birth.attempt))}
+      ${graph(exactResource(ids.scopeId,publishedScopeEdges(ids,lit('active'),lit(prior.epoch),lit(prior.rawSha))))}
+      ${publishedReceiptBinding(ids,lit(prior.epoch),lit(prior.rawSha))}
+      FILTER NOT EXISTS { ${graph(`${term(withdrawal)} ?p ?o .`)} } }`);
+    const winner=await currentPublishedScope(ctx,ids);
+    return winner?.state==='withdrawn'&&winner.epoch===prior.epoch&&winner.rawSha===prior.rawSha?winner:null;
+  }catch{return null;}
+}
+
 const SEM='http://semapps.org/ns/core#';
 const F171='https://w3id.org/fep/171b/';
 const COLLECTION_OF='https://fediversity.site/apschema#collectionOf';
@@ -500,8 +581,10 @@ export async function qualifyManagedBirthMaterialization(ctx:Context,input:Alloc
       if(!currentIds||currentIds.birthReceiptId!==ids.birthReceiptId)return null;
       const current=await read(ctx,ids);
       const choice=await currentAudience(ctx,ids,input.audienceMode??'public-only');
-      return current?.state==='materialized'&&current.epoch===input.expectedEpoch&&choice
-        ?readMaterializedRaw(ctx,ids,input.expectedEpoch,input.expectedDraftDigest,choice):null;
+      const scope=await currentPublishedScope(ctx,ids);
+      if(current?.state!=='materialized'||current.epoch!==input.expectedEpoch||!choice||scope?.state!=='active'||scope.epoch!==current.epoch)return null;
+      const raw=await readMaterializedRaw(ctx,ids,input.expectedEpoch,input.expectedDraftDigest,choice);
+      return raw?.sha===scope.rawSha&&isDeepStrictEqual(await currentPublishedScope(ctx,ids),scope)?raw:null;
     };
     const prior=await read(ctx,ids);
     if(prior?.state==='materialized')return readWinner();
@@ -521,6 +604,7 @@ export async function qualifyManagedBirthMaterialization(ctx:Context,input:Alloc
       ${change('materialized')} ${projection.triples}
       GRAPH ${ACL_GRAPH} { ${publicAclTriples(ids,baseUrl,[ids.root,ids.create,ids.rootAddId,ids.posts,ids.replies,ids.managedHistory])} }
       ${graph(triplesFor(materializationId(ids),receiptEdges))}
+      ${graph(triplesFor(ids.scopeId,publishedScopeEdges(ids,lit('active'),lit(bundle.epoch),lit(sha))))}
     } WHERE { ${reviewedWhere(ids,candidate)} ${publicationContainersGuard(ids)}
       ${storedOwnerAssertionKeyWhere(ids,bundle.witness)}
       FILTER EXISTS { GRAPH ${ACL_GRAPH} { ?privateRead ${term(`${ACL}accessTo`)} ${term(bundle.witness.privateKeyId)} ;
@@ -528,7 +612,8 @@ export async function qualifyManagedBirthMaterialization(ctx:Context,input:Alloc
       FILTER NOT EXISTS { GRAPH ${ACL_GRAPH} { ?otherPrivateRight ${term(`${ACL}accessTo`)} ${term(bundle.witness.privateKeyId)} ;
         ?who ?agent . VALUES ?who { ${[`${ACL}agent`,`${ACL}agentClass`,`${ACL}agentGroup`].map(term).join(' ')} }
         FILTER(!sameTerm(?who,${term(`${ACL}agent`)}) || !sameTerm(?agent,${term(ids.owner)})) } }
-      FILTER NOT EXISTS { ${graph(`${term(materializationId(ids))} ?p ?o .`)} } }`);
+      FILTER NOT EXISTS { ${graph(`${term(materializationId(ids))} ?p ?o .`)} }
+      FILTER NOT EXISTS { ${graph(`${term(ids.scopeId)} ?p ?o .`)} } }`);
     // Lost acknowledgement or a concurrent winner during signing must return
     // only the exact durable same-owner epoch/review receipt, never our candidate.
     return readWinner();
@@ -606,5 +691,164 @@ export async function readDisposableManagedBirthCollection(ctx:Context,historyUr
     if(latest?.state!=='materialized'||latest.epoch!==epoch||!isDeepStrictEqual(await Promise.all([historyUri,ids.root,ids.create,ids.rootAddId].map(ldp)),[collection,rootResource,createResource,addResource]))return null;
     return {collection:{'@context':[AS_CONTEXT,'https://w3id.org/fep/171b'],id:historyUri,type:'OrderedCollection',
       attributedTo:owner,collectionOf:'Activity',orderedItems:[ids.rootAddId],totalItems:1},rawAdd:saved.raw,rawSha:saved.sha};
+  }catch{return null;}
+}
+
+// Inactive, disposable send-time scope observation. The caller is the
+// controlled peer fixture; it provides its independently observed capability
+// through a fresh loopback actor-document resolution. A production capability
+// authority/transport caller is NOT installed or implied.
+interface DisposableManagedSendRequest {
+  actorUri:string;recipientUri:string;targetInbox:string;expectedEpoch:string;rawBody:string;
+}
+export async function observeDisposableManagedSendScope(
+  ctx:Context,input:DisposableManagedSendRequest,baseUrl:unknown,
+  observeControlledRecipient:(actorUri:string)=>Promise<{actorUri:string;personalInbox:string;accepted:'managed-add'|'ordinary-create'}|null>
+){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+      !isSafeIri(input.actorUri)||!isSafeIri(input.recipientUri)||!isSafeIri(input.targetInbox)||!digestString(input.expectedEpoch)||
+      typeof input.rawBody!=='string'||Buffer.byteLength(input.rawBody)>256*1024)return null;
+    const recipientUrl=new URL(input.recipientUri),inboxUrl=new URL(input.targetInbox);
+    if(recipientUrl.protocol!=='http:'||recipientUrl.hostname!=='127.0.0.1'||recipientUrl.origin!==inboxUrl.origin||
+      recipientUrl.username||recipientUrl.password||recipientUrl.hash||recipientUrl.search||inboxUrl.username||inboxUrl.password||inboxUrl.hash||inboxUrl.search)return null;
+    const proposed=asRecord(JSON.parse(input.rawBody));
+    if(!proposed||proposed.actor!==input.actorUri||!['Create','Add'].includes(String(proposed.type)))return null;
+    const kind=proposed.type==='Add'?'managed-add':'ordinary-create';
+    const create=kind==='managed-add'?asRecord(proposed.object):proposed;
+    const root=asRecord(create?.object);
+    if(!create||!root||!isSafeIri(create.id)||!isSafeIri(root.id)||!isSafeIri(create.context)||
+      create.context!==root.id+'/context/managed-history'||root.contextHistory!==create.context)return null;
+    const account=asRecord(await ctx.call('auth.account.findByWebId',{webId:input.actorUri},{meta:{webId:'system',$cache:false}}));
+    if(!account||account.webId!==input.actorUri||account.username!=='managedallocator'||(account.group!==undefined&&account.group!==false)||
+      account.disabled===true||account.deleted===true||account.deletedAt!=null||account.suspendedAt!=null||['suspended','deleted'].includes(String(account.status)))return null;
+    const ids=deriveManagedBirthIdentity({actorUri:input.actorUri,rootUri:root.id,activityUri:create.id,baseUrl,account});
+    if(!ids||ids.managedHistory!==create.context||await ctx.call('solid-storage.getUrl',{webId:input.actorUri},opts(ids))!==ids.storageRoot)return null;
+    const choice=await currentAudience(ctx,ids,'public-followers');
+    if(!choice?.followers||proposed.cc!==choice.followers||create.cc!==choice.followers||root.cc!==choice.followers)return null;
+    const member=async()=>{
+      const viewer={meta:{dataset:ids.dataset,webId:ids.owner,$cache:false}};
+      if(asRecord(await ctx.call('webacl.resource.hasRights',{resourceUri:choice.followers,rights:{read:true},webId:ids.owner},viewer))?.read!==true)return false;
+      const rows=await ctx.call('triplestore.query',{query:`SELECT ?member WHERE { ${audienceWhere(ids,choice)}
+        ${term(choice.followers!)} ${term(AS+'items')} ?member . FILTER(sameTerm(?member,${term(input.recipientUri)})) } LIMIT 2`,
+        dataset:ids.dataset,webId:ids.owner,accept:'application/sparql-results+json'},viewer);
+      return Array.isArray(rows)&&rows.length===1&&iriBinding((rows[0] as {member?:Binding}).member)===input.recipientUri;
+    };
+    const target=async()=>{
+      const observed=await observeControlledRecipient(input.recipientUri);
+      return observed?.actorUri===input.recipientUri&&observed.personalInbox===input.targetInbox&&observed.accepted===kind;
+    };
+    if(!await member()||!await target())return null;
+    const readExact=async()=>{
+      const current=await read(ctx,ids),published=await currentPublishedScope(ctx,ids);
+      if(current?.state!=='materialized'||current.epoch!==input.expectedEpoch||published?.state!=='active'||published.epoch!==current.epoch)return null;
+      const scope={meta:{webId:'anon'},call:(name:string,params:Resource,options?:{meta?:Resource;timeout?:number;retries?:number})=>ctx.call(name,params,options)};
+      const stored=await readDisposableManagedBirthCollection(scope,ids.managedHistory,baseUrl);
+      if(!stored||stored.rawSha!==published.rawSha)return null;
+      const add=asRecord(JSON.parse(stored.rawAdd));
+      if(!add||kind==='managed-add'&&stored.rawAdd!==input.rawBody||
+        kind==='ordinary-create'&&JSON.stringify(add.object)!==input.rawBody)return null;
+      return {add,sha:stored.rawSha};
+    };
+    const exact=await readExact();
+    if(!exact)return null;
+    const {verifyDisposableCurrentStoredOwnerBundle,observeDisposableCurrentOwnerProofKey}=await import('./activitypub-stored-create-proof.mts');
+    const proof=await verifyDisposableCurrentStoredOwnerBundle(ctx,{actorUri:ids.owner,account,baseUrl,storedAdd:exact.add});
+    if(!proof||!await member()||!await target()||!isDeepStrictEqual(await readExact(),exact))return null;
+    const currentKey=await observeDisposableCurrentOwnerProofKey(ctx,{actorUri:ids.owner,account,baseUrl});
+    if(currentKey?.proofKey!==proof.proofKey||currentKey.publicFingerprint!==proof.publicFingerprint)return null;
+    // Only non-secret exact scope evidence; no transport key/read/signing call.
+    return {owner:ids.owner,recipient:input.recipientUri,target:input.targetInbox,epoch:input.expectedEpoch,
+      kind,rawSha:createHash('sha256').update(input.rawBody).digest('hex'),proofKey:proof.proofKey};
+  }catch{return null;}
+}
+
+
+// Versioned published-scope observation for routed inbound eligibility only.
+// It derives owner/root from the actual personal route and immediate parent;
+// bootstrap /context/history never becomes a published managed scope. No
+// remote crypto verification, receipt write, admission or Add emission.
+export async function observeDisposablePublishedManagedInboundScope(ctx:Context,input:{
+  routedInboxUri:string;transportActorUri:string;activity:unknown;baseUrl:unknown;
+}){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||typeof input.baseUrl!=='string')return null;
+    const canonical=(v:unknown,fragment=false):v is string=>{
+      if(!isSafeIri(v))return false;
+      const u=new URL(v);return u.href===v&&!u.username&&!u.password&&!u.search&&(fragment||!u.hash);
+    };
+    if(!canonical(input.routedInboxUri)||!input.routedInboxUri.endsWith('/inbox'))return null;
+    const owner=input.routedInboxUri.slice(0,-'/inbox'.length);
+    if(!canonical(owner)||new URL(owner).origin!==new URL(input.baseUrl).origin)return null;
+    const candidate=asRecord(input.activity),note=asRecord(candidate?.object),proof=asRecord(candidate?.proof);
+    if(!candidate||!note||!proof||candidate.type!=='Create'||note.type!=='Note'||proof.type!=='DataIntegrityProof'||
+      proof.cryptosuite!=='eddsa-jcs-2022'||proof.proofPurpose!=='assertionMethod'||typeof proof.proofValue!=='string'||proof.proofValue.length>128||
+      !canonical(proof.verificationMethod,true))return null;
+    const author=refValue(candidate.actor),activity=candidate.id,object=note.id,root=refValue(note.inReplyTo);
+    if(!canonical(author)||!canonical(activity)||!canonical(object)||!canonical(root)||new URL(author).protocol!=='https:'||
+      new URL(author).origin===new URL(owner).origin||author!==input.transportActorUri||refValue(note.attributedTo)!==author||
+      new URL(activity).origin!==new URL(author).origin||new URL(object).origin!==new URL(author).origin||
+      new URL(proof.verificationMethod).origin!==new URL(author).origin||!root.startsWith(owner+'/')||
+      refValue(candidate.context)!==root+'/context/managed-history')return null;
+    const account=asRecord(await ctx.call('auth.account.findByWebId',{webId:owner},{meta:{webId:'system',$cache:false}}));
+    if(!account||account.webId!==owner||account.username!=='managedallocator'||(account.group!==undefined&&account.group!==false)||
+      account.disabled===true||account.deleted===true||account.deletedAt!=null||account.suspendedAt!=null||['suspended','deleted'].includes(String(account.status)))return null;
+    const dataset=account.username,history=root+'/context/managed-history';
+    const trusted={meta:{dataset,webId:'system',$cache:false}};
+    const rows=await ctx.call('triplestore.query',{query:`SELECT ?create WHERE { ${graph(`?scope a ${property('PublishedManagedScope')} ;
+      ${property('owner')} ${term(owner)} ; ${property('root')} ${term(root)} ; ${property('history')} ${term(history)} ; ${property('birth')} ?birth .
+      ?birth a ${property('BirthReservation')} ; ${property('owner')} ${term(owner)} ; ${property('root')} ${term(root)} ; ${property('create')} ?create .`)} } LIMIT 2`,
+      dataset,webId:'system',accept:'application/sparql-results+json'},trusted);
+    if(!Array.isArray(rows)||rows.length!==1)return null;
+    const rootCreate=iriBinding((rows[0] as {create?:Binding}).create);
+    if(!rootCreate)return null;
+    const ids=deriveManagedBirthIdentity({actorUri:owner,rootUri:root,activityUri:rootCreate,baseUrl:input.baseUrl,account});
+    if(!ids||ids.managedHistory!==history||await ctx.call('solid-storage.getUrl',{webId:owner},trusted)!==ids.storageRoot)return null;
+    const current=await currentPublishedScope(ctx,ids);
+    if(current?.state!=='active')return null;
+    const viewer={meta:{dataset,webId:'anon',$cache:false}};
+    const ldp=async(uri:string)=>asRecord(await ctx.call('ldp.resource.get',{resourceUri:uri,webId:'anon',accept:'application/ld+json',jsonContext:[AS_CONTEXT,'https://w3id.org/fep/171b']},viewer));
+    const actor=await ldp(owner),rootDoc=await ldp(root);
+    if(!actor||actor.id!==owner||actor.type!=='Person'||refValue(actor.inbox)!==input.routedInboxUri||!rootDoc||rootDoc.id!==root||
+      rootDoc.type!=='Note'||refValue(rootDoc.attributedTo)!==owner||rootDoc.inReplyTo!==undefined||refValue(rootDoc.contextHistory)!==history)return null;
+    const policy=describeReplyPolicy(rootDoc,author);
+    if(!policy.mayReply||policy.requiresApproval||policy.reason!=='no_policy'||policy.authorityUri!==owner)return null;
+    const scope={meta:{webId:'anon'},call:(name:string,params:Resource,options?:{meta?:Resource;timeout?:number;retries?:number})=>ctx.call(name,params,options)};
+    const stored=await readDisposableManagedBirthCollection(scope,history,input.baseUrl);
+    if(!stored||stored.rawSha!==current.rawSha)return null;
+    const add=asRecord(JSON.parse(stored.rawAdd)),create=asRecord(add?.object),storedRoot=asRecord(create?.object);
+    if(!add||!create||!storedRoot||create.id!==rootCreate||storedRoot.id!==root)return null;
+    const mode=storedRoot.cc===undefined?'public-only':'public-followers';
+    const choice=await currentAudience(ctx,ids,mode);
+    if(!choice||(choice.followers?storedRoot.cc!==choice.followers:Object.hasOwn(storedRoot,'cc')))return null;
+    const audience=(v:Resource)=>{
+      const to=Array.isArray(v.to)?v.to:[v.to],cc=Array.isArray(v.cc)?v.cc:[v.cc];
+      return to.length===1&&typeof to[0]==='string'&&[AS+'Public','as:Public','Public'].includes(to[0])&&
+        (choice.followers?cc.length===1&&cc[0]===choice.followers:!Object.hasOwn(v,'cc'))&&
+        ['bto','bcc','audience'].every(name=>!Object.hasOwn(v,name))&&
+        ['actor','attributedTo','inReplyTo','context','to','cc','bto','bcc','audience'].every(name=>!Object.hasOwn(v,'as:'+name)&&!Object.hasOwn(v,AS+name));
+    };
+    if(!audience(candidate)||!audience(note))return null;
+    const exactEdge=(subject:string,predicate:string,object:string)=>`${term(subject)} ${term(predicate)} ${term(object)} .
+      FILTER NOT EXISTS { ${term(subject)} ${term(predicate)} ?other . FILTER(!sameTerm(?other,${term(object)})) }`;
+    const publicAcl=(uri:string)=>`FILTER EXISTS { GRAPH ${ACL_GRAPH} { ?acl a ${term(ACL+'Authorization')} ;
+      ${term(ACL+'accessTo')} ${term(uri)} ; ${term(ACL+'mode')} ${term(ACL+'Read')} ; ${term(ACL+'agentClass')} <http://xmlns.com/foaf/0.1/Agent> . } }`;
+    // Exact one-store final current owner route, scope, root pointer/audience,
+    // direct public ACL and reply policy absence; no all-account scan.
+    const bound=await ctx.call('triplestore.query',{query:`SELECT ?epoch WHERE {
+      ${graph(exactResource(ids.scopeId,publishedScopeEdges(ids,lit('active'),'?epoch',lit(current.rawSha))))}
+      ${publishedReceiptBinding(ids,'?epoch',lit(current.rawSha))}
+      ${actorGuard(ids)} ${exactEdge(owner,LDP+'inbox',input.routedInboxUri)}
+      FILTER NOT EXISTS { ${term(owner)} ${term(AS+'inbox')} ?alias . }
+      ${exactEdge(root,AS+'attributedTo',owner)} ${exactEdge(root,F171+'contextHistory',history)}
+      ${exactEdge(root,AS+'context',ids.posts)} ${exactEdge(root,AS+'to',AS+'Public')}
+      ${choice.followers?exactEdge(root,AS+'cc',choice.followers):`FILTER NOT EXISTS { ${term(root)} ${term(AS+'cc')} ?cc . }`}
+      FILTER NOT EXISTS { ${term(root)} ?disallowed ?o . VALUES ?disallowed { ${[CAN_REPLY_IRI,F171+'canReply','https://w3id.org/fep/171b#canReply',AS+'inReplyTo',AS+'bto',AS+'bcc',AS+'audience','https://w3id.org/fep/f228#contextHistory'].map(term).join(' ')} } }
+      ${[root,rootCreate,ids.rootAddId,history].map(publicAcl).join('\n')}
+      ${audienceWhere(ids,choice)}
+      } LIMIT 2`,dataset,webId:'system',accept:'application/sparql-results+json'},trusted);
+    if(!Array.isArray(bound)||bound.length!==1||stringBinding((bound[0] as {epoch?:Binding}).epoch)!==current.epoch)return null;
+    return {version:'published-managed-v2' as const,ownerUri:owner,rootUri:root,rootCreateUri:rootCreate,historyUri:history,parentUri:root,
+      authorUri:author,activityUri:activity,objectUri:object,epoch:current.epoch,rootRawSha:current.rawSha,audienceMode:choice.mode,followersUri:choice.followers};
   }catch{return null;}
 }

@@ -8,6 +8,7 @@
  * public key, then checks that the read authority did not change.
  */
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
 import { isSafeIri, readStoredRootCreate } from '../middlewares/lazy-post-collections.mts';
@@ -376,4 +377,68 @@ export async function signReviewedManagedBirthBundle(
   }catch(error){
     return {ok:false as const,error:error instanceof Refusal?error.code:'UNAVAILABLE'};
   }
+}
+
+// Public-only current owner proof material for the disposable send gate. No
+// secret key values, createKey calls or caller-supplied material.
+async function readDisposableCurrentOwnerProofKey(
+  ctx:ProofContext,{actorUri,account,baseUrl}:{actorUri:string;account:Account;baseUrl:unknown}
+){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||account.username!=='managedallocator')return null;
+    const dataset=account.username,binding=await resolveStoredAssertionKeyBinding(ctx,{actorUri,account,baseUrl});
+    if(!binding)return null;
+    const scoped={meta:{dataset,webId:'anon',$cache:false}};
+    const actor=asRecord(await ctx.call('ldp.resource.get',{resourceUri:actorUri,accept:JSON_LD,webId:'anon'},scoped));
+    if(!actor||!actorNamesKey(actor,actorUri,binding.publicKeyId))return null;
+    const key=asRecord(await ctx.call('keys.container.get',{resourceUri:binding.publicKeyId,accept:JSON_LD,webId:'anon'},scoped));
+    if(!key||!keyIsCurrent(key,actorUri,binding.publicKeyId)||secField(key,'secretKeyMultibase')!==undefined||
+      secField(key,'privateKeyPem')!==undefined||secField(key,'privateKey')!==undefined)return null;
+    const material=exactLiteral(secField(key,'publicKeyMultibase'));
+    if(!material||asRecord(await ctx.call('webacl.resource.hasRights',{resourceUri:binding.privateKeyId,rights:{read:true},webId:actorUri},
+      {meta:{dataset,webId:actorUri,$cache:false}}))?.read!==true)return null;
+    return {binding,material,publicFingerprint:createHash('sha256').update(material).digest('hex')};
+  }catch{return null;}
+}
+
+// Final immediately pre-transport observation, no repeated cryptographic
+// verification or private-key read, and no public material returned.
+export async function observeDisposableCurrentOwnerProofKey(
+  ctx:ProofContext,input:{actorUri:string;account:Account;baseUrl:unknown}
+){
+  const current=await readDisposableCurrentOwnerProofKey(ctx,input);
+  return current?{proofKey:current.binding.publicKeyId,publicFingerprint:current.publicFingerprint}:null;
+}
+
+// Disposable send qualification only. Input is the exact durable owner Add
+// from the scoped reader, never an ingress-supplied proof or accepted flag.
+export async function verifyDisposableCurrentStoredOwnerBundle(
+  ctx:ProofContext,{actorUri,account,baseUrl,storedAdd}:{actorUri:string;account:Account;baseUrl:unknown;storedAdd:RecordValue}
+):Promise<{proofKey:string;publicFingerprint:string;createDigest:string;addDigest:string}|null>{
+  try{
+    const initial=await readDisposableCurrentOwnerProofKey(ctx,{actorUri,account,baseUrl});
+    if(!initial)return null;
+    const {binding,material:publicMaterial,publicFingerprint}=initial;
+    const packages=cryptoPackages();
+    keyBytes(publicMaterial,packages.base58,[0xed,1],[32]);
+    const verifier=await packages.multi.from({'@context':MK,type:'Multikey',id:binding.publicKeyId,controller:actorUri,publicKeyMultibase:publicMaterial});
+    const inner=asRecord(storedAdd.object);
+    if(storedAdd.type!=='Add'||storedAdd.actor!==actorUri||!inner||inner.type!=='Create'||inner.actor!==actorUri)return null;
+    const digests:string[]=[];
+    for(const signed of [inner,storedAdd]){
+      const {proof:proofValue,...document}=structuredClone(signed),proof=asRecord(proofValue);
+      if(!proof||!isDeepStrictEqual(document['@context'],[ACTIVITYSTREAMS,DI])||
+        !isDeepStrictEqual(proof['@context'],document['@context'])||proof.type!=='DataIntegrityProof'||
+        proof.cryptosuite!=='eddsa-jcs-2022'||proof.verificationMethod!==binding.publicKeyId||
+        proof.proofPurpose!=='assertionMethod'||typeof proof.proofValue!=='string')return null;
+      const signature=decodeMultibase(proof.proofValue,packages.base58);
+      if(signature.length!==64)return null;
+      const suite=packages.createVerifyCryptosuite();
+      const data=await suite.createVerifyData({cryptosuite:suite,document,proof});
+      if(data.length!==64||!await verifier.verifier().verify({data,signature}))return null;
+      digests.push(Buffer.from(data.subarray(32)).toString('hex'));
+    }
+    if(!isDeepStrictEqual(await readDisposableCurrentOwnerProofKey(ctx,{actorUri,account,baseUrl}),initial))return null;
+    return {proofKey:binding.publicKeyId,publicFingerprint,createDigest:digests[0]!,addDigest:digests[1]!};
+  }catch{return null;}
 }

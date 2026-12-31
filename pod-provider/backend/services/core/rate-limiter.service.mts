@@ -117,7 +117,10 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.
   stories_post: { windowSec: 3_600, max: 60 }, // 60 stories / user / hour
   // Private feeds (services/custom-feeds.service.mts): each change writes one feed.
-  custom_feed_write: { windowSec: 3_600, max: 300 } // 300 feed changes / user / hour
+  custom_feed_write: { windowSec: 3_600, max: 300 }, // 300 feed changes / user / hour
+  // Accounts that move here (services/core/atproto-move-in.service.mts): a start asks servers of someone's choosing.
+  move_in_start: { windowSec: 3_600, max: 30 }, // 30 sign-ins at old servers started / address / hour
+  move_in_step: { windowSec: 3_600, max: 60 } // 60 steps of a move / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

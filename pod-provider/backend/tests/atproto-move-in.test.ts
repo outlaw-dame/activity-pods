@@ -104,14 +104,15 @@ async function harness({ binding = null, others = [] }: { binding?: Binding | nu
   const node = { name: 'atproto-repo', nodeID: 'here', metadata: { atprotoRepo: { shardId: '0', ranges: '00-ff' } } };
   const service = {
     ...AtprotoProvisioningService.methods,
-    settings: { ...AtprotoProvisioningService.settings, localPdsBaseUrl: '', handleDomain: 'pod.example' },
+    settings: { ...AtprotoProvisioningService.settings, localPdsBaseUrl: '', handleDomain: 'pod.example.com' },
     broker: { registry: { getServiceList: () => [node] } },
     logger: { info: jest.fn(), warn: jest.fn() }
   };
-  jest
-    .spyOn(globalThis, 'fetch')
-    .mockImplementation(async () => new Response(JSON.stringify(log), { status: 200 }));
-  const run = (action: 'prepareMoveIn' | 'completeMoveIn' | 'provisionForAccount', params: Record<string, unknown> = {}) =>
+  jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(log), { status: 200 }));
+  const run = (
+    action: 'prepareMoveIn' | 'completeMoveIn' | 'provisionForAccount',
+    params: Record<string, unknown> = {}
+  ) =>
     (AtprotoProvisioningService.actions[action].handler as (ctx: unknown) => Promise<unknown>).call(service, {
       params: { canonicalAccountId: WEB_ID, webId: WEB_ID, ...params },
       call
@@ -129,7 +130,7 @@ describe('preparing a move in', () => {
     const { did, run, called, current } = await harness();
     expect(await run('prepareMoveIn', { did, requestedHandle: 'alice' })).toEqual({
       did,
-      handle: 'alice.pod.example',
+      handle: 'alice.pod.example.com',
       atprotoPdsUrl: PDS,
       movingIn: true
     });
@@ -149,24 +150,26 @@ describe('preparing a move in', () => {
 
   test('keeps a handle on a domain of their own', async () => {
     const { did, run } = await harness();
-    expect(await run('prepareMoveIn', { did, keepHandle: 'alice.example.com', requestedHandle: 'alice' })).toMatchObject({
+    expect(
+      await run('prepareMoveIn', { did, keepHandle: 'alice.example.com', requestedHandle: 'alice' })
+    ).toMatchObject({
       handle: 'alice.example.com'
     });
   });
 
   test('refuses what belongs to someone else, and an account that has an identity', async () => {
     const taken = await harness();
-    const holder = { webId: 'https://pod.example/bob', atprotoDid: taken.did, atprotoHandle: 'bob.pod.example' };
+    const holder = { webId: 'https://pod.example/bob', atprotoDid: taken.did, atprotoHandle: 'bob.pod.example.com' };
     const sameDid = await harness({ others: [holder] });
     await expect(sameDid.run('prepareMoveIn', { did: taken.did })).rejects.toMatchObject({
       type: 'ATPROTO_DID_ALREADY_HOSTED'
     });
     const sameName = await harness({ others: [holder] });
-    await expect(
-      sameName.run('prepareMoveIn', { did: sameName.did, requestedHandle: 'bob' })
-    ).rejects.toMatchObject({ type: 'ATPROTO_HANDLE_TAKEN' });
+    await expect(sameName.run('prepareMoveIn', { did: sameName.did, requestedHandle: 'bob' })).rejects.toMatchObject({
+      type: 'ATPROTO_HANDLE_TAKEN'
+    });
     const active = await harness({
-      binding: { webId: WEB_ID, atprotoDid: taken.did, atprotoHandle: 'alice.pod.example', status: 'active' }
+      binding: { webId: WEB_ID, atprotoDid: taken.did, atprotoHandle: 'alice.pod.example.com', status: 'active' }
     });
     await expect(active.run('prepareMoveIn', { did: active.did })).rejects.toMatchObject({
       type: 'ATPROTO_IDENTITY_ALREADY_PROVISIONED'
@@ -200,8 +203,8 @@ describe('completing a move in', () => {
     expect(current()).toMatchObject({ status: 'moving-in' });
 
     await point(commit.did());
-    expect(await run('completeMoveIn')).toEqual({ did, handle: 'alice.pod.example', active: true });
-    expect(called('atproto-repo.activateRepo')).toEqual([{ did, handle: 'alice.pod.example' }]);
+    expect(await run('completeMoveIn')).toEqual({ did, handle: 'alice.pod.example.com', active: true });
+    expect(called('atproto-repo.activateRepo')).toEqual([{ did, handle: 'alice.pod.example.com' }]);
     expect(current()).toMatchObject({
       status: 'active',
       repoInitialized: true,

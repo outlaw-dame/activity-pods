@@ -262,9 +262,11 @@ Jetty shutdown configuration and termination grace before relying on same-volume
 The separate stock-image forced-outage proof retains the stopped target and its original volume, creates a distinct
 empty target, and rebuilds from the unchanged authoritative primary while primary traffic continues. If the mirror
 crashes or its journal is corrupt, keep it isolated, retain the original volume for investigation, and do not repair,
-truncate, or promote it in place. Stop the previous single mirror broker before replacing the target, since the
-distinct-store probe and synced-dataset state are process-local. Start a fresh broker against the distinct target,
-force a full mirror copy and independently compare all primary and target datasets (including deletions and new
+truncate, or promote it in place. Stop the previous single provider process before replacing the target: broker.stop() clears timers but does not
+await an active mirror sweep. The proof explicitly closes its fixture's sweep admission and awaits the real
+outstanding promises before replacing the target because it hosts several brokers in one process. The distinct-store
+probe and synced-dataset state are process-local. Start a fresh broker against the distinct target, force a full
+mirror copy and independently compare all primary and target datasets (including deletions and new
 datasets) before any rollback/promotion. Retain authority on the healthy primary until that qualification passes.
 
 - when the backend starts, it copies every Pod (and the `settings` dataset) to Oxigraph, two at a time, while

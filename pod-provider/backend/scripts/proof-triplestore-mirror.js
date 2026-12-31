@@ -170,6 +170,38 @@ const bootstrap = (broker, name) =>
     query: `INSERT DATA { GRAPH <${WEBACL}> { <urn:semapps:dataset-bootstrap:${name}> <urn:semapps:bootstrapAt> "x" } GRAPH <${MIRROR_GRAPH}> { <urn:semapps:dataset-bootstrap:${name}> <urn:semapps:bootstrapAt> "x" } }`
   });
 
+// The proof hosts multiple brokers in one Node process. Observe actual
+// scheduled sweep promises so the old broker cannot touch a new target after
+// its shutdown. No production mirror method or timer cadence is changed.
+const mirrorSweepDrains = new WeakMap();
+const trackMirrorSweeps = broker => {
+  const { mirror } = broker.getLocalService('triplestore');
+  const sweep = mirror.sweep;
+  const pending = new Set();
+  let closed = false;
+  let admissions = 0;
+  mirror.sweep = () => {
+    // A timer may fire while broker.stop() is still clearing timers.
+    // Do not admit another sweep after shutdown admission has closed.
+    if (closed) return Promise.resolve();
+    admissions += 1;
+    const task = sweep();
+    if (!pending.has(task)) {
+      pending.add(task);
+      const untrack = () => pending.delete(task);
+      task.then(untrack, untrack);
+    }
+    return task;
+  };
+  mirrorSweepDrains.set(broker, {
+    close() {
+      closed = true;
+      return [...pending];
+    },
+    status: () => ({ pending: pending.size, admissions })
+  });
+};
+
 const startBroker = async mirror => {
   const broker = new ServiceBroker({
     nodeID: `mirror-proof-${mirror ? 'on' : 'off'}`,
@@ -194,6 +226,7 @@ const startBroker = async mirror => {
         : null
     }
   });
+  if (mirror) trackMirrorSweeps(broker);
   await broker.start();
   return broker;
 };
@@ -456,6 +489,33 @@ const recoveryWrite = (broker, dataset, n) => broker.call('triplestore.update', 
 });
 
 
+/** Close fixture sweep admission, stop timers, and await all actual old sweep promises. */
+async function stopMirrorBrokerAndDrain(broker) {
+  // Capture the actual service before Moleculer removes it; the runtime
+  // stopped callback clears timers but does not await their active promises.
+  // Callers already await every explicitly submitted copy/write.
+  const { mirror } = broker.getLocalService('triplestore');
+  const drain = mirrorSweepDrains.get(broker);
+  assert(drain);
+  const active = drain.close();
+  const before = drain.status();
+  const started = Date.now();
+  await broker.stop();
+  // Each actual sweep awaits its coalesced copyAll work. No new sweep is
+  // admitted after close, and no fresh target starts until all settle.
+  await Promise.all(active);
+  const after = drain.status();
+  assert.equal(after.pending, 0);
+  assert.equal(after.admissions, before.admissions);
+  assert.equal(mirror.status().busyPods, 0, 'old mirror still holds dataset locks after drain');
+  const evidence = {
+    brokerStopped: true, sweepAdmissionClosed: true, pendingAtClose: active.length,
+    pendingAfterDrain: after.pending, busyPods: mirror.status().busyPods, ms: Date.now() - started
+  };
+  console.log(`mirror broker stopped and drained ${JSON.stringify(evidence)}`);
+  return evidence;
+}
+
 /** Exercise the stock image's real crash behavior separately, then rebuild a fresh target from authority. */
 async function proveForcedFusekiRebuild(priorNames) {
   const configured = await proofContainers();
@@ -513,7 +573,12 @@ async function proveForcedFusekiRebuild(priorNames) {
   await broker.call('triplestore.mirror.settle', { dataset: added });
   const failed = await broker.call('triplestore.mirror.status');
   assert(failed.writesFailed > 0, 'no mirror writes failed during forced outage');
-  await broker.stop();
+  // Exercise a real sweep against the stopped stock target; close admission
+  // synchronously before it can settle, then drain it before replacement.
+  // sweep() catches its actual storage error, preserving the normal semantics.
+  broker.getLocalService('triplestore').mirror.sweep();
+  const outageBrokerDrain = await stopMirrorBrokerAndDrain(broker);
+  assert(outageBrokerDrain.pendingAtClose >= 1, 'forced proof did not drain active sweep work');
 
   // Leave the original stopped container and bind directory intact. No recovery,
   // journal edits, or restart of the crash-killed target is attempted.
@@ -542,7 +607,7 @@ async function proveForcedFusekiRebuild(priorNames) {
   const recovered = await replacement.call('triplestore.mirror.status');
   assert.deepEqual(recovered.notSynced, []);
   assert.equal(recovered.readsDifferent, 0);
-  await replacement.stop();
+  const replacementBrokerDrain = await stopMirrorBrokerAndDrain(replacement);
 
   const final = await compareStores();
   assert.deepEqual(final.primaryList, [...priorNames.filter(name => name !== deleted), added].sort());
@@ -561,6 +626,7 @@ async function proveForcedFusekiRebuild(priorNames) {
   assert(fs.existsSync(ORIGINAL_MIRROR_VOLUME));
   return {
     stockPID1TermNotForwarded: true, actualSIGKILLExit: exitCode, oldVolumeQuarantined: true,
+    outageBrokerDrain, replacementBrokerDrain,
     primaryWritesAcknowledged: markers.length, writesFailedDuringOutage: failed.writesFailed,
     primaryUnchanged: true, untouchedDatasetUnchanged: true, newDatasetPresent: true, deletedDatasetAbsent: true,
     verification: final.verification
@@ -639,7 +705,7 @@ const main = async () => {
     await sleep(1000);
   }
   report.mirror = status;
-  await broker.stop();
+  report.mirrorBrokerDrain = await stopMirrorBrokerAndDrain(broker);
 
   // 4. Every Pod read back from both stores and compared, independently of the mirror's own checks
   const { primaryList, verification } = await compareStores();

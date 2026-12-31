@@ -918,7 +918,7 @@ describe('fediverse-move: outbound Move', () => {
   });
 
   test('status reports aliases, movedTo and the next allowed move', async () => {
-    // Within the time in which another move has to wait, whenever this runs.
+    // A move a day ago is still inside the 30-day cooldown, whatever today's date is.
     const lastMove = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const { service, ctx } = setup({ actor: localActor(ALICE, { alsoKnownAs: OLD }), lastMove });
     await expect(runAction(service, 'getStatus', ctx, {})).resolves.toEqual({

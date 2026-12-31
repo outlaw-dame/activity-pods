@@ -20,6 +20,14 @@ jest.mock('@semapps/ldp', () => ({
   getWebIdFromUri: (uri: string) => uri
 }));
 const { AppControlMiddleware } = require('../middlewares/app-control.mts');
+const jsonld = require('jsonld');
+const AS_CONTEXT_DOCUMENT = require('../config/context-as.json');
+const AS_CONTEXT_URL = 'https://www.w3.org/ns/activitystreams';
+// Proxy reads are checked through the real JSON-LD processor (limitProxyRead), with no network in tests.
+async function documentLoader(url: string) {
+  if (url === AS_CONTEXT_URL) return { contextUrl: null, documentUrl: url, document: AS_CONTEXT_DOCUMENT };
+  throw new Error(`No network in tests: ${url}`);
+}
 
 const baseUrl = 'https://provider.example/';
 const owner = baseUrl + 'alice';
@@ -33,7 +41,11 @@ const grant = {
 const FORBIDDEN = { code: 403 };
 
 type ServiceCall = [name: string, args: any];
-function context(params: Record<string, unknown>, stored: Record<string, unknown>, rights: string[] = ['apods:PostOutbox']) {
+function context(
+  params: Record<string, unknown>,
+  stored: Record<string, unknown>,
+  rights: string[] = ['apods:PostOutbox']
+) {
   return {
     meta: { webId: app } as Record<string, unknown>,
     params,
@@ -48,6 +60,9 @@ function context(params: Record<string, unknown>, stored: Record<string, unknown
       if (name === 'shape-trees.getShapeUri') return 'https://shapes.example/shape';
       if (name === 'shacl.getTypes') return [NOTE];
       if (name === 'jsonld.parser.expandTypes') return [].concat(args.types ?? []);
+      if (name === 'jsonld.context.get') return AS_CONTEXT_URL;
+      if (name === 'jsonld.parser.expand') return jsonld.expand(args.input, { documentLoader });
+      if (name === 'jsonld.parser.compact') return jsonld.compact(args.input, args.context, { documentLoader });
       throw Error('Unexpected service call ' + name);
     })
   };
@@ -159,8 +174,8 @@ describe('writes through the proxy', () => {
   test('still reads activities and actors', async () => {
     const next = jest.fn(async () => ({ type: AS + 'Follow' }));
     const ctx = context({ username: 'alice', id: 'https://remote.example/activities/1', method: 'get' }, stored);
-    await expect(middleware.localAction(next, { name: 'signature.proxy.api_query' })(ctx)).resolves.toEqual({
-      type: AS + 'Follow'
+    await expect(middleware.localAction(next, { name: 'signature.proxy.api_query' })(ctx)).resolves.toMatchObject({
+      type: 'Follow'
     });
   });
 });

@@ -386,7 +386,9 @@ describe('what is refused', () => {
     await here.store.use(did, handle =>
       handle.db.exec("CREATE TRIGGER fail BEFORE INSERT ON record BEGIN SELECT RAISE(ABORT, 'disk gone'); END")
     );
-    await expect(here.writer.importRepo({ did, car: pieces(car) })).rejects.toThrow('disk gone');
+    await expect(here.writer.importRepo({ did, car: pieces(car) })).rejects.toMatchObject({
+      message: 'disk gone'
+    });
     await expect(here.writer.activateRepo({ did })).rejects.toMatchObject({ code: 409 });
     expect(await here.writer.getImportState({ did })).toMatchObject({ repoCommit: null, indexedRecords: 0 });
     await here.store.use(did, handle => handle.db.exec('DROP TRIGGER fail'));

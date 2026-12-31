@@ -30,7 +30,7 @@ import { verifySignature } from '@atproto/crypto';
 import type { Keypair } from '@atproto/crypto';
 import { decode, encode } from '@atproto/lex-cbor';
 import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
-import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
+import { cidForCbor, enumBlobRefs, getBlobCid, getBlobCidString, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
 import { def, getRecords, Repo, signCommit, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
 import { readRepoStar, readSpaceMetaStar, writeRepoStar, writeSpaceMetaStar } from '@atproto/space';
@@ -707,11 +707,9 @@ export class RepoWriter {
               data: source.data,
               rev,
               time,
-              blobCids: record => {
-                const blobs = new Set<string>();
-                collectBlobCids(record, blobs);
-                return blobs;
-              }
+              // Records from Bluesky's first months name their pictures the old way ({cid, mimeType}), or with no size.
+              blobCids: record =>
+                Array.from(enumBlobRefs(record, { allowLegacy: true, strict: false }), blob => getBlobCidString(blob))
             });
             db.transaction(() => {
               this.insertBlocks(db, commit.blocks, rev);
@@ -778,6 +776,8 @@ export class RepoWriter {
         this.assertImportable(did);
         if (!head) throw repoError('The repository has not been imported yet', 409, 'RepoNotFound');
         const data = parseCid(head.dataCid);
+        // Left behind when the process stopped during an import.
+        dropStaging(db);
         // The key may have been read before the move: ask for it again.
         this.forgetKey(did);
         const rev = this.nextRev(head.rev);

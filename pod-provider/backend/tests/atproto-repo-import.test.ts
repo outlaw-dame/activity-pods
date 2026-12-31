@@ -216,6 +216,25 @@ describe('taking a repository in', () => {
     expect(await here.writer.verifyRepo({ did })).toMatchObject({ complete: true, records: 1202 });
   });
 
+  test('pictures of old records count too, whichever way they are named', async () => {
+    const { did, old, here } = await moving();
+    const legacy = { cid: PICTURE, mimeType: 'image/jpeg' };
+    const unsized = { $type: 'blob', ref: { $link: PICTURE }, mimeType: 'image/jpeg', size: -1 };
+    await old.writer.applyWrites({
+      did,
+      writes: [
+        { action: 'delete', collection: POST, rkey: 'second' },
+        post('aaa-old', 'From 2023', { embed: { images: [{ image: legacy }] } }),
+        post('bbb-old', 'No size', { embed: { images: [{ image: unsized }] } })
+      ]
+    });
+    await here.writer.importRepo({ did, car: pieces(await exportCar(old, did)) });
+    const named = await here.store.use(did, handle =>
+      handle.db.prepare('SELECT record_uri FROM record_blob ORDER BY record_uri').all()
+    );
+    expect(named).toEqual(['aaa-old', 'bbb-old'].map(rkey => ({ record_uri: `at://${did}/${POST}/${rkey}` })));
+  });
+
   test('importing again brings what changed at the old server meanwhile', async () => {
     const { did, old, here } = await moving();
     const first = await here.writer.importRepo({ did, car: pieces(await exportCar(old, did)) });

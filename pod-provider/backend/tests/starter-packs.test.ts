@@ -2792,6 +2792,7 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
 
   test('a pack asked for by its page is shown under its own address', async () => {
     const page = 'https://bsky.app/starter-pack/birder.example/3kabcdefghijk';
+    const short = 'https://go.bsky.app/aB3xYz';
     const apPage = 'https://mastodon.example/@a/collections/7';
     const ap = (uri: string) => ({
       state: 'found',
@@ -2799,11 +2800,12 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     });
     const h = harness({
       dids: { [DAN]: BSKY2 },
-      remotePacks: { [page]: atPack([BSKY2]), [apPage]: ap(AP_PACK), 'https://evil.example/x': ap(`${ALICE}/data/x`) }
+      remotePacks: { [page]: atPack([BSKY2]), [short]: atPack([BSKY2]), [apPage]: ap(AP_PACK), 'https://evil.example/x': ap(`${ALICE}/data/x`) }
     });
     const view = (await h.run('viewPack', DAN, { uri: page })).data;
     expect(view.uri).toBe(AT_PACK);
     expect(view.viewer).toEqual({ isCurator: false, isMember: true });
+    expect((await h.run('viewPack', DAN, { uri: short })).data.uri).toBe(AT_PACK);
     expect((await h.run('viewPack', DAN, { uri: apPage })).data.uri).toBe(AP_PACK);
     await expect(h.run('viewPack', DAN, { uri: 'https://evil.example/x' })).rejects.toMatchObject({ code: 404 });
   });

@@ -29,7 +29,7 @@ export class OldServerPace {
   private readonly inAWindow: number;
 
   constructor({
-    now = Date.now,
+    now = () => Date.now(),
     wait = ms =>
       new Promise<void>(resolve => {
         setTimeout(resolve, ms);

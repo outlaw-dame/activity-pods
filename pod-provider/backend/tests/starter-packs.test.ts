@@ -698,7 +698,8 @@ function harness({
       }
       if (!String(url).endsWith('/internal/discovery/consent')) throw new Error(`unexpected fetch ${url}`);
       if (consentDown) return { ok: false, status: 503, json: async () => ({}) };
-      const { accounts } = JSON.parse(init.body);
+      const { accounts, allowHiddenFromLoggedOut } = JSON.parse(init.body);
+      expect(allowHiddenFromLoggedOut).toBe(true);
       consentAsked.push(...accounts);
       return {
         ok: true,

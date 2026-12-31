@@ -3143,7 +3143,8 @@ export const StarterPacksService = {
 
     /**
      * Whether accounts elsewhere asked to be found, from the sidecar's discovery consent check (the one
-     * suggestions use): true, or the reason it said no ("unreadable" when it could not be checked just now).
+     * suggestions use, except that hiding from logged-out viewers on Bluesky is no reason): true, or the reason it
+     * said no ("unreadable" when it could not be checked just now).
      * When the sidecar cannot be asked at all, nothing is added (503).
      */
     async checkConsent(this: Self, actorUris: string[]) {
@@ -3165,7 +3166,10 @@ export const StarterPacksService = {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${consentSidecarToken}` },
           body: JSON.stringify({
-            accounts: actorUris.map(uri => (isAtprotoMember(uri) ? { did: uri } : { actorUri: uri }))
+            accounts: actorUris.map(uri => (isAtprotoMember(uri) ? { did: uri } : { actorUri: uri })),
+            // Bluesky's "hide from logged-out viewers" is about who sees the account, not about packs: as there,
+            // such an account can be added. No-search tags still keep it out.
+            allowHiddenFromLoggedOut: true
           }),
           signal: AbortSignal.timeout(consentTimeoutMs)
         });

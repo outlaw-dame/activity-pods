@@ -157,6 +157,37 @@ describe('Mastodon-style actor key presentation', () => {
     }
   });
 
+  test('ActivityStreams presentation lists the Ed25519 key with the one type Multikey (FEP-521a)', () => {
+    const key = {
+      id: `${ACTOR}/data/ed25519`,
+      type: ['urn:ed25519-key', 'sec:Multikey', 'sec:VerificationMethod'],
+      controller: ACTOR,
+      owner: ACTOR,
+      publicKeyMultibase: 'z6MkgKvKzzgZ5Jj7YWxASxTnLDFfqUM8d2KVfg4CCzGRJUt6'
+    };
+    const presented = presentActivityStreamsActor(actor({ '@context': ['https://a.example'], assertionMethod: key }));
+    expect(presented.assertionMethod).toEqual([{ ...key, type: 'Multikey' }]);
+    expect(presented['@context']).toEqual([
+      'https://a.example',
+      'https://w3id.org/security/v1',
+      { Multikey: 'https://w3id.org/security#Multikey' }
+    ]);
+    // Already in that form: left alone, and so is its context.
+    const again = presentActivityStreamsActor(presented);
+    expect(again.assertionMethod).toBe(presented.assertionMethod);
+    expect(again['@context']).toBe(presented['@context']);
+    // A link or another kind of key keeps its form, in a list.
+    const link = presentActivityStreamsActor(actor({ '@context': ['https://a.example'], assertionMethod: key.id }));
+    expect(link.assertionMethod).toEqual([key.id]);
+    expect(link['@context']).toEqual(['https://a.example', 'https://w3id.org/security/v1']);
+    const other = { id: `${ACTOR}#other`, type: ['sec:JsonWebKey'] };
+    expect(presentActivityStreamsActor(actor({ assertionMethod: [other, key] })).assertionMethod).toEqual([
+      other,
+      { ...key, type: 'Multikey' }
+    ]);
+    expect(presentActivityStreamsActor(actor())).not.toHaveProperty('assertionMethod');
+  });
+
   test('ActivityStreams presentation needs exactly one actor type', () => {
     expect(presentActivityStreamsActor(actor({ type: ['as:Person', 'foaf:Person'] })).type).toBe('Person');
     const twoTypes = actor({ type: ['Person', 'Service'] });

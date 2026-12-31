@@ -246,7 +246,7 @@ jobs:
           set -euo pipefail
           docker run --detach --rm --name paper-pds-dpop-redis \
             --publish 127.0.0.1:6398:6379 \
-            valkey/valkey:9.1.5-alpine valkey-server \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc valkey-server \
             --save '' --appendonly no --maxmemory 32mb --maxmemory-policy noeviction
           ready=false
           for attempt in $(seq 1 30); do
@@ -288,6 +288,60 @@ jobs:
           SEMAPPS_AVAILABLE_LOCALES: en
           SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
         run: node scripts/proof-provider-pds-oauth.js
+
+      - name: Qualify actual Bull delayed job recovery and exponential retry on Valkey
+        run: |
+          set -euo pipefail
+          timeout 45s node <<'NODE'
+          const assert = require('node:assert/strict');
+          const Bull = require('bull');
+          const queueName = 'valkey-patch-proof';
+          const url = 'redis://127.0.0.1:6398/12';
+          const prefix = 'valkey-patch-proof-' + process.pid;
+          const options = {prefix};
+          (async () => {
+            let producer = new Bull(queueName, url, options);
+            let worker;
+            try {
+              await producer.isReady();
+              const original = await producer.add({synthetic: 'stable-payload'}, {
+                delay: 3000, attempts: 3, backoff: {type: 'exponential', delay: 1000}
+              });
+              const notBefore = original.timestamp + original.delay;
+              const id = original.id;
+              await producer.close();
+              producer = undefined;
+              worker = new Bull(queueName, url, options);
+              await worker.isReady();
+              const recovered = await worker.getJob(id);
+              assert(recovered, 'persisted delayed job missing after reopening worker');
+              assert.equal(await recovered.getState(), 'delayed');
+              const attempts = [];
+              await worker.process(async job => {
+                assert.equal(job.id, id);
+                assert.deepEqual(job.data, {synthetic: 'stable-payload'});
+                attempts.push(Date.now());
+                if (attempts.length < 3) throw new Error('disposable transient failure');
+                return 'processed-on-third-attempt';
+              });
+              assert.equal(await recovered.finished(), 'processed-on-third-attempt');
+              assert.equal(attempts.length, 3);
+              assert(attempts[0] >= notBefore - 50, 'delayed job delivered early');
+              const retryDelays = [attempts[1] - attempts[0], attempts[2] - attempts[1]];
+              assert(retryDelays[0] >= 900 && retryDelays[1] >= 1900, 'backoff too early');
+              assert.equal(await recovered.getState(), 'completed');
+              const counts = await worker.getJobCounts();
+              assert.equal(counts.waiting, 0);
+              assert.equal(counts.active, 0);
+              assert.equal(counts.delayed, 0);
+              assert.equal(counts.failed, 0);
+              console.log(JSON.stringify({bull: require('bull/package.json').version, attempts: attempts.length, retryDelays, counts}));
+            } finally {
+              if (producer) await producer.close();
+              if (worker) await worker.close();
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
 
       - name: Remove disposable Redis DPoP test container
         if: always()

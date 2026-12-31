@@ -76,6 +76,10 @@ interface ReconcilerContext<P = unknown> {
   params: P;
   call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
 }
+type ReconciliationRunResult =
+  | (AccountResult & { accountsScanned: number; nextAccountOffset: number; nextAccountCursor: string | null })
+  | { skipped: true; reason: string };
+
 /** The reconciliation counters getStats answers. */
 interface ReconciliationStats {
   runs: number;
@@ -86,6 +90,9 @@ interface ReconciliationStats {
   accountOffset: number;
   accountCursor: string | null;
   distributedLockSkips: number;
+  leaseRenewals: number;
+  leaseLosses: number;
+  interruptedRuns: number;
   lastRunStartedAt: string | null;
   lastRunCompletedAt: string | null;
   lastError: string | null;
@@ -116,12 +123,17 @@ interface ActivityPubDeliveryReconcilerServiceThis {
   reconciliationStartTimer: ReturnType<typeof setTimeout> | null;
   reconciliationRedis: Redis | null;
   reconciliationRunning: boolean;
+  reconciliationStopping: boolean;
+  reconciliationTask: Promise<ReconciliationRunResult> | null;
+  reconciliationStopTask: Promise<void> | null;
   reconciliationStats: ReconciliationStats;
   loadBlindRecipientSnapshot: (activity: Activity) => Promise<BlindSnapshot | null>;
   acquireDistributedLease: () => Promise<string | null>;
+  renewDistributedLease: (token: string) => Promise<boolean>;
+  runReconciliation: (ctx: ReconcilerContext) => Promise<ReconciliationRunResult>;
   releaseDistributedLease: (token: string | null) => Promise<boolean>;
   getAccountCursor: () => Promise<string | null>;
-  setAccountCursor: (cursor: string | null) => Promise<void>;
+  setAccountCursor: (cursor: string | null, token: string) => Promise<boolean>;
   listAccountPage: (
     ctx: ReconcilerContext,
     options: { cursor: string | null; limit: unknown }
@@ -168,7 +180,7 @@ interface ActivityPubDeliveryReconcilerServiceThis {
     remoteDeliveryTargetSnapshot?: Map<unknown, unknown> | null,
     localDeliveryTargetSnapshot?: Map<unknown, unknown> | null
   ) => Promise<unknown>;
-  reconcileAccount: (ctx: ReconcilerContext, account: LocalAccount) => Promise<AccountResult>;
+  reconcileAccount: (ctx: ReconcilerContext, account: LocalAccount, canContinue?: () => boolean) => Promise<AccountResult>;
 }
 
 // config/config.js is still CommonJS.
@@ -276,6 +288,86 @@ function isSenderFollowersCollection(recipientUri: unknown, actorUri: unknown) {
   );
 }
 
+/** Keep the existing lease TTL policy, using a finite integral millisecond value. */
+const reconciliationLeaseTtl = (intervalMs: unknown): number => {
+  const interval = Number(intervalMs);
+  return Math.min(
+    Number.MAX_SAFE_INTEGER,
+    Math.max(120000, Number.isFinite(interval) && interval > 0 ? Math.ceil(interval * 2) : 120000)
+  );
+};
+
+/**
+ * One non-overlapping heartbeat per successful run, not a second queue or
+ * delivery authority. A failed/late renewal closes local admission. Cursor
+ * persistence separately checks the actual Valkey token atomically.
+ */
+function createLeaseGuard(service: ActivityPubDeliveryReconcilerServiceThis, token: string, acquiredStartedAt: number) {
+  const ttl = reconciliationLeaseTtl(service.settings.intervalMs);
+  const renewAfter = Math.min(Math.floor(ttl / 3), 2147483647);
+  let deadline = acquiredStartedAt + ttl;
+  let lost = false;
+  let closed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending: Promise<void> | null = null;
+
+  const lose = (reason: string) => {
+    if (lost) return;
+    lost = true;
+    service.reconciliationStats.leaseLosses += 1;
+    service.logger.warn('ActivityPub reconciliation lease lost', { reason });
+  };
+
+  const ownsLease = () => {
+    if (!lost && performance.now() >= deadline) lose('local lease deadline elapsed');
+    return !lost;
+  };
+
+  const schedule = () => {
+    if (closed || lost) return;
+    timer = setTimeout(() => {
+      timer = null;
+      // Do not revive a locally expired guard after a long event-loop stall.
+      const started = performance.now();
+      if (!ownsLease()) return;
+      pending = (async () => {
+        try {
+          const renewed = await service.renewDistributedLease(token);
+          if (!renewed) {
+            lose('renewal ownership mismatch');
+            return;
+          }
+          // The remote TTL starts before the response arrives. Use the
+          // earlier local request time as a conservative monotonic deadline.
+          deadline = started + ttl;
+          service.reconciliationStats.leaseRenewals += 1;
+          ownsLease();
+        } catch {
+          // Redis unavailability is not permission to continue checkpointing.
+          lose('renewal failed');
+        } finally {
+          pending = null;
+          schedule();
+        }
+      })();
+    }, renewAfter);
+    timer.unref?.();
+  };
+  schedule();
+
+  return {
+    ownsLease,
+    lose,
+    canContinue: () => !service.reconciliationStopping && ownsLease(),
+    async close() {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      if (pending) await pending;
+    }
+  };
+}
+
 export const ActivityPubDeliveryReconcilerService = {
   name: 'activitypub-delivery-reconciler',
 
@@ -310,6 +402,9 @@ export const ActivityPubDeliveryReconcilerService = {
     this.reconciliationStartTimer = null;
     this.reconciliationRedis = null;
     this.reconciliationRunning = false;
+    this.reconciliationStopping = false;
+    this.reconciliationTask = null;
+    this.reconciliationStopTask = null;
     this.reconciliationStats = {
       runs: 0,
       accountsScanned: 0,
@@ -319,6 +414,9 @@ export const ActivityPubDeliveryReconcilerService = {
       accountOffset: 0,
       accountCursor: null,
       distributedLockSkips: 0,
+      leaseRenewals: 0,
+      leaseLosses: 0,
+      interruptedRuns: 0,
       lastRunStartedAt: null,
       lastRunCompletedAt: null,
       lastError: null
@@ -327,6 +425,8 @@ export const ActivityPubDeliveryReconcilerService = {
 
   async started(this: ActivityPubDeliveryReconcilerServiceThis) {
     if (!this.settings.enabled) return;
+    this.reconciliationStopping = false;
+    this.reconciliationStopTask = null;
     if (typeof this.settings.baseUri !== 'string' || this.settings.baseUri.length === 0) {
       throw new Error('ActivityPub delivery reconciliation requires a configured provider base URI');
     }
@@ -362,15 +462,25 @@ export const ActivityPubDeliveryReconcilerService = {
     this.reconciliationTimer = setInterval(run, intervalMs);
   },
 
-  async stopped(this: ActivityPubDeliveryReconcilerServiceThis) {
+  stopped(this: ActivityPubDeliveryReconcilerServiceThis) {
+    // PM2's process-tree signal and launcher forwarding may both reach the
+    // broker. All stop invocations must share one drain and connection close.
+    if (this.reconciliationStopTask) return this.reconciliationStopTask;
+    // Close new run/work admission before clearing timers. Keep the existing
+    // Redis client and token until every admitted account worker has settled.
+    this.reconciliationStopping = true;
     if (this.reconciliationStartTimer) clearTimeout(this.reconciliationStartTimer);
     if (this.reconciliationTimer) clearInterval(this.reconciliationTimer);
     this.reconciliationStartTimer = null;
     this.reconciliationTimer = null;
-    if (this.reconciliationRedis) {
-      await this.reconciliationRedis.quit().catch(() => this.reconciliationRedis!.disconnect());
+    const stopping = (async () => {
+      if (this.reconciliationTask) await this.reconciliationTask.catch(() => undefined);
+      const redis = this.reconciliationRedis;
       this.reconciliationRedis = null;
-    }
+      if (redis) await redis.quit().catch(() => redis.disconnect());
+    })();
+    this.reconciliationStopTask = stopping;
+    return stopping;
   },
 
   actions: {
@@ -403,68 +513,135 @@ export const ActivityPubDeliveryReconcilerService = {
     run: {
       async handler(this: ActivityPubDeliveryReconcilerServiceThis, ctx: ReconcilerContext) {
         if (!this.settings.enabled) return { skipped: true, reason: 'external delivery disabled' };
+        if (this.reconciliationStopping) return { skipped: true, reason: 'reconciliation stopping' };
         if (this.reconciliationRunning) return { skipped: true, reason: 'reconciliation already running' };
 
-        const leaseToken = await this.acquireDistributedLease();
+        // Serialize even the asynchronous lease-acquisition phase locally.
+        this.reconciliationRunning = true;
+        const task = this.runReconciliation(ctx);
+        this.reconciliationTask = task;
+        try {
+          return await task;
+        } finally {
+          this.reconciliationTask = null;
+          this.reconciliationRunning = false;
+        }
+      }
+    },
+
+    getStats: {
+      handler(this: ActivityPubDeliveryReconcilerServiceThis) {
+        return { ...this.reconciliationStats, running: this.reconciliationRunning, stopping: this.reconciliationStopping };
+      }
+    }
+  },
+
+  methods: {
+    blindSnapshotIdentity,
+
+    async runReconciliation(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext
+    ): Promise<ReconciliationRunResult> {
+      let leaseToken: string | null = null;
+      let guard: ReturnType<typeof createLeaseGuard> | null = null;
+      const acquisitionStarted = performance.now();
+      try {
+        leaseToken = await this.acquireDistributedLease();
         if (!leaseToken) {
           this.reconciliationStats.distributedLockSkips += 1;
           return { skipped: true, reason: 'reconciliation active on another provider process' };
         }
 
-        this.reconciliationRunning = true;
+        const activeGuard = createLeaseGuard(this, leaseToken, acquisitionStarted);
+        guard = activeGuard;
         this.reconciliationStats.runs += 1;
         this.reconciliationStats.lastRunStartedAt = new Date().toISOString();
         this.reconciliationStats.lastError = null;
 
-        try {
-          const batchSize = Math.max(1, Math.min(5000, Math.floor(Number(this.settings.accountBatchSize) || 500)));
-          let cursor = await this.getAccountCursor();
-          let page = await this.listAccountPage(ctx, { cursor, limit: batchSize });
+        const interrupt = (): ReconciliationRunResult => {
+          if (!activeGuard.ownsLease()) throw new Error('ActivityPub reconciliation lease lost before cursor checkpoint');
+          this.reconciliationStats.interruptedRuns += 1;
+          return { skipped: true, reason: 'reconciliation stopping before cursor checkpoint' };
+        };
+        if (!activeGuard.canContinue()) return interrupt();
 
-          if (page.accounts.length === 0 && cursor) {
-            cursor = null;
-            page = await this.listAccountPage(ctx, { cursor: null, limit: batchSize });
+        const batchSize = Math.max(1, Math.min(5000, Math.floor(Number(this.settings.accountBatchSize) || 500)));
+        let cursor = await this.getAccountCursor();
+        if (!activeGuard.canContinue()) return interrupt();
+        let page = await this.listAccountPage(ctx, { cursor, limit: batchSize });
+
+        if (!activeGuard.canContinue()) return interrupt();
+        if (page.accounts.length === 0 && cursor) {
+          cursor = null;
+          page = await this.listAccountPage(ctx, { cursor: null, limit: batchSize });
+        }
+
+        // Don't let a rejected mapper release the lease while other admitted
+        // workers are still running. Stop admitting new work, settle every
+        // worker, then propagate the unexpected failure.
+        let workAborted = false;
+        let workError: unknown;
+        const canContinue = () => !workAborted && activeGuard.canContinue();
+        const activeAccounts = page.accounts;
+        const results = await mapWithConcurrency(
+          activeAccounts,
+          Math.max(1, Math.floor(Number(this.settings.concurrency) || 4)),
+          async account => {
+            if (!canContinue()) return null;
+            try {
+              return await this.reconcileAccount(ctx, account, canContinue);
+            } catch (error) {
+              if (!workAborted) workError = error;
+              workAborted = true;
+              return null;
+            }
           }
+        );
+        if (workAborted) throw workError instanceof Error ? workError : new Error('Unexpected reconciliation worker failure');
+        if (!activeGuard.canContinue()) return interrupt();
 
-          const activeAccounts = page.accounts;
-          const results = await mapWithConcurrency(
-            activeAccounts,
-            Math.max(1, Math.floor(Number(this.settings.concurrency) || 4)),
-            account => this.reconcileAccount(ctx, account)
-          );
+        const summary = results.reduce<AccountResult & { accountsScanned: number }>(
+          (acc, result) =>
+            result
+              ? {
+                  accountsScanned: acc.accountsScanned + 1,
+                  activitiesScanned: acc.activitiesScanned + result.activitiesScanned,
+                  handoffsRequeued: acc.handoffsRequeued + result.handoffsRequeued,
+                  failures: acc.failures + result.failures
+                }
+              : acc,
+          { accountsScanned: 0, activitiesScanned: 0, handoffsRequeued: 0, failures: 0 }
+        );
 
-          const summary = results.reduce<AccountResult & { accountsScanned: number }>(
-            (acc, result) => ({
-              accountsScanned: acc.accountsScanned + 1,
-              activitiesScanned: acc.activitiesScanned + result.activitiesScanned,
-              handoffsRequeued: acc.handoffsRequeued + result.handoffsRequeued,
-              failures: acc.failures + result.failures
-            }),
-            { accountsScanned: 0, activitiesScanned: 0, handoffsRequeued: 0, failures: 0 }
-          );
+        const nextCursor = activeAccounts.length < batchSize ? null : page.nextCursor;
+        // No stale owner can advance or delete the successor's checkpoint,
+        // even if its local heartbeat has not observed lease loss yet.
+        if (!(await this.setAccountCursor(nextCursor, leaseToken))) {
+          activeGuard.lose('cursor ownership mismatch');
+          throw new Error('ActivityPub reconciliation lease lost before cursor checkpoint');
+        }
 
-          const nextCursor = activeAccounts.length < batchSize ? null : page.nextCursor;
-          await this.setAccountCursor(nextCursor);
+        this.reconciliationStats.accountsScanned += summary.accountsScanned;
+        this.reconciliationStats.activitiesScanned += summary.activitiesScanned;
+        this.reconciliationStats.handoffsRequeued += summary.handoffsRequeued;
+        this.reconciliationStats.failures += summary.failures;
+        this.reconciliationStats.accountOffset = 0;
+        this.reconciliationStats.accountCursor = nextCursor;
+        this.reconciliationStats.lastRunCompletedAt = new Date().toISOString();
 
-          this.reconciliationStats.accountsScanned += summary.accountsScanned;
-          this.reconciliationStats.activitiesScanned += summary.activitiesScanned;
-          this.reconciliationStats.handoffsRequeued += summary.handoffsRequeued;
-          this.reconciliationStats.failures += summary.failures;
-          this.reconciliationStats.accountOffset = 0;
-          this.reconciliationStats.accountCursor = nextCursor;
-          this.reconciliationStats.lastRunCompletedAt = new Date().toISOString();
-
-          this.logger.info('ActivityPub delivery reconciliation completed', {
-            ...summary,
-            nextAccountCursor: nextCursor
-          });
-          return { ...summary, nextAccountOffset: 0, nextAccountCursor: nextCursor };
-        } catch (error) {
-          this.reconciliationStats.failures += 1;
-          this.reconciliationStats.lastError = (error as Error).message;
-          throw error;
-        } finally {
-          this.reconciliationRunning = false;
+        this.logger.info('ActivityPub delivery reconciliation completed', {
+          ...summary,
+          nextAccountCursor: nextCursor
+        });
+        return { ...summary, nextAccountOffset: 0, nextAccountCursor: nextCursor };
+      } catch (error) {
+        this.reconciliationStats.failures += 1;
+        this.reconciliationStats.lastError = (error as Error).message;
+        throw error;
+      } finally {
+        if (guard) await guard.close();
+        if (leaseToken) {
           await this.releaseDistributedLease(leaseToken).catch((error: Error) => {
             this.logger.error('Failed to release ActivityPub reconciliation lease', { error: error.message });
           });
@@ -472,15 +649,6 @@ export const ActivityPubDeliveryReconcilerService = {
       }
     },
 
-    getStats: {
-      handler(this: ActivityPubDeliveryReconcilerServiceThis) {
-        return { ...this.reconciliationStats, running: this.reconciliationRunning };
-      }
-    }
-  },
-
-  methods: {
-    blindSnapshotIdentity,
 
     async loadBlindRecipientSnapshot(this: ActivityPubDeliveryReconcilerServiceThis, activity: Activity) {
       if (!this.reconciliationRedis) return null;
@@ -503,9 +671,21 @@ export const ActivityPubDeliveryReconcilerService = {
     async acquireDistributedLease(this: ActivityPubDeliveryReconcilerServiceThis) {
       if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
       const token = crypto.randomUUID();
-      const ttlMs = Math.max(120000, Number(this.settings.intervalMs) * 2 || 120000);
+      const ttlMs = reconciliationLeaseTtl(this.settings.intervalMs);
       const result = await this.reconciliationRedis.set(this.settings.reconciliationLockKey, token, 'PX', ttlMs, 'NX');
       return result === 'OK' ? token : null;
+    },
+
+    async renewDistributedLease(this: ActivityPubDeliveryReconcilerServiceThis, token: string) {
+      if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
+      const result = await this.reconciliationRedis.eval(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+        1,
+        this.settings.reconciliationLockKey,
+        token,
+        reconciliationLeaseTtl(this.settings.intervalMs)
+      );
+      return result === 1;
     },
 
     async releaseDistributedLease(this: ActivityPubDeliveryReconcilerServiceThis, token: string | null) {
@@ -525,13 +705,18 @@ export const ActivityPubDeliveryReconcilerService = {
       return typeof raw === 'string' && raw.length > 0 ? raw : null;
     },
 
-    async setAccountCursor(this: ActivityPubDeliveryReconcilerServiceThis, cursor: string | null) {
+    async setAccountCursor(this: ActivityPubDeliveryReconcilerServiceThis, cursor: string | null, token: string) {
       if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
-      if (!cursor) {
-        await this.reconciliationRedis.del(this.settings.accountCursorKey);
-        return;
-      }
-      await this.reconciliationRedis.set(this.settings.accountCursorKey, cursor);
+      const result = await this.reconciliationRedis.eval(
+        "if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end; if ARGV[2] == '1' then redis.call('del', KEYS[2]) else redis.call('set', KEYS[2], ARGV[3]) end; return 1",
+        2,
+        this.settings.reconciliationLockKey,
+        this.settings.accountCursorKey,
+        token,
+        cursor ? '0' : '1',
+        cursor || ''
+      );
+      return result === 1;
     },
 
     async listAccountPage(
@@ -935,7 +1120,8 @@ export const ActivityPubDeliveryReconcilerService = {
     async reconcileAccount(
       this: ActivityPubDeliveryReconcilerServiceThis,
       ctx: ReconcilerContext,
-      account: LocalAccount
+      account: LocalAccount,
+      canContinue: () => boolean = () => true
     ) {
       const dataset = account.username;
       let activitiesScanned = 0;
@@ -943,6 +1129,7 @@ export const ActivityPubDeliveryReconcilerService = {
       let failures = 0;
 
       try {
+        if (!canContinue()) return { activitiesScanned, handoffsRequeued, failures };
         const outboxUri = await this.resolveLocalOutboxUri(ctx, account.webId, dataset);
 
         const cutoffMs = Date.now() - Math.max(60000, Number(this.settings.lookbackMs) || 900000);
@@ -954,7 +1141,7 @@ export const ActivityPubDeliveryReconcilerService = {
         let activityCursor: ActivityCursor | null = null;
         let reachedCutoff = false;
 
-        while (!reachedCutoff) {
+        while (!reachedCutoff && canContinue()) {
           const { rows: page, nextCursor } = await this.listOutboxActivityPage(ctx, {
             outboxUri,
             dataset,
@@ -965,6 +1152,7 @@ export const ActivityPubDeliveryReconcilerService = {
           if (page.length === 0) break;
 
           for (const row of page) {
+            if (!canContinue()) break;
             const activityUri = row?.activityUri?.value;
             if (typeof activityUri !== 'string' || activityUri.length === 0) continue;
             activitiesScanned += 1;
@@ -975,6 +1163,7 @@ export const ActivityPubDeliveryReconcilerService = {
                 { resourceUri: activityUri, webId: 'system' },
                 { meta: { dataset } }
               );
+              if (!canContinue()) break;
               const publishedMs = Date.parse((activity?.published || row?.published?.value || '') as string);
               if (!Number.isFinite(publishedMs) || publishedMs < cutoffMs) {
                 reachedCutoff = true;
@@ -989,6 +1178,7 @@ export const ActivityPubDeliveryReconcilerService = {
                 remoteDeliveryTargetSnapshot,
                 localDeliveryTargetSnapshot
               );
+              if (!canContinue()) break;
               if (!deliveryPlan) continue;
 
               await ctx.call('activitypub.outbox.enqueueDeliveryHandoff', { deliveryPlan });
@@ -1003,7 +1193,7 @@ export const ActivityPubDeliveryReconcilerService = {
             }
           }
 
-          if (reachedCutoff || page.length < pageSize) break;
+          if (!canContinue() || reachedCutoff || page.length < pageSize) break;
           if (
             !nextCursor ||
             (activityCursor &&

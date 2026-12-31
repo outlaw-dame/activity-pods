@@ -2204,6 +2204,10 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     expect(h.store.get(itemUri)).toMatchObject({ featureState: 'revoked' });
     expect(h.store.get(itemUri).featureAuthorization).toBeUndefined();
     expect(h.anon.has(itemUri)).toBe(false);
+    // Their server hears of it too: it may follow nobody here, and was sent the pack when they agreed.
+    await settle();
+    expect(of(h, 'Update').at(-1)!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+    expect(JSON.stringify(of(h, 'Update').at(-1)!.object)).not.toContain(REMOTE);
     // The account deleted: a pending place is revoked too.
     const second = await remotePack(h);
     await h.receive({ type: 'Delete', actor: REMOTE, object: REMOTE }, ALICE);
@@ -2216,6 +2220,23 @@ describe('starter packs over ActivityPub (FEP-7aa9)', () => {
     await h.receive({ type: 'Block', actor: REMOTE, object: ALICE }, ALICE);
     await settle();
     expect(h.itemOf(packUri, REMOTE)).toBeUndefined();
+  });
+
+  test('a block takes an accepted account elsewhere out, and its server is told the pack changed', async () => {
+    const docs: Record<string, unknown> = {};
+    const h = harness({ federation: true, remote: docs });
+    const { packUri, requestId } = await remotePack(h);
+    docs[AUTH] = authorization(packUri);
+    await h.receive({ type: 'Accept', actor: REMOTE, object: requestId, result: AUTH }, ALICE);
+    await settle();
+    const before = of(h, 'Update').length;
+    expect(await h.run('removeBlockedAccount', 'system', { curatorUri: ALICE, actorUri: REMOTE })).toEqual({
+      removed: 1
+    });
+    await settle();
+    expect(of(h, 'Update').length).toBe(before + 1);
+    expect(of(h, 'Update').at(-1)!.to).toEqual([`${ALICE}/followers`, REMOTE]);
+    expect(JSON.stringify(of(h, 'Update').at(-1)!.object)).not.toContain(REMOTE);
   });
 
   test('a FeatureRequest from elsewhere: automatic accepts, manual waits for the member, a block rejects', async () => {

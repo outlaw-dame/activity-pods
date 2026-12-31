@@ -3288,7 +3288,8 @@ export const StarterPacksService = {
             if (removed.length > 0) {
               removedCount += removed.length;
               const anyAccepted = removed.some(member => member.state === 'accepted');
-              this.emitChanged(ctx, curatorUri, packUri, 'members', anyAccepted ? 'update' : null);
+              const tell = this.accountsElsewhere(removed);
+              this.emitChanged(ctx, curatorUri, packUri, 'members', anyAccepted ? 'update' : null, tell);
             }
           });
         } catch (error) {
@@ -4115,6 +4116,7 @@ export const StarterPacksService = {
         if (!member || !ACTIVE_STATES.has(member.state)) return false;
         if (onlyAuthorization && !sameIri(member.featureAuthorization, onlyAuthorization)) return false;
         const wasAccepted = member.state === 'accepted';
+        const tell = this.accountsElsewhere([member]);
         member.state = 'revoked';
         member.featureAuthorization = null;
         member.updatedAt = new Date().toISOString();
@@ -4127,7 +4129,7 @@ export const StarterPacksService = {
             })
           );
         }
-        this.emitChanged(ctx, curatorUri, packUri, 'member-answer', wasAccepted ? 'update' : null);
+        this.emitChanged(ctx, curatorUri, packUri, 'member-answer', wasAccepted ? 'update' : null, tell);
         return true;
       });
     },

@@ -12,7 +12,8 @@
  *    changing a feed at once each keep their change and nobody passes the limit.
  *
  *  - A feed's own picture and banner are image files the owner put on the Pod. They stay private: only the owner gets
- *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind. One that a feed no longer has is deleted, unless
+ *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind. While the feed is published (publishedAs), anyone
+ *    may read them, as they see them with the feed; its rules stay private here. One that a feed no longer has is deleted, unless
  *    something else on the Pod names the file.
  *
  * Which posts a feed has is worked out by the app that shows it, from the rules.
@@ -31,6 +32,7 @@ import {
   FEEDS_SERVICE,
   FEED_ON_HOME,
   FEED_PICTURES,
+  FEED_PUBLISHED_AS,
   FEED_RULES,
   FEED_TYPE,
   FeedInputError,
@@ -62,6 +64,8 @@ export const LOCK_PREFIX = 'apods:custom-feeds-lock:';
 
 type JsonObject = Record<string, unknown>;
 type SparqlRow = Record<string, { value?: string } | undefined>;
+/** A stored feed whose rules can't be read, as the list names it. */
+type UnreadableFeed = Pick<CustomFeed, 'uri' | 'name' | 'publishedAs'> & { id: string };
 interface CallOpts {
   meta?: Record<string, unknown>;
 }
@@ -88,15 +92,24 @@ interface Methods {
   lockRedis(): Promise<LockRedis>;
   withOwnerLock<T>(owner: string, task: () => Promise<T>): Promise<T>;
   containerUriOf(ctx: FeedsContext, owner: string): Promise<string>;
-  readFeeds(ctx: FeedsContext, owner: string): Promise<CustomFeed[]>;
+  readFeeds(ctx: FeedsContext, owner: string, unreadable?: UnreadableFeed[]): Promise<CustomFeed[]>;
   pictureFile(ctx: FeedsContext, owner: string, url: string): Promise<{ path: string; mimeType: string } | null>;
   dropPictures(ctx: FeedsContext, owner: string, old: CustomFeed, now?: CustomFeed): Promise<void>;
   checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
+  usedElsewhere(ctx: FeedsContext, owner: string, url: string, feedUri: string): Promise<boolean>;
+  checkRecord(ctx: FeedsContext, owner: string, id: unknown, publishedAs: string): Promise<void>;
+  saveShown(ctx: FeedsContext, owner: string, feed: CustomFeed, save: () => Promise<unknown>): Promise<void>;
+  closePicture(ctx: FeedsContext, owner: string, url: string): Promise<void>;
+  hidePictures(ctx: FeedsContext, owner: string, feed: CustomFeed): Promise<void>;
   ownFeed(ctx: FeedsContext, owner: string, id: unknown): Promise<CustomFeed>;
   tellTags(ctx: FeedsContext, owner: string, before: CustomFeed[], after: CustomFeed[]): Promise<void>;
 }
 type Self = FeedsThis & Methods;
 
+const notThisFeed = () =>
+  new MoleculerError("publishedAs must be this feed's own record in your ATProto repo", 400, 'VALIDATION_ERROR', {
+    field: 'publishedAs'
+  });
 const notFound = () => new MoleculerError('This feed does not exist', 404, 'NOT_FOUND');
 const valueOf = (row: SparqlRow, name: string): string => row[name]?.value ?? '';
 
@@ -145,8 +158,10 @@ export const CustomFeedsService = {
 
     listMine: {
       async handler(this: Self, ctx: FeedsContext) {
-        const feeds = await this.readFeeds(ctx, this.requireOwner(ctx));
-        return { data: { max: this.settings.maxFeedsPerOwner, feeds: feeds.map(feedView) } };
+        // A feed whose rules can't be read is named all the same: an app would take one that is missing for deleted.
+        const unreadable: UnreadableFeed[] = [];
+        const feeds = await this.readFeeds(ctx, this.requireOwner(ctx), unreadable);
+        return { data: { max: this.settings.maxFeedsPerOwner, feeds: [...feeds.map(feedView), ...unreadable] } };
       }
     },
 
@@ -180,6 +195,8 @@ export const CustomFeedsService = {
       async handler(this: Self, ctx: FeedsContext) {
         const owner = this.requireOwner(ctx);
         const fields = this.fieldsFrom(ctx.params, owner, false) as FeedFields;
+        // Its record is named after the feed, which has no name for it yet.
+        if (fields.publishedAs) throw notThisFeed();
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
         return this.withOwnerLock(owner, async () => {
           // In the lock: another change could delete the file between this look and the save.
@@ -226,18 +243,22 @@ export const CustomFeedsService = {
         const { id, ...changes } = ctx.params;
         const fields = this.fieldsFrom(changes, owner, true);
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
+        if (fields.publishedAs) await this.checkRecord(ctx, owner, id, fields.publishedAs);
         return this.withOwnerLock(owner, async () => {
           // In the lock: another change could delete the file between this look and the save.
           await this.checkPictures(ctx, owner, fields);
           const feeds = await this.readFeeds(ctx, owner);
           const old = await this.ownFeed(ctx, owner, id);
           const feed: CustomFeed = { ...old, ...fields, updatedAt: new Date().toISOString() };
-          await ctx.call(
-            'ldp.resource.put',
-            { resource: feedToResource(feed), contentType: MIME_TYPES.JSON, webId: 'system' },
-            this.systemOpts(owner)
+          await this.saveShown(ctx, owner, feed, () =>
+            ctx.call(
+              'ldp.resource.put',
+              { resource: feedToResource(feed), contentType: MIME_TYPES.JSON, webId: 'system' },
+              this.systemOpts(owner)
+            )
           );
           await this.dropPictures(ctx, owner, old, feed);
+          if (old.publishedAs && !feed.publishedAs) await this.hidePictures(ctx, owner, feed);
           await this.tellTags(
             ctx,
             owner,
@@ -312,6 +333,16 @@ export const CustomFeedsService = {
       }
     },
 
+    /** A feed is published as a record of its own, in its owner's ATProto repo: never as another feed, or someone else's. */
+    async checkRecord(this: Self, ctx: FeedsContext, owner: string, id: unknown, publishedAs: string) {
+      const binding = await ctx.call<{ atprotoDid?: unknown } | null>('identitybindings.getByCanonicalAccountId', {
+        canonicalAccountId: owner
+      });
+      if (!binding?.atprotoDid || publishedAs !== `at://${binding.atprotoDid}/app.bsky.feed.generator/${id}`) {
+        throw notThisFeed();
+      }
+    },
+
     /** An image file on the owner's Pod, on this server's disk; null for anything else. */
     async pictureFile(this: Self, ctx: FeedsContext, owner: string, url: string) {
       const file = await ctx
@@ -355,21 +386,83 @@ export const CustomFeedsService = {
       for (const url of new Set([old.avatar, old.banner])) {
         if (!url || url === now?.avatar || url === now?.banner) continue;
         try {
-          const usedElsewhere = await ctx.call<unknown>(
-            'triplestore.query',
-            {
-              query: fileUsedElsewhereQuery(url, old.uri!),
-              accept: MIME_TYPES.JSON,
-              dataset: getDatasetFromUri(owner),
-              webId: 'system'
-            },
-            opts
-          );
-          if (usedElsewhere === false) {
+          if (!(await this.usedElsewhere(ctx, owner, url, old.uri!))) {
             await ctx.call('ldp.resource.delete', { resourceUri: validateOwnFile(url, owner), webId: 'system' }, opts);
           }
         } catch (error) {
           this.logger.warn('[custom-feeds] an old picture stays on the Pod', { error: (error as Error).message });
+        }
+      }
+    },
+
+    /** Whether anything on the Pod but this feed names the file. An answer that isn't a plain no counts as a yes. */
+    async usedElsewhere(this: Self, ctx: FeedsContext, owner: string, url: string, feedUri: string) {
+      const answer = await ctx.call<unknown>(
+        'triplestore.query',
+        {
+          query: fileUsedElsewhereQuery(url, feedUri),
+          accept: MIME_TYPES.JSON,
+          dataset: getDatasetFromUri(owner),
+          webId: 'system'
+        },
+        this.systemOpts(owner)
+      );
+      return answer !== false;
+    },
+
+    /**
+     * Saves a feed. A published one's pictures can be read by anyone, first, so that they are there with it. When that
+     * or the save fails, the ones opened here are closed again: nobody was told of a feed that they belong to.
+     */
+    async saveShown(this: Self, ctx: FeedsContext, owner: string, feed: CustomFeed, save: () => Promise<unknown>) {
+      const opened: string[] = [];
+      const opts = this.systemOpts(owner);
+      try {
+        for (const picture of feed.publishedAs ? new Set([feed.avatar, feed.banner]) : []) {
+          if (!picture) continue;
+          const resourceUri = validateOwnFile(picture, owner);
+          const rights = await ctx.call<{ read?: unknown } | null>(
+            'webacl.resource.hasRights',
+            { resourceUri, rights: { read: true }, webId: 'anon' },
+            opts
+          );
+          if (rights?.read === true) continue;
+          // Noted before the call: one that fails may have opened it all the same.
+          opened.push(resourceUri);
+          await ctx.call(
+            'webacl.resource.addRights',
+            { resourceUri, additionalRights: { anon: { read: true } }, webId: 'system' },
+            opts
+          );
+        }
+        await save();
+      } catch (error) {
+        for (const url of opened) await this.closePicture(ctx, owner, url);
+        throw error;
+      }
+    },
+
+    /** Never fails the change it is part of. */
+    async closePicture(this: Self, ctx: FeedsContext, owner: string, url: string) {
+      try {
+        await ctx.call(
+          'webacl.resource.removeRights',
+          { resourceUri: validateOwnFile(url, owner), rights: { anon: { read: true } }, webId: 'system' },
+          this.systemOpts(owner)
+        );
+      } catch (error) {
+        this.logger.warn('[custom-feeds] a picture can still be read by anyone', { error: (error as Error).message });
+      }
+    },
+
+    /** After a feed stops being published: private again, but not a file that something else shows. Never fails the change. */
+    async hidePictures(this: Self, ctx: FeedsContext, owner: string, feed: CustomFeed) {
+      for (const url of new Set([feed.avatar, feed.banner])) {
+        if (!url) continue;
+        try {
+          if (!(await this.usedElsewhere(ctx, owner, url, feed.uri!))) await this.closePicture(ctx, owner, url);
+        } catch (error) {
+          this.logger.warn('[custom-feeds] a picture can still be read by anyone', { error: (error as Error).message });
         }
       }
     },
@@ -406,13 +499,13 @@ export const CustomFeedsService = {
     },
 
     /** This person's feeds, oldest first, in one query: those directly in their feeds container. */
-    async readFeeds(this: Self, ctx: FeedsContext, owner: string) {
+    async readFeeds(this: Self, ctx: FeedsContext, owner: string, unreadable: UnreadableFeed[] = []) {
       const containerUri = await this.containerUriOf(ctx, owner);
       const rows = await ctx.call<SparqlRow[]>(
         'triplestore.query',
         {
           query: `# custom-feeds:list
-            SELECT ?feed ?name ?summary ?rules ?onHome ?icon ?image ?published ?updated WHERE {
+            SELECT ?feed ?name ?summary ?rules ?onHome ?icon ?image ?as ?published ?updated WHERE {
               ?feed a <${FEED_TYPE}> ;
                 <${AS}name> ?name ;
                 <${FEED_RULES}> ?rules ;
@@ -421,6 +514,7 @@ export const CustomFeedsService = {
               OPTIONAL { ?feed <${FEED_ON_HOME}> ?onHome . }
               OPTIONAL { ?feed <${AS}icon> ?icon . }
               OPTIONAL { ?feed <${AS}image> ?image . }
+              OPTIONAL { ?feed <${FEED_PUBLISHED_AS}> ?as . }
               OPTIONAL { ?feed <${AS}updated> ?updated . }
               FILTER(STRSTARTS(STR(?feed), ${JSON.stringify(containerUri)}))
             }`,
@@ -437,6 +531,10 @@ export const CustomFeedsService = {
         const rules = rulesFromText(valueOf(row, 'rules'));
         if (!rules) {
           this.logger.warn('[custom-feeds] a feed has rules that cannot be read', { uri });
+          const id = uri.slice(containerUri.length);
+          if (!unreadable.some(feed => feed.id === id)) {
+            unreadable.push({ id, uri, name: valueOf(row, 'name'), publishedAs: valueOf(row, 'as') || null });
+          }
           continue;
         }
         const createdAt = valueOf(row, 'published');
@@ -448,6 +546,7 @@ export const CustomFeedsService = {
           onHome: valueOf(row, 'onHome') === 'true',
           avatar: valueOf(row, 'icon') || null,
           banner: valueOf(row, 'image') || null,
+          publishedAs: valueOf(row, 'as') || null,
           ...rules,
           createdAt,
           updatedAt: valueOf(row, 'updated') || createdAt

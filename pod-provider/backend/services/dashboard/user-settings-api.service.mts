@@ -780,6 +780,7 @@ const OWN_FEED_FIELDS = [
   'onHome',
   'avatar',
   'banner',
+  'publishedAs',
   'include',
   'exclude',
   'together',

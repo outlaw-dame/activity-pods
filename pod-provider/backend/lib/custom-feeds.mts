@@ -3,7 +3,8 @@
  * is services/custom-feeds.service.mts.
  *
  * A feed is one small private resource of type apods:CustomFeed in <pod>/data/custom-feeds/: its name, description,
- * whether it is a tab on Home, its picture and banner when it has its own (files on the same Pod), its dates, and its
+ * whether it is a tab on Home, its picture and banner when it has its own (files on the same Pod), its dates, the address
+ * of its ATProto record once it is published (apods:publishedAs; the record is written by the app), and its
  * rules as one JSON text (apods:feedRules). The rules are read and
  * changed as a whole and nothing else in the Pod points into them, so they are not written as triples of their own.
  *
@@ -36,6 +37,7 @@ export const FEEDS_PATH = '/custom-feeds';
 export const FEED_TYPE = `${APODS}CustomFeed`;
 export const FEED_RULES = `${APODS}feedRules`;
 export const FEED_ON_HOME = `${APODS}feedOnHome`;
+export const FEED_PUBLISHED_AS = `${APODS}publishedAs`;
 
 export const RULES_VERSION = 1;
 export const FEEDS_MAX = 20;
@@ -89,6 +91,8 @@ export interface FeedFields extends FeedRules {
   /** Pictures of its own: the addresses of image files on the owner's Pod. Without an avatar, an app makes one. */
   avatar: string | null;
   banner: string | null;
+  /** The at:// address of its app.bsky.feed.generator record when everyone may see the feed; null while only its maker may. */
+  publishedAs: string | null;
 }
 
 export interface CustomFeed extends FeedFields {
@@ -108,7 +112,13 @@ export class FeedInputError extends Error {
 
 export const customFeedContext = (): [string, JsonObject] => [
   AS_CONTEXT,
-  { apods: APODS, CustomFeed: 'apods:CustomFeed', feedRules: 'apods:feedRules', feedOnHome: 'apods:feedOnHome' }
+  {
+    apods: APODS,
+    CustomFeed: 'apods:CustomFeed',
+    feedRules: 'apods:feedRules',
+    feedOnHome: 'apods:feedOnHome',
+    publishedAs: 'apods:publishedAs'
+  }
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -220,7 +230,20 @@ function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigi
 export const FEED_PICTURES = ['avatar', 'banner'] as const;
 export type FeedPictureKind = (typeof FEED_PICTURES)[number];
 
-const FIELDS = ['name', 'description', 'onHome', ...FEED_PICTURES, 'include', 'exclude', 'together', 'order'] as const;
+const FIELDS = [
+  'name',
+  'description',
+  'onHome',
+  ...FEED_PICTURES,
+  'publishedAs',
+  'include',
+  'exclude',
+  'together',
+  'order'
+] as const;
+
+const FEED_RECORD =
+  /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/app\.bsky\.feed\.generator\/[A-Za-z0-9._:~-]{1,512}$/;
 
 /**
  * The fields of a new feed (name and what goes in are required), or with `partial` the ones a change gives. Unknown
@@ -263,6 +286,13 @@ export function prepareFeed(
     }
     feed[kind] = value;
   }
+  if (!partial || given('publishedAs')) {
+    const value = data.publishedAs ?? null;
+    if (value !== null && (typeof value !== 'string' || !FEED_RECORD.test(value))) {
+      throw new FeedInputError('publishedAs', 'publishedAs must be the at:// address of a feed record');
+    }
+    feed.publishedAs = value;
+  }
   if (!partial || given('include')) {
     feed.include = normalizeEntries(data.include, 'include', localOrigin);
     if (feed.include.length === 0) throw new FeedInputError('include', 'a feed needs something that goes in');
@@ -301,6 +331,7 @@ export function feedToResource(feed: CustomFeed): JsonObject {
     feedOnHome: feed.onHome,
     ...(feed.avatar ? { icon: feed.avatar } : {}),
     ...(feed.banner ? { image: feed.banner } : {}),
+    ...(feed.publishedAs ? { publishedAs: feed.publishedAs } : {}),
     feedRules: JSON.stringify({
       version: RULES_VERSION,
       include: feed.include,
@@ -339,8 +370,8 @@ export function rulesFromText(text: unknown): FeedRules | null {
 
 /** A feed as the API answers it. */
 export function feedView(feed: CustomFeed) {
-  const { uri, name, description, onHome, avatar, banner, include, exclude, together, order, createdAt, updatedAt } =
-    feed;
+  const { uri, name, description, onHome, avatar, banner, publishedAs, ...rest } = feed;
+  const { include, exclude, together, order, createdAt, updatedAt } = rest;
   return {
     id: (uri || '').split('/').pop() || '',
     uri,
@@ -349,6 +380,7 @@ export function feedView(feed: CustomFeed) {
     onHome,
     avatar,
     banner,
+    publishedAs,
     include,
     exclude,
     together,

@@ -1163,6 +1163,8 @@ export interface StarterPackView {
   feeds: string[];
   /** False when the origin could not check every member just now. */
   complete: boolean;
+  /** Given for a pack here: false for one that only its curator can see. */
+  discoverable?: boolean;
 }
 
 /** The longest pack address taken: the sidecar takes no more either. */
@@ -1290,6 +1292,7 @@ export function viewFromLocalPack(pack: StarterPack, members: readonly StarterPa
     memberCount: accepted.length,
     members: accepted.map(member => ({ id: member.actorUri, featuredAt: member.addedAt || null })),
     feeds: [...pack.feeds],
-    complete: true
+    complete: true,
+    discoverable: pack.discoverable
   };
 }

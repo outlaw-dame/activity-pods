@@ -2621,6 +2621,8 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
 
     const hidden = await h.run('createPack', ALICE, { name: 'Q', discoverable: false });
     await expect(h.run('viewPack', DAN, { uri: hidden.data.uri })).rejects.toMatchObject({ code: 404 });
+    expect(view.discoverable).toBe(true);
+    expect((await h.run('viewPack', ALICE, { uri: hidden.data.uri })).data.discoverable).toBe(false);
     expect((await h.run('viewPack', ALICE, { uri: hidden.data.uri })).data.viewer).toEqual({
       isCurator: true,
       isMember: true

@@ -343,6 +343,19 @@ describe('reads through the proxy', () => {
     await expect(read(JSON.parse(JSON.stringify(doc))).promise).resolves.toEqual(doc);
   });
 
+  test('keeps an expanded node a node reference when it is reduced', async () => {
+    const result = await read({
+      '@type': [CREATE],
+      [AS + 'object']: [{ '@id': 'https://remote.example/i/1', '@type': [IMAGE], [AS + 'url']: 'private.png' }],
+      [AS + 'target']: [{ '@id': 'https://remote.example/x', [AS + 'content']: 'private' }]
+    }).promise;
+    expect(result).toEqual({
+      '@type': [CREATE],
+      [AS + 'object']: [{ '@id': 'https://remote.example/i/1' }],
+      [AS + 'target']: [{ '@id': 'https://remote.example/x' }]
+    });
+  });
+
   test('refuses an answer too large to check', async () => {
     const orderedItems = Array.from({ length: 2001 }, (_, i) => ({ type: NOTE, id: 'n' + i }));
     await expect(read({ type: PAGE, orderedItems }).promise).rejects.toMatchObject(FORBIDDEN);

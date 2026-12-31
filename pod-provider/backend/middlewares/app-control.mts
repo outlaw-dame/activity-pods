@@ -335,14 +335,21 @@ const limitProxyRead = async (ctx: AppControlContext, result: unknown, allowedTy
     // app may read (DEFAULT_ALLOWED_TYPES) never open the content they are mixed with.
     return { allowed: types.some(t => !FRAME_TYPES.has(t) && allowedTypes.includes(t)), walk };
   };
-  const asReference = (node: JsonRecord): unknown => (isBareReference(node) ? node : nodeId(node));
+  // A node reduced to a reference keeps its form: an expanded node ({ '@id' }) stays a node reference, since a full-IRI
+  // property has no @id coercion; a compacted one becomes its id, which the ActivityStreams context reads as one.
+  const toReference = (node: JsonRecord): unknown => {
+    const id = nodeId(node);
+    if (id === undefined) return undefined;
+    return typeof node['@id'] === 'string' && node['@id'] === id ? { '@id': id } : id;
+  };
+  const asReference = (node: JsonRecord): unknown => (isBareReference(node) ? node : toReference(node));
 
   /** One embedded node: kept (and walked if it frames content), or reduced to a reference, or undefined. */
   const limitNode = async (node: JsonRecord, scope: Scope, depth: number): Promise<unknown> => {
     if (depth >= MAX_PROXY_READ_DEPTH || nodeTypes(node).length === 0) return asReference(node);
     const nodeScope = scopeOf(node, scope);
     const { allowed, walk } = await classify(node, nodeScope);
-    if (!allowed) return nodeId(node);
+    if (!allowed) return toReference(node);
     if (walk) await walkFrame(node, nodeScope, depth + 1);
     return node;
   };

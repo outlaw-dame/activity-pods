@@ -36,7 +36,7 @@ interface Context { call: (action: string, params: Record<string, unknown>, opti
 interface Identity { dataset: string; owner: string; root: string; create: string; history: string; scopeId: string; receiptId: string; addId: string }
 interface RdfTerm { termType: string; value: string; language?: string; datatype?: RdfTerm }
 interface RdfQuad { subject: RdfTerm; predicate: RdfTerm; object: RdfTerm; graph: RdfTerm }
-interface Binding { type?: unknown; termType?: unknown; value?: unknown; datatype?: unknown; language?: unknown }
+interface Binding { type?: unknown; termType?: unknown; value?: unknown; datatype?: unknown; language?: unknown; 'xml:lang'?: unknown }
 interface Row { p?: Binding; o?: Binding; epoch?: Binding }
 interface Receipt {
   epoch: string; digest: string; proofDigest: string; proofKey: string; attempt: string;
@@ -104,10 +104,13 @@ function bindingKind(entry: Binding | undefined, kind: 'uri' | 'literal'): boole
   if (kind === 'uri') return (entry.type === undefined || entry.type === 'uri') &&
     (entry.termType === undefined || entry.termType === 'NamedNode');
   if ((entry.type !== undefined && !['literal', 'typed-literal'].includes(String(entry.type))) ||
-      (entry.termType !== undefined && entry.termType !== 'Literal') || entry.language) return false;
+      (entry.termType !== undefined && entry.termType !== 'Literal') || entry.language || entry['xml:lang'] !== undefined) return false;
   const datatype = typeof entry.datatype === 'string' ? entry.datatype :
     (entry.datatype as { value?: unknown } | undefined)?.value;
-  return datatype === XSD + 'string';
+  // SPARQL Results JSON may omit datatype for a plain string literal.
+  // A language-tagged literal or a non-string explicit datatype is never an epoch/receipt field.
+  return datatype === XSD + 'string' ||
+    (entry.type === 'literal' && entry.termType === undefined && entry.datatype === undefined);
 }
 function receiptValue(rows: Row[], name: string, expectedType: 'uri' | 'literal'): string | null {
   const matches = rows.filter(row => bindingKind(row.p, 'uri') && row.p?.value === name);

@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 12
     services:
       redis:
-        image: valkey/valkey:9.1.4-alpine
+        image: valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc
         ports:
           - 6379:6379
     steps:
@@ -42,7 +42,7 @@ jobs:
           npm install --prefix /tmp/oidc-redis-grants \
             --ignore-scripts --no-audit --no-fund --no-save \
             ioredis@5.4.2 node-fetch@2.7.0 lodash@4.17.21
-      - name: Exercise atomic grants on disposable Redis 8.2 with four workers
+      - name: Exercise atomic grants on disposable Valkey 9.1.5 with four workers
         env:
           NODE_PATH: /tmp/oidc-redis-grants/node_modules
           NODE_ENV: test

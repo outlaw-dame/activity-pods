@@ -182,6 +182,44 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
   assert.equal(replay.createDigest, a.createDigest);
   assert.equal(receiptAttempts, beforeReplayWrites, 'ordinary persisted duplicate needs no write');
   display('subsequent exact Create retry reads existing receipt without another write');
+  // Exercise the real store through a valid alternative SPARQL JSON encoding:
+  // systems may return a plain xsd:string with no explicit datatype field.
+  // Keep actual persisted values and query outcomes, altering only wire shape.
+  const alternate = (mode: 'plain' | 'language' | 'typed') => context(broker, async (action, params, run) => {
+    assert.ok(run);
+    const value = await run();
+    if (action !== 'triplestore.query' || typeof params?.query !== 'string' ||
+        !params.query.includes(GRAPH) || !Array.isArray(value)) return value;
+    return value.map(row => {
+      if (!row || typeof row !== 'object') return row;
+      const rewrite = (entry: unknown) => {
+        if (!entry || typeof entry !== 'object' || !('value' in entry) ||
+            typeof entry.value !== 'string') return entry;
+        const binding = entry as Resource;
+        if (binding.type !== 'literal' && binding.type !== 'typed-literal' && binding.termType !== 'Literal') return entry;
+        if (mode === 'language') return { type: 'literal', value: binding.value, 'xml:lang': 'en' };
+        if (mode === 'typed') return { type: 'literal', value: binding.value, datatype: 'http://www.w3.org/2001/XMLSchema#integer' };
+        return { type: 'literal', value: binding.value };
+      };
+      return { ...row, ...('epoch' in row ? { epoch: rewrite(row.epoch) } : {}),
+        ...('o' in row ? { o: rewrite(row.o) } : {}) };
+    });
+  });
+  const readAlternate = (mode: 'plain' | 'language' | 'typed') =>
+    read.call(signer as unknown as ThisParameterType<typeof read>, alternate(mode), actorUri, rootUri, activityUri);
+  const qualifyAlternate = (mode: 'plain' | 'language' | 'typed') =>
+    write.call(signer as unknown as ThisParameterType<typeof write>, alternate(mode), actorUri, rootUri, activityUri);
+  const plain = await qualifyAlternate('plain');
+  assert.ok(plain.ok && plain.status === 'existing' && plain.createDigest === a.createDigest);
+  assert.deepEqual(await readAlternate('plain'), { receiptId: ids.receiptId, addId: ids.addId,
+    createDigest: a.createDigest, scopeStillEnabled: true });
+  assert.deepEqual(await qualifyAlternate('language'), { ok: false, error: 'NOT_OPTED_IN', retryable: false });
+  assert.deepEqual(await qualifyAlternate('typed'), { ok: false, error: 'NOT_OPTED_IN', retryable: false });
+  assert.equal(await readAlternate('language'), null);
+  assert.equal(await readAlternate('typed'), null);
+  assert.equal((await receiptRows()).length, 13, 'alternate encodings never mutate immutable receipt');
+  display('plain SPARQL JSON literals accepted; language and non-string data type bindings denied');
+
   await insert(changedCreate);
   await refuse('same canonical Create ID with changed signed document conflicts without overwrite', 'CONFLICT', 1, 0);
   await remove(changedCreate);
@@ -212,12 +250,15 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
   const lifecycle = { ...ctx, meta: { webId: actorUri, dataset: 'wrong-caller-dataset' } };
   const scopeInput = { rootUri, activityUri };
   const enable = { ...scopeInput, operation: 'enable' as const, expectedEpoch: null };
+  const lifecycleSecretReads = privateReads, beforeUnauthorizedWrites = receiptAttempts;
   for (const invalid of [
     { ...ctx, meta: { webId: 'anon' } },
     { ...ctx, meta: { webId: actorUri + '/foreign' } },
     { ...ctx, meta: { webId: actorUri, impersonatedUser: actorUri } }
   ]) assert.deepEqual(await mutateOwnerRootAdmissionEpoch(invalid, enable, baseUrl),
     { ok: false, error: 'NOT_AUTHORIZED' });
+  assert.equal(receiptAttempts, beforeUnauthorizedWrites, 'unauthorized mutation never reaches the store write');
+  assert.equal(privateReads, lifecycleSecretReads);
   display('native direct-owner lifecycle refuses anonymous, foreign and impersonated app principals');
   await withdrawAcl();
   assert.equal((await mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl)).ok, false);
@@ -227,11 +268,13 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
   const lifecycleTimer = setTimeout(() => releaseLifecycle?.(), 10000);
   beforeCommit = async () => { lifecycleEntered += 1; if (lifecycleEntered === 2) releaseLifecycle?.(); await lifecycleGate; };
   let enabled;
+  loseResponse = true;
   try {
     enabled = await Promise.all([mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl),
       mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl)]);
   } finally { clearTimeout(lifecycleTimer); beforeCommit = undefined; }
   assert.equal(lifecycleEntered, 2, 'both independently reach the owner epoch conditional update');
+  assert.equal(loseResponse, false, 'owner epoch write acknowledgement was lost after actual store execution');
   assert.equal(enabled.filter(x => x.ok).length, 1);
   const current = enabled.find(x => x.ok);
   assert.ok(current?.ok && current.status === 'enabled');
@@ -251,6 +294,7 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
     { ...removeCurrent, expectedEpoch: fresh.epoch }, baseUrl)).ok, true);
   assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), null);
   assert.equal((await receiptRows()).length, 13, 'lifecycle does not rewrite historical receipt');
+  assert.equal(privateReads, lifecycleSecretReads, 'owner lifecycle never reads a signing key');
   await writeFile(expectedFile(), JSON.stringify({ digest: a.createDigest, epochs: [current.epoch, fresh.epoch] }), { mode: 0o600 });
   display('native lifecycle concurrent enable selects one epoch; withdrawal survives privacy change; stale retry never withdraws new epoch');
 }

@@ -146,6 +146,62 @@ jobs:
           if docker run --rm --network none -e REACT_APP_CONFIG_URL=javascript:alert pod-frontend-candidate:proof true; then exit 1; fi
           if docker run --rm --network none -e REACT_APP_CONFIG_URL= pod-frontend-candidate:proof true; then exit 1; fi
 
+      - name: Verify fixed backend and supervisor packages on the actual runtime image
+        run: |
+          set -euo pipefail
+          timeout 30s docker run --rm -i --network none --entrypoint node pod-backend-candidate:proof - <<'NODE'
+          const assert = require('node:assert/strict');
+          const { once } = require('node:events');
+          const { createRequire } = require('node:module');
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          // Inspect the exact APK installed database used by the scanner, not
+          // a package-description command whose output differs across APK versions.
+          const nl = String.fromCharCode(10);
+          const cr = String.fromCharCode(13);
+          const records = fs.readFileSync('/lib/apk/db/installed','utf8').replaceAll(cr,'').split(nl + nl).map(record=>record.split(nl));
+          const sqlite = records.filter(record=>record.includes('P:sqlite-libs'));
+          assert.equal(sqlite.length,1);
+          const version = sqlite[0].find(line=>line.startsWith('V:'))?.slice(2);
+          const order = execFileSync('apk',['version','-t',version,'3.54.1-r2'],{encoding:'utf8'}).trim();
+          assert(['=','>'].includes(order),'sqlite-libs fixed minimum not installed: '+version);
+          console.log('sqlite-libs='+version);
+          const pm2 = createRequire('/opt/pod-supervisor/node_modules/pm2/package.json');
+          const api = createRequire('/opt/pod-supervisor/node_modules/@pm2/js-api/package.json');
+          async function smoke(label, req) {
+            const Ws = req('ws');
+            const version = req('ws/package.json').version;
+            assert.equal(version, '8.23.4');
+            const server = new Ws.Server({host:'127.0.0.1',port:0});
+            let client;
+            try {
+              await once(server,'listening');
+              server.on('connection', socket => socket.on('message', bytes => socket.send(bytes)));
+              client = new Ws('ws://127.0.0.1:' + server.address().port);
+              await once(client,'open');
+              const received = once(client,'message');
+              client.send('synthetic-compatibility');
+              assert.equal(String((await received)[0]),'synthetic-compatibility');
+              const closed = once(client,'close');
+              client.close();
+              await closed;
+              console.log(label+' ws='+version+' loopback=ok');
+            } finally {
+              if (client && client.readyState !== Ws.CLOSED) client.terminate();
+              await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+            }
+          }
+          (async () => {
+            assert.equal(pm2('./package.json').version,'7.1.4');
+            assert.equal(pm2('js-yaml/package.json').version,'4.3.3');
+            assert.deepEqual(pm2('js-yaml').load(['apps:','  - name: synthetic',''].join(nl)),{apps:[{name:'synthetic'}]});
+            await smoke('backend',require);
+            await smoke('supervisor',pm2);
+            await smoke('supervisor-js-api',api);
+            console.log('PM2 7.1.4 and js-yaml 4.3.3 benign config parse passed');
+          })().catch(error => { console.error(error); process.exitCode=1; });
+          NODE
+
       - name: Inventory backend candidate vulnerabilities
         if: success() || failure()
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
@@ -168,9 +224,31 @@ jobs:
           only-fixed: false
           fail-build: false
           cache-db: false
+      - name: Block fixable high or critical findings in the read-only backend candidate
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:pod-backend-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/backend-fixed-scan.json
+          severity-cutoff: high
+          only-fixed: true
+          fail-build: true
+          cache-db: false
+      - name: Block fixable high or critical findings in the read-only frontend candidate
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:pod-frontend-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/frontend-fixed-scan.json
+          severity-cutoff: high
+          only-fixed: true
+          fail-build: true
+          cache-db: false
       - name: Print candidate high and critical findings
         if: always()
-        run: .github/scripts/print-grype-findings.sh "$RUNNER_TEMP/backend-scan.json" "$RUNNER_TEMP/frontend-scan.json"
+        run: .github/scripts/print-grype-findings.sh "$RUNNER_TEMP/backend-fixed-scan.json" "$RUNNER_TEMP/frontend-fixed-scan.json" "$RUNNER_TEMP/backend-scan.json" "$RUNNER_TEMP/frontend-scan.json"
       - name: Retain candidate scan reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

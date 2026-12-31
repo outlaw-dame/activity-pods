@@ -28,6 +28,8 @@ export const ProviderWebfingerService = {
   settings: {
     baseUrl: CONFIG.BASE_URL
   },
+  // The upstream action answers for acct: addresses only; a question about an actor's own address is turned into one.
+  //
   // Addresses on a domain of a person's own (services/fediverse-address.service.mts): the upstream action knows this
   // server's domain only, so the question is put to it in those terms, and the answer names the present address.
   //
@@ -36,9 +38,21 @@ export const ProviderWebfingerService = {
   hooks: {
     before: {
       async get(this: WebfingerServiceThis, ctx: WebfingerContext) {
-        const resource = ctx.params?.resource;
+        const asked = ctx.params?.resource;
         const host = this.settings?.domainName;
-        if (typeof resource !== 'string' || !resource.startsWith('acct:') || !host) return;
+        if (typeof asked !== 'string' || !host) return;
+        let resource = asked;
+        // Asked about the account's permanent address, as Iceshrimp.NET does to learn what people call the account.
+        if (asked.startsWith(`${new URL(CONFIG.BASE_URL).origin}/`)) {
+          const account = (await ctx.call('auth.account.findByWebId', { webId: asked })) as {
+            username?: string;
+            deletedAt?: string | null;
+          } | null;
+          if (!account?.username || account.deletedAt) return;
+          resource = `acct:${account.username}@${host}`;
+          ctx.params = { ...ctx.params, resource };
+        }
+        if (!resource.startsWith('acct:')) return;
         const own = (await ctx.call('fediverse-address.forWebfinger', { resource, host }).catch(error => {
           // The addresses of this server go on working without that service.
           this.logger.debug(`Own addresses unavailable: ${(error as Error).message}`);

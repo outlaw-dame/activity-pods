@@ -10,7 +10,9 @@
  *
  * An entry of the rules is
  *   { "type": "word", "value": "NieR" }                          a name, word, phrase or hashtag: one entry finds both
- *                                                                the word and the #
+ *                                                                the word and the #; with "about": { "id": "Q1798592",
+ *                                                                "name": "Cloud Strife" } it means that one thing, by its
+ *                                                                Wikidata item (only what goes in)
  *   { "type": "account", "value": <actor URI or DID>, "handle"? } an account on either network
  *   { "type": "list", "value": <at:// list>, "name"? }            everyone on a public ATProto list
  *   { "type": "pack", "value": <at:// or https URI>, "name"? }    everyone in a starter pack of either network
@@ -57,6 +59,8 @@ type JsonObject = Record<string, unknown>;
 export interface FeedWord {
   type: 'word';
   value: string;
+  /** The one thing the word means in this feed: a Wikidata item, and how it was called when it was chosen. */
+  about?: { id: string; name: string };
 }
 export interface FeedAccount {
   type: 'account';
@@ -173,6 +177,16 @@ function sourceAddress(type: FeedSource['type'], raw: unknown): string | null {
   }
 }
 
+function meaningOf(raw: unknown, field: string): { id: string; name: string } {
+  if (field !== 'include') throw new FeedInputError(field, 'only a word that goes in can have about');
+  const { id, name } = (typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as JsonObject;
+  const called = typeof name === 'string' ? oneLine(name).slice(0, SOURCE_NAME_MAX_LENGTH).trim() : '';
+  if (typeof id !== 'string' || !/^Q[1-9][0-9]{0,14}$/.test(id) || !called) {
+    throw new FeedInputError(field, 'about must be a Wikidata item with its name: { id, name }');
+  }
+  return { id, name: called };
+}
+
 function normalizeEntry(raw: unknown, field: string, localOrigin: string | null): FeedEntry {
   const entry = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as JsonObject;
   if (entry.type === 'word') {
@@ -181,7 +195,8 @@ function normalizeEntry(raw: unknown, field: string, localOrigin: string | null)
     if (value.length > WORD_MAX_LENGTH) {
       throw new FeedInputError(field, `a word or phrase must be at most ${WORD_MAX_LENGTH} characters`);
     }
-    return { type: 'word', value };
+    const about = entry.about === undefined || entry.about === null ? null : meaningOf(entry.about, field);
+    return { type: 'word', value, ...(about ? { about } : {}) };
   }
   if (entry.type === 'account') {
     let value: string;

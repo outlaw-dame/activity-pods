@@ -110,6 +110,16 @@ describe('feed rules', () => {
     });
     expect(include).toEqual([word('NieR'), word('Final Fantasy')]);
     // Two hashtags of their own.
+    // What a word means is kept with it, and the same word is still one entry.
+    const cloud = { ...word('Cloud'), about: { id: 'Q1798592', name: 'Cloud Strife' } };
+    const meant = lib.prepareFeed({ name: 'Games', include: [cloud, word('#cloud')] });
+    expect(meant.include).toEqual([cloud]);
+    const stored = lib.feedToResource({ ...meant, uri: null, owner: ALICE, createdAt: '', updatedAt: '' });
+    expect(lib.rulesFromText(stored.feedRules)).toMatchObject({ include: [cloud] });
+    for (const about of [{ id: 'Cloud', name: 'x' }, { id: 'Q1' }, 'Q1', []]) {
+      expect(() => lib.prepareFeed({ name: 'Games', include: [{ ...word('Cloud'), about }] })).toThrow(/Wikidata/);
+    }
+    expect(() => lib.prepareFeed({ name: 'Games', include: [word('a')], exclude: [cloud] })).toThrow(/goes in/);
     const both = [word('foo_bar'), word('foobar')];
     expect(lib.prepareFeed({ name: 'Tags', include: both }).include).toEqual(both);
     expect(exclude).toEqual([word('spoilers'), { type: 'account', value: DID, handle: '@a.example' }]);

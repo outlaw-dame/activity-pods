@@ -1,9 +1,10 @@
 /* The isolated package is installed by its own locked fixture workflow;
  * the repository-wide lint job does not populate this package's node_modules. */
-/* eslint import-x/no-unresolved: ["error", {"commonjs":true,"amd":true,"ignore":["^@digitalbazaar/(data-integrity|ed25519-multikey|eddsa-jcs-2022-cryptosuite)$","^@fedify/(fedify/sig|vocab|vocab-runtime)$","^jsonld-signatures$"]}] */
+/* eslint import-x/no-unresolved: ["error", {"commonjs":true,"amd":true,"ignore":["^@digitalbazaar/(data-integrity|ed25519-multikey|eddsa-jcs-2022-cryptosuite)$","^@fedify/(fedify/sig|vocab|vocab-runtime)$","^jsonld-signatures$","^base58-universal$"]}] */
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { test } from 'node:test';
+import * as base58 from 'base58-universal';
 import * as Multi from '@digitalbazaar/ed25519-multikey';
 import { DataIntegrityProof } from '@digitalbazaar/data-integrity';
 import { createSignCryptosuite, createVerifyCryptosuite } from '@digitalbazaar/eddsa-jcs-2022-cryptosuite';
@@ -32,6 +33,50 @@ const contextLoader = async (url) => {
   return base(url);
 };
 
+// The pinned multikey implementation imports mismatched pairs and slices
+// multicodec headers without checking them. This fixture is a staged guard,
+// not a production signer. It uses only ephemeral synthetic key material.
+function strictMultibase(value, header, lengths) {
+  if (typeof value !== 'string' || value.length > 128 || value[0] !== 'z') {
+    throw new Error('invalid multibase');
+  }
+  let bytes;
+  try {
+    bytes = base58.decode(value.slice(1));
+    if (base58.encode(bytes) !== value.slice(1)) throw new Error('noncanonical');
+  } catch {
+    // Never include a key value or lower-level key parser error in diagnostics.
+    throw new Error('invalid multibase');
+  }
+  if (bytes[0] !== header[0] || bytes[1] !== header[1]) throw new Error('wrong multicodec');
+  if (!lengths.includes(bytes.length - 2)) throw new Error('wrong key length');
+  return bytes.subarray(2);
+}
+
+async function proveStrictFixturePair(publicKeyMultibase, secretKeyMultibase) {
+  const publicBytes = strictMultibase(publicKeyMultibase, [0xed, 0x01], [32]);
+  const secretBytes = strictMultibase(secretKeyMultibase, [0x80, 0x26], [32, 64]);
+  if (secretBytes.length === 64 && !Buffer.from(secretBytes.subarray(32)).equals(Buffer.from(publicBytes))) {
+    throw new Error('legacy public half mismatch');
+  }
+  const id = `${AUTHOR}/public-key/strict-fixture`;
+  const published = { '@context': MK, type: 'Multikey', controller: AUTHOR, id, publicKeyMultibase };
+  const data = new globalThis.TextEncoder().encode('disposable independent key-pair verification');
+  let verified;
+  try {
+    const signer = await Multi.from({ ...published, secretKeyMultibase });
+    const verifier = await Multi.from(published);
+    const signature = await signer.signer().sign({ data });
+    verified = await verifier.verifier().verify({ data, signature });
+  } catch {
+    throw new Error('key pair verification failed');
+  }
+  if (!verified) throw new Error('key pair verification failed');
+  return true;
+}
+
+const encoded = bytes => `z${base58.encode(bytes)}`;
+
 async function setup() {
   const documents = new Map();
   const actorKey = async (actor) => {
@@ -41,6 +86,7 @@ async function setup() {
     const generated = await Multi.generate();
     const storage = { ...(await generated.export({ publicKey: true, secretKey: true })),
       owner: actor, controller: actor, 'rdfs:seeAlso': keyId };
+    await proveStrictFixturePair(storage.publicKeyMultibase, storage.secretKeyMultibase);
     const key = await Multi.from({ '@context': MK, type: 'Multikey',
       id: storage['rdfs:seeAlso'], controller: storage.controller,
       publicKeyMultibase: storage.publicKeyMultibase, secretKeyMultibase: storage.secretKeyMultibase });
@@ -194,4 +240,51 @@ test('matches the W3C Appendix B.3 JCS hash and verifies its published Ed25519 s
       proof: globalThis.structuredClone(proof) });
     assert.equal(await key.verifier().verify({ data: changed, signature }), false);
   }
+});
+
+test('strict Ed25519 guard accepts the actual SemApps legacy 64-byte secret and canonical 32-byte seed', async () => {
+  const key = await Multi.generate();
+  const legacy = await key.export({ publicKey: true, secretKey: true });
+  const canonical = await key.export({ publicKey: true, secretKey: true, canonicalize: true });
+  assert.equal(strictMultibase(legacy.publicKeyMultibase, [0xed, 0x01], [32]).length, 32);
+  assert.equal(strictMultibase(legacy.secretKeyMultibase, [0x80, 0x26], [32, 64]).length, 64);
+  assert.equal(strictMultibase(canonical.secretKeyMultibase, [0x80, 0x26], [32, 64]).length, 32);
+  assert.equal(await proveStrictFixturePair(legacy.publicKeyMultibase, legacy.secretKeyMultibase), true);
+  assert.equal(await proveStrictFixturePair(canonical.publicKeyMultibase, canonical.secretKeyMultibase), true);
+});
+
+test('strict Ed25519 guard rejects alternate codecs, wrong lengths and noncanonical encodings', async () => {
+  const key = await Multi.generate();
+  const material = await key.export({ publicKey: true, secretKey: true, canonicalize: true });
+  const pub = base58.decode(material.publicKeyMultibase.slice(1));
+  const priv = base58.decode(material.secretKeyMultibase.slice(1));
+  const otherPublicCodec = pub.slice(); otherPublicCodec[0] = 0xec; // X25519, not Ed25519
+  const otherPrivateCodec = priv.slice(); otherPrivateCodec[0] = 0x81;
+  await assert.rejects(proveStrictFixturePair(encoded(otherPublicCodec), material.secretKeyMultibase), /wrong multicodec/);
+  await assert.rejects(proveStrictFixturePair(material.publicKeyMultibase, encoded(otherPrivateCodec)), /wrong multicodec/);
+  await assert.rejects(proveStrictFixturePair(encoded(pub.subarray(0, -1)), material.secretKeyMultibase), /wrong key length/);
+  await assert.rejects(proveStrictFixturePair(material.publicKeyMultibase, encoded(priv.subarray(0, -1))), /wrong key length/);
+  // Same numerical multicodec encoded using an overlong varint, instead of its canonical header.
+  const overlong = Uint8Array.from([0xed, 0x81, 0x00, ...pub.subarray(2)]);
+  await assert.rejects(proveStrictFixturePair(encoded(overlong), material.secretKeyMultibase), /wrong multicodec/);
+  await assert.rejects(proveStrictFixturePair(`${material.publicKeyMultibase} `, material.secretKeyMultibase), /invalid multibase/);
+});
+
+test('strict Ed25519 guard independently rejects mismatched seeds and legacy trailing public halves', async () => {
+  const a = await Multi.generate();
+  const b = await Multi.generate();
+  const legacyA = await a.export({ publicKey: true, secretKey: true });
+  const canonicalB = await b.export({ publicKey: true, secretKey: true, canonicalize: true });
+  await assert.rejects(proveStrictFixturePair(legacyA.publicKeyMultibase, canonicalB.secretKeyMultibase),
+    /key pair verification failed/);
+  const corruptSuffix = base58.decode(legacyA.secretKeyMultibase.slice(1));
+  corruptSuffix[corruptSuffix.length - 1] = (corruptSuffix[corruptSuffix.length - 1] + 1) % 256;
+  await assert.rejects(proveStrictFixturePair(legacyA.publicKeyMultibase, encoded(corruptSuffix)),
+    /legacy public half mismatch/);
+  // Suffix matches A, but the seed is B. Format checks alone cannot catch this.
+  const legacyMixed = base58.decode(legacyA.secretKeyMultibase.slice(1));
+  const seedB = base58.decode(canonicalB.secretKeyMultibase.slice(1));
+  legacyMixed.set(seedB.subarray(2), 2);
+  await assert.rejects(proveStrictFixturePair(legacyA.publicKeyMultibase, encoded(legacyMixed)),
+    /key pair verification failed/);
 });

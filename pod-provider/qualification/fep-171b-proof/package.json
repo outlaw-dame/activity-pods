@@ -16,6 +16,7 @@
     "@fedify/fedify": "2.4.7",
     "@fedify/vocab": "2.4.7",
     "@fedify/vocab-runtime": "2.4.7",
-    "jsonld-signatures": "11.6.0"
+    "jsonld-signatures": "11.6.0",
+    "base58-universal": "2.0.0"
   }
 }

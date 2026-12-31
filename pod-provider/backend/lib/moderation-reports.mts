@@ -238,8 +238,12 @@ export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Js
   if (!url) throw invalid('subject.uri must be an at:// record or the URL of a post');
   // An author on another server than the post is not taken from the app: the post itself is asked who wrote it.
   const author = httpUrlOf(input.account);
-  const owner = author && author.origin === url.origin ? author.href : null;
   const here = isHere(url);
+  // A post here is kept under its author's own address, which settles whose it is.
+  const owner =
+    author && author.origin === url.origin && (!here || url.href.startsWith(`${author.origin}${author.pathname}/`))
+      ? author.href
+      : null;
   return {
     kind: 'object',
     object: { canonicalObjectId: url.href, activityPubObjectId: url.href, canonicalUrl: url.href },
@@ -292,12 +296,17 @@ export interface ReportCase {
   forwarding?: { activityPub?: Forwarding | null; atproto?: Forwarding | null } | null;
 }
 
+const RETRY_FIRST_MS = 10 * 60 * 1000;
+const RETRY_FOR_MS = 3 * 24 * 60 * 60 * 1000;
+/** Longer than every delivery attempt of the sidecar together: no news by then means it was lost, as in a restart. */
+const STUCK_AFTER_MS = 12 * 60 * 60 * 1000;
+
 type Passing = 'sending' | 'sent' | 'failed' | 'not-sent';
 
 const forwardingOf = (entry: ReportCase): Forwarding | null | undefined =>
   entry.subject.authoritativeProtocol === 'ap' ? entry.forwarding?.activityPub : entry.forwarding?.atproto;
 
-function passingOf(entry: ReportCase): { state: Passing; why?: string } {
+function passingOf(entry: ReportCase, now: number): { state: Passing; why?: string } {
   const forwarding = forwardingOf(entry);
   if (forwarding?.status === 'delivered') return { state: 'sent' };
   if (forwarding?.status === 'failed') return { state: 'failed' };
@@ -307,20 +316,21 @@ function passingOf(entry: ReportCase): { state: Passing; why?: string } {
       : { state: 'not-sent' };
   }
   if (!forwarding && entry.canonicalEvent?.lastError === 'not_configured') return { state: 'not-sent' };
-  return { state: 'sending' };
+  // Not tried any more by now, or lost: it doesn't stay "on its way" for good.
+  return { state: now - Date.parse(entry.receivedAt) < RETRY_FOR_MS ? 'sending' : 'failed' };
 }
 
 /** A report as its reporter's app sees it: no inbox addresses, error texts or moderators' names. */
-export function reportView(entry: ReportCase): Json {
+export function reportView(entry: ReportCase, now = Date.now()): Json {
   const { subject } = entry;
   const account = subject.kind === 'account' ? subject.actor : subject.owner;
   const uri = account?.activityPubActorUri || account?.webId || account?.did || null;
   const to: Json[] = [{ kind: 'moderators' }];
   if (entry.requestedForwarding?.remote && subject.authoritativeProtocol === 'ap') {
     const host = httpUrlOf(subject.object?.activityPubObjectId || uri)?.hostname ?? null;
-    to.push({ kind: 'server', host, ...passingOf(entry) });
+    to.push({ kind: 'server', host, ...passingOf(entry, now) });
   } else if (entry.requestedForwarding?.remote && subject.authoritativeProtocol === 'at') {
-    to.push({ kind: 'bluesky', ...passingOf(entry) });
+    to.push({ kind: 'bluesky', ...passingOf(entry, now) });
   }
   return {
     id: entry.id,
@@ -410,7 +420,8 @@ export async function createReport(service: ReportsService, ctx: Ctx) {
     clientContext: input.clientContext
   });
   if (!duplicate) {
-    service.recordAuditEvent(ownerWebId, 'moderation_report_create', {
+    // The case says who reported; the log, which every moderator reads, only that someone did.
+    service.recordAuditEvent('reporter', 'moderation_report_create', {
       caseId: entry.id,
       source: entry.source,
       subjectKind: entry.subject.kind,
@@ -431,7 +442,7 @@ export async function listReports(service: ReportsService, ctx: Ctx) {
   const after = typeof query.cursor === 'string' ? own.findIndex(entry => entry.id === query.cursor) : -1;
   const page = own.slice(after + 1, after + 1 + limit);
   return {
-    data: page.map(reportView),
+    data: page.map(entry => reportView(entry)),
     cursor: after + 1 + limit < own.length ? page[page.length - 1]!.id : null
   };
 }
@@ -443,6 +454,53 @@ export async function getReport(service: ReportsService, ctx: Ctx) {
     throw new MoleculerError('Report not found', 404, 'NOT_FOUND');
   }
   return { data: reportView(entry) };
+}
+
+/** The account a report is about; for a post whose author isn't known, the server it is on. */
+function accountKey({ subject }: Pick<ReportCase, 'subject'>): string {
+  const about = subject.kind === 'account' ? subject.actor : subject.owner;
+  const uri = about?.did || about?.activityPubActorUri || about?.webId;
+  return uri || httpUrlOf(subject.object?.canonicalObjectId)?.host || '';
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const MAX_FORWARDS_PER_ACCOUNT = 10;
+export const MAX_FORWARDS_PER_DAY = 50;
+
+/**
+ * Whether this reporter has had enough reports passed on today, about this account or in all. More still reach the
+ * moderators here, but one person can't use this provider's name to flood another server's admins, who would then stop
+ * listening to all of its people.
+ */
+export function forwardsUsedUp(
+  cases: ReportCase[],
+  reporterWebId: string,
+  subject: ReportCase['subject'],
+  now = Date.now()
+): boolean {
+  const today = cases.filter(
+    entry =>
+      entry.source === 'local-user-report' &&
+      entry.requestedForwarding?.remote &&
+      entry.reporter?.webId === reporterWebId &&
+      now - Date.parse(entry.receivedAt) < DAY_MS
+  );
+  const account = accountKey({ subject });
+  return (
+    today.length >= MAX_FORWARDS_PER_DAY ||
+    today.filter(entry => accountKey(entry) === account).length >= MAX_FORWARDS_PER_ACCOUNT
+  );
+}
+
+/** A case as this moderator may see it: one that is about themself doesn't say who reported them. */
+export function caseForModerator<C extends Pick<ReportCase, 'subject' | 'reporter' | 'source'>>(
+  entry: C,
+  moderatorWebId: string
+): C {
+  const about = entry.subject.kind === 'account' ? entry.subject.actor : entry.subject.owner;
+  const plain = (uri: unknown) => String(uri ?? '').split('#')[0];
+  const themself = [about?.webId, about?.activityPubActorUri].some(uri => uri && plain(uri) === plain(moderatorWebId));
+  return themself && entry.source === 'local-user-report' ? { ...entry, reporter: null } : entry;
 }
 
 /** Ends the dedupe of a closed case: the same report made again after it is a new one. */
@@ -475,8 +533,6 @@ export function keptCases<C extends { status?: string; source?: string }>(newest
 // Every few minutes: tell the moderators, and try again what could not be passed on
 // ---------------------------------------------------------------------------------------------------------------------
 
-const RETRY_FIRST_MS = 10 * 60 * 1000;
-const RETRY_FOR_MS = 3 * 24 * 60 * 60 * 1000;
 const RETRIES_PER_SWEEP = 20;
 /** Skipped for a reason that passes by itself. */
 const PASSING_REASONS = new Set(['reporter_session_unavailable', 'moderation_service_resolution_failed']);
@@ -493,13 +549,19 @@ export function retryDue(entry: ReportCase, now: number): 'publish' | 'forward' 
   const forwarding = forwardingOf(entry);
   if (!forwarding) {
     const { status, lastError, lastAttemptAt } = entry.canonicalEvent ?? {};
-    return status === 'failed' && lastError !== 'not_configured' && waited(lastAttemptAt) ? 'publish' : null;
+    if (lastError === 'not_configured' || !waited(lastAttemptAt ?? entry.receivedAt)) return null;
+    // Handed over but never heard of again; or, when still pending, the Pod stopped before it could hand it over.
+    const lost =
+      status !== 'published' || now - Date.parse(String(lastAttemptAt ?? entry.receivedAt)) >= STUCK_AFTER_MS;
+    return lost ? 'publish' : null;
   }
   const code = Number(forwarding.lastStatusCode) || 0;
   // A server that answered "no" is not asked again; one that did not answer, or was busy, is.
   const mayPass = code === 0 || code >= 500 || [408, 425, 429].includes(code);
   const again =
     (forwarding.status === 'failed' && mayPass) ||
+    (['pending', 'queued'].includes(String(forwarding.status)) &&
+      now - (Date.parse(String(forwarding.lastAttemptAt ?? '')) || 0) >= STUCK_AFTER_MS) ||
     (forwarding.status === 'skipped' && PASSING_REASONS.has(String(forwarding.skippedReason)));
   return again && waited(forwarding.lastAttemptAt) ? 'forward' : null;
 }
@@ -587,7 +649,13 @@ export async function tellModerators(service: ReportsService, ctx: Pick<Ctx, 'ca
   if (waiting.length === 0) return 0;
   const urgent = waiting.some(entry => ['child-safety', 'self-harm', 'violence'].includes(categoryOfCase(entry)));
   let told = 0;
-  for (const webId of moderatorWebIds(service)) {
+  const moderators = moderatorWebIds(service);
+  if (moderators.length === 0) {
+    service.logger.warn('[ModerationReport] Reports are waiting and there is no moderator to mail', {
+      waiting: waiting.length
+    });
+  }
+  for (const webId of moderators) {
     try {
       await ctx.call('mail-notifications.notify', {
         template: reportsWaitingMail(waiting.length, urgent),

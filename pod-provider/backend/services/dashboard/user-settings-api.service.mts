@@ -33,6 +33,7 @@ import {
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
+import { enforceUserRateLimit } from '../../utils/user-rate-limit.mts';
 import * as takedowns from '../../lib/post-takedowns.mts';
 import * as reports from '../../lib/moderation-reports.mts';
 import {
@@ -2136,9 +2137,10 @@ export const UserSettingsApiService = {
     async createModerationReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+      await enforceUserRateLimit(ctx, 'report_create', webId, this.logger);
       const created = await this.createLocalModerationReport(ctx, webId, input);
 
-      this.recordAuditEvent(webId, 'moderation_report_create', {
+      this.recordAuditEvent('reporter', 'moderation_report_create', {
         caseId: created.case.id,
         source: created.case.source,
         subjectKind: created.case.subject.kind,
@@ -2194,7 +2196,8 @@ export const UserSettingsApiService = {
       this.requireProvider(webId);
 
       const query = this.pickModerationQuery(ctx.meta.$query || {});
-      return this.buildModerationCaseCachePage(query);
+      const page = this.buildModerationCaseCachePage(query);
+      return { ...page, data: page.data.map(entry => reports.caseForModerator(entry as reports.ReportCase, webId)) };
     },
 
     async updateModerationCaseStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2220,7 +2223,9 @@ export const UserSettingsApiService = {
         this.recordAuditEvent(webId, 'moderation_case_status_update', { caseId: id, status: input.status });
       }
 
-      return upstream;
+      return upstream?.case
+        ? { ...upstream, case: reports.caseForModerator(upstream.case as reports.ReportCase, webId) }
+        : upstream;
     },
 
     async retryModerationCaseForwarding(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2288,7 +2293,7 @@ export const UserSettingsApiService = {
             enableRemoteForwarding
           });
           return {
-            data: caseRecord,
+            data: reports.caseForModerator(caseRecord as reports.ReportCase, webId),
             results: currentResults,
             changed: false
           };
@@ -2316,7 +2321,7 @@ export const UserSettingsApiService = {
           });
 
           return {
-            data: refreshedCase,
+            data: reports.caseForModerator(refreshedCase as reports.ReportCase, webId),
             results,
             changed: true
           };
@@ -7376,7 +7381,7 @@ export const UserSettingsApiService = {
       const category = reports.isReportCategory(input.category) ? input.category : undefined;
       const reason = this.normalizeOptionalTrimmedString(input.reason, 2000);
       const evidenceObjectRefs = this.normalizeModerationEvidenceObjectRefs(input.evidenceObjectRefs);
-      const requestedForwarding =
+      let requestedForwarding =
         input.requestedForwarding && typeof input.requestedForwarding === 'object'
           ? { remote: Boolean(input.requestedForwarding.remote) }
           : null;
@@ -7414,6 +7419,17 @@ export const UserSettingsApiService = {
           canonicalPublished: existing.canonicalEvent?.status === 'published',
           canonicalIntentId: existing.canonicalEvent?.canonicalIntentId || null
         };
+      }
+
+      if (
+        requestedForwarding?.remote &&
+        reports.forwardsUsedUp(
+          this._moderationCases as reports.ReportCase[],
+          webId,
+          subject as reports.ReportCase['subject']
+        )
+      ) {
+        requestedForwarding = { remote: false };
       }
 
       const now = new Date().toISOString();

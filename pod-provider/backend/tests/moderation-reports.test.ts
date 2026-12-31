@@ -260,6 +260,78 @@ describe('reports from an app', () => {
   });
 });
 
+describe('what keeps a report private and fair', () => {
+  const home = process.env.SEMAPPS_HOME_URL;
+  beforeAll(() => {
+    process.env.SEMAPPS_HOME_URL = `${HOME}/`;
+  });
+  afterAll(() => {
+    if (home === undefined) delete process.env.SEMAPPS_HOME_URL;
+    else process.env.SEMAPPS_HOME_URL = home;
+  });
+
+  test('one person can’t flood another server, and its moderators here still get every report', async () => {
+    const { service, report } = setup();
+    const about = (name: string) => ({ kind: 'account', uri: `https://mastodon.example/users/${name}` });
+    for (let i = 0; i < reports.MAX_FORWARDS_PER_ACCOUNT; i += 1) await report(about('bob'), { comment: `again ${i}` });
+    const more = await report(about('bob'), { comment: 'and again' });
+    expect(more.data.to).toEqual([{ kind: 'moderators' }]);
+    // The same report again is still the same report.
+    expect((await report(about('bob'), { comment: 'again 0' })).duplicate).toBe(true);
+    expect((await report(about('carol'))).data.to).toHaveLength(2);
+    for (let i = 0; i < reports.MAX_FORWARDS_PER_DAY; i += 1) await report(about(`user${i}`));
+    const remote = service._moderationCases.filter((entry: Json) => entry.requestedForwarding.remote);
+    expect(remote).toHaveLength(reports.MAX_FORWARDS_PER_DAY);
+    expect(service._moderationCases.length).toBeGreaterThan(reports.MAX_FORWARDS_PER_DAY);
+  });
+
+  test('nobody here is named as the author of someone else’s post', async () => {
+    const { service, report } = setup();
+    const uri = `${HOME}/bob/data/as/note/1`;
+    await report({ kind: 'post', uri, account: `${HOME}/carol` });
+    expect(service._moderationCases[0].subject.owner).toBeUndefined();
+    await report({ kind: 'post', uri, account: `${HOME}/bob` }, { comment: 'spam' });
+    expect(service._moderationCases[0].subject.owner.webId).toBe(`${HOME}/bob`);
+  });
+
+  test('a moderator who is reported isn’t told by whom, in the cases or the log', async () => {
+    const { service, report, call } = setup();
+    service.providerActors = new Set([`${HOME}/moderator`]);
+    await report({ kind: 'account', uri: `${HOME}/moderator` });
+    await report({ kind: 'account', uri: `${HOME}/bob` });
+    service.requireProvider = jest.fn();
+    const { data } = await definition.actions.listModerationCases.call(service, {
+      params: {},
+      meta: { webId: `${HOME}/moderator` },
+      call
+    });
+    const reporterOf = (name: string) =>
+      data.find((entry: Json) => entry.subject.actor.webId === `${HOME}/${name}`).reporter?.webId ?? null;
+    expect(reporterOf('moderator')).toBeNull();
+    expect(reporterOf('bob')).toBe(ALICE);
+    expect(JSON.stringify(service.recordAuditEvent.mock.calls)).not.toContain(ALICE);
+  });
+
+  test('a report nobody could pass on doesn’t stay on its way for good', () => {
+    const entry = (receivedAt: string) =>
+      reports.reportView(
+        {
+          id: 'x',
+          source: 'local-user-report',
+          reasonType: 'spam',
+          status: 'open',
+          receivedAt,
+          requestedForwarding: { remote: true },
+          subject: { kind: 'account', actor: { did: STRANGER }, authoritativeProtocol: 'at' },
+          forwarding: { atproto: { status: 'pending' } }
+        },
+        Date.parse('2026-12-31T12:00:00.000Z')
+      ).to[1].state;
+    expect(entry('2026-12-30T12:00:00.000Z')).toBe('sending');
+    expect(entry('2026-12-27T12:00:00.000Z')).toBe('failed');
+  });
+});
+
 describe('the cases kept', () => {
   test('every open one stays, however many are closed', () => {
     const cases = [
@@ -323,7 +395,23 @@ describe('the sweep', () => {
       'publish'
     ],
     ['a Pod with no sidecar', { canonicalEvent: { status: 'failed', lastError: 'not_configured' } }, null],
-    ['one on its way', {}, null]
+    ['one on its way', {}, null],
+    [
+      'one on its way for hours, as a busy server may take',
+      { receivedAt: minutes(400), forwarding: { atproto: { status: 'pending', lastAttemptAt: minutes(390) } } },
+      null
+    ],
+    [
+      'one lost on its way',
+      { receivedAt: minutes(900), forwarding: { atproto: { status: 'pending', lastAttemptAt: minutes(890) } } },
+      'forward'
+    ],
+    [
+      'one handed over and never heard of again',
+      { receivedAt: minutes(900), canonicalEvent: { status: 'published', lastAttemptAt: minutes(890) } },
+      'publish'
+    ],
+    ['one the Pod stopped before handing over', { canonicalEvent: { status: 'pending' } }, 'publish']
   ])('%s', (_name, extra, due) => {
     expect(reports.retryDue(entry(extra), now)).toBe(due);
   });

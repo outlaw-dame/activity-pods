@@ -1,0 +1,36 @@
+name: Actual PM2 launcher IPC exit proof
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pm2-launcher-ipc-proof.yml'
+      - 'pod-provider/backend/scripts/run-moleculer-fabric.js'
+      - 'pod-provider/backend/scripts/proof-pm2-launcher-ipc.mts'
+      - 'pod-provider/backend/tests/fixtures/pm2-ipc-proof.fixture.mts'
+      - 'pod-provider/docker/ecosystem.config.js'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  launcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Exact deployed #873 source contains the baseline launcher and actual
+      # PM2 7.1.4 runtime. Candidate mounts only its launcher into the same
+      # image, preserving supervisor and all other runtime behavior.
+      PM2_IPC_PROOF_IMAGE: ghcr.io/outlaw-dame/activitypods-backend@sha256:d10941276140185ad5bed0f1c6c3b73c4cd6fe86dcfc0b86a0596cc8c101aaa1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Pull exact provider runtime and disposable Valkey
+        run: |
+          docker pull "$PM2_IPC_PROOF_IMAGE"
+          docker pull valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc
+      - name: Compare actual PM2 baseline and candidate launcher lifecycle
+        run: node pod-provider/backend/scripts/proof-pm2-launcher-ipc.mts

@@ -9,6 +9,7 @@ const {
 const {
   childExitCode,
   createFabricChildEnvironment,
+  disconnectCompletedSupervisorChannel,
   resolveFabricEnvironment
 } = require('../scripts/run-moleculer-fabric');
 const fs = require('node:fs');
@@ -357,6 +358,14 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(childExitCode(null, 'SIGTERM')).toBe(143);
     expect(childExitCode(null, 'SIGKILL')).toBe(137);
     expect(childExitCode(null, 'UNKNOWN_SIGNAL')).toBe(1);
+  });
+
+  test('completed launcher releases supervisor IPC once and keeps direct CLI exit unchanged', () => {
+    const supervisor = { connected: true, disconnect: jest.fn(() => { supervisor.connected = false; }) };
+    disconnectCompletedSupervisorChannel(supervisor);
+    disconnectCompletedSupervisorChannel(supervisor);
+    expect(supervisor.disconnect).toHaveBeenCalledTimes(1);
+    expect(() => disconnectCompletedSupervisorChannel({})).not.toThrow();
   });
 
   test('Docker PM2 startup cannot bypass the validated fabric launcher', () => {

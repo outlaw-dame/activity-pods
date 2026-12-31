@@ -112,7 +112,7 @@ export function entryKey(entry: FeedEntry): string {
   if (entry.type === 'account') return `account:${entry.value}`;
   return `word:${entry.value
     .normalize('NFKC')
-    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '')
+    .replace(/[^\p{L}\p{M}\p{N}_]+/gu, '')
     .toLowerCase()}`;
 }
 

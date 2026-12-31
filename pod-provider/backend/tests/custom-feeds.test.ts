@@ -80,6 +80,9 @@ describe('feed rules', () => {
       exclude: [word('spoilers'), { type: 'account', value: DID, handle: '@a.example' }]
     });
     expect(include).toEqual([word('NieR'), word('Final Fantasy')]);
+    // Two hashtags of their own.
+    const both = [word('foo_bar'), word('foobar')];
+    expect(lib.prepareFeed({ name: 'Tags', include: both }).include).toEqual(both);
     expect(exclude).toEqual([word('spoilers'), { type: 'account', value: DID, handle: '@a.example' }]);
   });
 

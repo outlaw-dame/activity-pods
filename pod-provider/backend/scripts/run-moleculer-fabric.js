@@ -30,6 +30,28 @@ function childExitCode(code, signal) {
   return Number.isInteger(code) ? code : 1;
 }
 
+/**
+ * Preserve the validated fabric identity when starting the separate broker process.
+ * @param {object} fabric Resolved fabric settings.
+ * @param {object} [env] Parent environment.
+ * @returns {object} Independent child environment.
+ */
+function createFabricChildEnvironment(fabric, env = process.env) {
+  const childEnv = { ...env };
+  // The runner loads its own config in a new process. Preserve the validated
+  // process identity of a transported broker so the startup metadata and
+  // actual registry agree. Do not pin the untransported default: a local
+  // .env loaded by the child can still opt into transport.
+  if (fabric.transporter || env.NODEID?.trim()) {
+    childEnv.SEMAPPS_MOLECULER_NODE_ID = fabric.nodeID;
+  }
+  // The upstream runner interprets legacy NODEID itself, including coercing
+  // numeric strings and booleans. It has already been validated above; use
+  // the canonical value rather than re-applying an unvalidated override.
+  delete childEnv.NODEID;
+  return childEnv;
+}
+
 function run() {
   // Do not start any replica with experimental managed-ATProto storage/SAI
   // flags while ordinary SemApps SPARQL credentials can bypass the fence.
@@ -57,7 +79,7 @@ function run() {
 
   const child = spawn(process.execPath, args, {
     cwd: path.resolve(__dirname, '..'),
-    env: process.env,
+    env: createFabricChildEnvironment(fabric),
     stdio: 'inherit'
   });
 
@@ -85,4 +107,4 @@ function run() {
 
 if (require.main === module) run();
 
-module.exports = { childExitCode, resolveMoleculerRunner, run };
+module.exports = { childExitCode, createFabricChildEnvironment, resolveMoleculerRunner, run };

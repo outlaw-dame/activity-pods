@@ -27,3 +27,37 @@ The proof also validates the launcher's emitted start metadata and exact selecte
 ## Non-goals
 
 This slice does not move any production service out of `pod-cell`. It proves that the deployment mechanism can start an independently selected group safely, which is the prerequisite for later evidence-driven decomposition. Phase 2 remains blocked until all Phase-1 exit gates are reconciled.
+
+## Process identity during transported single-mode replacement
+
+A single Pod cell can deliberately use the Redis transporter for short-lived operator and
+measurement RPC. It is not the same as distributed mode. Moleculer 0.14.36 rejects a
+peer INFO packet with the same node ID but a different instance ID by exiting the
+process. Reusing the implicit `pod-provider` ID across overlapping deployments is
+therefore unsafe when the transporter is on.
+
+- With no transporter, the existing default identity remains `pod-provider`.
+- With a transporter and no explicit node ID, a single-mode launcher generates a
+  distinct `pod-provider-<UUID>` process identity. The child runner receives that
+  exact identity so its registry agrees with startup diagnostics.
+- An explicitly configured `SEMAPPS_MOLECULER_NODE_ID` is preserved; a compatible
+  legacy `NODEID` is accepted in single mode. Conflicting values are rejected.
+  Explicit identities are the operator's responsibility: do not reuse one across
+  overlapping processes. Distributed mode still requires its explicit stable node
+  ID and namespace under its existing topology contract.
+- Existing namespace and service routing are unchanged. Short-lived operator
+  callers should resolve service actions, not pin an implicit process ID.
+
+The P1 proof now overlaps real fixed-identity and generated-identity launchers on
+the same isolated Redis namespace, exercises the existing operator RPC helper,
+verifies eight read-only calls split across two live brokers, and verifies that
+departing endpoints are removed and a later generated identity remains reachable.
+The isolated namespace is for CI safety; config tests separately establish that
+the omitted/default namespace stays unchanged.
+
+These identifiers are transport/process identities, not durable authority,
+account IDs, queue ownership or partition keys. The proof does not authorize
+multiple live writers, promise reliable event delivery or exactly-once effects,
+or qualify every provider service during overlap. Keep authoritative storage,
+background schedulers and queue ownership under their existing fences and
+qualify controlled drain/replacement separately from transport discovery.

@@ -6,7 +6,7 @@ const {
   resolveServicePatterns,
   validateRedisTransporterUrl
 } = require('../config/moleculer-fabric');
-const { childExitCode } = require('../scripts/run-moleculer-fabric');
+const { childExitCode, createFabricChildEnvironment } = require('../scripts/run-moleculer-fabric');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const path = require('node:path');
 const glob = require('glob');
@@ -79,6 +79,55 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(withTransport.serializer).toBeInstanceOf(RdfJSONSerializer);
     expect(withoutTransport.registry.preferLocal).toBe(true);
     expect(withTransport.registry.preferLocal).toBe(true);
+  });
+
+  test('implicit single-mode Redis transport has a unique process identity without changing the default namespace', () => {
+    const env = { SEMAPPS_REDIS_TRANSPORTER_URL: 'redis://127.0.0.1:6379' };
+    const a = createMoleculerFabricConfig(env);
+    const b = createMoleculerFabricConfig(env);
+    expect(a.nodeID).toMatch(/^pod-provider-[0-9a-f-]{36}$/);
+    expect(b.nodeID).toMatch(/^pod-provider-[0-9a-f-]{36}$/);
+    expect(a.nodeID).not.toBe(b.nodeID);
+    for (const config of [a, b]) {
+      expect(config.mode).toBe('single');
+      expect(config.namespace).toBeUndefined();
+      expect(config.transporter).toBe(env.SEMAPPS_REDIS_TRANSPORTER_URL);
+      expect(config.serviceGroup).toBe('pod-cell');
+      expect(config.registry).toEqual({ preferLocal: true });
+      expect(config.heartbeatTimeout).toBeUndefined();
+    }
+    // The actual runner is a separate process: it must receive the exact
+    // identity recorded by the parent launcher, without mutating parent env.
+    const child = createFabricChildEnvironment(a, env);
+    expect(child.SEMAPPS_MOLECULER_NODE_ID).toBe(a.nodeID);
+    expect(createMoleculerFabricConfig(child).nodeID).toBe(a.nodeID);
+    expect(env).toEqual({ SEMAPPS_REDIS_TRANSPORTER_URL: 'redis://127.0.0.1:6379' });
+    expect(createFabricChildEnvironment(createMoleculerFabricConfig({}), {})).toEqual({});
+  });
+
+  test('explicit node identity, including compatible legacy NODEID, is preserved and conflicts are refused', () => {
+    const redis = { SEMAPPS_REDIS_TRANSPORTER_URL: 'redis://127.0.0.1:6379' };
+    const explicit = { ...redis, SEMAPPS_MOLECULER_NODE_ID: 'explicit-owner' };
+    expect(createMoleculerFabricConfig(explicit).nodeID).toBe('explicit-owner');
+    const legacy = { ...redis, NODEID: 'legacy-owner' };
+    const legacyConfig = createMoleculerFabricConfig(legacy);
+    expect(legacyConfig.nodeID).toBe('legacy-owner');
+    const child = createFabricChildEnvironment(legacyConfig, legacy);
+    expect(child.NODEID).toBeUndefined();
+    expect(child.SEMAPPS_MOLECULER_NODE_ID).toBe('legacy-owner');
+    expect(createMoleculerFabricConfig(child).nodeID).toBe('legacy-owner');
+    expect(createMoleculerFabricConfig({ ...explicit, NODEID: 'explicit-owner' }).nodeID).toBe('explicit-owner');
+    expect(() => createMoleculerFabricConfig({ ...explicit, NODEID: 'different-owner' })).toThrow(/Conflicting/);
+    expect(() => createMoleculerFabricConfig({ NODEID: 'bad id' })).toThrow(/Moleculer node ID/);
+    // A legacy-only identity cannot satisfy the existing distributed mode
+    // requirement to opt into a unique explicit SEMAPPS_* identity.
+    expect(() =>
+      createMoleculerFabricConfig({
+        ...legacy,
+        SEMAPPS_MOLECULER_MODE: 'distributed',
+        SEMAPPS_MOLECULER_NAMESPACE: 'proof'
+      })
+    ).toThrow(/requires SEMAPPS_MOLECULER_NODE_ID/);
   });
 
   test('Redis transporter URLs accept only explicit Redis schemes', () => {

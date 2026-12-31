@@ -11,6 +11,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -78,7 +79,7 @@ function directory() {
         const operation = JSON.parse(Buffer.concat(chunks).toString());
         const now = new Date();
         await plc.assureValidNextOp(did, log, operation, now);
-        const cid = await cidForLex(operation);
+        const cid = (await cidForLex(operation)) as plc.IndexedOperation['cid'];
         logs.set(did, [...log, { did, operation, cid, nullified: false, createdAt: now }]);
         return send(200, {});
       }
@@ -159,26 +160,33 @@ const toOld = (url: string, init: RequestInit = {}) => {
 /** What the person does in their browser: sign in on the old server's page, and approve. */
 async function approve(authorizeUrl: string, did: string): Promise<URL> {
   const jar = new Map<string, string>();
+  // By hand: fetch sets the headers itself that tell the page's own requests from others.
   const browse = async (url: string, headers: Record<string, string>, json?: object) => {
-    const response = await toOld(url, {
+    const { origin, pathname, search } = new URL(url);
+    assert.equal(origin, OLD);
+    const request = http.request(pdsUrl + pathname + search, {
       method: json ? 'POST' : 'GET',
       headers: {
         'user-agent': 'a browser',
+        'accept-language': 'en',
         ...headers,
         ...(json ? { 'content-type': 'application/json' } : {}),
         cookie: [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
-      },
-      ...(json ? { body: JSON.stringify(json) } : {})
+      }
     });
-    for (const cookie of response.headers.getSetCookie()) {
+    request.end(json ? JSON.stringify(json) : undefined);
+    const [response] = (await once(request, 'response')) as [http.IncomingMessage];
+    for (const cookie of response.headers['set-cookie'] ?? []) {
       const [name, ...value] = cookie.split(';')[0]!.split('=');
       jar.set(name!, value.join('='));
     }
-    return response;
+    let text = '';
+    for await (const chunk of response) text += String(chunk);
+    return { status: response.statusCode, location: response.headers.location, text };
   };
   const page = { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'cross-site' };
   const shown = await browse(authorizeUrl, page);
-  assert.equal(shown.status, 200, await shown.clone().text());
+  assert.equal(shown.status, 200, shown.text);
   const act = async (endpoint: string, json: object, bearer?: string) => {
     const response = await browse(
       `${OLD}/@atproto/oauth-provider/~api${endpoint}`,
@@ -193,9 +201,8 @@ async function approve(authorizeUrl: string, did: string): Promise<URL> {
       },
       json
     );
-    const answer = await answerOf(response);
-    assert.equal(response.status, 200, JSON.stringify(answer));
-    return answer;
+    assert.equal(response.status, 200, response.text);
+    return JSON.parse(response.text) as Answer;
   };
   const { ephemeralToken } = await act('/sign-in', {
     locale: 'en',
@@ -205,7 +212,8 @@ async function approve(authorizeUrl: string, did: string): Promise<URL> {
   });
   const { url } = await act('/consent', { did, scope: MOVE_IN_SCOPE }, ephemeralToken);
   const back = await browse(url, { ...page, 'sec-fetch-site': 'same-origin', referer: authorizeUrl });
-  return new URL(back.headers.get('location')!);
+  assert.ok(back.location, back.text);
+  return new URL(back.location);
 }
 
 test('an account on Bluesky’s own server moves in', async () => {

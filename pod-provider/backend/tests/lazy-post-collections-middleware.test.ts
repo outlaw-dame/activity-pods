@@ -349,7 +349,10 @@ describe('reading a collection that has not been made yet', () => {
     for (const enabled of [true, false]) {
       const middleware = LazyPostCollectionsMiddleware({ baseUrl: BASE, enabled });
       for (const result of [collection, page]) {
-        const handler = middleware.localAction(async ctx => { ctx.meta.webId = 'system'; return result; }, { name: 'ldp.api.get', service });
+        const handler = middleware.localAction(async (ctx: NextContext) => {
+          ctx.meta.webId = 'system';
+          return result;
+        }, { name: 'ldp.api.get', service });
         const allowed = getCtx({ slug: 'data/notes/1/context/history', exists: true });
         expect(await handler(allowed)).toEqual(result);
         expect(allowed.call.mock.calls.map(([action]) => action)).toEqual(['ldp.resource.get']);

@@ -567,6 +567,26 @@ async function readMaterializedRaw(ctx:Context,ids:ManagedBirthIdentity,epoch:st
   return {raw,sha,inner,outer,key:key.value,published,add,activity,choice};
 }
 
+// Inactive same-owner-store pending outbox source evidence, atomically
+// committed with existing materialization/admission/removal (not a new queue).
+type ManagedSourceKind='root-create'|'root-add'|'foreign-add'|'scoped-remove';
+interface ManagedSourceSeed {id:string;receiptId:string;activityId:string;kind:ManagedSourceKind;rawSha:string;published:string}
+function managedSourceSeed(receiptId:string,activityId:string,kind:ManagedSourceKind,raw:string,published:string):ManagedSourceSeed{
+  const hash=createHash('sha256').update(JSON.stringify(['managed-event-source-v2',receiptId,activityId,kind])).digest('hex');
+  return {id:NS+'event-source:'+hash,receiptId,activityId,kind,rawSha:createHash('sha256').update(raw).digest('hex'),published};
+}
+function pendingSourceEdges(ids:ManagedBirthIdentity,epoch:string,source:ManagedSourceSeed):Edge[]{
+  return [[term(RDF+'type'),property('ManagedEventSource')],[property('scope'),term(ids.scopeId)],
+    [property('owner'),term(ids.owner)],[property('root'),term(ids.root)],[property('history'),term(ids.managedHistory)],
+    [property('epoch'),lit(epoch)],[property('sourceReceipt'),term(source.receiptId)],[property('activity'),term(source.activityId)],
+    [property('kind'),lit(source.kind)],[property('rawSha'),lit(source.rawSha)],[property('published'),lit(source.published)],[property('state'),lit('pending')]];
+}
+function pendingSourceInsert(ids:ManagedBirthIdentity,epoch:string,sources:ManagedSourceSeed[]){
+  return graph(sources.map(seed=>triplesFor(seed.id,pendingSourceEdges(ids,epoch,seed))).join('\n'));
+}
+function pendingSourceAbsent(sources:ManagedSourceSeed[]){
+  return sources.map(seed=>`FILTER NOT EXISTS { ${graph(`${term(seed.id)} ?p ?o .`)} }`).join('\n');
+}
 // Explicitly disposable only until final managed reader/event/cache/delivery
 // authority and peer behavior qualify. No route or production caller exists.
 export async function qualifyManagedBirthMaterialization(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string}&AudienceInput,baseUrl:unknown){
@@ -595,6 +615,8 @@ export async function qualifyManagedBirthMaterialization(ctx:Context,input:Alloc
     if(!bundle.ok||bundle.digest!==candidate.digest||bundle.epoch!==candidate.stored.epoch||!isDeepStrictEqual(bundle.choice,candidate.choice))return readWinner();
     const projection=publicationProjection(ids,bundle.activity,bundle.add,bundle.choice);
     const raw=JSON.stringify(bundle.add),sha=createHash('sha256').update(raw).digest('hex');
+    const sources=[managedSourceSeed(materializationId(ids),ids.create,'root-create',JSON.stringify(bundle.activity),projection.published),
+      managedSourceSeed(materializationId(ids),ids.rootAddId,'root-add',raw,projection.published)];
     const receiptEdges:Edge[]=[[term(`${RDF}type`),property('BirthMaterialization')],[property('birth'),term(ids.birthReceiptId)],
       [property('epoch'),lit(bundle.epoch)],[property('digest'),lit(bundle.digest)],[property('rawAdd'),lit(raw)],[property('rawSha'),lit(sha)],
       [property('createDigest'),lit(bundle.witness.createDigest)],[property('addDigest'),lit(bundle.addDigest)],[property('proofKey'),term(bundle.witness.publicKeyId)],
@@ -605,8 +627,10 @@ export async function qualifyManagedBirthMaterialization(ctx:Context,input:Alloc
       GRAPH ${ACL_GRAPH} { ${publicAclTriples(ids,baseUrl,[ids.root,ids.create,ids.rootAddId,ids.posts,ids.replies,ids.managedHistory])} }
       ${graph(triplesFor(materializationId(ids),receiptEdges))}
       ${graph(triplesFor(ids.scopeId,publishedScopeEdges(ids,lit('active'),lit(bundle.epoch),lit(sha))))}
+      ${pendingSourceInsert(ids,bundle.epoch,sources)}
     } WHERE { ${reviewedWhere(ids,candidate)} ${publicationContainersGuard(ids)}
       ${storedOwnerAssertionKeyWhere(ids,bundle.witness)}
+      ${pendingSourceAbsent(sources)}
       FILTER EXISTS { GRAPH ${ACL_GRAPH} { ?privateRead ${term(`${ACL}accessTo`)} ${term(bundle.witness.privateKeyId)} ;
         ${term(`${ACL}agent`)} ${term(ids.owner)} ; ${term(`${ACL}mode`)} ${term(`${ACL}Read`)} . } }
       FILTER NOT EXISTS { GRAPH ${ACL_GRAPH} { ?otherPrivateRight ${term(`${ACL}accessTo`)} ${term(bundle.witness.privateKeyId)} ;
@@ -1051,6 +1075,7 @@ export async function commitDisposableManagedForeignAdmission(ctx:Context,candid
       verified.publicFingerprint!==createHash('sha256').update(signed.witness.publicMaterial).digest('hex'))return null;
     const raw=JSON.stringify(signed.activity);
     const receipt={raw,sha:createHash('sha256').update(raw).digest('hex'),outerDigest:signed.witness.createDigest,ownerProofKey:signed.witness.publicKeyId,published,attempt:randomUUID()};
+    const sources=[managedSourceSeed(identity.receiptId,identity.addId,'foreign-add',raw,published)];
     // Immutable owner-first Add, original foreign Create ID reference only.
     const addEdges:Edge[]=[[term(RDF+'type'),term(AS+'Add')],[term(AS+'actor'),term(ids.owner)],[term(AS+'to'),term(AS+'Public')],
       [term(AS+'object'),term(proof.activityUri)],[term(AS+'target'),term(ids.managedHistory)],[term(AS+'context'),term(ids.managedHistory)],
@@ -1064,6 +1089,7 @@ export async function commitDisposableManagedForeignAdmission(ctx:Context,candid
     // verification time; there is no distributed remote-key transaction.
     await update(ctx,ids,`INSERT {
       ${graph(triplesFor(identity.receiptId,storedRemoteReceiptEdges(candidate,receipt)))}
+      ${pendingSourceInsert(ids,proof.epoch,sources)}
       ${triplesFor(identity.addId,addEdges)}
       ${term(ids.managedHistory)} ${term(AS+'items')} ${term(identity.addId)} .
       ${term(ids.storageRoot+'/as/activity')} ${term(LDP+'contains')} ${term(identity.addId)} .
@@ -1082,6 +1108,7 @@ export async function commitDisposableManagedForeignAdmission(ctx:Context,candid
       ${publicationContainersGuard(ids)}
       ${storedOwnerAssertionKeyWhere(ids,signed.witness)}
       ${finalResourceAbsent(ids,identity.addId)}
+      ${pendingSourceAbsent(sources)}
       FILTER NOT EXISTS { ${graph(`${term(identity.receiptId)} ?p ?o .`)} }
       FILTER NOT EXISTS { ${graph(`?prior a ${property('ForeignCreateAdmission')} ; ${property('scope')} ${term(ids.scopeId)} ; ${property('object')} ${term(proof.objectUri)} .`)} }
     }`);
@@ -1341,6 +1368,7 @@ export async function commitDisposableManagedRemove(ctx:Context,candidate:Manage
       verified.publicFingerprint!==createHash('sha256').update(signed.witness.publicMaterial).digest('hex'))return null;
     const raw=JSON.stringify(signed.activity),receipt={raw,sha:createHash('sha256').update(raw).digest('hex'),outerDigest:signed.witness.createDigest,
       ownerProofKey:signed.witness.publicKeyId,published,attempt:randomUUID()};
+    const sources=[managedSourceSeed(candidate.removalId,candidate.removeId,'scoped-remove',raw,published)];
     const removeEdges:Edge[]=[[term(RDF+'type'),term(AS+'Remove')],[term(AS+'actor'),term(ids.owner)],[term(AS+'to'),term(AS+'Public')],
       [term(AS+'object'),term(proof.objectUri)],[term(AS+'target'),term(ids.managedHistory)],[term(AS+'context'),term(ids.managedHistory)],
       [term(AS+'published'),dateLiteral(published)],[term(DC+'created'),dateLiteral(published)],[term(DC+'modified'),dateLiteral(published)],
@@ -1350,6 +1378,7 @@ export async function commitDisposableManagedRemove(ctx:Context,candidate:Manage
     await update(ctx,ids,`DELETE { ${member} ${state('active')} }
       INSERT { ${state('removed')} ${graph(triplesFor(candidate.removalId,removalEdges(candidate,{raw:lit(receipt.raw),sha:lit(receipt.sha),
         outerDigest:lit(receipt.outerDigest),ownerProofKey:term(receipt.ownerProofKey),published:lit(receipt.published),attempt:lit(receipt.attempt)})))}
+        ${pendingSourceInsert(ids,proof.epoch,sources)}
         ${triplesFor(candidate.removeId,removeEdges)}
         ${term(ids.storageRoot+'/as/activity')} ${term(LDP+'contains')} ${term(candidate.removeId)} .
         ?outbox ${term(AS+'items')} ${term(candidate.removeId)} .
@@ -1364,10 +1393,175 @@ export async function commitDisposableManagedRemove(ctx:Context,candidate:Manage
         ${graph(exactResource(identity.receiptId,storedRemoteReceiptEdges(candidate.stored.candidate,candidate.stored.receipt)))}
         ${rootCollectionWhere(ids)}
         ${storedOwnerAssertionKeyWhere(ids,signed.witness)} ${finalResourceAbsent(ids,candidate.removeId)}
+        ${pendingSourceAbsent(sources)}
         FILTER NOT EXISTS { ${graph(`${term(candidate.removalId)} ?p ?o .`)} }
       }`);
     const winner=await readRemoval(ctx,candidate);
     if(!winner||!await confirmDisposableManagedRemove(ctx,candidate))return null;
     return {status:winner.attempt===receipt.attempt?'recorded':'existing',removeId:candidate.removeId,raw:winner.raw,sha:winner.sha};
+  }catch{return null;}
+}
+
+
+// Inactive source observation, not the actual delivery handoff. Only exact
+// same-store markers from new committed sources, not inferred from generic RDF,
+// and no automatic pending dispatch after current scope/ownership withdrawal.
+export async function readDisposableManagedPendingSources(ctx:Context,input:Allocation&{expectedEpoch:string;limit:number},baseUrl:unknown){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||typeof baseUrl!=='string'||
+      Object.keys(input).sort().join(',')!=='activityUri,expectedEpoch,limit,rootUri'||!digestString(input.expectedEpoch)||
+      !Number.isInteger(input.limit)||input.limit<1||input.limit>50)return null;
+    const ids=await ownerIdentity(ctx,input,baseUrl);if(!ids||ids.dataset!=='managedallocator')return null;
+    const current=await currentPublishedScope(ctx,ids);if(current?.state!=='active'||current.epoch!==input.expectedEpoch)return null;
+    const birth=await readDisposableManagedBirthRootInvariant(ctx,ids.managedHistory,baseUrl);
+    if(!birth||birth.rawSha!==current.rawSha)return null;
+    const sourceNow=Date.now(),sourceCutoff=new Date(sourceNow-48*60*60*1000).toISOString(),sourceLatest=new Date(sourceNow+1000).toISOString();
+    const rows=await ctx.call('triplestore.query',{query:`SELECT ?source ?receipt ?activity ?kind ?published ?sha WHERE {
+      ${graph(`?source a ${property('ManagedEventSource')} ; ${property('scope')} ${term(ids.scopeId)} ;
+        ${property('owner')} ${term(ids.owner)} ; ${property('root')} ${term(ids.root)} ; ${property('history')} ${term(ids.managedHistory)} ;
+        ${property('epoch')} ${lit(current.epoch)} ; ${property('state')} "pending" ; ${property('sourceReceipt')} ?receipt ;
+        ${property('activity')} ?activity ; ${property('kind')} ?kind ; ${property('published')} ?published ; ${property('rawSha')} ?sha .
+        FILTER NOT EXISTS { ?source ${property('state')} ?other . FILTER(!sameTerm(?other,"pending")) }
+        FILTER(?kind!="foreign-add" || EXISTS { ?receipt a ${property('ForeignCreateAdmission')} ; ${property('state')} "active" . })`)}
+      FILTER(DATATYPE(?published)=${term(XSD+'string')})
+      BIND(${term(XSD+'dateTime')}(?published) AS ?sourceDate)
+      FILTER(?sourceDate >= ${dateLiteral(sourceCutoff)} && ?sourceDate <= ${dateLiteral(sourceLatest)})
+      ${publicationContainersGuard(ids)} ?outbox ${term(AS+'items')} ?activity .
+    } ORDER BY ?sourceDate STR(?source) LIMIT ${input.limit}`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+    if(!Array.isArray(rows)||rows.length>input.limit)return null;
+    const result:ManagedSourceSeed[]=[],seen=new Set<string>();
+    for(const row of rows as Record<string,Binding>[]){
+      const named=(v:Binding|undefined,re:RegExp)=>v&&(v.type!==undefined||v.termType!==undefined)&&(v.type===undefined||v.type==='uri')&&
+        (v.termType===undefined||v.termType==='NamedNode')&&typeof v.value==='string'&&re.test(v.value)?v.value:null;
+      const id=named(row.source,/^urn:apods:managed-conversation:v2:event-source:[a-f0-9]{64}$/u);
+      const receiptId=named(row.receipt,/^urn:apods:managed-conversation:v2:(?:birth:[a-f0-9]{64}:materialization|admission:[a-f0-9]{64}(?::removal:[a-f0-9]{64})?)$/u);
+      const activityId=iriBinding(row.activity),kind=stringBinding(row.kind),published=stringBinding(row.published),sha=stringBinding(row.sha);
+      if(!id||seen.has(id)||!receiptId||!activityId||!published||!digestString(sha)||!['root-create','root-add','foreign-add','scoped-remove'].includes(String(kind)))return null;
+      const age=Date.now()-Date.parse(published);
+      if(!Number.isFinite(age)||age< -1000||age>48*60*60*1000)return null;
+      let raw:string|null=null;
+      if(kind==='root-create'||kind==='root-add'){
+        if(receiptId!==materializationId(ids)||activityId!==(kind==='root-create'?ids.create:ids.rootAddId))return null;
+        raw=kind==='root-create'?JSON.stringify(JSON.parse(birth.rawAdd).object):birth.rawAdd;
+      }else if(kind==='foreign-add'){
+        const stored=await loadStoredForeignAdmission(ctx,birth,activityId,baseUrl);
+        if(stored?.state!=='active'||stored.candidate.identity.receiptId!==receiptId)return null;
+        raw=stored.receipt.raw;
+      }else{
+        // Remove source must resolve actual exact historic membership and
+        // current direct owner removal, no generic RDF Remove fallback.
+        const records=await ctx.call('triplestore.query',{query:`SELECT ?add WHERE {
+          ${graph(`${term(receiptId)} a ${property('ForeignMembershipRemoval')} ; ${property('scope')} ${term(ids.scopeId)} ;
+            ${property('remove')} ${term(activityId)} ; ${property('add')} ?add .`)} } LIMIT 2`,
+          dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+        if(!Array.isArray(records)||records.length!==1)return null;
+        const addId=iriBinding((records[0] as {add?:Binding}).add);if(!addId)return null;
+        const removed=await prepareDisposableManagedRemove(ctx,{rootUri:ids.root,activityUri:ids.create,expectedEpoch:current.epoch,addId,explicitRemoveChoice:true},baseUrl);
+        if(!removed?.existing||removed.candidate.removalId!==receiptId||removed.candidate.removeId!==activityId)return null;
+        raw=removed.existing.raw;
+      }
+      const seed=managedSourceSeed(receiptId,activityId,kind as ManagedSourceKind,raw,published);
+      if(seed.id!==id||seed.rawSha!==sha)return null;
+      const exactRows=await ctx.call('triplestore.query',{query:`SELECT ?id WHERE { ${graph(exactResource(id,pendingSourceEdges(ids,current.epoch,seed)))}
+        BIND(${term(id)} AS ?id) } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+      if(!Array.isArray(exactRows)||exactRows.length!==1)return null;
+      seen.add(id);result.push(seed);
+    }
+    return isDeepStrictEqual(await currentPublishedScope(ctx,ids),current)?result:null;
+  }catch{return null;}
+}
+
+// Inactive first source handoff proof for a public-only authored root Create,
+// with genuinely zero recipients. It reuses existing Bull and exact APDM plan,
+// and never claims remote acceptance, Stream1 publication or a second queue.
+type ManagedSourceBullService=import('./activitypub-phase5-observation-handoff.mts').ObservationHandoffService & {
+  getQueue:(name:string)=>{getJob:(id:string)=>Promise<{data?:{deliveryPlan?:unknown}}|null>};
+};
+export async function qualifyDisposableManagedRootCreateSourceHandoff(ctx:Context,input:Allocation&{expectedEpoch:string},baseUrl:unknown,
+  service:ManagedSourceBullService){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||process.env.APODS_MANAGED_SOURCE_HANDOFF_DISPOSABLE!=='confirmed'||
+      typeof baseUrl!=='string'||Object.keys(input).sort().join(',')!=='activityUri,expectedEpoch,rootUri'||!digestString(input.expectedEpoch)||
+      typeof service.settings?.queueServiceUrl!=='string'||new URL(service.settings.queueServiceUrl).hostname!=='127.0.0.1')return null;
+    const ids=await ownerIdentity(ctx,input,baseUrl);
+    if(!ids||ids.dataset!=='managedallocator')return null;
+    const current=await currentPublishedScope(ctx,ids);
+    if(current?.state!=='active'||current.epoch!==input.expectedEpoch)return null;
+    const rootProof=await readDisposableManagedBirthRootInvariant(ctx,ids.managedHistory,baseUrl);
+    if(!rootProof||rootProof.choice.mode!=='public-only'||rootProof.rawSha!==current.rawSha)return null;
+    const rootAdd=asRecord(JSON.parse(rootProof.rawAdd)),activity=asRecord(rootAdd?.object);
+    if(!activity||typeof activity.published!=='string'||activity.id!==ids.create)return null;
+    const raw=JSON.stringify(activity),seed=managedSourceSeed(materializationId(ids),ids.create,'root-create',raw,activity.published);
+    const age=Date.now()-Date.parse(seed.published);
+    if(!Number.isFinite(age)||age< -1000||age>48*60*60*1000)return null;
+    const {buildDeliveryPlanV1}=await import('../utils/activitypub-delivery-planner.mts');
+    const {sanitizeDeliveryActivity,validateDeliveryPlanV1}=await import('../utils/activitypub-delivery-plan.mts');
+    const {enrichDeliveryPlanObservation}=await import('./activitypub-phase5-observation-handoff.mts');
+    const {enqueueDeliveryHandoff,DELIVERY_HANDOFF_QUEUE}=await import('../utils/activitypub-delivery-handoff.mts');
+    if(JSON.stringify(sanitizeDeliveryActivity(activity))!==raw)return null;
+    // This is a proven local owner in the exact dataset. The pinned actor.get
+    // service treats a missing dataset as remote; keep the existing real
+    // consent lookup local instead of retrying public HTTPS for our own Pod.
+    const scopedCall=(name:string,params:Resource,options?:{meta?:Resource;timeout?:number;retries?:number})=>
+      ctx.call(name,params,{...options,meta:{...options?.meta,dataset:ids.dataset,webId:ids.owner,$cache:false}});
+    const built=await buildDeliveryPlanV1({call:scopedCall},{activity,localRecipientUris:[],remoteRecipientUris:[],captureSearchConsent:true,podProvider:true});
+    if(!built||built.localRecipients.length!==0||built.remoteRecipients.length!==0)return null;
+    const candidatePlan={...built,activity,meta:{...built.meta} as Record<string,unknown>};
+    if(!validateDeliveryPlanV1(candidatePlan))return null;
+    await enrichDeliveryPlanObservation({settings:service.settings,createJob:service.createJob.bind(service),logger:service.logger,
+      broker:{call:(action,params,options)=>{if(action!=='activitypub.actor.get')throw Error('Unexpected consent lookup');
+        return scopedCall(action,params as Resource,options as {meta?:Resource;timeout?:number;retries?:number});}}},candidatePlan);
+    const plan=JSON.parse(JSON.stringify(candidatePlan)) as typeof candidatePlan;
+    if(!validateDeliveryPlanV1(plan)||JSON.stringify(plan.activity)!==raw)return null;
+    const suite=require('@digitalbazaar/eddsa-jcs-2022-cryptosuite').createVerifyCryptosuite();
+    const {activity:_body,...withoutBody}=plan;void _body;
+    const planDigest=createHash('sha256').update(await suite.canonize(withoutBody)).digest('hex');
+    const edges=(state:'pending'|'planned'|'bull-queued')=>{
+      const base=pendingSourceEdges(ids,current.epoch,seed).filter(([p])=>p!==property('state'));
+      return [...base,[property('state'),lit(state)] as Edge,...(state==='pending'?[]:[[property('intentId'),lit(plan.intentId)] as Edge,[property('planDigest'),lit(planDigest)] as Edge])];
+    };
+    const present=async(state:'pending'|'planned'|'bull-queued')=>{
+      const rows=await ctx.call('triplestore.query',{query:`SELECT ?source WHERE { ${graph(exactResource(seed.id,edges(state)))} BIND(${term(seed.id)} AS ?source) } LIMIT 2`,
+        dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+      return Array.isArray(rows)&&rows.length===1;
+    };
+    const currentGuard=`${publishedInboundWhere(ids,ids.owner+'/inbox',current.rawSha,rootProof.choice,false)}
+      FILTER(sameTerm(?epoch,${lit(current.epoch)}))
+      ${graph(`${term(materializationId(ids))} ${property('rawAdd')} ${lit(rootProof.rawAdd)} .
+        FILTER NOT EXISTS { ${term(publishedWithdrawalId(ids,current.epoch))} ?p ?o . }`)}
+      ${rootCollectionWhere(ids)} ${publicationContainersGuard(ids)}
+      ?outbox ${term(AS+'items')} ${term(seed.activityId)} .`;
+    const eligible=async()=>{const rows=await ctx.call('triplestore.query',{query:`SELECT ?epoch WHERE { ${currentGuard} } LIMIT 2`,
+      dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+      return Array.isArray(rows)&&rows.length===1&&stringBinding((rows[0] as {epoch?:Binding}).epoch)===current.epoch;};
+    if(!await eligible())return null;
+    const queuedAlready=await present('bull-queued');
+    if(!queuedAlready){
+      if(await present('pending')){
+        await update(ctx,ids,`DELETE { ${graph(triplesFor(seed.id,[[property('state'),lit('pending')]]))} }
+          INSERT { ${graph(triplesFor(seed.id,edges('planned').filter(([p])=>[property('state'),property('intentId'),property('planDigest')].includes(p))))} }
+          WHERE { ${graph(exactResource(seed.id,edges('pending')))} ${currentGuard} }`);
+      }
+      if(!await present('planned')&&!await present('bull-queued'))return null;
+    }
+    const getExact=async()=>{
+      const job=await service.getQueue(DELIVERY_HANDOFF_QUEUE).getJob(plan.intentId);
+      return !!job&&isDeepStrictEqual(job.data?.deliveryPlan,plan);
+    };
+    if(!await getExact()){
+      // A previously verified durable job disappearing is not permission to
+      // blind requeue. Only an exact still-planned source may retry its ID.
+      if(queuedAlready||!await present('planned'))return null;
+      if(!await eligible()||!isDeepStrictEqual(await currentPublishedScope(ctx,ids),current))return null;
+      try{await enqueueDeliveryHandoff(service,plan);}catch{/* lost ACK: verify actual queue readback */}
+      if(!await getExact())return null;
+    }
+    if(!await present('bull-queued')){
+      await update(ctx,ids,`DELETE { ${graph(triplesFor(seed.id,[[property('state'),lit('planned')]]))} }
+        INSERT { ${graph(triplesFor(seed.id,[[property('state'),lit('bull-queued')]]))} }
+        WHERE { ${graph(exactResource(seed.id,edges('planned')))} ${currentGuard} }`);
+    }
+    return await present('bull-queued')&&await getExact()&&await eligible()&&isDeepStrictEqual(await currentPublishedScope(ctx,ids),current)?
+      {sourceId:seed.id,intentId:plan.intentId,rawSha:seed.rawSha,planDigest,status:'bull-queued' as const}:null;
   }catch{return null;}
 }

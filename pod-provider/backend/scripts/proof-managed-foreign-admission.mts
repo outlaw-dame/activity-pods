@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { ephemeralSigner } from './proof-managed-birth-delivery.mts';
 import { SidecarRemoteFetch } from '../utils/sidecar-remote-fetch.mts';
 import { allocateManagedBirthWithProvider,observeManagedBirthDraftDigest,confirmManagedBirthDraftReview,qualifyManagedBirthMaterialization,
-  readDisposableManagedBirthCollection,observeDisposablePublishedManagedInboundScope,readDisposableManagedHistoryPage,readDisposableManagedForeignActivity,withdrawDisposablePublishedManagedScope } from '../lib/activitypub-managed-birth-reservation.mts';
+  readDisposableManagedBirthCollection,observeDisposablePublishedManagedInboundScope,readDisposableManagedHistoryPage,readDisposableManagedForeignActivity,withdrawDisposablePublishedManagedScope,readDisposableManagedPendingSources } from '../lib/activitypub-managed-birth-reservation.mts';
 import { qualifyDisposableManagedForeignCreate,qualifyDisposableManagedScopedRemove } from '../lib/activitypub-stored-create-proof.mts';
 
 type Json=Record<string,unknown>;
@@ -46,6 +46,10 @@ export async function proveManagedForeignAdmission(broker:Broker,{owner,dataset,
     const removed=await query(`SELECT ?raw ?sha WHERE { GRAPH <${LEDGER}> { ?r <${LEDGER}:remove> <${saved.removeId}> ; <${LEDGER}:rawRemove> ?raw ; <${LEDGER}:rawSha> ?sha . }
       <${owner}/outbox> <${AS}#items> <${saved.removeId}> . } LIMIT 2`);
     assert.equal(removed.length,1);assert.equal(removed[0]!.raw!.value,saved.removeRaw);assert.equal(removed[0]!.sha!.value,saved.removeSha);
+    const pendingRows=await query(`SELECT ?source ?sha WHERE { GRAPH <${LEDGER}> { ?source a <${LEDGER}:ManagedEventSource> ;
+      <${LEDGER}:scope> <${saved.scopeId}> ; <${LEDGER}:rawSha> ?sha ; <${LEDGER}:state> "pending" . } } LIMIT 6`);
+    assert.deepEqual(pendingRows.map(r=>[r.source!.value,r.sha!.value]).sort(),saved.allSources);
+
     console.log('ok actual replaced store retains exact historic original Add, active chronological page and exact surviving raw Add, scoped Remove outbox/raw digest, no foreign object copy');
     return;
   }
@@ -240,15 +244,29 @@ export async function proveManagedForeignAdmission(broker:Broker,{owner,dataset,
     assert.equal((await query(`SELECT ?item WHERE { <${owner}/outbox> <${AS}#items> ?item . VALUES ?item { <${a.addId}> <${second.addId}> <${removeA.removeId}> } } LIMIT 4`)).length,3);
     assert.equal((await query(`SELECT ?x WHERE { <${author}/note/first> ?p ?x . } LIMIT 1`)).length,0);
     assert.equal((await observeDisposablePublishedManagedInboundScope(native,{routedInboxUri:owner+'/inbox',transportActorUri:author,activity:inner,baseUrl}))?.rootRawSha,published.sha);
+    const sourceInput={rootUri:ids.root,activityUri:ids.create,expectedEpoch:epoch,limit:10};
+    const sources=await readDisposableManagedPendingSources(native,sourceInput,baseUrl);assert.ok(sources);
+    assert.deepEqual(sources.map(s=>s.activityId).sort(),[ids.create,ids.rootAddId,second.addId,removeA.removeId].sort());
+    assert.equal(sources.find(s=>s.activityId===ids.create)?.rawSha,digest(JSON.stringify(published.activity)));
+    assert.equal(sources.find(s=>s.activityId===ids.rootAddId)?.rawSha,published.sha);
+    assert.equal(sources.find(s=>s.activityId===second.addId)?.rawSha,second.sha);
+    assert.equal(sources.find(s=>s.activityId===removeA.removeId)?.rawSha,removeA.sha);
+    const allRows=await query(`SELECT ?source ?sha WHERE { GRAPH <${LEDGER}> { ?source a <${LEDGER}:ManagedEventSource> ;
+      <${LEDGER}:scope> <${ids.scopeId}> ; <${LEDGER}:rawSha> ?sha ; <${LEDGER}:state> "pending" . } } LIMIT 6`);
+    const allSources=allRows.map(r=>[r.source!.value,r.sha!.value]).sort();assert.equal(allSources.length,5);
+    assert.equal(await readDisposableManagedPendingSources({...native,meta:{webId:author}},sourceInput,baseUrl),null);
+    console.log('ok actual same-store atomic pending outbox source markers root Create/Add and foreign Add/Remove: exact raw hashes, removed Add no current dispatch authority, no synthetic handoff');
+
     assert.deepEqual(await withdrawDisposablePublishedManagedScope(native,{rootUri:ids.root,activityUri:ids.create,expectedEpoch:epoch,explicitWithdrawChoice:true},baseUrl),
       {state:'withdrawn',epoch,rawSha:published.sha});
     assert.equal(await qualifyDisposableManagedForeignCreate(observed,request(signed('third')),reader),null);
     assert.equal(await qualifyDisposableManagedScopedRemove(native,{...removeInput,addId:second.addId},baseUrl),null);
+    assert.equal(await readDisposableManagedPendingSources(native,sourceInput,baseUrl),null);
     assert.deepEqual((await readDisposableManagedHistoryPage(viewer,ids.managedHistory,baseUrl,{limit:3}))?.orderedItems,[ids.rootAddId,second.addId]);
 
     console.log('ok actual concurrent distinct append and duplicate scoped owner Remove, lost ACK exact single removal, original Add historic outbox retained/no foreign Delete, current page root + surviving Add, removed replay denied');
     const saved={receiptId:a.receiptId,addId:a.addId,raw:a.raw,sha:a.sha,history:ids.managedHistory,remoteObject:author+'/note/first',innerRaw:original.rawBody,
-      rootAdd:ids.rootAddId,secondAdd:second.addId,secondRaw:second.raw,secondSha:second.sha,removeId:removeA.removeId,removeRaw:removeA.raw,removeSha:removeA.sha};
+      rootAdd:ids.rootAddId,secondAdd:second.addId,secondRaw:second.raw,secondSha:second.sha,removeId:removeA.removeId,removeRaw:removeA.raw,removeSha:removeA.sha,scopeId:ids.scopeId,allSources};
 
     await writeFile(file,JSON.stringify(saved),{mode:0o600});
     console.log('ok actual genuine independently verified foreign original Create and owner Add, concurrent same-commit/lost ACK single receipt+outbox+history, no foreign content copy; invalid proof/collision no secret, changed reply policy CAS denial');

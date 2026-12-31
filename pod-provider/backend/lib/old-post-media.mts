@@ -20,6 +20,8 @@ export interface FetchedMedia {
 export const MAX_MEDIA_BYTES = 40 * 1024 * 1024;
 const TIMEOUT_MS = 60_000;
 const MAX_REDIRECTS = 3;
+/** Development only, the same switch as services/fediverse-move.service.mts: old servers on a private network. */
+const privateTargets = () => process.env.FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS === 'true';
 /** What browsers show as a picture, video or sound. No SVG: it can hold scripts. */
 const EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -46,13 +48,13 @@ async function fetchOnce(address: string): Promise<FetchedMedia | null> {
   let current = address;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (!current.startsWith('https://')) return null;
-    await assertSafeTarget(current, false, { rejectIpLiteral: true });
+    if (!privateTargets()) await assertSafeTarget(current, false, { rejectIpLiteral: true });
     const response = await fetch(current, {
       headers: { Accept: 'image/*, video/*, audio/*', 'User-Agent': 'ActivityPods' },
       redirect: 'manual',
       timeout: TIMEOUT_MS,
       size: MAX_MEDIA_BYTES,
-      agent: guardedAgent
+      ...(privateTargets() ? {} : { agent: guardedAgent })
     });
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {

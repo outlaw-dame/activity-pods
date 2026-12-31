@@ -71,3 +71,15 @@ test('asks no address inside the network', async () => {
   expect(await fetchOldMedia(ADDRESS)).toBeNull();
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+
+test('asks one only on a development machine that allows it', async () => {
+  mockUnsafe.add(ADDRESS);
+  fetchMock.mockResolvedValue(answer('image/png'));
+  process.env.FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS = 'true';
+  try {
+    expect(await fetchOldMedia(ADDRESS)).not.toBeNull();
+  } finally {
+    delete process.env.FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS;
+  }
+  expect(await fetchOldMedia(ADDRESS)).toBeNull();
+});

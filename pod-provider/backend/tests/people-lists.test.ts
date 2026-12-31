@@ -163,6 +163,26 @@ describe('lists of people', () => {
     expect(store.size).toBe(1);
   });
 
+  test('says so when its public copy cannot be removed because nothing is passed on any more', async () => {
+    const { act, get, sent, service } = pod();
+    const { data: made } = await act('createList', { name: 'Devs', isPublic: true, members: [DID] });
+    await act('syncToAtproto', { owner: ALICE, uri: made.uri });
+    Object.assign(service.settings, { atprotoSync: false, sidecarToken: '' });
+    const stillPublic = { type: 'LIST_STILL_PUBLIC' };
+    await expect(act('updateList', { id: made.id, isPublic: false })).rejects.toMatchObject(stillPublic);
+    await expect(act('removeList', { id: made.id })).rejects.toMatchObject(stillPublic);
+    expect((await get(made.uri)).name).toBe('Devs');
+    // With a sidecar the copy goes, even though lists are no longer passed on.
+    service.settings.sidecarToken = 't';
+    await act('removeList', { id: made.id });
+    expect(sent.at(-1)).toEqual({ ownerWebId: ALICE, listUri: made.uri, deleted: true });
+    // One that never left the Pod needs nobody.
+    service.settings.sidecarToken = '';
+    const { data: kept } = await act('createList', { name: 'Here', isPublic: true, members: [] });
+    await act('removeList', { id: kept.id });
+    expect(sent).toHaveLength(2);
+  });
+
   test('is not written past the API', () => {
     for (const action of ['post', 'put', 'patch', 'delete']) {
       expect(() => definition.actions[action].handler({ params: {}, meta: { webId: ALICE }, call: jest.fn() })).toThrow(

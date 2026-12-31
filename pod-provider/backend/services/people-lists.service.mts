@@ -537,9 +537,12 @@ export const PeopleListsService = {
       const waiting = this.waiting.get(list.uri);
       if (waiting) clearTimeout(waiting);
       this.waiting.delete(list.uri);
-      if (!this.syncs()) return then();
+      // One that was passed on has a copy there, also when lists are no longer passed on.
+      const passedOn = Boolean(list.atprotoUri || list.synced);
+      if (!passedOn && !this.syncs()) return then();
       return this.withLock(`sync:${list.uri}`, this.settings.syncTimeoutMs + 30_000, async () => {
         try {
+          if (!this.settings.sidecarUrl || !this.settings.sidecarToken) throw new Error('no sidecar is set');
           await this.tellSidecar({ ownerWebId: list.owner, listUri: list.uri, deleted: true });
         } catch (error) {
           this.logger.warn('[people-lists] a list could not be taken off ATProto', {

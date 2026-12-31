@@ -686,6 +686,22 @@ export default {
         failed_here: 'Something went wrong here. Try again in a few minutes.'
       }
     },
+    old_posts: {
+      title: 'Bring in your old posts',
+      intro:
+        'Your public posts from an old account can be added to this profile, each on its own date. Nobody is notified. Pictures still load from the old server, so keep that account open for now. Polls are left out.',
+      start: 'Bring in posts',
+      again: 'Look for more posts',
+      stop: 'Stop',
+      reading: 'Reading your old posts: %{found} found so far.',
+      adding: 'Adding your posts: %{added} of %{found}. You can close this page.',
+      done: 'Done: %{added} of %{found} posts are here.',
+      stopped: 'Stopped. %{added} posts are here.',
+      failed: 'It could not be finished. %{added} posts are here, and you can start it again.',
+      left_out: '%{count} posts were left out: polls, empty posts, or ones that could not be added.',
+      not_proven:
+        'Your old account does not name this one yet. On the old server, move to this account or add it as another account of yours, then try again.'
+    },
     fediverse_move: {
       section: 'Fediverse accounts, such as Mastodon',
       title: 'Move an account here',

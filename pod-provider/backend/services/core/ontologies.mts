@@ -19,6 +19,7 @@ import { mediaTerms } from '../../utils/media-jsonld-terms.mts';
 import { mlsTerms } from '../../utils/mls-jsonld-terms.mts';
 import { featuredCollectionsTerms } from '../../utils/featured-collections-jsonld-terms.mts';
 import { quoteTerms } from '../../utils/quote-jsonld-terms.mts';
+import { oldPostsTerms } from '../../utils/old-posts-jsonld-terms.mts';
 import { webfingerTerms } from '../../utils/webfinger-jsonld-terms.mts';
 
 // config/config.js is still CommonJS.
@@ -34,7 +35,7 @@ export const ProviderOntologiesService = {
     // registrations that may land on a sibling while a replica is starting.
     // Declare them in the local ontology baseline before other services use
     // jsonld.parser/ldp.registry, including during four-cell startup.
-    ontologies: [as, sec, apods, interop, notify, oidc, solid, dc, pair, vcard, pim, voidOntology, did, mediaTerms, mlsTerms, featuredCollectionsTerms, quoteTerms, webfingerTerms],
+    ontologies: [as, sec, apods, interop, notify, oidc, solid, dc, pair, vcard, pim, voidOntology, did, mediaTerms, mlsTerms, featuredCollectionsTerms, quoteTerms, webfingerTerms, oldPostsTerms],
     persistRegistry: true,
     settingsDataset: CONFIG.AUTH_ACCOUNTS_DATASET
   }

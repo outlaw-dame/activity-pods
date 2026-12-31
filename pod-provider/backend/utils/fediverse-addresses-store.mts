@@ -74,11 +74,12 @@ export class FediverseAddressesStore {
     return rows;
   }
 
-  /** Starts setting a domain up. One that is in use stays as it is. */
+  /** Starts setting a domain up, also one used before. One that is in use stays as it is. */
   async want(account: string, username: string, domain: string): Promise<void> {
     await this.pool.query(
       `INSERT INTO pod_fediverse_addresses (account, username, domain, state) VALUES ($1, $2, $3, 'wanted')
-       ON CONFLICT (account, domain) DO UPDATE SET changed_at = now()`,
+       ON CONFLICT (account, domain) DO UPDATE SET changed_at = now(),
+         state = CASE WHEN pod_fediverse_addresses.state = 'active' THEN 'active' ELSE 'wanted' END`,
       [account, username, domain]
     );
     await this.pool.query(

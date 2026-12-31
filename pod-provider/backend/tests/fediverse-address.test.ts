@@ -18,6 +18,9 @@ const {
   ProviderWebfingerService
 }: typeof import('../services/core/webfinger.mts') = require('../services/core/webfinger.mts');
 
+const {
+  FediverseAddressesStore
+}: typeof import('../utils/fediverse-addresses-store.mts') = require('../utils/fediverse-addresses-store.mts');
 const { shownAddress }: typeof import('../utils/shown-address.mts') = require('../utils/shown-address.mts');
 
 type Row = { account: string; username: string; domain: string; state: string; failing_since: Date | null };
@@ -116,9 +119,9 @@ function service({
     active: async () => rows.find(row => row.state === 'active') ?? null,
     ofName: async (name: string) => rows.filter(row => row.username.toLowerCase() === name.toLowerCase()),
     want: jest.fn(async (account: string, username: string, domain: string) => {
-      if (!rows.some(row => row.domain === domain)) {
-        rows.push({ account, username, domain, state: 'wanted', failing_since: null });
-      }
+      const known = rows.find(row => row.domain === domain);
+      if (!known) rows.push({ account, username, domain, state: 'wanted', failing_since: null });
+      else if (known.state !== 'active') known.state = 'wanted';
     }),
     use: jest.fn(async (_account: string, domain: string | null) => {
       for (const row of rows) if (row.state === 'active') row.state = 'former';
@@ -218,6 +221,23 @@ describe('the owner', () => {
     }
     expect(store.want).not.toHaveBeenCalled();
   });
+});
+
+test('a domain used before can be set up again', async () => {
+  const { run } = service({ rows: [row('alice.com', 'former')], problem: 'not-found' });
+  await run('check', { domain: 'alice.com' });
+  expect(await run('forWebfinger', { resource: 'acct:alice@alice.com', host: 'pod.example' })).toMatchObject({
+    subject: 'acct:alice@alice.com'
+  });
+  const queries: string[] = [];
+  const store = new FediverseAddressesStore({
+    query: async (text: string) => {
+      queries.push(text);
+      return { rows: [] };
+    }
+  } as never);
+  await store.want(WEB_ID, 'alice', 'alice.com');
+  expect(queries[0]).toMatch(/WHEN pod_fediverse_addresses\.state = 'active' THEN 'active' ELSE 'wanted' END/);
 });
 
 describe('WebFinger', () => {

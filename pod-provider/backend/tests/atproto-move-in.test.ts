@@ -18,6 +18,9 @@ const {
   validatePlcAuditLog
 }: typeof import('../lib/atproto-plc-log.mts') = require('../lib/atproto-plc-log.mts');
 
+const paperReleaseMode: typeof import('../utils/paper-release-mode.mts').default =
+  require('../utils/paper-release-mode.mts').default;
+
 const WEB_ID = 'https://pod.example/alice';
 const PDS = 'https://pod.example';
 const OLD_PDS = 'https://old.example';
@@ -58,7 +61,11 @@ async function identity() {
   };
 }
 
-async function harness({ binding = null, others = [] }: { binding?: Binding | null; others?: Binding[] } = {}) {
+async function harness({
+  binding = null,
+  others = [],
+  handleProblem = null
+}: { binding?: Binding | null; others?: Binding[]; handleProblem?: string | null } = {}) {
   const { did, log, point } = await identity();
   const commit = await Secp256k1Keypair.create();
   let current = binding;
@@ -93,6 +100,8 @@ async function harness({ binding = null, others = [] }: { binding?: Binding | nu
         return { keyRef: `key-${keys}` };
       case 'signing.getAtprotoPublicKey':
         return { publicKeyMultibase: commit.did().replace('did:key:', '') };
+      case 'atproto-handle.problemOf':
+        return { handle: params.handle, problem: handleProblem };
       case 'atproto-repo.beginImport':
         return { did, importing: true };
       case 'atproto-repo.activateRepo':
@@ -154,6 +163,46 @@ describe('preparing a move in', () => {
       await run('prepareMoveIn', { did, keepHandle: 'alice.example.com', requestedHandle: 'alice' })
     ).toMatchObject({
       handle: 'alice.example.com'
+    });
+  });
+
+  test('keeps it on staging too, where names given out here stay under one domain', async () => {
+    const env = { ...process.env };
+    try {
+      Object.assign(process.env, {
+        NODE_ENV: 'production',
+        PAPER_RELEASE_MODE: 'hosted-staging',
+        APODS_ATPROTO_HANDLE_DOMAIN: 'pod.example.com'
+      });
+      jest.spyOn(paperReleaseMode, 'isHostedStagingProvider').mockReturnValue(true);
+      const { did, run, called } = await harness();
+      expect(
+        await run('prepareMoveIn', { did, keepHandle: 'alice.example.com', requestedHandle: 'alice' })
+      ).toMatchObject({ handle: 'alice.example.com' });
+      expect(called('atproto-handle.problemOf')).toEqual([{ handle: 'alice.example.com', did }]);
+      const other = await harness();
+      await expect(
+        other.run('prepareMoveIn', { did: other.did, requestedHandle: 'alice.example.com' })
+      ).rejects.toMatchObject({ type: 'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN' });
+    } finally {
+      for (const name of ['NODE_ENV', 'PAPER_RELEASE_MODE', 'APODS_ATPROTO_HANDLE_DOMAIN']) {
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+      }
+    }
+  });
+
+  test('makes nothing when the domain does not name the account any more', async () => {
+    const { did, run, called, current } = await harness({ handleProblem: 'another-account' });
+    await expect(run('prepareMoveIn', { did, keepHandle: 'alice.example.com' })).rejects.toMatchObject({
+      type: 'ATPROTO_HANDLE_NOT_PROVEN',
+      code: 409
+    });
+    expect(called('keys.generateSecp256k1Key')).toEqual([]);
+    expect(current()).toBeNull();
+    const busy = await harness({ handleProblem: 'unreachable' });
+    await expect(busy.run('prepareMoveIn', { did: busy.did, keepHandle: 'alice.example.com' })).rejects.toMatchObject({
+      code: 503
     });
   });
 

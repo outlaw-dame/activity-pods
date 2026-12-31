@@ -335,7 +335,7 @@ export default {
       delete: 'Eliminar mi Pod',
       developer_mode: 'Modo de desarrollo',
       atproto_identity: 'Identidad de ATProto',
-      atproto_identity_description: 'Las claves de tu DID y sus cambios recientes',
+      atproto_identity_description: 'Tu nombre de usuario, las claves de tu DID y sus cambios recientes',
       move_account_here: 'Mudar una cuenta aquí',
       move_account_here_description: 'Trae una cuenta de Bluesky o a tus seguidores desde otra cuenta del fediverso',
       mastodon_import: 'Importar desde Mastodon',
@@ -566,6 +566,35 @@ export default {
       already_connected: 'Ya estás en contacto con la persona que te invitó.',
       export_failed: 'La exportación falló: %{error}',
       profile_metadata_verification_summary: '%{verified} de %{total} enlaces verificados'
+    },
+    handle: {
+      title: 'Tu nombre de usuario',
+      intro:
+        'Bluesky y otras aplicaciones de ATProto muestran este nombre. Puedes usar en su lugar un dominio tuyo. Tus seguidores, tus publicaciones y tu dirección del fediverso no cambian.',
+      domain: 'Tu dominio',
+      check: 'Comprobar el dominio',
+      copy: 'Copiar',
+      copied: 'Copiado',
+      add_record: 'Añade este registro donde gestionas el dominio y vuelve aquí.',
+      record_name: 'Nombre (algunos proveedores piden solo la parte anterior a tu dominio)',
+      record_type: 'Tipo',
+      record_value: 'Valor',
+      looking: 'Lo buscamos cada pocos segundos. Un registro nuevo puede tardar unos minutos, a veces más.',
+      no_dns: '¿No tienes acceso al DNS? Pon un archivo en el sitio web',
+      file_address: 'Dirección del archivo',
+      file_content: 'Contenido del archivo',
+      ready: '%{domain} apunta a tu cuenta. Ya puedes usarlo.',
+      use: 'Usar %{domain}',
+      go_back: 'Volver a %{handle}',
+      changed: 'Tu nombre de usuario es ahora @%{handle}. Las aplicaciones pueden tardar unos minutos en mostrarlo.',
+      failed: 'Tu nombre de usuario no se cambió: %{error}',
+      problem: {
+        invalid: '%{domain} no se puede usar como nombre de usuario.',
+        not_found: '%{domain} todavía no apunta a tu cuenta.',
+        another_account: '%{domain} apunta a otra cuenta. Sustituye su registro por este.',
+        several_records: '%{domain} tiene registros de más de una cuenta. Deja solo este.',
+        unreachable: 'Ahora no podemos comprobar %{domain}. Seguimos intentándolo.'
+      }
     },
     atproto_identity: {
       title: 'Identidad de ATProto',

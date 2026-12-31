@@ -223,6 +223,7 @@ interface ProvisioningServiceThis {
   _effectiveHandleDomain: () => string;
   _assertHandleSpecCompliant: (handle: unknown) => void;
   _assertHandleSafeForEnvironment: (handle: string) => void;
+  _provenOwnHandle: (ctx: Pick<MoveInContext<unknown>, 'call'>, ownHandle: string, did: string) => Promise<string>;
   _assertHandleSafeForPlcSubmission: (handle: string) => void;
   _assertPdsSafeForPlcSubmission: (pdsEndpoint: string) => void;
   createPlcDid: (ctx: CallContext, input: PlcDidInput) => Promise<string>;
@@ -499,7 +500,7 @@ export const AtprotoProvisioningService = {
      * empty repository, all under a DID that still names the old server. Nothing is announced and no DID is made.
      *
      * The caller must have proven that the person controls `did`; nothing here checks it. `keepHandle` is a handle the
-     * person brings (their own domain); without it the account gets a name of this server. Repeating the call for the
+     * person brings (their own domain, which has to name `did` now); without it the account gets a name of this server. Repeating the call for the
      * same DID goes on where it stopped.
      */
     prepareMoveIn: {
@@ -557,11 +558,9 @@ export const AtprotoProvisioningService = {
               'ATPROTO_LOCAL_PDS_URL_UNRESOLVED'
             );
           }
-          const atprotoHandle = await this.resolveHandle({
-            usernameHint: keepHandle || requestedHandle,
-            canonicalAccountId,
-            webId
-          });
+          const atprotoHandle = keepHandle
+            ? await this._provenOwnHandle(ctx, keepHandle, did)
+            : await this.resolveHandle({ usernameHint: requestedHandle, canonicalAccountId, webId });
           const named = await ctx.call<Binding | null | undefined>('identitybindings.getByHandle', { atprotoHandle });
           if (named && named.webId !== webId) {
             throw new MoleculerError('This handle belongs to another account here', 409, 'ATPROTO_HANDLE_TAKEN');
@@ -585,6 +584,15 @@ export const AtprotoProvisioningService = {
         await callRepo(this.broker, ctx, 'beginImport', { did, canonicalAccountId });
         const binding = await ctx.call<Binding>('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
         return { did, handle: binding.atprotoHandle, atprotoPdsUrl: binding.atprotoPdsUrl, movingIn: true };
+      }
+    },
+
+    /** The handle this server gives the account, from its username. It stays theirs while they use a domain of their own. */
+    serverHandle: {
+      params: { webId: 'string|min:1' },
+      async handler(this: ProvisioningServiceThis, ctx: { params: { webId: string } }) {
+        const { webId } = ctx.params;
+        return this.resolveHandle({ canonicalAccountId: webId, webId });
       }
     },
 
@@ -818,6 +826,31 @@ export const AtprotoProvisioningService = {
       } catch {
         return '';
       }
+    },
+
+    /**
+     * A handle on the person's own domain. The rule that names made here stay under this server's own domain is about
+     * names we give out; this one is theirs, and their domain vouches for it.
+     */
+    async _provenOwnHandle(
+      this: ProvisioningServiceThis,
+      ctx: Pick<MoveInContext<unknown>, 'call'>,
+      ownHandle: string,
+      did: string
+    ) {
+      const { handle, problem } = await ctx.call<{ handle: string; problem: string | null }>(
+        'atproto-handle.problemOf',
+        { handle: ownHandle, did }
+      );
+      if (problem) {
+        throw new MoleculerError(
+          problem === 'invalid' ? 'This name cannot be a handle' : 'The domain does not name this account right now',
+          problem === 'unreachable' ? 503 : 409,
+          'ATPROTO_HANDLE_NOT_PROVEN',
+          { problem, retryable: problem === 'unreachable' }
+        );
+      }
+      return handle;
     },
 
     async resolveHandle(

@@ -330,7 +330,7 @@ export default {
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
       atproto_identity: 'Identité ATProto',
-      atproto_identity_description: 'Les clés de votre DID et ses modifications récentes',
+      atproto_identity_description: 'Votre identifiant, les clés de votre DID et ses modifications récentes',
       move_account_here: 'Déménager un compte ici',
       move_account_here_description: 'Amener un compte Bluesky, ou vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
@@ -569,6 +569,37 @@ export default {
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
       profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}'
+    },
+    handle: {
+      title: 'Votre identifiant',
+      intro:
+        'Bluesky et les autres applications ATProto affichent ce nom. Vous pouvez utiliser à la place un domaine qui vous appartient. Vos abonné·es, vos publications et votre adresse dans le fédivers ne changent pas.',
+      domain: 'Votre domaine',
+      check: 'Vérifier le domaine',
+      copy: 'Copier',
+      copied: 'Copié',
+      add_record: 'Ajoutez cet enregistrement là où vous gérez le domaine, puis revenez ici.',
+      record_name: 'Nom (certains fournisseurs ne veulent que la partie avant votre domaine)',
+      record_type: 'Type',
+      record_value: 'Valeur',
+      looking:
+        'Nous le cherchons toutes les quelques secondes. Un nouvel enregistrement peut mettre quelques minutes, parfois plus.',
+      no_dns: 'Pas d’accès au DNS ? Mettez plutôt un fichier sur le site',
+      file_address: 'Adresse du fichier',
+      file_content: 'Contenu du fichier',
+      ready: '%{domain} pointe vers votre compte. Vous pouvez l’utiliser.',
+      use: 'Utiliser %{domain}',
+      go_back: 'Revenir à %{handle}',
+      changed:
+        'Votre identifiant est maintenant @%{handle}. Les applications peuvent mettre quelques minutes à l’afficher.',
+      failed: 'Votre identifiant n’a pas été modifié : %{error}',
+      problem: {
+        invalid: '%{domain} ne peut pas servir d’identifiant.',
+        not_found: '%{domain} ne pointe pas encore vers votre compte.',
+        another_account: '%{domain} pointe vers un autre compte. Remplacez son enregistrement par celui-ci.',
+        several_records: '%{domain} a des enregistrements pour plusieurs comptes. Ne gardez que celui-ci.',
+        unreachable: 'Impossible de vérifier %{domain} pour l’instant. Nous réessayons.'
+      }
     },
     atproto_identity: {
       title: 'Identité ATProto',

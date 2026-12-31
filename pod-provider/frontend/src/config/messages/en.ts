@@ -322,7 +322,7 @@ export default {
       delete: 'Delete my Pod',
       developer_mode: 'Developer mode',
       atproto_identity: 'ATProto identity',
-      atproto_identity_description: 'The keys of your DID and the recent changes to it',
+      atproto_identity_description: 'Your handle, the keys of your DID and the recent changes to it',
       move_account_here: 'Move an account here',
       move_account_here_description: 'Bring over a Bluesky account, or your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
@@ -551,6 +551,35 @@ export default {
       already_connected: 'You are already connected with the person who invited you.',
       export_failed: 'The export failed: %{error}',
       profile_metadata_verification_summary: '%{verified} of %{total} links verified'
+    },
+    handle: {
+      title: 'Your handle',
+      intro:
+        'Bluesky and other ATProto apps show this name. You can use a domain you own instead. Your followers, your posts and your fediverse address stay the same.',
+      domain: 'Your domain',
+      check: 'Check domain',
+      copy: 'Copy',
+      copied: 'Copied',
+      add_record: 'Add this record where you manage the domain, then come back here.',
+      record_name: 'Name (some providers want only the part before your domain)',
+      record_type: 'Type',
+      record_value: 'Value',
+      looking: 'We look for it every few seconds. A new record can take a few minutes, sometimes longer.',
+      no_dns: 'No access to the DNS? Put a file on the site instead',
+      file_address: 'Address of the file',
+      file_content: 'Content of the file',
+      ready: '%{domain} points to your account. You can use it now.',
+      use: 'Use %{domain}',
+      go_back: 'Go back to %{handle}',
+      changed: 'Your handle is now @%{handle}. Apps can take a few minutes to show it.',
+      failed: 'Your handle was not changed: %{error}',
+      problem: {
+        invalid: '%{domain} can’t be used as a handle.',
+        not_found: '%{domain} doesn’t point to your account yet.',
+        another_account: '%{domain} points to another account. Replace its record with this one.',
+        several_records: '%{domain} has records for more than one account. Keep only this one.',
+        unreachable: 'We can’t check %{domain} right now. We keep trying.'
+      }
     },
     atproto_identity: {
       title: 'ATProto identity',

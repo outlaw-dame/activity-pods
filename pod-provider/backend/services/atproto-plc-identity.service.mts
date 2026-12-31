@@ -353,7 +353,8 @@ export const AtprotoPlcIdentityService = {
           'POST /plc/request-signature': 'atproto-plc-identity.requestPlcOperationSignature',
           'POST /plc/sign': 'atproto-plc-identity.signPlcOperation',
           'POST /plc/submit': 'atproto-plc-identity.submitPlcOperation',
-          'POST /plc/recommended': 'atproto-plc-identity.getRecommendedDidCredentials'
+          'POST /plc/recommended': 'atproto-plc-identity.getRecommendedDidCredentials',
+          'POST /plc/update-handle': 'atproto-handle.updateForSidecar'
         }
       },
       toBottom: false
@@ -763,6 +764,17 @@ export const AtprotoPlcIdentityService = {
           transition,
           newKeyRef
         });
+      }
+    },
+
+    /** Internal: say the account's handle again (an `#identity` event), so that others look it up anew. */
+    announceHandle: {
+      params: { canonicalAccountId: { type: 'string', min: 1 } },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const { atprotoDid: did } = await this.getHostedBinding(ctx, canonicalAccountId);
+        await this.announceIdentity({ canonicalAccountId, did, kind: 'handle-again' });
+        return { did };
       }
     },
 

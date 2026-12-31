@@ -1,3 +1,6 @@
+/* The isolated package is installed by its own locked fixture workflow;
+ * the repository-wide lint job does not populate this package's node_modules. */
+/* eslint import-x/no-unresolved: ["error", {"commonjs":true,"amd":true,"ignore":["^@digitalbazaar/(data-integrity|ed25519-multikey|eddsa-jcs-2022-cryptosuite)$","^@fedify/(fedify/sig|vocab|vocab-runtime)$","^jsonld-signatures$"]}] */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as Multi from '@digitalbazaar/ed25519-multikey';
@@ -23,14 +26,14 @@ const ADD_ID = OWNER + '/activities/add';
 const permittedContexts = new Set([AS, DI, DID, MK, 'https://w3id.org/security/v1', 'https://w3id.org/security/v2']);
 const base = getDocumentLoader({ allowPrivateAddress: false });
 // Fedify 2.4.7 preloads these standard contexts. Unknown URLs are refused, never fetched.
-const contextLoader = async (url: string) => {
+const contextLoader = async (url) => {
   if (!permittedContexts.has(url)) throw new Error('unexpected fixture context');
   return base(url);
 };
 
 async function setup() {
-  const documents = new Map<string, Record<string, unknown>>();
-  const actorKey = async (actor: string) => {
+  const documents = new Map();
+  const actorKey = async (actor) => {
     // Use the exact crypto package pinned by SemApps 1.3.6; imitate only the
     // published key record shape. This is NOT a Pod/KeysService integration proof.
     const keyId = actor + '/public-key/ed25519';
@@ -51,21 +54,21 @@ async function setup() {
   };
   const ownerKey = await actorKey(OWNER);
   const authorKey = await actorKey(AUTHOR);
-  const loader = async (url: string) => {
+  const loader = async (url) => {
     const doc = documents.get(url);
-    return doc ? { documentUrl: url, contextUrl: null, document: structuredClone(doc) } : contextLoader(url);
+    return doc ? { documentUrl: url, contextUrl: null, document: globalThis.structuredClone(doc) } : contextLoader(url);
   };
-  const sign = (value: Record<string, unknown>, key: Awaited<ReturnType<typeof actorKey>>) =>
-    jsigs.sign(structuredClone(value), { suite: new DataIntegrityProof({ signer: key.signer(), cryptosuite: createSignCryptosuite() }),
+  const sign = (value, key) =>
+    jsigs.sign(globalThis.structuredClone(value), { suite: new DataIntegrityProof({ signer: key.signer(), cryptosuite: createSignCryptosuite() }),
       purpose: new jsigs.purposes.AssertionProofPurpose(), documentLoader: loader });
-  const dbVerify = (value: Record<string, unknown>) =>
+  const dbVerify = (value) =>
     jsigs.verify(value, { suite: new DataIntegrityProof({ cryptosuite: createVerifyCryptosuite() }),
       purpose: new jsigs.purposes.AssertionProofPurpose(), documentLoader: loader });
   const options = { documentLoader: loader, contextLoader };
   const inner = { '@context': [AS, DI], id: CREATE_ID, type: 'Create', actor: AUTHOR,
     context: HISTORY, to: [PUBLIC], object: { id: POST, type: 'Note', attributedTo: AUTHOR,
       inReplyTo: ROOT, content: 'Disposable public reply.', to: [PUBLIC] } };
-  const wrap = (signed: Record<string, unknown>, target = HISTORY) => ({
+  const wrap = (signed, target = HISTORY) => ({
     '@context': [AS, DI], id: ADD_ID, type: 'Add', actor: OWNER, to: [PUBLIC],
     target: { id: target, type: 'OrderedCollection', attributedTo: OWNER }, object: signed
   });
@@ -75,21 +78,21 @@ async function setup() {
 // A proof authenticates bytes, not the application's expected membership.
 // This fixture checks an explicit expected canonical identity and scope; a real
 // production binding must derive these from the Pod/recipient and root ACL.
-function assertExpectedPlacement(wrapper: Record<string, unknown>) {
+function assertExpectedPlacement(wrapper) {
   assert.equal(wrapper.id, ADD_ID);
   assert.equal(wrapper.actor, OWNER);
   assert.equal(wrapper.type, 'Add');
   assert.deepEqual(wrapper.target, { id: HISTORY, type: 'OrderedCollection', attributedTo: OWNER });
   assert.deepEqual(wrapper.to, [PUBLIC]);
   assert.ok(wrapper.object && typeof wrapper.object === 'object');
-  const inner = wrapper.object as Record<string, unknown>;
+  const inner = wrapper.object;
   assert.equal(inner.id, CREATE_ID);
   assert.equal(inner.actor, AUTHOR);
   assert.equal(inner.type, 'Create');
   assert.equal(inner.context, HISTORY);
   assert.deepEqual(inner.to, [PUBLIC]);
   assert.ok(inner.object && typeof inner.object === 'object');
-  const post = inner.object as Record<string, unknown>;
+  const post = inner.object;
   assert.equal(post.id, POST);
   assert.equal(post.attributedTo, AUTHOR);
   assert.equal(post.inReplyTo, ROOT);
@@ -114,7 +117,7 @@ test('canonical Create and owner Add independently verify across Digital Bazaar 
 test('tampered inner fails even when the conversation owner signs a valid outer Add', async () => {
   const f = await setup();
   const signed = await f.sign(f.inner, f.authorKey);
-  const tampered = structuredClone(signed);
+  const tampered = globalThis.structuredClone(signed);
   tampered.object.content = 'Changed by the owner.';
   assert.equal((await f.dbVerify(tampered)).verified, false);
   assert.equal(await verifyObject(Create, tampered, f.options), null);
@@ -131,7 +134,8 @@ test('wrong key controller cannot speak as the author; removed assertion method 
   assert.equal((await f.dbVerify(forged)).verified, true);
   assert.equal(await verifyObject(Create, forged, f.options), null);
   const valid = await f.sign(f.inner, f.authorKey);
-  const actor = f.documents.get(AUTHOR)!;
+  const actor = f.documents.get(AUTHOR);
+  assert.ok(actor);
   f.documents.set(AUTHOR, { ...actor, assertionMethod: [] });
   // The receiving Fedify verifier checks the current actor's published attachment.
   // Digital Bazaar's generic assertion verifier alone is not a live

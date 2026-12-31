@@ -368,10 +368,10 @@ export async function signReviewedManagedBirthBundle(
     const signed=await signWithCurrentOwnerKey(ctx,ids.owner,account,baseUrl,activity,async()=>
       isDeepStrictEqual(await readReviewedManagedBirthForProof(ctx,input,baseUrl),candidate),inner=>({
         '@context':ACTIVITYSTREAMS,id:ids.rootAddId,type:'Add',actor:ids.owner,to:PUBLIC,context:ids.managedHistory,published,
-        target:{id:ids.managedHistory,type:'OrderedCollection',attributedTo:ids.owner},object:inner
+        target:{id:ids.managedHistory,type:'OrderedCollection',attributedTo:ids.owner},object:inner,...(candidate.choice.followers?{cc:candidate.choice.followers}:{})
       }));
     if(!signed.wrapper||!signed.wrapperDigest||!isDeepStrictEqual(signed.wrapper.object,signed.activity))deny('PROOF_FAILED');
-    return {ok:true as const,ids,epoch:candidate.epoch,digest:candidate.digest,activity:signed.activity,
+    return {ok:true as const,ids,epoch:candidate.epoch,digest:candidate.digest,choice:candidate.choice,activity:signed.activity,
       add:signed.wrapper,addDigest:signed.wrapperDigest,witness:signed.witness};
   }catch(error){
     return {ok:false as const,error:error instanceof Refusal?error.code:'UNAVAILABLE'};

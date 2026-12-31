@@ -12,6 +12,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
 import { isSafeIri } from '../middlewares/lazy-post-collections.mts';
+import { resolveLocalFollowersUri } from '../utils/activitypub-delivery-planner.mts';
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import { storedOwnerAssertionKeyWhere } from './activitypub-root-admission-receipt.mts';
 import { deriveManagedBirthIdentity, type ManagedBirthIdentity } from './activitypub-managed-birth-identity.mts';
@@ -219,9 +220,39 @@ function readTags(value:Resource,owner:string):{base:Resource;tags:DraftTags}|nu
   delete base[`${DC}created`];delete base[`${DC}modified`];delete base[`${DC}creator`];
   return {base,tags:{created,modified,creator:owner}};
 }
-async function observeDraft(ctx:Context,ids:ManagedBirthIdentity,epoch:string){
+type ManagedAudienceMode='public-only'|'public-followers';
+interface AudienceChoice {mode:ManagedAudienceMode;followers:string|null}
+interface AudienceInput {audienceMode?:ManagedAudienceMode}
+function exactInputKeys(input:object&AudienceInput,required:string[]){
+  const keys=Object.keys(input).sort();
+  return isDeepStrictEqual(keys,[...required,...(Object.hasOwn(input,'audienceMode')?['audienceMode']:[])].sort())&&
+    (!Object.hasOwn(input,'audienceMode')||input.audienceMode==='public-only'||input.audienceMode==='public-followers');
+}
+function audienceWhere(ids:ManagedBirthIdentity,choice:AudienceChoice){
+  if(choice.mode==='public-only')return '';
+  const follower=term(choice.followers!);
+  return `${term(ids.owner)} ${term(AS+'followers')} ${follower} .
+    ${follower} a ${term(AS+'Collection')} .
+    FILTER NOT EXISTS { ${term(ids.owner)} ${term(AS+'followers')} ?otherFollowers . FILTER(!sameTerm(?otherFollowers,${follower})) }`;
+}
+async function currentAudience(ctx:Context,ids:ManagedBirthIdentity,mode:ManagedAudienceMode):Promise<AudienceChoice|null>{
+  if(mode==='public-only')return {mode,followers:null};
+  if(mode!=='public-followers')return null;
+  const followers=await resolveLocalFollowersUri({call:(name,params)=>ctx.call(name,params as Resource,opts(ids))},ids.owner,ids.dataset);
+  if(followers!==ids.owner+'/followers')return null;
+  const choice={mode,followers};
+  const rows=await ctx.call('triplestore.query',{query:`SELECT ?f WHERE { ${audienceWhere(ids,choice)} ${term(ids.owner)} ${term(AS+'followers')} ?f } LIMIT 2`,
+    dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+  if(!Array.isArray(rows)||rows.length!==1||iriBinding((rows[0] as {f?:Binding}).f)!==followers)return null;
+  return choice;
+}
+function audienceEdges(choice:AudienceChoice):Edge[]{
+  return choice.followers?[[property('audienceMode'),lit(choice.mode)],[property('followers'),term(choice.followers)]]:[];
+}
+async function observeDraft(ctx:Context,ids:ManagedBirthIdentity,epoch:string,mode:ManagedAudienceMode='public-only'){
   const stored=await read(ctx,ids);
   if(stored?.state!=='reserved'||stored.epoch!==epoch)return null;
+  const choice=await currentAudience(ctx,ids,mode);if(!choice)return null;
   const ldp=async(uri:string,viewer:string)=>ctx.call('ldp.resource.get',{resourceUri:uri,webId:viewer,accept:'application/ld+json',jsonContext:AS_CONTEXT},
     {meta:{dataset:ids.dataset,webId:viewer,$cache:false}});
   const [note,create]=await Promise.all([ldp(ids.draftRoot,ids.owner),ldp(ids.draftCreate,ids.owner)]).then(v=>v.map(asRecord));
@@ -236,44 +267,44 @@ async function observeDraft(ctx:Context,ids:ManagedBirthIdentity,epoch:string){
     try{await ldp(uri,'anon');return false;}catch(error){return [401,403,404].includes(Number((error as {code?:unknown})?.code));}
   }));
   if(!denied.every(Boolean))return null;
-  const digest=createHash('sha256').update(JSON.stringify(['managed-birth-draft-v2',ids.birthReceiptId,epoch,ids.draftRoot,ids.draftCreate,note.content,tags])).digest('hex');
-  return {stored,content:note.content,digest,tags};
+  const digest=createHash('sha256').update(JSON.stringify(['managed-birth-draft-v2',ids.birthReceiptId,epoch,ids.draftRoot,ids.draftCreate,note.content,tags,...(choice.followers?[choice]:[])])).digest('hex');
+  return {stored,content:note.content,digest,tags,choice};
 }
 
 // Read-only pre-sign fixture candidate. This returns no signing capability or final public maps.
-export async function observeManagedBirthDraftDigest(ctx:Context,input:Allocation&{expectedEpoch:string},baseUrl:unknown):Promise<string|null>{
+export async function observeManagedBirthDraftDigest(ctx:Context,input:Allocation&{expectedEpoch:string}&AudienceInput,baseUrl:unknown):Promise<string|null>{
   try{
-    if(Object.keys(input).sort().join(',')!=='activityUri,expectedEpoch,rootUri')return null;
+    if(!exactInputKeys(input,['activityUri','expectedEpoch','rootUri']))return null;
     const ids=await ownerIdentity(ctx,input,baseUrl);
     if(!ids||!digestString(input.expectedEpoch))return null;
-    const candidate=await observeDraft(ctx,ids,input.expectedEpoch);
+    const candidate=await observeDraft(ctx,ids,input.expectedEpoch,input.audienceMode);
     return candidate?.digest??null;
   }catch{return null;}
 }
 
 // Inactive direct-owner explicit review receipt. Historical evidence only, never permission to publish.
-export async function confirmManagedBirthDraftReview(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string;explicitPublishChoice:true},baseUrl:unknown):Promise<boolean>{
+export async function confirmManagedBirthDraftReview(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string;explicitPublishChoice:true}&AudienceInput,baseUrl:unknown):Promise<boolean>{
   try{
-    if(Object.keys(input).sort().join(',')!=='activityUri,expectedDraftDigest,expectedEpoch,explicitPublishChoice,rootUri'||
+    if(!exactInputKeys(input,['activityUri','expectedDraftDigest','expectedEpoch','explicitPublishChoice','rootUri'])||
       input.explicitPublishChoice!==true||!digestString(input.expectedEpoch)||!digestString(input.expectedDraftDigest))return false;
     const ids=await ownerIdentity(ctx,input,baseUrl);if(!ids)return false;
-    const candidate=await observeDraft(ctx,ids,input.expectedEpoch);
+    const candidate=await observeDraft(ctx,ids,input.expectedEpoch,input.audienceMode);
     if(!candidate||candidate.digest!==input.expectedDraftDigest)return false;
     const review=term(reviewId(ids));
     const reviewEdges:Edge[]=[[term(`${RDF}type`),property('BirthDraftReview')],[property('birth'),term(ids.birthReceiptId)],
-      [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)]];
+      [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)],...audienceEdges(candidate.choice)];
     const reviewStatements=reviewEdges.map(([p,o])=>`${review} ${p} ${o} .`).join('\n');
     const exactReview=graph(exactResource(reviewId(ids),reviewEdges));
     // The single store mutation binds explicit owner consent to an immutable
     // observed private draft revision; it cannot make any resource public.
     await update(ctx,ids,`INSERT { ${graph(reviewStatements)} } WHERE {
       ${actorGuard(ids)} ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-      ${privateDraftGuard(ids,candidate.content,candidate.tags)}
+      ${privateDraftGuard(ids,candidate.content,candidate.tags)} ${audienceWhere(ids,candidate.choice)}
       FILTER NOT EXISTS { ${graph(`${review} ?reviewP ?reviewO .`)} } }`);
     const rows=await ctx.call('triplestore.query',{query:`SELECT ?digest WHERE { ${exactReview}
       ${graph(`${review} ${property('digest')} ?digest .`)} ${actorGuard(ids)}
       ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-      ${privateDraftGuard(ids,candidate.content,candidate.tags)} } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+      ${privateDraftGuard(ids,candidate.content,candidate.tags)} ${audienceWhere(ids,candidate.choice)} } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
     return Array.isArray(rows)&&rows.length===1&&stringBinding((rows[0] as {digest?:Binding}).digest)===candidate.digest;
   }catch{return false;}
 }
@@ -287,22 +318,22 @@ function finalResourceAbsent(ids:ManagedBirthIdentity,uri:string){
     FILTER NOT EXISTS { GRAPH ?g { ?s ?p ${id} . FILTER(!sameTerm(?g,${LEDGER}) || !sameTerm(?s,${term(ids.birthReceiptId)})) } }`;
 }
 export interface ReviewedManagedBirth {
-  ids:ManagedBirthIdentity;epoch:string;digest:string;activity:Resource;
+  ids:ManagedBirthIdentity;epoch:string;digest:string;activity:Resource;choice:AudienceChoice;
 }
 // Existing signing authority can consume only this fixed, reviewed, text-only
 // newborn root candidate. No external activity map or caller-supplied actor,
 // draft URI, target, context, key or arbitrary signing content.
-export async function readReviewedManagedBirthForProof(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string},baseUrl:unknown):Promise<ReviewedManagedBirth|null>{
+export async function readReviewedManagedBirthForProof(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string}&AudienceInput,baseUrl:unknown):Promise<ReviewedManagedBirth|null>{
   try{
-    if(Object.keys(input).sort().join(',')!=='activityUri,expectedDraftDigest,expectedEpoch,rootUri'||
+    if(!exactInputKeys(input,['activityUri','expectedDraftDigest','expectedEpoch','rootUri'])||
       !digestString(input.expectedEpoch)||!digestString(input.expectedDraftDigest))return null;
     const ids=await ownerIdentity(ctx,input,baseUrl);if(!ids)return null;
-    const candidate=await observeDraft(ctx,ids,input.expectedEpoch);
+    const candidate=await observeDraft(ctx,ids,input.expectedEpoch,input.audienceMode);
     if(!candidate||candidate.digest!==input.expectedDraftDigest)return null;
     const reviewEdges:Edge[]=[[term(`${RDF}type`),property('BirthDraftReview')],[property('birth'),term(ids.birthReceiptId)],
-      [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)]];
+      [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)],...audienceEdges(candidate.choice)];
     const where=`${actorGuard(ids)} ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-      ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content,candidate.tags)}
+      ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content,candidate.tags)} ${audienceWhere(ids,candidate.choice)}
       ${[ids.root,ids.create,ids.posts,ids.ordinaryHistory,ids.managedHistory,ids.replies,ids.rootAddId].map(uri=>finalResourceAbsent(ids,uri)).join('\n')}`;
     const selected=await ctx.call('triplestore.query',{query:`SELECT ?digest WHERE { ${where} ${graph(`${term(reviewId(ids))} ${property('digest')} ?digest .`)} } LIMIT 2`,
       dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
@@ -311,9 +342,9 @@ export async function readReviewedManagedBirthForProof(ctx:Context,input:Allocat
     // This uses the primary FEP's declared JSON-LD context on the root object.
     // Actual remote context interpretation/serializer still needs peer proof.
     const root={'@context':[AS_CONTEXT,'https://w3id.org/fep/171b'],id:ids.root,type:'Note',
-      attributedTo:ids.owner,to:audience,content:candidate.content,context:ids.posts,contextHistory:ids.managedHistory,replies:ids.replies};
-    return {ids,epoch:candidate.stored.epoch,digest:candidate.digest,
-      activity:{'@context':AS_CONTEXT,id:ids.create,type:'Create',actor:ids.owner,object:root,to:audience,context:ids.managedHistory}};
+      attributedTo:ids.owner,to:audience,...(candidate.choice.followers?{cc:candidate.choice.followers}:{}),content:candidate.content,context:ids.posts,contextHistory:ids.managedHistory,replies:ids.replies};
+    return {ids,epoch:candidate.stored.epoch,digest:candidate.digest,choice:candidate.choice,
+      activity:{'@context':AS_CONTEXT,id:ids.create,type:'Create',actor:ids.owner,object:root,to:audience,...(candidate.choice.followers?{cc:candidate.choice.followers}:{}),context:ids.managedHistory}};
   }catch{return null;}
 }
 
@@ -370,18 +401,19 @@ function publicAclTriples(ids:ManagedBirthIdentity,baseUrl:string,uris:string[])
     }).join('\n');
 }
 function triplesFor(uri:string,pairs:Edge[]){return pairs.map(([p,o])=>`${term(uri)} ${p} ${o} .`).join('\n');}
-function publicationProjection(ids:ManagedBirthIdentity,activity:Resource,add:Resource){
+function publicationProjection(ids:ManagedBirthIdentity,activity:Resource,add:Resource,choice:AudienceChoice){
   const root=asRecord(activity.object);
   const target=asRecord(add.target);
   const {published} = activity;
   const keys=(value:Resource,expected:string[])=>isDeepStrictEqual(Object.keys(value).sort(),expected.sort());
-  const createKeys=['@context','id','type','actor','to','context','published','object','proof'];
-  const rootKeys=['@context','id','type','attributedTo','to','content','context','contextHistory','replies','published'];
+  const createKeys=['@context','id','type','actor','to','context','published','object','proof',...(choice.followers?['cc']:[])];
+  const rootKeys=['@context','id','type','attributedTo','to','content','context','contextHistory','replies','published',...(choice.followers?['cc']:[])];
   if(!root||!target||!keys(root,rootKeys)||!keys(activity,createKeys)||!keys(add,[...createKeys,'target'])||
     !keys(target,['id','type','attributedTo'])||root.type!=='Note'||activity.type!=='Create'||add.type!=='Add'||
     !isDeepStrictEqual(root['@context'],[AS_CONTEXT,'https://w3id.org/fep/171b'])||
     !isDeepStrictEqual(activity['@context'],[AS_CONTEXT,'https://w3id.org/security/data-integrity/v2'])||
-    !isDeepStrictEqual(add['@context'],activity['@context'])||root.published!==published)throw Error('Unexpected fixed final map');
+    !isDeepStrictEqual(add['@context'],activity['@context'])||root.published!==published||
+    [root,activity,add].some(v=>choice.followers?v.cc!==choice.followers:Object.hasOwn(v,'cc')))throw Error('Unexpected fixed final map');
 
   if(!root||typeof root.content!=='string'||typeof published!=='string'||published!==add.published||
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(published)||
@@ -391,7 +423,7 @@ function publicationProjection(ids:ManagedBirthIdentity,activity:Resource,add:Re
     target.attributedTo!==ids.owner||target.type!=='OrderedCollection'||root.to!==`${AS}Public`||activity.to!==`${AS}Public`||add.to!==`${AS}Public`)throw Error('Fixed projection mismatch');
   const owner=term(ids.owner),audience=term(`${AS}Public`);
   const rdfType=term(`${RDF}type`),pubDate=dateLiteral(published);
-  const common:Edge[]=[[term(`${AS}published`),pubDate],[term(`${DC}created`),pubDate],[term(`${DC}modified`),pubDate],[term(`${DC}creator`),owner]];
+  const common:Edge[]=[...(choice.followers?[[term(`${AS}cc`),term(choice.followers)] as Edge]:[]),[term(`${AS}published`),pubDate],[term(`${DC}created`),pubDate],[term(`${DC}modified`),pubDate],[term(`${DC}creator`),owner]];
   const coll=(uri:string,items:string[],managed=false)=>triplesFor(uri,[[rdfType,term(`${AS}Collection`)],[rdfType,term(`${AS}OrderedCollection`)],
     [term(`${AS}attributedTo`),owner],[term(`${SEM}sortPredicate`),term(`${AS}published`)],[term(`${SEM}sortOrder`),term(`${SEM}AscOrder`)],
     [term(`${SEM}dereferenceItems`),`"false"^^${term(`${XSD}boolean`)}`],...items.map(i=>[term(`${AS}items`),term(i)] as Edge),
@@ -422,15 +454,15 @@ function publicationContainersGuard(ids:ManagedBirthIdentity){
 }
 function reviewedWhere(ids:ManagedBirthIdentity,candidate:NonNullable<Awaited<ReturnType<typeof observeDraft>>>){
   const reviewEdges:Edge[]=[[term(`${RDF}type`),property('BirthDraftReview')],[property('birth'),term(ids.birthReceiptId)],
-    [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)]];
+    [property('epoch'),lit(candidate.stored.epoch)],[property('digest'),lit(candidate.digest)],...audienceEdges(candidate.choice)];
   return `${actorGuard(ids)} ${exact(ids,lit('reserved'),lit(candidate.stored.epoch),lit(candidate.stored.attempt))}
-    ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content,candidate.tags)}
+    ${graph(exactResource(reviewId(ids),reviewEdges))} ${privateDraftGuard(ids,candidate.content,candidate.tags)} ${audienceWhere(ids,candidate.choice)}
     ${[ids.root,ids.create,ids.posts,ids.ordinaryHistory,ids.managedHistory,ids.replies,ids.rootAddId].map(uri=>finalResourceAbsent(ids,uri)).join('\n')}`;
 }
-async function readMaterializedRaw(ctx:Context,ids:ManagedBirthIdentity,epoch:string,digest:string){
+async function readMaterializedRaw(ctx:Context,ids:ManagedBirthIdentity,epoch:string,digest:string,choice:AudienceChoice){
   const edges:Edge[]=[[term(`${RDF}type`),property('BirthMaterialization')],[property('birth'),term(ids.birthReceiptId)],
     [property('epoch'),lit(epoch)],[property('digest'),lit(digest)],[property('rawAdd'),'?raw'],[property('rawSha'),'?sha'],
-    [property('createDigest'),'?inner'],[property('addDigest'),'?outer'],[property('proofKey'),'?key'],[property('published'),'?published']];
+    [property('createDigest'),'?inner'],[property('addDigest'),'?outer'],[property('proofKey'),'?key'],[property('published'),'?published'],...audienceEdges(choice)];
   const rows=await ctx.call('triplestore.query',{query:`SELECT ?raw ?sha ?inner ?outer ?key ?published WHERE {
     ${graph(exactResource(materializationId(ids),edges))} } LIMIT 2`,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
   if(!Array.isArray(rows)||rows.length!==1)return null;
@@ -443,7 +475,7 @@ async function readMaterializedRaw(ctx:Context,ids:ManagedBirthIdentity,epoch:st
     !digestString(inner)||!digestString(outer)||!published||!uriKind||typeof key?.value!=='string')return null;
   const add=asRecord(JSON.parse(raw)),activity=asRecord(add?.object);
   if(!add||!activity||add.id!==ids.rootAddId||activity.id!==ids.create||add.published!==published)return null;
-  publicationProjection(ids,activity,add);
+  publicationProjection(ids,activity,add,choice);
   const suite=require('@digitalbazaar/eddsa-jcs-2022-cryptosuite').createVerifyCryptosuite();
   for(const [signed,digest] of [[activity,inner],[add,outer]] as const){
     const document=structuredClone(signed),proof=asRecord(document.proof);delete document.proof;
@@ -451,15 +483,15 @@ async function readMaterializedRaw(ctx:Context,ids:ManagedBirthIdentity,epoch:st
     const data=await suite.createVerifyData({cryptosuite:suite,document,proof:structuredClone(proof)});
     if(data.length!==64||Buffer.from(data.subarray(32)).toString('hex')!==digest)return null;
   }
-  return {raw,sha,inner,outer,key:key.value,published,add,activity};
+  return {raw,sha,inner,outer,key:key.value,published,add,activity,choice};
 }
 
 // Explicitly disposable only until final managed reader/event/cache/delivery
 // authority and peer behavior qualify. No route or production caller exists.
-export async function qualifyManagedBirthMaterialization(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string},baseUrl:unknown){
+export async function qualifyManagedBirthMaterialization(ctx:Context,input:Allocation&{expectedEpoch:string;expectedDraftDigest:string}&AudienceInput,baseUrl:unknown){
   try{
     if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||typeof baseUrl!=='string')return null;
-    if(Object.keys(input).sort().join(',')!=='activityUri,expectedDraftDigest,expectedEpoch,rootUri'||
+    if(!exactInputKeys(input,['activityUri','expectedDraftDigest','expectedEpoch','rootUri'])||
       !digestString(input.expectedEpoch)||!digestString(input.expectedDraftDigest))return null;
     const ids=await ownerIdentity(ctx,input,baseUrl);
     if(!ids||ids.dataset!=='managedallocator')return null;
@@ -467,22 +499,23 @@ export async function qualifyManagedBirthMaterialization(ctx:Context,input:Alloc
       const currentIds=await ownerIdentity(ctx,input,baseUrl);
       if(!currentIds||currentIds.birthReceiptId!==ids.birthReceiptId)return null;
       const current=await read(ctx,ids);
-      return current?.state==='materialized'&&current.epoch===input.expectedEpoch
-        ?readMaterializedRaw(ctx,ids,input.expectedEpoch,input.expectedDraftDigest):null;
+      const choice=await currentAudience(ctx,ids,input.audienceMode??'public-only');
+      return current?.state==='materialized'&&current.epoch===input.expectedEpoch&&choice
+        ?readMaterializedRaw(ctx,ids,input.expectedEpoch,input.expectedDraftDigest,choice):null;
     };
     const prior=await read(ctx,ids);
     if(prior?.state==='materialized')return readWinner();
-    const candidate=await observeDraft(ctx,ids,input.expectedEpoch);
+    const candidate=await observeDraft(ctx,ids,input.expectedEpoch,input.audienceMode);
     if(!candidate||candidate.digest!==input.expectedDraftDigest)return readWinner();
     const {signReviewedManagedBirthBundle}=await import('./activitypub-stored-create-proof.mts');
     const bundle=await signReviewedManagedBirthBundle(ctx,input,baseUrl);
-    if(!bundle.ok||bundle.digest!==candidate.digest||bundle.epoch!==candidate.stored.epoch)return readWinner();
-    const projection=publicationProjection(ids,bundle.activity,bundle.add);
+    if(!bundle.ok||bundle.digest!==candidate.digest||bundle.epoch!==candidate.stored.epoch||!isDeepStrictEqual(bundle.choice,candidate.choice))return readWinner();
+    const projection=publicationProjection(ids,bundle.activity,bundle.add,bundle.choice);
     const raw=JSON.stringify(bundle.add),sha=createHash('sha256').update(raw).digest('hex');
     const receiptEdges:Edge[]=[[term(`${RDF}type`),property('BirthMaterialization')],[property('birth'),term(ids.birthReceiptId)],
       [property('epoch'),lit(bundle.epoch)],[property('digest'),lit(bundle.digest)],[property('rawAdd'),lit(raw)],[property('rawSha'),lit(sha)],
       [property('createDigest'),lit(bundle.witness.createDigest)],[property('addDigest'),lit(bundle.addDigest)],[property('proofKey'),term(bundle.witness.publicKeyId)],
-      [property('published'),lit(projection.published)]];
+      [property('published'),lit(projection.published)],...audienceEdges(bundle.choice)];
     const change=(state:string)=>graph(`${term(ids.birthReceiptId)} ${property('state')} ${lit(state)} .`);
     await update(ctx,ids,`DELETE { ${change('reserved')} } INSERT {
       ${change('materialized')} ${projection.triples}
@@ -530,26 +563,28 @@ export async function readDisposableManagedBirthCollection(ctx:Context,historyUr
     // Check existing WebACL before any private ledger observation.
     if(!await canRead(historyUri))return null;
     const collection=await ldp(historyUri);if(!collection||collection.id!==historyUri)return null;
-    const rows=await ctx.call('triplestore.query',{query:`SELECT ?birth ?root ?create ?owner ?epoch ?digest WHERE {
+    const rows=await ctx.call('triplestore.query',{query:`SELECT ?birth ?root ?create ?owner ?epoch ?digest ?mode WHERE {
       ${graph(`?birth a ${property('BirthReservation')} ; ${property('history')} ${term(historyUri)} ;
         ${property('root')} ?root ; ${property('create')} ?create ; ${property('owner')} ?owner ; ${property('epoch')} ?epoch ; ${property('state')} "materialized" .
-        ?receipt a ${property('BirthMaterialization')} ; ${property('birth')} ?birth ; ${property('epoch')} ?epoch ; ${property('digest')} ?digest .`)}
+        ?receipt a ${property('BirthMaterialization')} ; ${property('birth')} ?birth ;  ${property('epoch')} ?epoch ; ${property('digest')} ?digest . OPTIONAL { ?receipt ${property('audienceMode')} ?mode . }`)}
       } LIMIT 2`,dataset,webId:'system',accept:'application/sparql-results+json'},{meta:{dataset,webId:'system',$cache:false}});
     if(!Array.isArray(rows)||rows.length!==1)return null;
     const row=rows[0] as Record<string,Binding>;
     const root=iriBinding(row.root),create=iriBinding(row.create),owner=iriBinding(row.owner),birth=iriBinding(row.birth,true);
-    const epoch=stringBinding(row.epoch),digest=stringBinding(row.digest);
-    if(!root||!create||!owner||!birth||!digestString(epoch)||!digestString(digest))return null;
+    const epoch=stringBinding(row.epoch),digest=stringBinding(row.digest),mode=row.mode===undefined?'public-only':stringBinding(row.mode);
+    if(!root||!create||!owner||!birth||!digestString(epoch)||!digestString(digest)||(mode!=='public-only'&&mode!=='public-followers'))return null;
     const ids=deriveManagedBirthIdentity({actorUri:owner,rootUri:root,activityUri:create,baseUrl,account:{username:dataset,webId:owner,group:false}});
     if(!ids||ids.managedHistory!==historyUri||ids.birthReceiptId!==birth||await ctx.call('solid-storage.getUrl',{webId:owner},viewerMeta)!==ids.storageRoot)return null;
     const current=await read(ctx,ids);
-    if(current?.state!=='materialized'||current.epoch!==epoch)return null;
+    const choice=await currentAudience(ctx,ids,mode);
+    if(current?.state!=='materialized'||current.epoch!==epoch||!choice)return null;
     // Root/Create/Add viewer access is checked independently. A warm cached
     // public right on the collection cannot leak a newly private root/Add.
     if(!(await Promise.all([ids.root,ids.create,ids.rootAddId].map(canRead))).every(Boolean))return null;
     const [rootResource,createResource,addResource]=await Promise.all([ids.root,ids.create,ids.rootAddId].map(ldp));
     const publicTo=(v:unknown)=>['as:Public','Public',`${AS}Public`].includes(String(refValue(v)));
-    const additionalAudience=(v:Resource)=>['cc','bto','bcc','audience'].some(key=>Object.hasOwn(v,key));
+    const additionalAudience=(v:Resource)=>['bto','bcc','audience'].some(key=>Object.hasOwn(v,key))||
+      (choice.followers?refValue(v.cc)!==choice.followers:Object.hasOwn(v,'cc'));
     if(!rootResource||!createResource||!addResource||rootResource.type!=='Note'||createResource.type!=='Create'||addResource.type!=='Add'||
       !publicTo(rootResource.to)||!publicTo(createResource.to)||!publicTo(addResource.to)||
       [rootResource,createResource,addResource].some(additionalAudience)||rootResource.id!==root||createResource.id!==create||addResource.id!==ids.rootAddId||
@@ -562,7 +597,7 @@ export async function readDisposableManagedBirthCollection(ctx:Context,historyUr
       refValue(collection.attributedTo)!==owner||collection.collectionOf!=='Activity')return null;
     const items=Array.isArray(collection.items)?collection.items:[collection.items];
     if(items.length!==1||refValue(items[0])!==ids.rootAddId)return null;
-    const saved=await readMaterializedRaw(ctx,ids,epoch,digest);
+    const saved=await readMaterializedRaw(ctx,ids,epoch,digest,choice);
     if(!saved||asRecord(saved.activity.object)?.content!==rootResource.content)return null;
     // Recheck current rights and scope after the private raw read. No
     // cross-store atomicity is claimed; no cached value is an authorization.

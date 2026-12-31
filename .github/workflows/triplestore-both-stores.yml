@@ -24,6 +24,7 @@ on:
       - 'pod-provider/backend/lib/activitypub-managed-birth-reservation.mts'
       - 'pod-provider/backend/scripts/proof-managed-birth-store.mts'
       - 'pod-provider/backend/scripts/proof-managed-provider-materialization.mts'
+      - 'pod-provider/backend/scripts/proof-managed-birth-delivery.mts'
       - 'pod-provider/backend/tests/fixtures/fep-171b-conversation-context.json'
       - 'pod-provider/backend/lib/activitypub-root-admission-receipt.mts'
       - 'pod-provider/backend/scripts/proof-root-create-admission.mts'
@@ -148,6 +149,22 @@ jobs:
       - name: Posts, exact root Create, scoped keys, owner receipt and inactive managed birth proof
         run: node scripts/proof-ldp-store-terms.js
 
+      - name: Start isolated pinned Valkey AOF broker for managed delivery proof
+        run: |
+          set -euo pipefail
+          docker volume create managed-delivery-aof
+          docker run --detach --name managed-delivery-valkey --publish 127.0.0.1:30501:6379 \
+            --mount source=managed-delivery-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass disposable-managed-delivery --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=disposable-managed-delivery managed-delivery-valkey valkey-cli ping | grep -qx PONG; then
+              docker exec managed-delivery-valkey valkey-server --version | grep -F 'v=9.1.5'; exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
       - name: Actual ProviderLdpService managed birth atomic materialization and scoped reader (disposable only)
         env:
           NODE_ENV: test
@@ -157,6 +174,9 @@ jobs:
           SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
           APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
           MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-provider-birth.json
+          MANAGED_DELIVERY_VALKEY_URL: redis://:disposable-managed-delivery@127.0.0.1:30501
+          MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
+          MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
         run: node scripts/proof-managed-provider-materialization.mts
 
       - name: Queries the application SPARQL sandbox sends
@@ -205,6 +225,22 @@ jobs:
       - name: Verify withdrawn owner and managed birth receipts after store replacement
         run: node scripts/proof-ldp-store-terms.js verify-root-admission
 
+      - name: Replace managed delivery Valkey retaining only the AOF volume
+        run: |
+          set -euo pipefail
+          docker rm -f managed-delivery-valkey
+          docker run --detach --name managed-delivery-valkey --publish 127.0.0.1:30501:6379 \
+            --mount source=managed-delivery-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass disposable-managed-delivery --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=disposable-managed-delivery managed-delivery-valkey valkey-cli ping | grep -qx PONG; then
+              docker exec managed-delivery-valkey valkey-server --version | grep -F 'v=9.1.5'; exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
       - name: Verify actual managed materialization and exact raw proofs after store replacement
         env:
           NODE_ENV: test
@@ -214,15 +250,22 @@ jobs:
           SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
           APODS_MANAGED_BIRTH_DISPOSABLE: confirmed
           MANAGED_PROVIDER_EVIDENCE: ${{ runner.temp }}/managed-provider-birth.json
+          MANAGED_DELIVERY_VALKEY_URL: redis://:disposable-managed-delivery@127.0.0.1:30501
+          MANAGED_DELIVERY_EVIDENCE: ${{ runner.temp }}/managed-delivery.json
+          MANAGED_FOLLOWER_EVIDENCE: ${{ runner.temp }}/managed-followers.json
         run: node scripts/proof-managed-provider-materialization.mts verify
 
       - name: Store logs on failure
         if: failure()
-        run: docker logs --tail 250 store || true
+        run: |
+          docker logs --tail 250 store || true
+          docker logs --tail 150 managed-delivery-valkey || true
 
       - name: Remove the store
         if: always()
-        run: docker rm -f store || true
+        run: |
+          docker rm -f store managed-delivery-valkey || true
+          docker volume rm managed-delivery-aof || true
 
   mirror:
     # Phase 3 of the move: the backend's triplestore mirror (mixins/triplestore-mirror.mts) from the Fuseki image

@@ -26,6 +26,10 @@ const {createStorageRoot}=require('../services/utils/solid-storage-root.mts');
 const {mediaTerms}=require('../utils/media-jsonld-terms.mts');
 const {allocateManagedBirthWithProvider,observeManagedBirthDraftDigest,confirmManagedBirthDraftReview,qualifyManagedBirthMaterialization,readDisposableManagedBirthCollection}=require('../lib/activitypub-managed-birth-reservation.mts');
 const {signReviewedManagedBirthBundle}=require('../lib/activitypub-stored-create-proof.mts');
+const {proveManagedDeliveryBoundary,proveManagedFollowerDeliveryBoundary}=require('./proof-managed-birth-delivery.mts');
+const deliveryEnv=['MANAGED_DELIVERY_VALKEY_URL','MANAGED_DELIVERY_EVIDENCE','MANAGED_FOLLOWER_EVIDENCE'];
+const proveDelivery=deliveryEnv.some(key=>process.env[key]);
+assert.ok(!proveDelivery||deliveryEnv.every(key=>process.env[key]),'All disposable delivery parameters are required together');
 
 const {STORE_URL} = process.env,{STORE_PASSWORD} = process.env,STORE_USER=process.env.STORE_USER||'admin';
 assert.ok(process.env.NODE_ENV==='test'&&process.env.APODS_MANAGED_BIRTH_DISPOSABLE==='confirmed'&&STORE_URL&&STORE_PASSWORD,
@@ -50,6 +54,10 @@ let outboxEvents=0;broker.createService({name:'managed-fixture-observer',events:
 const actorActions=require(path.join(path.dirname(require.resolve('@semapps/activitypub')),'services/activitypub/subservices/actor.js')).default.actions;
 const keyActions=require(path.join(path.dirname(require.resolve('@semapps/crypto')),'keys/key-container.js')).default.actions;
 broker.createService({name:'activitypub.actor',actions:{get:actorActions.get}});
+if(proveDelivery){
+ const activitySchema=require(path.join(path.dirname(require.resolve('@semapps/activitypub')),'services/activitypub/subservices/activity.js')).default;
+ broker.createService({name:'activitypub.activity',actions:{getRecipients:activitySchema.actions.getRecipients}});
+}
 const collectionSchema=require(path.join(path.dirname(require.resolve('@semapps/activitypub')),'services/activitypub/subservices/collection/index.js')).default;
 broker.createService({name:'activitypub.collection',settings:{podProvider:true},actions:{get:collectionSchema.actions.get},methods:{getCollectionDataset:collectionSchema.methods.getCollectionDataset}});
 broker.createService({name:'keys.container',actions:{get:keyActions.get}});
@@ -88,6 +96,10 @@ try{
    const outbox=await call('triplestore.query',{query:`SELECT ?item WHERE { <${owner}/outbox> <${AS}#items> ?item . VALUES ?item { <${expected.create}> <${expected.add}> } }`,dataset:DATASET,webId:'system',accept:'application/sparql-results+json'});
    assert.equal(outbox.length,2);
    console.log('ok actual replaced provider store/fresh broker scoped collection, exact raw SHA and both public-key proofs, root context and exact outbox membership survive');
+   if(proveDelivery){
+     await proveManagedDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage:owner+'/data',rawAdd:restored.rawAdd},true);
+     await proveManagedFollowerDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage:owner+'/data',rawAdd:restored.rawAdd},true);
+   }
  }else{
  const storage=await createStorageRoot({meta:{dataset:DATASET},call:(name:string,params:Record<string,unknown>)=>call(name,params)},DATASET,{baseUrl:BASE,pathName:StorageService.settings.pathName});
  assert.equal(storage,`${owner}/data`);
@@ -281,6 +293,10 @@ try{
  assert.equal(outboxEvents,0,'proof-only transaction has no active outbox event or delivery caller');
  console.log('ok warm negative-to-public convergence via exact existing cache invalidation; scoped fresh reader denies root ACL withdrawal despite warm public collection and conflicting raw receipt; no active outbox event');
  await writeFile(evidencePath,JSON.stringify({root:ids.root,create:ids.create,add:ids.rootAddId,history:ids.managedHistory,rawSha:publishedA.sha}),{mode:0o600});
+ if(proveDelivery){
+   await proveManagedDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage,rawAdd:publishedA.raw});
+   await proveManagedFollowerDeliveryBoundary(broker,{owner,dataset:DATASET,baseUrl:BASE,storage,rawAdd:publishedA.raw});
+ }
  }
 
 

@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 
 const MODE_SINGLE = 'single';
@@ -10,7 +11,7 @@ const GROUP_P1_PROBE = 'p1-probe';
 // (ATPROTO_REPO_SHARD_ID) and is reached by pod-cell replicas over the transporter.
 const GROUP_ATPROTO_REPO = 'atproto-repo';
 
-// Moleculer 0.14.34 defaults to a 10s heartbeat and 30s timeout, and checks
+// Moleculer 0.14.36 defaults to a 10s heartbeat and 30s timeout, and checks
 // remote nodes only once per timeout. Because expiry is tested with `>` rather
 // than `>=`, those defaults can retain a dead endpoint for almost 60 seconds.
 // ADSP's frozen recovery ceiling is 30 seconds, so supported distributed cells
@@ -31,9 +32,7 @@ function optionalString(value) {
 
 function validateIdentifier(value, label) {
   if (!VALID_IDENTIFIER.test(value)) {
-    throw new Error(
-      `${label} must be 1-128 characters and contain only letters, numbers, dot, underscore or hyphen`
-    );
+    throw new Error(`${label} must be 1-128 characters and contain only letters, numbers, dot, underscore or hyphen`);
   }
   return value;
 }
@@ -72,10 +71,23 @@ function parseServiceGroup(value) {
   return group;
 }
 
-function resolveNodeId(mode, value) {
+function resolveNodeId(mode, value, legacyValue, transporter) {
   const explicit = optionalString(value);
+  const legacy = optionalString(legacyValue);
+  // The upstream runner accepts NODEID after loading moleculer.config.js.
+  // Honor an explicit legacy identity in single mode, but never silently
+  // override a conflicting validated SEMAPPS_* identity.
+  if (explicit && legacy && explicit !== legacy) {
+    throw new Error('Conflicting SEMAPPS_MOLECULER_NODE_ID and legacy NODEID');
+  }
   if (mode === MODE_SINGLE) {
-    return explicit ? validateIdentifier(explicit, 'Moleculer node ID') : 'pod-provider';
+    if (explicit || legacy) return validateIdentifier(explicit || legacy, 'Moleculer node ID');
+    // A single service cell may still join Redis for operator RPC. A rolling
+    // replacement can overlap the old process, and Moleculer fatally rejects
+    // INFO packets with the same node ID and a different instance ID.
+    // Keep the non-transported default; generated IDs are only process
+    // identities, never a durable worker, account, queue or shard identity.
+    return transporter ? `pod-provider-${randomUUID()}` : 'pod-provider';
   }
   if (!explicit) {
     throw new Error('Distributed Moleculer mode requires SEMAPPS_MOLECULER_NODE_ID');
@@ -156,9 +168,9 @@ function resolveServicePatterns(group) {
 function createMoleculerFabricConfig(env = process.env) {
   const mode = parseMode(env.SEMAPPS_MOLECULER_MODE);
   const serviceGroup = parseServiceGroup(env.SEMAPPS_MOLECULER_SERVICE_GROUP);
-  const nodeID = resolveNodeId(mode, env.SEMAPPS_MOLECULER_NODE_ID);
-  const namespace = resolveNamespace(mode, env.SEMAPPS_MOLECULER_NAMESPACE);
   const transporterUrl = validateRedisTransporterUrl(env.SEMAPPS_REDIS_TRANSPORTER_URL);
+  const nodeID = resolveNodeId(mode, env.SEMAPPS_MOLECULER_NODE_ID, env.NODEID, transporterUrl);
+  const namespace = resolveNamespace(mode, env.SEMAPPS_MOLECULER_NAMESPACE);
   const heartbeat = resolveHeartbeatPolicy(mode, env);
 
   if (mode === MODE_DISTRIBUTED && !transporterUrl) {

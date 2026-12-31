@@ -939,7 +939,7 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                             <Stack spacing={0.25}>
                               <Typography variant="caption">{entry.reason || 'No reason text provided.'}</Typography>
                               <Typography variant="caption" color="text.secondary">
-                                {entry.reasonType}
+                                {entry.category ?? entry.reasonType}
                               </Typography>
                             </Stack>
                           </TableCell>

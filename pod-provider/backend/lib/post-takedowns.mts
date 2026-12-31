@@ -26,6 +26,7 @@ import { defaultState, removeByModerator } from '../middlewares/shared-remote-st
 import { strikeMail, strikeTexts } from '../utils/mail-texts.mts';
 import type { StrikeText } from '../utils/mail-texts.mts';
 import { isKeyPackage, isMlsMessage } from './mls-activitypub.mts';
+import { refuseOwnCase } from './moderation-reports.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -191,6 +192,7 @@ async function reportFor(svc: TakedownService, ctx: Ctx, moderator: string, inpu
     const found = svc.findStoredModerationCaseById(caseId);
     if (!found) throw new MoleculerError('Report not found', 404, 'NOT_FOUND');
     if (!caseNames(found.subject, target)) throw bad('That report is about something else', 'CASE_MISMATCH');
+    await refuseOwnCase(ctx, found, moderator);
     return found.id;
   }
   const reasonType = REASON_TYPES.has(String(input.reasonType)) ? String(input.reasonType) : 'other';
@@ -506,8 +508,11 @@ export async function setSpaceTakedown(svc: TakedownService, ctx: Ctx) {
   const reason = str(input.reason, 500);
   const reasonType = REASON_TYPES.has(String(input.reasonType)) ? String(input.reasonType) : 'other';
   const caseId = str(input.sourceCaseId, 64);
-  if (caseId && !svc.findStoredModerationCaseById(caseId))
-    throw new MoleculerError('Report not found', 404, 'NOT_FOUND');
+  if (caseId) {
+    const found = svc.findStoredModerationCaseById(caseId);
+    if (!found) throw new MoleculerError('Report not found', 404, 'NOT_FOUND');
+    await refuseOwnCase(ctx, found, moderator.webId);
+  }
   const upstream = await sidecar(svc, moderator.webId, 'POST', '/internal/admin/moderation/space-takedowns', {
     space,
     hidden,

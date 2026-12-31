@@ -37,6 +37,7 @@
  *   translation            600 / user / hour   (translate texts; characters have their own daily limits)
  *   captions_make           40 / user / hour   (have captions made for a video or sound)
  *   stories_post            60 / user / hour   (post a story)
+ *   report_create           30 / user / hour   (report a post or an account)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -122,6 +123,8 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   captions_make: { windowSec: 3_600, max: 40 }, // 40 files / user / hour
   // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.
   stories_post: { windowSec: 3_600, max: 60 }, // 60 stories / user / hour
+  // Reports (lib/moderation-reports.mts): each is a case for the moderators, and may go to another server.
+  report_create: { windowSec: 3_600, max: 30 }, // 30 reports / user / hour
   // Private feeds (services/custom-feeds.service.mts): each change writes one feed.
   custom_feed_write: { windowSec: 3_600, max: 300 }, // 300 feed changes / user / hour
   // Old fediverse posts (services/old-posts.service.mts): each start reads the old account's whole outbox again.

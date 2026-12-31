@@ -115,6 +115,10 @@ function makeAtprotoReportInput(overrides = {}) {
 }
 
 describe('user-settings moderation reports', () => {
+  // Bluesky's AppView is asked which reasons a labeler takes: no answer here.
+  beforeEach(() => jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 503 })));
+  afterEach(() => jest.restoreAllMocks());
+
   test('stores a local report case and marks canonical publication success', async () => {
     const service = createService();
     const ctx = createCtx();
@@ -282,9 +286,9 @@ describe('user-settings moderation reports', () => {
         subjectDid: 'did:plc:bob123',
         accessJwt: 'managed-access-token-1234567890',
         request: expect.objectContaining({
-          reasonType: 'com.atproto.moderation.defs#reasonRude',
+          reasonType: 'tools.ozone.report.defs#reasonHarassmentTargeted',
           reason: 'Targeted harassment',
-          subject: { did: 'did:plc:bob123' }
+          subject: { $type: 'com.atproto.admin.defs#repoRef', did: 'did:plc:bob123' }
         })
       })
     );
@@ -294,7 +298,31 @@ describe('user-settings moderation reports', () => {
     );
   });
 
-  test('skips ATProto forwarding when a record report lacks a CID', async () => {
+  test.each([
+    [
+      'names the version a record has now when the report lacks its CID',
+      { cid: `bafyrei${'a'.repeat(52)}` },
+      {
+        $type: 'com.atproto.repo.strongRef',
+        uri: 'at://did:plc:bob123/app.bsky.feed.post/abc123',
+        cid: `bafyrei${'a'.repeat(52)}`
+      },
+      'Targeted harassment'
+    ],
+    [
+      'reports the account when the record can no longer be read',
+      null,
+      { $type: 'com.atproto.admin.defs#repoRef', did: 'did:plc:bob123' },
+      'Reported post: at://did:plc:bob123/app.bsky.feed.post/abc123\n\nTargeted harassment'
+    ]
+  ])('%s', async (_name, record, subject, reason) => {
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async url =>
+        String(url).includes('getRecord') && record
+          ? new Response(JSON.stringify(record))
+          : new Response('{}', { status: 400 })
+      );
     const service = createService();
     const ctx = createCtx();
     service.listByContainer = jest.fn().mockResolvedValue([]);
@@ -319,10 +347,9 @@ describe('user-settings moderation reports', () => {
       canonicalIntentId: 'intent-at-2'
     });
 
-    expect(plan).toEqual({
-      status: 'skipped',
-      reason: 'subject_resolution_failed'
-    });
+    expect(plan).toEqual(
+      expect.objectContaining({ status: 'ready', request: expect.objectContaining({ subject, reason }) })
+    );
   });
 
   test('preserves and deep-merges ATProto forwarding state on case patches', async () => {

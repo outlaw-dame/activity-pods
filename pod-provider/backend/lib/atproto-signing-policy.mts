@@ -1101,6 +1101,12 @@ const SERVICE_REF_AUD_RE =
 export const FEED_SKELETON_LXM = 'app.bsky.feed.getFeedSkeleton';
 export const FEED_INTERACTIONS_LXM = 'app.bsky.feed.sendInteractions';
 
+/**
+ * com.atproto.moderation.createReport: a report the account makes, addressed to the moderation service (labeler) it is
+ * for. Anyone may run one, so this method is signed for any bare DID. All such a token can do is report as the account.
+ */
+export const CREATE_REPORT_LXM = 'com.atproto.moderation.createReport';
+
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
   if (raw === undefined || raw.trim() === '') return [...SERVICE_AUTH_DEFAULT_AUDIENCES];
@@ -1143,6 +1149,10 @@ export function buildServiceAuthSigningInput({
   } else if (lxm === MANAGEDSPACE_CHECK_LXM) {
     if (typeof aud !== 'string' || !SERVICE_REF_AUD_RE.test(aud) || aud.length > 400) {
       fail('A managed space access check is signed only for a did#serviceId service', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else if (lxm === CREATE_REPORT_LXM) {
+    if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud)) {
+      fail('A report token is signed only for the DID of a moderation service', 'SERVICE_NOT_ALLOWED', 403);
     }
   } else if (lxm === FEED_SKELETON_LXM || (lxm === FEED_INTERACTIONS_LXM && !audiences.includes(aud as string))) {
     if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud) || aud === SERVICE_AUTH_CHAT_AUDIENCE) {

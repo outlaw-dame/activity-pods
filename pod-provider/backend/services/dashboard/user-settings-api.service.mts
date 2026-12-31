@@ -33,7 +33,9 @@ import {
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
 import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
+import { enforceUserRateLimit } from '../../utils/user-rate-limit.mts';
 import * as takedowns from '../../lib/post-takedowns.mts';
+import * as reports from '../../lib/moderation-reports.mts';
 import {
   ModerationListInputError,
   containerOfUse,
@@ -458,7 +460,11 @@ interface ModerationCase {
   inboxPath?: string | null;
   recipient?: { webId?: string | null; activityPubActorUri?: string | null };
   reasonType: string;
+  /** What the reporter chose in an app (REPORT_CATEGORIES), finer than reasonType. */
+  category?: string;
   reason?: string;
+  /** When the provider's moderators were mailed about it. */
+  moderatorsToldAt?: string | null;
   requestedForwarding?: { remote: boolean };
   clientContext?: { app?: string | null; surface?: string | null };
   subject: ModerationSubject;
@@ -552,7 +558,9 @@ interface ModerationCaseInput {
   recipientActorUri?: unknown;
   inboxPath?: unknown;
   reasonType?: unknown;
+  category?: unknown;
   reason?: unknown;
+  moderatorsToldAt?: unknown;
   requestedForwarding?: { remote?: unknown } | null;
   clientContext?: { app?: unknown; surface?: unknown } | null;
   evidenceObjectRefs?: unknown;
@@ -574,6 +582,7 @@ interface ModerationCaseDedupeInput {
   reporterWebId?: string | null;
   subject: ModerationSubject;
   reasonType: string;
+  category?: string;
   reason?: string | null;
   evidenceObjectRefs?: ModerationObjectRef[];
   requestedForwarding?: { remote: boolean } | null;
@@ -808,6 +817,8 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _moderationCases: ModerationCase[];
   _providerInboxEvents: ProviderInboxEvent[];
   _atprotoAutoSyncTimer: NodeJS.Timeout | null;
+  _reportSweepTimer?: NodeJS.Timeout;
+  _reportSweepRunning?: boolean;
   _atprotoAutoSyncInFlight: boolean;
   _atprotoMirrorInFlightByWebId: Set<string>;
   _atprotoMirrorLastRunByWebId: Map<string, number>;
@@ -880,6 +891,9 @@ export function isBridgeBotOptOutEnabled(): boolean {
       .toLowerCase() !== 'false'
   );
 }
+
+/** How often new reports are mailed to the moderators, and passed on again when they could not be. */
+const REPORT_SWEEP_MS = 5 * 60 * 1000;
 
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
@@ -1379,6 +1393,10 @@ export const UserSettingsApiService = {
           'GET /apps/moderation/labels': 'user-settings-api.getAppLabelPreferences',
           'PUT /apps/moderation/labels': 'user-settings-api.updateAppLabelPreferences',
           'PATCH /apps/moderation/labels': 'user-settings-api.updateAppLabelPreferences',
+          // Reports people make in an app, and what became of them (lib/moderation-reports.mts).
+          'POST /apps/moderation/reports': 'user-settings-api.createAppReport',
+          'GET /apps/moderation/reports': 'user-settings-api.listAppReports',
+          'GET /apps/moderation/reports/:id': 'user-settings-api.getAppReport',
           'GET /apps/moderation/filters': 'user-settings-api.listAppModerationFilters',
           'POST /apps/moderation/filters': 'user-settings-api.createAppModerationFilter',
           'PUT /apps/moderation/filters': 'user-settings-api.updateAppModerationFilter',
@@ -1395,6 +1413,9 @@ export const UserSettingsApiService = {
       },
       this.settings.atprotoAutoSyncSweepMinutes * 60 * 1000
     );
+
+    this._reportSweepTimer = setInterval(() => void this.sweepReports(), REPORT_SWEEP_MS);
+    this._reportSweepTimer.unref();
   },
 
   async stopped(this: UserSettingsApiServiceThis) {
@@ -1405,6 +1426,7 @@ export const UserSettingsApiService = {
       clearInterval(this._atprotoAutoSyncTimer);
       this._atprotoAutoSyncTimer = null;
     }
+    if (this._reportSweepTimer) clearInterval(this._reportSweepTimer);
 
     if (this._providerDataWriteChains?.size) {
       await Promise.allSettled([...this._providerDataWriteChains.values()]);
@@ -1993,6 +2015,7 @@ export const UserSettingsApiService = {
       let targetAtDid = typeof input.targetAtDid === 'string' ? input.targetAtDid.trim() : undefined;
       const targetHandle = typeof input.targetHandle === 'string' ? input.targetHandle.trim() : undefined;
       const sourceCaseId = typeof input.sourceCaseId === 'string' ? input.sourceCaseId.trim() : undefined;
+      if (sourceCaseId) await reports.refuseOwnCase(ctx, this.findStoredModerationCaseById(sourceCaseId), webId);
 
       if (!targetWebId && !targetActorUri && !targetAtDid && !targetHandle) {
         throw new MoleculerError(
@@ -2115,9 +2138,10 @@ export const UserSettingsApiService = {
     async createModerationReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+      await enforceUserRateLimit(ctx, 'report_create', webId, this.logger);
       const created = await this.createLocalModerationReport(ctx, webId, input);
 
-      this.recordAuditEvent(webId, 'moderation_report_create', {
+      this.recordAuditEvent('reporter', 'moderation_report_create', {
         caseId: created.case.id,
         source: created.case.source,
         subjectKind: created.case.subject.kind,
@@ -2132,6 +2156,18 @@ export const UserSettingsApiService = {
         canonicalPublished: created.canonicalPublished,
         canonicalIntentId: created.canonicalIntentId || null
       };
+    },
+
+    async createAppReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return reports.createReport(this as unknown as reports.ReportsService, ctx as unknown as reports.Ctx);
+    },
+
+    async listAppReports(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return reports.listReports(this as unknown as reports.ReportsService, ctx as unknown as reports.Ctx);
+    },
+
+    async getAppReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return reports.getReport(this as unknown as reports.ReportsService, ctx as unknown as reports.Ctx);
     },
 
     async listOwnerModerationCases(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2161,7 +2197,12 @@ export const UserSettingsApiService = {
       this.requireProvider(webId);
 
       const query = this.pickModerationQuery(ctx.meta.$query || {});
-      return this.buildModerationCaseCachePage(query);
+      const page = this.buildModerationCaseCachePage(query);
+      const moderator = await reports.moderatorWithAccounts(ctx, webId);
+      return {
+        ...page,
+        data: page.data.map(entry => reports.caseForModerator(entry as reports.ReportCase, moderator))
+      };
     },
 
     async updateModerationCaseStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -2174,6 +2215,7 @@ export const UserSettingsApiService = {
       if (typeof input.status !== 'string' || !VALID_STATUS.has(input.status)) {
         throw new MoleculerError('status must be open or dismissed', 400, 'VALIDATION_ERROR');
       }
+      await reports.refuseOwnCase(ctx, this.findStoredModerationCaseById(id), webId);
 
       const upstream = await this.mrfProxy(ctx, {
         method: 'PATCH',
@@ -2196,6 +2238,8 @@ export const UserSettingsApiService = {
 
       const id = this.sanitizePathSegment(ctx.params.id, 'id');
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
+
+      const moderator = await reports.moderatorWithAccounts(ctx, webId);
 
       return this.enqueueModerationCaseOperation(id, async () => {
         const existingCase = this.findStoredModerationCaseById(id);
@@ -2255,7 +2299,7 @@ export const UserSettingsApiService = {
             enableRemoteForwarding
           });
           return {
-            data: caseRecord,
+            data: reports.caseForModerator(caseRecord as reports.ReportCase, moderator),
             results: currentResults,
             changed: false
           };
@@ -2283,7 +2327,7 @@ export const UserSettingsApiService = {
           });
 
           return {
-            data: refreshedCase,
+            data: reports.caseForModerator(refreshedCase as reports.ReportCase, moderator),
             results,
             changed: true
           };
@@ -6721,6 +6765,7 @@ export const UserSettingsApiService = {
         reporterWebId: input.reporterWebId || null,
         subject: input.subject,
         reasonType: input.reasonType,
+        ...(input.category ? { category: input.category } : {}),
         reason: input.reason || null,
         evidenceObjectRefs: (input.evidenceObjectRefs || []).map(ref => ref.canonicalObjectId).sort(),
         requestedForwardingRemote: input.requestedForwarding?.remote === true
@@ -6856,7 +6901,11 @@ export const UserSettingsApiService = {
           : {}),
         ...(Object.keys(recipient).length > 0 ? { recipient } : {}),
         reasonType,
+        ...(reports.isReportCategory(value.category) ? { category: value.category } : {}),
         ...(reason ? { reason } : {}),
+        ...(this.normalizeOptionalIsoTimestamp(value.moderatorsToldAt)
+          ? { moderatorsToldAt: this.normalizeOptionalIsoTimestamp(value.moderatorsToldAt) }
+          : {}),
         ...(requestedForwarding ? { requestedForwarding } : {}),
         ...(clientContext && Object.keys(clientContext).length > 0 ? { clientContext } : {}),
         subject,
@@ -6936,13 +6985,27 @@ export const UserSettingsApiService = {
     },
 
     sortStoredModerationCases(this: UserSettingsApiServiceThis, entries: ModerationCase[]) {
-      return [...entries]
-        .sort((left, right) => {
-          const leftTs = Date.parse((left?.receivedAt || left?.updatedAt || 0) as string) || 0;
-          const rightTs = Date.parse((right?.receivedAt || right?.updatedAt || 0) as string) || 0;
-          return rightTs - leftTs;
-        })
-        .slice(0, this.settings.auditLogMaxEntries);
+      const newestFirst = [...entries].sort((left, right) => {
+        const leftTs = Date.parse((left?.receivedAt || left?.updatedAt || 0) as string) || 0;
+        const rightTs = Date.parse((right?.receivedAt || right?.updatedAt || 0) as string) || 0;
+        return rightTs - leftTs;
+      });
+      return reports.keptCases(newestFirst, this.settings.auditLogMaxEntries);
+    },
+
+    /** Every few minutes: mail the moderators about new reports, and pass on again what could not be. */
+    async sweepReports(this: UserSettingsApiServiceThis) {
+      if (this._reportSweepRunning) return;
+      this._reportSweepRunning = true;
+      try {
+        const service = this as unknown as reports.ReportsService;
+        await reports.tellModerators(service, this.broker as unknown as Pick<reports.Ctx, 'call'>);
+        await reports.retryReports(service);
+      } catch (error) {
+        this.logger.warn('[ModerationReport] Report sweep failed: %s', (error as ErrorFields | null)?.message);
+      } finally {
+        this._reportSweepRunning = false;
+      }
     },
 
     findStoredModerationCaseById(this: UserSettingsApiServiceThis, id: unknown) {
@@ -7321,9 +7384,10 @@ export const UserSettingsApiService = {
       const reporter = await this.buildCanonicalActorRefForWebId(ctx, webId, canonicalAccountId);
       const subject = this.normalizeModerationSubject(input.subject, 'subject');
       const reasonType = this.normalizeModerationReasonType(input.reasonType);
+      const category = reports.isReportCategory(input.category) ? input.category : undefined;
       const reason = this.normalizeOptionalTrimmedString(input.reason, 2000);
       const evidenceObjectRefs = this.normalizeModerationEvidenceObjectRefs(input.evidenceObjectRefs);
-      const requestedForwarding =
+      let requestedForwarding =
         input.requestedForwarding && typeof input.requestedForwarding === 'object'
           ? { remote: Boolean(input.requestedForwarding.remote) }
           : null;
@@ -7338,16 +7402,22 @@ export const UserSettingsApiService = {
                 : {})
             }
           : null;
-      const dedupeKey = this.buildModerationCaseDedupeKey({
+      let dedupeKey = this.buildModerationCaseDedupeKey({
         source: 'local-user-report',
         reporterWebId: webId,
+        category,
         subject,
         reasonType,
         reason,
         evidenceObjectRefs,
         requestedForwarding
       });
-      const existing = this.findStoredModerationCaseByDedupe(dedupeKey);
+      let existing = this.findStoredModerationCaseByDedupe(dedupeKey);
+      // The same report about something a moderator has already closed is a new one: it may have happened again.
+      while (existing && existing.status !== 'open') {
+        dedupeKey = reports.dedupeKeyAfter(dedupeKey, existing.id);
+        existing = this.findStoredModerationCaseByDedupe(dedupeKey);
+      }
       if (existing) {
         return {
           case: existing,
@@ -7355,6 +7425,17 @@ export const UserSettingsApiService = {
           canonicalPublished: existing.canonicalEvent?.status === 'published',
           canonicalIntentId: existing.canonicalEvent?.canonicalIntentId || null
         };
+      }
+
+      if (
+        requestedForwarding?.remote &&
+        reports.forwardsUsedUp(
+          this._moderationCases as reports.ReportCase[],
+          webId,
+          subject as reports.ReportCase['subject']
+        )
+      ) {
+        requestedForwarding = { remote: false };
       }
 
       const now = new Date().toISOString();
@@ -7365,6 +7446,7 @@ export const UserSettingsApiService = {
         dedupeKey,
         reporter,
         reasonType,
+        category,
         reason,
         requestedForwarding,
         clientContext,
@@ -7378,6 +7460,16 @@ export const UserSettingsApiService = {
           status: 'pending'
         }
       });
+
+      if (created.duplicate) {
+        // Pressed twice at once: the other press made the case and publishes it.
+        return {
+          case: created.case,
+          duplicate: true,
+          canonicalPublished: created.case.canonicalEvent?.status === 'published',
+          canonicalIntentId: created.case.canonicalEvent?.canonicalIntentId || null
+        };
+      }
 
       const publishResult = await this.publishCanonicalModerationReport(created.case);
       const canonicalPatch = publishResult.ok
@@ -10402,8 +10494,10 @@ export const UserSettingsApiService = {
         };
       }
 
-      const reasonType = this.mapCanonicalReasonTypeToAtproto(caseRecord.reasonType);
-      const reason = this.normalizeOptionalTrimmedString(caseRecord.reason, 2000);
+      const reasonType = await reports.atprotoReasonFor(reports.categoryOfCase(caseRecord), labelerDid);
+      const reason = [subjectPayload.note, this.normalizeOptionalTrimmedString(caseRecord.reason, 2000)]
+        .filter(Boolean)
+        .join('\n\n');
 
       return {
         status: 'ready',
@@ -10468,7 +10562,8 @@ export const UserSettingsApiService = {
       if (top.length > 1) {
         const distinct = [...new Set(top.map(item => String(item.did || '').toLowerCase()).filter(Boolean))];
         if (distinct.length > 1) {
-          return null;
+          // Several services to choose from and none before the others: Bluesky's own.
+          return this.settings.blueskyDefaultLabelerDid || top[0]?.did || null;
         }
       }
 
@@ -10511,7 +10606,7 @@ export const UserSettingsApiService = {
         }
 
         return {
-          subject: { did },
+          subject: { $type: 'com.atproto.admin.defs#repoRef', did },
           subjectDid: did
         };
       }
@@ -10523,23 +10618,27 @@ export const UserSettingsApiService = {
           .startsWith('at://')
           ? String(caseRecord.subject.object!.canonicalObjectId).trim()
           : null);
-      const cid = this.normalizeOptionalTrimmedString(caseRecord.subject.object?.cid, 512);
-
       if (!rawAtUri) {
         throw new MoleculerError('ATProto record reports require an at:// URI', 400, 'VALIDATION_ERROR');
       }
 
-      if (!cid) {
-        throw new MoleculerError(
-          'ATProto record reports require a CID for precise record reporting',
-          400,
-          'VALIDATION_ERROR'
-        );
-      }
-
       const parsed = this.parseAtUri(rawAtUri);
+      const cid =
+        this.normalizeOptionalTrimmedString(caseRecord.subject.object?.cid, 512) ||
+        (await reports.readRecordCid(parsed.did!, parsed.collection!, parsed.rkey!));
+      if (!cid) {
+        // Gone, or not readable now: a record can't be named without its CID, so the account is reported, with the
+        // record's address in the comment.
+        return {
+          subject: { $type: 'com.atproto.admin.defs#repoRef', did: parsed.did },
+          subjectDid: parsed.did,
+          subjectAtUri: parsed.uri,
+          note: `Reported post: ${parsed.uri}`
+        };
+      }
       return {
         subject: {
+          $type: 'com.atproto.repo.strongRef',
           uri: parsed.uri,
           cid
         },
@@ -10561,24 +10660,6 @@ export const UserSettingsApiService = {
         collection: match[2],
         rkey: match[3]
       };
-    },
-
-    mapCanonicalReasonTypeToAtproto(this: UserSettingsApiServiceThis, reasonType: unknown) {
-      switch (String(reasonType || '').trim()) {
-        case 'spam':
-          return 'com.atproto.moderation.defs#reasonSpam';
-        case 'harassment':
-          return 'com.atproto.moderation.defs#reasonRude';
-        case 'impersonation':
-          return 'com.atproto.moderation.defs#reasonMisleading';
-        case 'copyright':
-        case 'illegal':
-        case 'safety':
-        case 'abuse':
-          return 'com.atproto.moderation.defs#reasonViolation';
-        default:
-          return 'com.atproto.moderation.defs#reasonOther';
-      }
     },
 
     buildAtprotoModerationToolMetadata(

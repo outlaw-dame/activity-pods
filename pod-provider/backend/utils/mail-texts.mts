@@ -8,6 +8,9 @@
 import { mailDate } from './mail-language.mts';
 import type { Translations } from './mail-language.mts';
 
+/** Where the provider's moderators see reports, on the Pod's website. */
+const MODERATION_PAGE = '/settings/provider/moderation';
+
 export interface MailTexts {
   title: Translations;
   content: Translations;
@@ -526,6 +529,44 @@ export interface ModerationSummaryNumbers {
   filters: { active: number; total: number; actions: { hide: number; warn: number; filter: number } };
   mutes: { total: number };
   blocks: { total: number };
+}
+
+/** To the provider's moderators: reports made here that nobody has been told of yet. */
+export function reportsWaitingMail(
+  count: number,
+  urgent: boolean
+): MailTexts & {
+  actions: { caption: Translations; link: string }[];
+} {
+  const one = count === 1;
+  return {
+    title: {
+      en: `${urgent ? 'Urgent: ' : ''}${one ? 'a new report is waiting' : `${count} new reports are waiting`}`,
+      fr: `${urgent ? 'Urgent : ' : ''}${one ? 'un nouveau signalement attend' : `${count} nouveaux signalements attendent`}`,
+      es: `${urgent ? 'Urgente: ' : ''}${one ? 'hay una denuncia nueva' : `hay ${count} denuncias nuevas`}`,
+      pt: `${urgent ? 'Urgente: ' : ''}${one ? 'há uma nova denúncia' : `há ${count} novas denúncias`}`,
+      ja: `${urgent ? '【至急】' : ''}新しい報告が${count}件あります`
+    },
+    content: {
+      en: `${urgent ? 'At least one is about child safety, self-harm or violence. ' : ''}Open the moderation page to look at what was reported and decide.`,
+      fr: `${urgent ? "Au moins un concerne la sécurité d'un enfant, l'automutilation ou la violence. " : ''}Ouvrez la page de modération pour voir ce qui a été signalé et décider.`,
+      es: `${urgent ? 'Al menos una trata de la seguridad de menores, autolesiones o violencia. ' : ''}Abre la página de moderación para ver lo denunciado y decidir.`,
+      pt: `${urgent ? 'Pelo menos uma trata de segurança infantil, automutilação ou violência. ' : ''}Abra a página de moderação para ver o que foi denunciado e decidir.`,
+      ja: `${urgent ? '子どもの安全、自傷行為、または暴力に関する報告が含まれています。' : ''}モデレーションページを開いて内容を確認し、対応を決めてください。`
+    },
+    actions: [
+      {
+        caption: {
+          en: 'Open reports',
+          fr: 'Ouvrir les signalements',
+          es: 'Abrir las denuncias',
+          pt: 'Abrir as denúncias',
+          ja: '報告を開く'
+        },
+        link: MODERATION_PAGE
+      }
+    ]
+  };
 }
 
 /** Takes the parameter `mediaMode`: the owner's setting for sensitive media. */

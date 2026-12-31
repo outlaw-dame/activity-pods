@@ -237,7 +237,7 @@ const OwnerModerationPage: React.FC = () => {
                             <TableCell>
                               <Typography variant="caption">{entry.reason || 'No reason text provided.'}</Typography>
                               <Typography variant="caption" display="block" color="text.secondary">
-                                {entry.reasonType}
+                                {entry.category ?? entry.reasonType}
                               </Typography>
                             </TableCell>
                           </TableRow>

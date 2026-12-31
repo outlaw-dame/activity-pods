@@ -13,11 +13,12 @@ const path = require('path');
 const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
 const { JsonLdService } = require('@semapps/jsonld');
-const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
+const { OntologiesService, as, dc, pair, sec } = require('@semapps/ontologies');
 const { LdpService } = require('@semapps/ldp');
 const { WebAclService, WebAclMiddleware } = require('@semapps/webacl');
 const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 const { proveAssertionKeyBinding } = require('./proof-assertion-key-binding.mts');
+const { installStoredCreateProofServices, proveStoredCreateSigning } = require('./proof-stored-create-signing.mts');
 
 const BASE = 'http://localhost:3000/';
 const STORE_URL = process.env.STORE_URL || 'http://localhost:3030/';
@@ -58,11 +59,12 @@ const startBroker = async () => {
     settings: {
       baseUri: BASE,
       cachedContextFiles: [
-        { uri: 'https://www.w3.org/ns/activitystreams', file: path.resolve(__dirname, '../config/context-as.json') }
+        { uri: 'https://www.w3.org/ns/activitystreams', file: path.resolve(__dirname, '../config/context-as.json') },
+        { uri: 'https://w3id.org/security/multikey/v1', file: path.resolve(__dirname, '../tests/fixtures/fep-171b-multikey-context.json') }
       ]
     }
   });
-  broker.createService({ mixins: [OntologiesService], settings: { ontologies: [as, dc, pair, mediaTerms] } });
+  broker.createService({ mixins: [OntologiesService], settings: { ontologies: [as, dc, pair, sec, mediaTerms] } });
   broker.createService({
     mixins: [TripleStoreService],
     settings: { url: STORE_URL, user: STORE_USER, password: STORE_PASSWORD, mainDataset: DATASET }
@@ -72,6 +74,7 @@ const startBroker = async () => {
     mixins: [LdpService],
     settings: { baseUrl: BASE, containers: [{ path: '/terms', permissions: { anon: { read: true } } }] }
   });
+  installStoredCreateProofServices(broker, { baseUrl: BASE, dataset: DATASET });
   await broker.start();
   return broker;
 };
@@ -159,6 +162,7 @@ const main = async () => {
       .sort();
     expectEqual('the tags read back under the keys Mastodon reads', tagTypes, ['Emoji', 'Hashtag']);
     await proveAssertionKeyBinding(broker, { baseUrl: BASE, dataset: DATASET });
+    await proveStoredCreateSigning(broker, { baseUrl: BASE, dataset: DATASET });
   } finally {
     await broker.stop();
   }

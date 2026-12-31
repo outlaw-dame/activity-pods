@@ -71,8 +71,8 @@ SELECT DISTINCT ?publicKey ?privateKey ?binding WHERE {
     FILTER NOT EXISTS { ?publicKey sec:publicKeyMultibase ?other . FILTER(!sameTerm(?other, ?material)) }
     FILTER NOT EXISTS { ?privateKey sec:publicKeyMultibase ?other . FILTER(!sameTerm(?other, ?material)) }
     FILTER NOT EXISTS { ?privateKey rdfs:seeAlso ?other . FILTER(!sameTerm(?other, ?publicKey)) }
-    FILTER NOT EXISTS { ?publicKey sec:revoked|sec:expires ?status }
-    FILTER NOT EXISTS { ?privateKey sec:revoked|sec:expires ?status }
+    FILTER NOT EXISTS { ?publicKey sec:revoked|sec:expires|sec:expiration ?status }
+    FILTER NOT EXISTS { ?privateKey sec:revoked|sec:expires|sec:expiration ?status }
   }, "valid", "invalid") AS ?binding)
 } LIMIT 2`,
     accept: 'application/sparql-results+json',

@@ -224,19 +224,32 @@ function isActorPodResource(uri: unknown, actor: unknown, baseUrl: unknown, data
 /**
  * Resolve the real Create already committed to the root owner's own outbox.
  * The lookup names a local, unique outbox activity with exact actor and
- * object edges. Return the ID only after reading the activity as the
- * supplied viewer and rechecking its identity. No writes or remote fetches.
+ * object edges. Return the candidate and document only after reading it as
+ * the supplied viewer and rechecking its identity. No writes or remote fetches.
  * The materializer can skip a candidate already in history, without another
  * activity GET. The bounded query still checks the entire unique candidate
  * set first: filtering present rows out could hide an ambiguous Create.
  */
-export async function resolveStoredRootCreate(
-  ctx: { call: (action: string, params: Record<string, unknown>, opts?: { meta: Record<string, unknown> }) => Promise<unknown> },
-  { rootUri, ownerUri, dataset, webId, baseUrl, onlyIfMissingFromHistory = false }: {
-    rootUri: string; ownerUri: string; dataset: string; webId: string; baseUrl: unknown;
-    onlyIfMissingFromHistory?: boolean
-  }
-): Promise<string | null> {
+interface StoredRootCreateContext {
+  call: (action: string, params: Record<string, unknown>, opts?: { meta: Record<string, unknown> }) => Promise<unknown>;
+}
+interface StoredRootCreateOptions {
+  rootUri: string;
+  ownerUri: string;
+  dataset: string;
+  webId: string;
+  baseUrl: unknown;
+  onlyIfMissingFromHistory?: boolean;
+  /** Proof qualification reads the same stored document using a fixed context and no cached authority. */
+  jsonContext?: string;
+  fresh?: boolean;
+}
+
+/** The exact persisted Create and its reader-authorized JSON-LD representation. */
+export async function readStoredRootCreate(
+  ctx: StoredRootCreateContext,
+  { rootUri, ownerUri, dataset, webId, baseUrl, onlyIfMissingFromHistory = false, jsonContext, fresh = false }: StoredRootCreateOptions
+): Promise<{ activityUri: string; activity: JsonRecord } | null> {
   if (!isActorPodResource(rootUri, ownerUri, baseUrl, dataset)) return null;
   const membership = onlyIfMissingFromHistory
     ? `OPTIONAL { <${lazyCollectionUris(rootUri).contextHistory}> as:items ?activity . BIND("present" AS ?historyMember) } `
@@ -263,14 +276,19 @@ export async function resolveStoredRootCreate(
   const activity = await ctx.call('ldp.resource.get', {
     resourceUri: candidate,
     accept: 'application/ld+json',
-    webId
-  }, { meta: { dataset, webId } }) as JsonRecord | null;
+    webId,
+    ...(jsonContext === undefined ? {} : { jsonContext })
+  }, { meta: { dataset, webId, ...(fresh ? { $cache: false } : {}) } }) as JsonRecord | null;
   if (!activity || singularRef(activity) !== candidate || !typesOf(activity).includes('Create')) return null;
   if (singularRef(readProperty(activity, 'actor', `${AS}actor`)) !== ownerUri) return null;
   if (singularRef(readProperty(activity, 'object', `${AS}object`)) !== rootUri) return null;
   const historyPointer = readProperty(activity, 'context', AS_CONTEXT);
   if (historyPointer !== undefined && singularRef(historyPointer) !== lazyCollectionUris(rootUri).contextHistory) return null;
-  return candidate;
+  return { activityUri: candidate, activity };
+}
+
+export async function resolveStoredRootCreate(ctx: StoredRootCreateContext, options: StoredRootCreateOptions): Promise<string | null> {
+  return (await readStoredRootCreate(ctx, options))?.activityUri ?? null;
 }
 
 /** Link a new, unsigned, locally owned top-level Create in the existing

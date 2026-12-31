@@ -11,10 +11,15 @@
  *  - An owner's changes run one at a time across the provider's cells (a lock in Valkey/Redis), so that two devices
  *    changing a feed at once each keep their change and nobody passes the limit.
  *
+ *  - A feed's own picture and banner are image files the owner put on the Pod. They stay private: only the owner gets
+ *    them, through GET /api/dashboard/feeds/mine/:id/pictures/:kind.
+ *
  * Which posts a feed has is worked out by the app that shows it, from the rules.
  */
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import moleculer from 'moleculer';
 import { ControlledContainerMixin, getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
@@ -24,6 +29,7 @@ import {
   FEEDS_PATH,
   FEEDS_SERVICE,
   FEED_ON_HOME,
+  FEED_PICTURES,
   FEED_RULES,
   FEED_TYPE,
   FeedInputError,
@@ -37,6 +43,8 @@ import {
   tagsOfFeeds
 } from '../lib/custom-feeds.mts';
 import type { CustomFeed, FeedFields } from '../lib/custom-feeds.mts';
+import { IMAGE_MEDIA_TYPES } from '../lib/starter-packs.mts';
+import { validateOwnFile } from '../utils/own-file.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import { RedisLockBusyError, RedisLockUnavailableError, withRedisLock } from '../utils/redis-lock.mts';
 import type { LockRedis } from '../utils/redis-lock.mts';
@@ -61,7 +69,13 @@ interface FeedsContext {
   call: <T = unknown>(action: string, params?: object, opts?: CallOpts) => Promise<T>;
 }
 interface FeedsThis {
-  settings: { baseUrl: string | null; maxFeedsPerOwner: number; lockTtlMs: number; lockWaitMs: number };
+  settings: {
+    baseUrl: string | null;
+    maxFeedsPerOwner: number;
+    lockTtlMs: number;
+    lockWaitMs: number;
+    uploadsRoot: string;
+  };
   logger: { warn: (message: string, detail?: Record<string, unknown>) => void };
   actions: { getContainerUri: (params: { webId: string }, opts: { parentCtx: unknown }) => Promise<unknown> };
 }
@@ -73,6 +87,8 @@ interface Methods {
   withOwnerLock<T>(owner: string, task: () => Promise<T>): Promise<T>;
   containerUriOf(ctx: FeedsContext, owner: string): Promise<string>;
   readFeeds(ctx: FeedsContext, owner: string): Promise<CustomFeed[]>;
+  pictureFile(ctx: FeedsContext, owner: string, url: string): Promise<{ path: string; mimeType: string } | null>;
+  checkPictures(ctx: FeedsContext, owner: string, fields: Partial<FeedFields>): Promise<void>;
   ownFeed(ctx: FeedsContext, owner: string, id: unknown): Promise<CustomFeed>;
   tellTags(ctx: FeedsContext, owner: string, before: CustomFeed[], after: CustomFeed[]): Promise<void>;
 }
@@ -107,7 +123,8 @@ export const CustomFeedsService = {
     baseUrl: CONFIG.BASE_URL || null,
     maxFeedsPerOwner: FEEDS_MAX,
     lockTtlMs: 30_000,
-    lockWaitMs: 10_000
+    lockWaitMs: 10_000,
+    uploadsRoot: path.resolve(process.env.MEDIA_PIPELINE_UPLOADS_ROOT || path.join(process.cwd(), 'uploads'))
   },
   dependencies: ['triplestore'],
 
@@ -136,11 +153,32 @@ export const CustomFeedsService = {
       }
     },
 
+    /** A feed's own picture or banner, for the owner. */
+    picture: {
+      async handler(this: Self, ctx: FeedsContext) {
+        const owner = this.requireOwner(ctx);
+        const kind = FEED_PICTURES.find(known => known === ctx.params.kind);
+        const url = kind && (await this.ownFeed(ctx, owner, ctx.params.id))[kind];
+        const file = url ? await this.pictureFile(ctx, owner, url) : null;
+        const size = file && (await fs.promises.stat(file.path).catch(() => null))?.size;
+        if (!file || !size) throw notFound();
+        ctx.meta.$responseType = file.mimeType;
+        ctx.meta.$responseHeaders = {
+          'Cache-Control': 'private, max-age=3600',
+          'Content-Disposition': 'inline',
+          'Content-Length': String(size),
+          'X-Content-Type-Options': 'nosniff'
+        };
+        return fs.createReadStream(file.path);
+      }
+    },
+
     createFeed: {
       async handler(this: Self, ctx: FeedsContext) {
         const owner = this.requireOwner(ctx);
         const fields = this.fieldsFrom(ctx.params, owner, false) as FeedFields;
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
+        await this.checkPictures(ctx, owner, fields);
         return this.withOwnerLock(owner, async () => {
           const feeds = await this.readFeeds(ctx, owner);
           const max = this.settings.maxFeedsPerOwner;
@@ -184,6 +222,7 @@ export const CustomFeedsService = {
         const { id, ...changes } = ctx.params;
         const fields = this.fieldsFrom(changes, owner, true);
         await enforceUserRateLimit(ctx, RATE_LIMIT_BUCKET, owner, this.logger);
+        await this.checkPictures(ctx, owner, fields);
         return this.withOwnerLock(owner, async () => {
           const feeds = await this.readFeeds(ctx, owner);
           const old = await this.ownFeed(ctx, owner, id);
@@ -265,6 +304,43 @@ export const CustomFeedsService = {
       }
     },
 
+    /** An image file on the owner's Pod, on this server's disk; null for anything else. */
+    async pictureFile(this: Self, ctx: FeedsContext, owner: string, url: string) {
+      const file = await ctx
+        .call<JsonObject | null>(
+          'ldp.resource.get',
+          { resourceUri: url, accept: MIME_TYPES.JSON, webId: 'system' },
+          this.systemOpts(owner)
+        )
+        .catch((error: { code?: unknown }) => {
+          if (error?.code === 404) return null;
+          throw error;
+        });
+      const localPath = file?.['semapps:localPath'];
+      const mimeType = String(file?.['semapps:mimeType'] ?? '')
+        .split(';')[0]!
+        .trim()
+        .toLowerCase();
+      if (typeof localPath !== 'string' || !IMAGE_MEDIA_TYPES.has(mimeType)) return null;
+      const resolved = path.resolve(localPath);
+      return resolved.startsWith(`${this.settings.uploadsRoot}${path.sep}`) ? { path: resolved, mimeType } : null;
+    },
+
+    /** Each picture given is an image the owner has on this Pod. The address is kept as it is compared. */
+    async checkPictures(this: Self, ctx: FeedsContext, owner: string, fields: Partial<FeedFields>) {
+      for (const kind of FEED_PICTURES) {
+        const given = fields[kind];
+        if (!given) continue;
+        const url = validateOwnFile(given, owner);
+        if (!isSparqlSafeIri(url) || !(await this.pictureFile(ctx, owner, url))) {
+          throw new MoleculerError(`${kind} must be a PNG, JPEG or WebP image on your Pod`, 400, 'VALIDATION_ERROR', {
+            field: kind
+          });
+        }
+        fields[kind] = url;
+      }
+    },
+
     lockRedis() {
       return providerInvitationRedis();
     },
@@ -303,13 +379,15 @@ export const CustomFeedsService = {
         'triplestore.query',
         {
           query: `# custom-feeds:list
-            SELECT ?feed ?name ?summary ?rules ?onHome ?published ?updated WHERE {
+            SELECT ?feed ?name ?summary ?rules ?onHome ?icon ?image ?published ?updated WHERE {
               ?feed a <${FEED_TYPE}> ;
                 <${AS}name> ?name ;
                 <${FEED_RULES}> ?rules ;
                 <${AS}published> ?published .
               OPTIONAL { ?feed <${AS}summary> ?summary . }
               OPTIONAL { ?feed <${FEED_ON_HOME}> ?onHome . }
+              OPTIONAL { ?feed <${AS}icon> ?icon . }
+              OPTIONAL { ?feed <${AS}image> ?image . }
               OPTIONAL { ?feed <${AS}updated> ?updated . }
               FILTER(STRSTARTS(STR(?feed), ${JSON.stringify(containerUri)}))
             }`,
@@ -335,6 +413,8 @@ export const CustomFeedsService = {
           name: valueOf(row, 'name'),
           description: valueOf(row, 'summary') || null,
           onHome: valueOf(row, 'onHome') === 'true',
+          avatar: valueOf(row, 'icon') || null,
+          banner: valueOf(row, 'image') || null,
           ...rules,
           createdAt,
           updatedAt: valueOf(row, 'updated') || createdAt

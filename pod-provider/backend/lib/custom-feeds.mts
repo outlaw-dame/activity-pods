@@ -3,7 +3,8 @@
  * is services/custom-feeds.service.mts.
  *
  * A feed is one small private resource of type apods:CustomFeed in <pod>/data/custom-feeds/: its name, description,
- * whether it is a tab on Home, its dates, and its rules as one JSON text (apods:feedRules). The rules are read and
+ * whether it is a tab on Home, its picture and banner when it has its own (files on the same Pod), its dates, and its
+ * rules as one JSON text (apods:feedRules). The rules are read and
  * changed as a whole and nothing else in the Pod points into them, so they are not written as triples of their own.
  *
  * An entry of the rules is
@@ -85,6 +86,9 @@ export interface FeedFields extends FeedRules {
   name: string;
   description: string | null;
   onHome: boolean;
+  /** Pictures of its own: the addresses of image files on the owner's Pod. Without an avatar, an app makes one. */
+  avatar: string | null;
+  banner: string | null;
 }
 
 export interface CustomFeed extends FeedFields {
@@ -212,7 +216,11 @@ function normalizeEntries(raw: unknown, field: 'include' | 'exclude', localOrigi
   return entries;
 }
 
-const FIELDS = ['name', 'description', 'onHome', 'include', 'exclude', 'together', 'order'] as const;
+/** The pictures a feed can have. */
+export const FEED_PICTURES = ['avatar', 'banner'] as const;
+export type FeedPictureKind = (typeof FEED_PICTURES)[number];
+
+const FIELDS = ['name', 'description', 'onHome', ...FEED_PICTURES, 'include', 'exclude', 'together', 'order'] as const;
 
 /**
  * The fields of a new feed (name and what goes in are required), or with `partial` the ones a change gives. Unknown
@@ -245,6 +253,15 @@ export function prepareFeed(
       throw new FeedInputError('onHome', 'onHome must be true or false');
     }
     feed.onHome = data.onHome === true;
+  }
+  for (const kind of FEED_PICTURES) {
+    if (partial && !given(kind)) continue;
+    const value = data[kind] ?? null;
+    // Whose file it is and what is in it, the service checks.
+    if (value !== null && (typeof value !== 'string' || !value || value.length > 2048)) {
+      throw new FeedInputError(kind, `${kind} must be the address of an image on your Pod`);
+    }
+    feed[kind] = value;
   }
   if (!partial || given('include')) {
     feed.include = normalizeEntries(data.include, 'include', localOrigin);
@@ -282,6 +299,8 @@ export function feedToResource(feed: CustomFeed): JsonObject {
     name: feed.name,
     ...(feed.description ? { summary: feed.description } : {}),
     feedOnHome: feed.onHome,
+    ...(feed.avatar ? { icon: feed.avatar } : {}),
+    ...(feed.banner ? { image: feed.banner } : {}),
     feedRules: JSON.stringify({
       version: RULES_VERSION,
       include: feed.include,
@@ -320,13 +339,16 @@ export function rulesFromText(text: unknown): FeedRules | null {
 
 /** A feed as the API answers it. */
 export function feedView(feed: CustomFeed) {
-  const { uri, name, description, onHome, include, exclude, together, order, createdAt, updatedAt } = feed;
+  const { uri, name, description, onHome, avatar, banner, include, exclude, together, order, createdAt, updatedAt } =
+    feed;
   return {
     id: (uri || '').split('/').pop() || '',
     uri,
     name,
     description,
     onHome,
+    avatar,
+    banner,
     include,
     exclude,
     together,

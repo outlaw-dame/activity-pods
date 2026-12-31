@@ -350,6 +350,12 @@ jobs:
           })().catch(error => { console.error(error); process.exitCode = 1; });
           NODE
 
+      - name: Prove atomic terminal cleanup on exact Bull and Valkey
+        env:
+          BULL_RETENTION_PROOF_DISPOSABLE: confirmed
+          BULL_RETENTION_PROOF_URL: redis://127.0.0.1:6398/11
+        run: timeout 120s node scripts/proof-bull-age-retention.mts
+
       - name: Remove disposable Redis DPoP test container
         if: always()
         run: docker rm -f paper-pds-dpop-redis || true

@@ -27,7 +27,7 @@ interface CleanCall {
   limit: number;
 }
 
-/** A ZRANGEBYSCORE call the fake Redis client recorded. */
+/** Atomic terminal-batch call recorded by the scheduler fake. */
 interface RangeCall {
   setKey: string;
   min: string;
@@ -87,33 +87,30 @@ describe('startBullAgeRetention', () => {
         throw new Error('Queue#clean must not be used on a real queue');
       },
       client: {
-        async zrangebyscore(setKey: string, min: string, max: number, word: string, offset: number, count: number) {
-          ranges.push({ setKey, min, max, word, offset, count });
-          const status = setKey.split(':').pop() as FinishedStatus;
-          return [...sets[status].entries()]
+        async eval(script: string, keyCount: number, setKey: string, other: string, priority: string, limiter: string,
+                   prefix: string, max: number, count: number, offset: number, status: FinishedStatus) {
+          expect(script).toContain('ZRANGEBYSCORE');
+          expect(keyCount).toBe(4);
+          expect([setKey, other, priority, limiter, prefix]).toEqual([
+            key(status), key(status === 'completed' ? 'failed' : 'completed'), key('priority'), key('limiter'), key('')
+          ]);
+          ranges.push({ setKey, min: '-inf', max, word: 'LIMIT', offset, count });
+          const ids = [...sets[status].entries()]
             .filter(([, finishedOn]) => finishedOn <= max)
             .sort((a, b) => a[1] - b[1])
             .slice(offset, offset + count)
             .map(([id]) => id);
-        },
-        async zrem(setKey: string, id: string) {
-          sets[setKey.split(':').pop() as FinishedStatus].delete(id);
-        }
-      },
-      async getJob(id: string) {
-        const status = sets.completed.has(id) ? 'completed' : sets.failed.has(id) ? 'failed' : null;
-        if (!status) return null;
-        return {
-          async remove() {
+          for (const id of ids) {
             sets[status].delete(id);
             removed.push(id);
           }
-        };
+          return [ids.length, 0, ids.length];
+        }
       }
     };
   }
 
-  test('on a real queue it removes only jobs that finished before the grace period, oldest first, in bounded batches', async () => {
+  test('on a live-client scheduler fake it removes only jobs that finished before the grace period, oldest first, in bounded batches', async () => {
     const completed: [string, number][] = [];
     for (let i = 0; i < 25; i += 1) completed.push([`c${i}`, 1000 + i]); // finished at 1000..1024
     const queue = redisQueue({
@@ -151,7 +148,7 @@ describe('startBullAgeRetention', () => {
     retention.stop();
   });
 
-  test('on a real queue a job finished inside the grace period is kept', async () => {
+  test('on a live-client scheduler fake a job finished inside the grace period is kept', async () => {
     const queue = redisQueue({ completed: [['recent', 5500]] });
     const retention = startBullAgeRetention({
       getQueue: () => queue,
@@ -165,20 +162,37 @@ describe('startBullAgeRetention', () => {
     retention.stop();
   });
 
-  test('on a real queue an id whose job hash is already gone is dropped from the set', async () => {
-    const queue = redisQueue({ completed: [['ghost', 1]] });
-    queue.getJob = async () => null;
+  test('refuses non-atomic clients instead of using Queue#clean', async () => {
+    const logger = { warn: jest.fn() };
+    const queue = { ...fakeQueue(), client: {}, toKey: (key: string) => 'bull:q:' + key };
     const retention = startBullAgeRetention({
-      getQueue: () => queue,
-      completedGraceMs: 1000,
-      failedGraceMs: 1000,
-      now: () => 6000,
-      ...fakeTimers()
+      getQueue: () => queue, completedGraceMs: 1, failedGraceMs: 1, logger, ...fakeTimers()
     });
-    await expect(retention.runOnce()).resolves.toEqual({ completed: 1, failed: 0 });
-    expect(queue.sets.completed.size).toBe(0);
+    await expect(retention.runOnce()).resolves.toEqual({ completed: 0, failed: 0 });
+    expect(queue.calls).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
     retention.stop();
   });
+
+  test('bounded pass advances past skipped members', async () => {
+    const logger = { warn: jest.fn() };
+    const args: unknown[][] = [];
+    const queue = { ...fakeQueue(), toKey: (key: string) => 'bull:q:' + key, client: {
+      async eval(...values: unknown[]) {
+        args.push(values);
+        if (values[10] === 'failed') return [0,0,0];
+        return args.length === 1 ? [1,1,2] : [1,0,1];
+      }
+    }};
+    const retention = startBullAgeRetention({ getQueue: () => queue, completedGraceMs: 1, failedGraceMs: 1,
+      limit: 2, maxBatches: 3, logger, now: () => 1000, ...fakeTimers() });
+    await expect(retention.runOnce()).resolves.toEqual({ completed: 2, failed: 0 });
+    expect(args[0]![9]).toBe(0);
+    expect(args[1]![9]).toBe(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    retention.stop();
+  });
+
 
   test('cleans completed and failed jobs older than their grace periods', async () => {
     const queue = fakeQueue();

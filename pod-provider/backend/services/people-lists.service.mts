@@ -251,7 +251,9 @@ export const PeopleListsService = {
             createdAt: now,
             updatedAt: now
           };
-          const { id: _id, ...resource } = peopleListToResource(list);
+          const resource = peopleListToResource(list);
+          // The container gives it its address (forcedResourceUri).
+          delete resource.id;
           await ctx.call(
             'ldp.container.post',
             {

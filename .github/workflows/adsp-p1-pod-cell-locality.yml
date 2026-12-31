@@ -173,7 +173,33 @@ jobs:
       - name: Gracefully stop backend and flush locality telemetry
         run: |
           set -euo pipefail
+          shutdown_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml stop -t 30 backend
+          docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml \
+            logs --no-color --since "$shutdown_started" backend > "$RUNNER_TEMP/adsp-p1-shutdown.log"
+          SHUTDOWN_LOG="$RUNNER_TEMP/adsp-p1-shutdown.log" node - <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const log = fs.readFileSync(process.env.SHUTDOWN_LOG, 'utf8');
+          const services = [...log.matchAll(/Service '([^']+)' stopped\./g)].map(match => match[1]);
+          const serviceCounts = new Map();
+          for (const name of services) serviceCounts.set(name, (serviceCounts.get(name) || 0) + 1);
+          const duplicateStops = [...serviceCounts].filter(([, count]) => count > 1).map(([name]) => name);
+          const brokerStops = (log.match(/ServiceBroker is stopped\. Good bye\./g) || []).length;
+          const shutdownErrors = {
+            duplicateStopFailure: /Unable to stop all services|Cannot read properties of null \(reading 'disconnect'\)/.test(log),
+            cacherCloseFailure: /ERROR\s+CACHER:|write EPIPE/.test(log),
+            closedConnection: /Connection is closed\./.test(log),
+            forcedProcessExit: /sending SIGKILL|Process with pid .* could not be killed|via signal \[SIGKILL\]/.test(log)
+          };
+          const evidence = { servicesStopped: services.length, uniqueServicesStopped: serviceCounts.size, duplicateStops, brokerStops, shutdownErrors };
+          fs.writeFileSync('measurements/adsp-p1/shutdown-lifecycle.json', JSON.stringify(evidence, null, 2));
+          console.log(JSON.stringify(evidence, null, 2));
+          assert(services.length > 0, 'no actual service stop records');
+          assert.equal(brokerStops, 1, 'actual broker stop must finish exactly once');
+          assert.deepEqual(duplicateStops, [], 'duplicate service stop callbacks during real workload shutdown');
+          assert(Object.values(shutdownErrors).every(value => !value), 'actual broker graceful stop had close/force errors');
+          NODE
           for attempt in $(seq 1 30); do
             if [ -s measurements/adsp-p1/pod-cell-locality.json ]; then break; fi
             sleep 1

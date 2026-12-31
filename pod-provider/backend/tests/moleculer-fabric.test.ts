@@ -2,6 +2,7 @@ const {
   DEFAULT_DISTRIBUTED_HEARTBEAT_INTERVAL,
   DEFAULT_DISTRIBUTED_HEARTBEAT_TIMEOUT,
   createMoleculerFabricConfig,
+  coalesceMoleculerBrokerLifecycle,
   resolveHeartbeatPolicy,
   resolveServicePatterns,
   validateRedisTransporterUrl
@@ -15,6 +16,7 @@ const {
 const fs = require('node:fs');
 const os = require('node:os');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
+const { ServiceBroker } = require('moleculer');
 const path = require('node:path');
 const glob = require('glob');
 const dockerEcosystem = require('../../docker/ecosystem.config');
@@ -366,6 +368,86 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     disconnectCompletedSupervisorChannel(supervisor);
     expect(supervisor.disconnect).toHaveBeenCalledTimes(1);
     expect(() => disconnectCompletedSupervisorChannel({})).not.toThrow();
+  });
+
+  test('actual broker stop is coalesced in-flight and after completed shutdown', async () => {
+    const broker = new ServiceBroker({
+      logger: false,
+      skipProcessEventRegistration: true,
+      created: coalesceMoleculerBrokerLifecycle
+    });
+    let entered!: () => void;
+    const enteredStop = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const stopBarrier = new Promise<void>(resolve => { release = resolve; });
+    const stopped = jest.fn(async () => {
+      entered();
+      await stopBarrier;
+    });
+    broker.createService({ name: 'lifecycle-proof', stopped });
+    await broker.start();
+    const first = broker.stop();
+    const second = broker.stop();
+    expect(second).toBe(first);
+    await enteredStop;
+    expect(stopped).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([first, second]);
+    expect(broker.stop()).toBe(first);
+    await broker.stop();
+    expect(stopped).toHaveBeenCalledTimes(1);
+  });
+
+  test('explicit new start reopens only a settled lifecycle and preserves original promise error', async () => {
+    let reject!: (error: Error) => void;
+    const failedStop = new Promise<void>((_resolve, fail) => { reject = fail; });
+    const successfulStop = Promise.resolve();
+    const nativeStop = jest.fn().mockReturnValueOnce(failedStop).mockReturnValueOnce(successfulStop);
+    const startResult = Promise.resolve('started');
+    const nativeStart = jest.fn(() => startResult);
+    const broker = { start: nativeStart, stop: nativeStop };
+    coalesceMoleculerBrokerLifecycle(broker);
+    const first = broker.stop();
+    expect(broker.stop()).toBe(first);
+    const waitingStart = broker.start();
+    expect(nativeStart).not.toHaveBeenCalled();
+    const error = new Error('native stop failure');
+    const firstRejected = expect(first).rejects.toBe(error);
+    const startRejected = expect(waitingStart).rejects.toBe(error);
+    reject(error);
+    await Promise.all([firstRejected, startRejected]);
+    expect(broker.stop()).toBe(first);
+    expect(nativeStop).toHaveBeenCalledTimes(1);
+    // The caller explicitly starts a new attempt after the failed old lifecycle;
+    // we preserve native start without promising that Moleculer can restart.
+    expect(broker.start()).toBe(startResult);
+    await startResult;
+    expect(nativeStart).toHaveBeenCalledTimes(1);
+    expect(broker.stop()).toBe(successfulStop);
+    expect(broker.stop()).toBe(successfulStop);
+    expect(nativeStop).toHaveBeenCalledTimes(2);
+  });
+
+  test('explicit new start waits for successful previous stop and opens one new shutdown', async () => {
+    let finish!: () => void;
+    const firstNativeStop = new Promise<void>(resolve => { finish = resolve; });
+    const secondNativeStop = Promise.resolve();
+    const nativeStop = jest.fn().mockReturnValueOnce(firstNativeStop).mockReturnValueOnce(secondNativeStop);
+    const nativeStart = jest.fn(async () => 'started');
+    const broker = { start: nativeStart, stop: nativeStop };
+    coalesceMoleculerBrokerLifecycle(broker);
+    const first = broker.stop();
+    expect(broker.stop()).toBe(first);
+    const starting = broker.start();
+    expect(nativeStart).not.toHaveBeenCalled();
+    finish();
+    await expect(starting).resolves.toBe('started');
+    expect(nativeStart).toHaveBeenCalledTimes(1);
+    const second = broker.stop();
+    expect(second).toBe(secondNativeStop);
+    await second;
+    expect(broker.stop()).toBe(second);
+    expect(nativeStop).toHaveBeenCalledTimes(2);
   });
 
   test('Docker PM2 startup cannot bypass the validated fabric launcher', () => {

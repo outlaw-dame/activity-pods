@@ -165,6 +165,45 @@ function resolveServicePatterns(group) {
   return ['p1-fixtures/services/*.service.js'];
 }
 
+/**
+ * Moleculer 0.14.36 installs the same close callback for SIGINT, SIGTERM,
+ * beforeExit and exit, but does not serialize broker.stop(). PM2's tree
+ * signal and launcher forwarding can therefore call the service/cacher
+ * stop hooks twice. Coalesce only this broker instance's lifecycle, leaving
+ * upstream signals, action/event admission, retries and shutdown work intact.
+ */
+function coalesceMoleculerBrokerLifecycle(broker) {
+  const originalStart = broker.start.bind(broker);
+  const originalStop = broker.stop.bind(broker);
+  let stopTask = null;
+  let stopSettled = false;
+
+  broker.stop = (...args) => {
+    // Completed stop remains authoritative for this lifecycle as well:
+    // a late beforeExit/exit or explicit stop must not drain services again.
+    if (stopTask) return stopTask;
+    const task = originalStop(...args);
+    stopTask = task;
+    const markSettled = () => {
+      if (stopTask === task) stopSettled = true;
+    };
+    task.then(markSettled, markSettled);
+    return task;
+  };
+
+  broker.start = (...args) => {
+    // An explicit new start is the only event that can reopen shutdown.
+    // Do not race it against an unfinished old lifecycle. Preserve upstream's
+    // actual start result or error; this is not a new restart guarantee.
+    if (stopTask && !stopSettled) return stopTask.then(() => broker.start(...args));
+    if (stopTask) {
+      stopTask = null;
+      stopSettled = false;
+    }
+    return originalStart(...args);
+  };
+}
+
 function createMoleculerFabricConfig(env = process.env) {
   const mode = parseMode(env.SEMAPPS_MOLECULER_MODE);
   const serviceGroup = parseServiceGroup(env.SEMAPPS_MOLECULER_SERVICE_GROUP);
@@ -209,6 +248,7 @@ module.exports = {
   GROUP_P1_PROBE,
   GROUP_ATPROTO_REPO,
   createMoleculerFabricConfig,
+  coalesceMoleculerBrokerLifecycle,
   resolveHeartbeatPolicy,
   resolveServicePatterns,
   validateRedisTransporterUrl

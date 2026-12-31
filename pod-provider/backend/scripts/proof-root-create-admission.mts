@@ -4,8 +4,11 @@
  * signer and the actual same-store SPARQL transaction.
  */
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SigningService } from '../services/signing.service.mts';
-import { rootAdmissionIdentity } from '../lib/activitypub-root-admission-receipt.mts';
+import { rootAdmissionIdentity, mutateOwnerRootAdmissionEpoch, readOwnerRootAdmissionEpoch } from '../lib/activitypub-root-admission-receipt.mts';
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const SEC = 'https://w3id.org/security#';
@@ -31,6 +34,7 @@ const signer = { ...SigningService.methods, settings: SigningService.settings };
 const write = SigningService.methods._qualifyRootCreateAdmission;
 const read = SigningService.methods._readRootCreateAdmission;
 const display = (label: string) => console.log('ok   owner receipt: ' + label);
+const expectedFile = () => process.env.ROOT_ADMISSION_PROOF_EVIDENCE || join(tmpdir(), 'apods-root-admission-proof.json');
 export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture, keys: {
   firstPublicKeyId: string; rotatedPublicKeyId: string
 }) {
@@ -241,6 +245,58 @@ export async function proveRootCreateAdmission(broker: Broker, fixture: Fixture,
   await withdrawScope(laterEpoch);
   assert.equal((await receiptRows()).length, 13);
   display('withdrawn receipt persists as history only, digest=' + a.createDigest);
+  // Existing fixture account binding is synthetic; all lifecycle store and
+  // WebACL checks are actual. Direct principal is trusted ctx metadata.
+  const lifecycle = { ...ctx, meta: { webId: actorUri, dataset: 'wrong-caller-dataset' } };
+  const scopeInput = { rootUri, activityUri };
+  const enable = { ...scopeInput, operation: 'enable' as const, expectedEpoch: null };
+  const lifecycleSecretReads = privateReads, beforeUnauthorizedWrites = receiptAttempts;
+  for (const invalid of [
+    { ...ctx, meta: { webId: 'anon' } },
+    { ...ctx, meta: { webId: actorUri + '/foreign' } },
+    { ...ctx, meta: { webId: actorUri, impersonatedUser: actorUri } }
+  ]) assert.deepEqual(await mutateOwnerRootAdmissionEpoch(invalid, enable, baseUrl),
+    { ok: false, error: 'NOT_AUTHORIZED' });
+  assert.equal(receiptAttempts, beforeUnauthorizedWrites, 'unauthorized mutation never reaches the store write');
+  assert.equal(privateReads, lifecycleSecretReads);
+  display('native direct-owner lifecycle refuses anonymous, foreign and impersonated app principals');
+  await withdrawAcl();
+  assert.equal((await mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl)).ok, false);
+  await grant();
+  let lifecycleEntered = 0, releaseLifecycle: (() => void) | undefined;
+  const lifecycleGate = new Promise<void>(resolve => { releaseLifecycle = resolve; });
+  const lifecycleTimer = setTimeout(() => releaseLifecycle?.(), 10000);
+  beforeCommit = async () => { lifecycleEntered += 1; if (lifecycleEntered === 2) releaseLifecycle?.(); await lifecycleGate; };
+  let enabled;
+  loseResponse = true;
+  try {
+    enabled = await Promise.all([mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl),
+      mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl)]);
+  } finally { clearTimeout(lifecycleTimer); beforeCommit = undefined; }
+  assert.equal(lifecycleEntered, 2, 'both independently reach the owner epoch conditional update');
+  assert.equal(loseResponse, false, 'owner epoch write acknowledgement was lost after actual store execution');
+  assert.equal(enabled.filter(x => x.ok).length, 1);
+  const current = enabled.find(x => x.ok);
+  assert.ok(current?.ok && current.status === 'enabled');
+  assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), current.epoch);
+  const removeCurrent = { ...scopeInput, operation: 'withdraw' as const, expectedEpoch: current.epoch };
+  // Owner can withdraw even after the root stops being public.
+  await withdrawAcl();
+  const removed = await mutateOwnerRootAdmissionEpoch(lifecycle, removeCurrent, baseUrl);
+  assert.deepEqual(removed, { ok: true, status: 'withdrawn', epoch: current.epoch });
+  assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), null);
+  await grant();
+  const fresh = await mutateOwnerRootAdmissionEpoch(lifecycle, enable, baseUrl);
+  assert.ok(fresh.ok && fresh.status === 'enabled' && fresh.epoch !== current.epoch);
+  assert.deepEqual(await mutateOwnerRootAdmissionEpoch(lifecycle, removeCurrent, baseUrl), removed);
+  assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), fresh.epoch);
+  assert.equal((await mutateOwnerRootAdmissionEpoch(lifecycle,
+    { ...removeCurrent, expectedEpoch: fresh.epoch }, baseUrl)).ok, true);
+  assert.equal(await readOwnerRootAdmissionEpoch(lifecycle, scopeInput, baseUrl), null);
+  assert.equal((await receiptRows()).length, 13, 'lifecycle does not rewrite historical receipt');
+  assert.equal(privateReads, lifecycleSecretReads, 'owner lifecycle never reads a signing key');
+  await writeFile(expectedFile(), JSON.stringify({ digest: a.createDigest, epochs: [current.epoch, fresh.epoch] }), { mode: 0o600 });
+  display('native lifecycle concurrent enable selects one epoch; withdrawal survives privacy change; stale retry never withdraws new epoch');
 }
 
 /** Called with a fresh broker after replacement of the actual store container;
@@ -264,12 +320,25 @@ export async function verifyRootCreateAdmissionAfterRestart(broker: Broker, fixt
     assert.ok(stored);
     assert.equal(stored.receiptId, ids.receiptId);
     assert.equal(stored.addId, ids.addId);
-    assert.match(stored.createDigest, /^[0-9a-f]{64}$/u);
+    const expected = JSON.parse(await readFile(expectedFile(), 'utf8')) as { digest: string; epochs: string[] };
+    assert.equal(stored.createDigest, expected.digest, 'exact previously observed canonical receipt digest');
+    assert.equal(expected.epochs.length, 2);
+    for (const epoch of expected.epochs) {
+      assert.match(epoch, /^[0-9a-f]{64}$/u);
+      const rows = await broker.call('triplestore.query', { query: 'SELECT ?epoch WHERE { GRAPH ' + GRAPH +
+        ' { <' + ids.scopeId + ':withdrawn:' + epoch + '> <' + NS + 'scope> <' + ids.scopeId +
+        '> ; <' + NS + 'epoch> ?epoch . } }', dataset: fixture.dataset, webId: 'system',
+        accept: 'application/sparql-results+json' });
+      assert.ok(Array.isArray(rows) && rows.length === 1);
+      assert.equal(rows[0]?.epoch?.value, epoch, 'exact prior epoch remains withdrawn after store replacement');
+    }
     assert.equal(stored.scopeStillEnabled, false);
     assert.equal(await readBack(input.actorUri + '/wrong'), null);
     const denied = await write.call(signer as unknown as ThisParameterType<typeof write>,
       ctx, input.actorUri, input.rootUri, input.activityUri);
     assert.deepEqual(denied, { ok: false, error: 'NOT_OPTED_IN', retryable: false });
+    assert.equal(await readOwnerRootAdmissionEpoch({ ...ctx, meta: { webId: input.actorUri } },
+      { rootUri: input.rootUri, activityUri: input.activityUri }, fixture.baseUrl), null);
     assert.equal(mutations, 0, 'no secret read or write during restart readback and withdrawn retry');
     display('fresh broker/replaced store recovers exact withdrawn historical owner receipt without secret/write, digest=' + stored.createDigest);
   } finally {

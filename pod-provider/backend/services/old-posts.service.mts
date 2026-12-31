@@ -331,13 +331,15 @@ export const OldPostsService = {
       const posts: OldPost[] = [];
       for (const entry of found) {
         if (!entry || known.has(idOf(entry) ?? '')) continue;
+        // An address may lead to the activity first, and that to the post.
         let object: unknown = entry;
-        if (typeof entry === 'string') {
-          object = await fetchDocument(entry).catch((error: unknown) => {
+        for (let hop = 0; typeof object === 'string' && hop < 2; hop += 1) {
+          const address = object;
+          const document = await fetchDocument(address).catch((error: unknown) => {
             if (isTransientError(error)) throw error;
             return null;
           });
-          if (idOf(object) !== entry) continue;
+          object = idOf(document) === address ? postOf(document, source) : null;
         }
         const post = oldPost(object, source);
         if (post) posts.push(post);

@@ -71,14 +71,21 @@ export function outboxPage(document: unknown, account: string): OutboxPage {
   return { items: items.slice(0, MAX_ITEMS), next: next && onSameServer(next, account) ? next : null };
 }
 
-/** The post an outbox entry is about: the post itself, its address when it has to be read, or null for anything else. */
+/**
+ * The post an outbox entry is about: the post itself, the address to read next, or null for anything else. Servers list
+ * whole Create activities, ones that only name the post (GoToSocial), addresses alone, or posts without an activity.
+ */
 export function postOf(item: unknown, account: string): JsonRecord | string | null {
+  const addressOf = (value: unknown) => {
+    const address = webAddress(value);
+    return address && onSameServer(address, account) ? address : null;
+  };
+  if (typeof item === 'string') return addressOf(item);
   if (!isRecord(item)) return null;
+  if (item.type !== 'Create') return item.attributedTo ? item : null;
   const actor = idOf(item.actor);
-  if (item.type !== 'Create' || (actor && actor !== account)) return null;
-  if (isRecord(item.object) && item.object.type) return item.object;
-  const address = webAddress(item.object);
-  return address && onSameServer(address, account) ? address : null;
+  if (actor && actor !== account) return null;
+  return isRecord(item.object) && item.object.type ? item.object : addressOf(item.object);
 }
 
 const compact = (value: JsonRecord): JsonRecord =>

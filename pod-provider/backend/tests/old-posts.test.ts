@@ -58,6 +58,9 @@ describe('reading the old outbox', () => {
     expect(postOf(create(note(1)), OLD)).toMatchObject({ id: id(1) });
     expect(postOf(create(id(1)), OLD)).toBe(id(1));
     expect(postOf(create('https://other.example/1'), OLD)).toBeNull();
+    expect(postOf(id(1), OLD)).toBe(id(1));
+    expect(postOf('https://other.example/1', OLD)).toBeNull();
+    expect(postOf(note(1), OLD)).toMatchObject({ id: id(1) });
     expect(postOf({ type: 'Announce', actor: OLD, object: id(1) }, OLD)).toBeNull();
     expect(postOf({ ...create(note(1)), actor: 'https://old.example/users/bob' }, OLD)).toBeNull();
   });
@@ -265,6 +268,18 @@ describe('bringing posts in', () => {
       meta: { quietPost: true, webId: ALICE, dataset: 'alice' }
     });
     expect(store.posts.get(id(1)).state).toBe('left_out');
+  });
+
+  test('reads an outbox that lists only addresses, of posts or of their activities', async () => {
+    const { start, service, documents, posted } = setUp();
+    const activity = `${OLD}/activities/4`;
+    documents[`${OLD}/outbox`] = { orderedItems: [activity, id(2), `${OLD}/activities/5`] };
+    documents[activity] = { id: activity, ...create(id(4)) };
+    documents[id(4)] = note(4);
+    documents[`${OLD}/activities/5`] = { id: `${OLD}/activities/5`, type: 'Announce', actor: OLD, object: id(4) };
+    await start();
+    await service.run();
+    expect(posted.map(({ object }) => object.previously)).toEqual([id(2), id(4)]);
   });
 
   test('adds nothing twice', async () => {

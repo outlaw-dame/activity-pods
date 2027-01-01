@@ -244,7 +244,9 @@ interface AtprotoPreferences {
 
 /** The ATProto preferences of an account hosted here, read before a label push (see readHostedAtprotoPreferences). */
 type HostedAtprotoPreferencesRead =
-  { status: 'read'; preferences: unknown[] } | { status: 'skipped' } | { status: 'failed' };
+  | { status: 'read'; preferences: unknown[] }
+  | { status: 'skipped' }
+  | { status: 'failed' };
 
 /** The Mastodon-style settings (the "Sensitive content" section) the labels endpoint reads and changes. */
 const SENSITIVE_MEDIA_VALUES: ReadonlySet<string> = new Set(['hide', 'warn', 'off']);
@@ -702,6 +704,15 @@ interface FollowedHashtag {
   [key: string]: unknown;
 }
 
+/** One "More like this" or "Less like this": nothing of the post but its address. */
+interface TasteChoice {
+  post: string;
+  event: 'more' | 'less';
+  /** What about it, if the person said: its topic, its author, or only this post. */
+  reason: 'topic' | 'person' | 'post' | null;
+  at: string;
+}
+
 interface HashtagFollowOptions {
   notify: boolean;
   includeCrossProtocol: boolean;
@@ -834,6 +845,7 @@ interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
   _labelPreferenceChains?: Map<string, Promise<unknown>>;
   _followedHashtagsChains?: Map<string, Promise<unknown>>;
   _featuredHashtagsChains?: Map<string, Promise<unknown>>;
+  _tasteChoicesChains?: Map<string, Promise<unknown>>;
   _followedTagsSyncChains?: Map<string, Promise<unknown>>;
   _fediverseHandleActors?: Map<string, { at: number; uri: string | null; pending?: boolean }>;
 }
@@ -1130,6 +1142,15 @@ const FEATURED_HASHTAGS_PREF_CATEGORY = 'featured-hashtags-v1';
 const FEATURED_HASHTAGS_VERSION = 'v1';
 // As many as Mastodon lets a profile feature.
 const FEATURED_HASHTAGS_MAX = 10;
+const TASTE_CHOICES_PREF_CATEGORY = 'taste-choices-v1';
+const TASTE_CHOICES_VERSION = 'v1';
+// The newest are kept. A choice counts for 90 days, and is gone from the Pod after that.
+const TASTE_CHOICES_MAX = 500;
+const TASTE_CHOICES_DAYS = 90;
+const TASTE_POST_MAX_CHARS = 2048;
+const TASTE_EVENTS: readonly unknown[] = ['more', 'less'];
+const TASTE_REASONS: readonly unknown[] = ['topic', 'person', 'post'];
+const AT_POST_URI = /^at:\/\/did:(?:plc|web):[a-zA-Z0-9._:%-]+\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]{1,512}$/;
 const DEFAULT_SYNC_INTERVAL_HOURS = 6;
 const MIN_SYNC_INTERVAL_HOURS = 1;
 const MAX_SYNC_INTERVAL_HOURS = 24;
@@ -1348,6 +1369,9 @@ export const UserSettingsApiService = {
           'PUT /hashtags/featured': 'user-settings-api.updateFeaturedHashtags',
           'GET /feeds/saved': 'user-settings-api.listSavedFeeds',
           'POST /feeds/saved': 'user-settings-api.updateSavedFeed',
+          'GET /feeds/choices': 'user-settings-api.listTasteChoices',
+          'POST /feeds/choices': 'user-settings-api.saveTasteChoice',
+          'DELETE /feeds/choices': 'user-settings-api.removeTasteChoice',
           'GET /feeds/mine': 'user-settings-api.listOwnFeeds',
           'POST /feeds/mine': 'user-settings-api.createOwnFeed',
           'GET /feeds/mine/:id': 'user-settings-api.getOwnFeed',
@@ -4363,6 +4387,54 @@ export const UserSettingsApiService = {
       };
     },
 
+    /**
+     * The posts the owner wants more or less like, newest first. Only the owner and the apps they approved for their
+     * preferences read them: scopes as for followed hashtags. They are published nowhere.
+     */
+    async listTasteChoices(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
+      const { choices, expired } = await this.getTasteChoicesPreference(ctx, webId);
+      if (expired) {
+        // What is past its days is deleted, not only left out. Should that fail, the next listing tries again.
+        await this.changeTasteChoices(ctx, webId, current => current).catch((error: unknown) => {
+          this.logger.warn('[taste-choices] Could not delete the expired choices', {
+            error: error instanceof Error ? error.message : String(error)
+          });
+        });
+      }
+      return this.tasteChoicesAnswer(canonicalAccountId, choices);
+    },
+
+    /** Keeps one choice (`post`, `event`: more or less, `reason`: topic, person, post or none), in place of an earlier one on that post. */
+    async saveTasteChoice(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      const input = this.requirePlainObject(ctx.params?.data, 'data');
+      const choice = this.normalizeTasteChoice({ ...input, at: new Date().toISOString() });
+      if (!choice) throw new MoleculerError('That choice is not valid', 400, 'VALIDATION_ERROR');
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
+      const choices = await this.changeTasteChoices(ctx, webId, current => [
+        choice,
+        ...current.filter(item => item.post !== choice.post)
+      ]);
+      return this.tasteChoicesAnswer(canonicalAccountId, choices);
+    },
+
+    /** Takes back the choice on one post (`post`), or every choice (`all`: true). */
+    async removeTasteChoice(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      const input = this.requirePlainObject(ctx.params?.data, 'data');
+      const all = input.all === true;
+      if (!all && (typeof input.post !== 'string' || !input.post)) {
+        throw new MoleculerError('post is required', 400, 'VALIDATION_ERROR');
+      }
+      const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
+      const choices = await this.changeTasteChoices(ctx, webId, current =>
+        all ? [] : current.filter(item => item.post !== input.post)
+      );
+      return this.tasteChoicesAnswer(canonicalAccountId, choices);
+    },
+
     /** The hashtags the owner shows on their profile, in the owner's order. Scopes as for followed hashtags. */
     async listFeaturedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
@@ -5550,6 +5622,12 @@ export const UserSettingsApiService = {
     withFollowedHashtagsLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
       if (!this._followedHashtagsChains) this._followedHashtagsChains = new Map();
       return runInChain(this._followedHashtagsChains, webId, task);
+    },
+
+    /** The same for what one owner wants more or less like. */
+    withTasteChoicesLock<T>(this: UserSettingsApiServiceThis, webId: string, task: () => Promise<T>): Promise<T> {
+      if (!this._tasteChoicesChains) this._tasteChoicesChains = new Map();
+      return runInChain(this._tasteChoicesChains, webId, task);
     },
 
     /** The same for one owner's featured hashtags. */
@@ -9124,6 +9202,96 @@ export const UserSettingsApiService = {
       });
       this.syncFollowedTagsToSidecar(webId);
       return nextHashtags;
+    },
+
+    tasteChoicesAnswer(this: UserSettingsApiServiceThis, canonicalAccountId: unknown, choices: TasteChoice[]) {
+      return {
+        data: {
+          canonicalAccountId,
+          version: TASTE_CHOICES_VERSION,
+          max: TASTE_CHOICES_MAX,
+          days: TASTE_CHOICES_DAYS,
+          choices
+        }
+      };
+    },
+
+    /** One choice as it is kept; null when it isn't one. */
+    normalizeTasteChoice(this: UserSettingsApiServiceThis, input: unknown): TasteChoice | null {
+      if (!input || typeof input !== 'object') return null;
+      const { post, event, reason, at } = input as Record<string, unknown>;
+      if (typeof post !== 'string' || post.length > TASTE_POST_MAX_CHARS) return null;
+      if (!AT_POST_URI.test(post)) {
+        if (!URL.canParse(post)) return null;
+        const url = new URL(post);
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
+      }
+      if (!TASTE_EVENTS.includes(event)) return null;
+      if (reason !== undefined && reason !== null && !TASTE_REASONS.includes(reason)) return null;
+      if (typeof at !== 'string' || Number.isNaN(Date.parse(at))) return null;
+      return {
+        post,
+        event: event as TasteChoice['event'],
+        reason: (reason ?? null) as TasteChoice['reason'],
+        at: new Date(at).toISOString()
+      };
+    },
+
+    async getTasteChoicesPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const unread = { count: 0 };
+      const preferences = await this.listByContainer(ctx, webId, 'preferences', { unread });
+      const { pref, resourceUri, duplicateUris } = pickPreference(preferences, TASTE_CHOICES_PREF_CATEGORY);
+      // The entry that couldn't be read may be this one: taken for an empty one, the next choice would replace it all.
+      if (!resourceUri && unread.count > 0) {
+        throw new MoleculerError('The choices could not be read', 503, 'TASTE_CHOICES_UNREADABLE');
+      }
+      const raw = decodePreferenceObject(pref?.value);
+      const oldest = Date.now() - TASTE_CHOICES_DAYS * 24 * 60 * 60 * 1000;
+      const stored = (Array.isArray(raw.choices) ? raw.choices : [])
+        .map(item => this.normalizeTasteChoice(item))
+        .filter((item): item is TasteChoice => item !== null);
+      const choices = stored.filter(({ at }) => Date.parse(at) > oldest);
+      return { resourceUri, duplicateUris, choices, expired: choices.length < stored.length };
+    },
+
+    /** Changes the list, one change at a time, and answers it as kept: the newest, up to the limit. */
+    changeTasteChoices(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      change: (current: TasteChoice[]) => TasteChoice[]
+    ): Promise<TasteChoice[]> {
+      return this.withTasteChoicesLock(webId, async () => {
+        const existing = await this.getTasteChoicesPreference(ctx, webId);
+        const choices = change(existing.choices).slice(0, TASTE_CHOICES_MAX);
+        const now = new Date().toISOString();
+        const value = encodePreferenceObject({ version: TASTE_CHOICES_VERSION, choices, updatedAt: now });
+        if (!existing.resourceUri) {
+          if (choices.length > 0) {
+            await this.createSettingsResource(ctx, webId, 'preferences', {
+              category: TASTE_CHOICES_PREF_CATEGORY,
+              value
+            });
+          }
+          return choices;
+        }
+        await ctx.call('ldp.resource.put', {
+          resourceUri: existing.resourceUri,
+          resource: {
+            '@context': CONTEXT,
+            id: existing.resourceUri,
+            type: this.resourceTypeForContainer('preferences'),
+            category: TASTE_CHOICES_PREF_CATEGORY,
+            value,
+            updatedAt: now,
+            createdAt: now
+          },
+          contentType: JSON_LD,
+          webId
+        });
+        await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
+        return choices;
+      });
     },
 
     /** The names in the given order, each once, spelled as given (#StreetPhoto stays so); throws on a bad one. */

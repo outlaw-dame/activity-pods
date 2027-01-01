@@ -574,7 +574,7 @@ export default {
       give_own_help:
         '@%{name} gets its own email and password, and leaves this list. Apps that use it ask you to sign in again.',
       take_off: 'Take it off the list',
-      take_off_help: '@%{name} stays as it is, and opens only with its own email and password.',
+      take_off_help: '@%{name} stays as it is, and opens only with its own email and password. Apps that use it ask you to sign in again.',
       add: 'Add an identity',
       add_help: 'Pick a name. It gets a new, empty Pod on this server.',
       bring: 'Bring in a Pod you have',

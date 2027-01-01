@@ -2,7 +2,8 @@
  * Which Pods open with the sign-in of another Pod on this server (services/login-identities.service.mts), in Postgres.
  *
  * `making`: the Pod is being created. Such a row opens nothing, so a name that someone else gets meanwhile is never
- * theirs. `own_sign_in`: the Pod had an email and password before it was brought in, and keeps them.
+ * theirs. `request` is a random mark that the new account keeps too: when the server stopped halfway, it tells their Pod
+ * from someone else's (settle in services/login-identities.service.mts). `own_sign_in`: the Pod had an email and password before it was brought in, and keeps them.
  *
  * One level only: a Pod that opens others is never opened by another. A lock around every new row keeps it so.
  */
@@ -12,6 +13,13 @@ export interface IdentityRow {
   identity: string;
   login: string;
   own_sign_in: boolean;
+}
+export interface UnfinishedRow {
+  identity: string;
+  login: string;
+  request: string | null;
+  /** So old that nothing can still be making it. */
+  over: boolean;
 }
 export type AddAnswer = 'added' | 'full' | 'taken';
 
@@ -24,6 +32,7 @@ CREATE TABLE IF NOT EXISTS pod_login_identities (
   login TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('making', 'ready')),
   own_sign_in BOOLEAN NOT NULL DEFAULT false,
+  request TEXT,
   added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (identity <> login)
 );
@@ -74,16 +83,12 @@ export class LoginIdentitiesStore {
     login: string,
     identity: string,
     most: number,
-    row: { state: 'making' | 'ready'; ownSignIn: boolean }
+    row: { state: 'making'; ownSignIn: false; request: string } | { state: 'ready'; ownSignIn: boolean }
   ): Promise<AddAnswer> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock($1)', [ADD_LOCK]);
-      // What a stopped server left half made.
-      await client.query(
-        `DELETE FROM pod_login_identities WHERE state = 'making' AND added_at < now() - interval '1 hour'`
-      );
       const { rows } = await client.query<{ identity: string; login: string }>(
         'SELECT identity, login FROM pod_login_identities WHERE identity = ANY($1) OR login = ANY($1)',
         [[login, identity]]
@@ -94,8 +99,8 @@ export class LoginIdentitiesStore {
       else if (rows.length + 1 >= most) answer = 'full';
       else {
         await client.query(
-          'INSERT INTO pod_login_identities (identity, login, state, own_sign_in) VALUES ($1, $2, $3, $4)',
-          [identity, login, row.state, row.ownSignIn]
+          'INSERT INTO pod_login_identities (identity, login, state, own_sign_in, request) VALUES ($1, $2, $3, $4, $5)',
+          [identity, login, row.state, row.ownSignIn, row.state === 'making' ? row.request : null]
         );
       }
       await client.query('COMMIT');
@@ -108,10 +113,21 @@ export class LoginIdentitiesStore {
     }
   }
 
+  /** What a stopped server may have left half made: for this sign-in, or for all. */
+  async unfinished(login: string | null): Promise<UnfinishedRow[]> {
+    const { rows } = await this.pool.query<UnfinishedRow>(
+      `SELECT identity, login, request, added_at < now() - interval '1 hour' AS over FROM pod_login_identities
+        WHERE state = 'making' AND added_at < now() - interval '5 minutes' AND ($1::text IS NULL OR login = $1)
+        ORDER BY added_at LIMIT 100`,
+      [login]
+    );
+    return rows;
+  }
+
   /** The Pod exists now. False when the row is gone. */
   async ready(login: string, identity: string): Promise<boolean> {
     const { rowCount } = await this.pool.query(
-      `UPDATE pod_login_identities SET state = 'ready' WHERE login = $1 AND identity = $2`,
+      `UPDATE pod_login_identities SET state = 'ready', request = NULL WHERE login = $1 AND identity = $2`,
       [login, identity]
     );
     return Boolean(rowCount);

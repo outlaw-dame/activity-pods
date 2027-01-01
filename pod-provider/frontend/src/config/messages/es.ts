@@ -590,7 +590,7 @@ export default {
       give_own_help:
         '@%{name} tendrá su propio correo y contraseña, y saldrá de esta lista. Las aplicaciones que la usan te pedirán iniciar sesión de nuevo.',
       take_off: 'Quitarla de la lista',
-      take_off_help: '@%{name} se queda como está y solo se abre con su propio correo y contraseña.',
+      take_off_help: '@%{name} se queda como está y solo se abre con su propio correo y contraseña. Las aplicaciones que la usan te pedirán iniciar sesión de nuevo.',
       add: 'Añadir una identidad',
       add_help: 'Elige un nombre. Tendrá un Pod nuevo y vacío en este servidor.',
       bring: 'Traer un Pod que ya tienes',

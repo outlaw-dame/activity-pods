@@ -19,6 +19,7 @@ const SIGN_IN_ENDINGS = new Set([
   'auth.account.setNewPassword',
   'auth.account.updateAccountSettings',
   'auth.account.setTombstone',
+  'login-identities.separate',
   'passkeys-api.deleteCredential',
   'passkeys-api.removeAllForWebId'
 ]);

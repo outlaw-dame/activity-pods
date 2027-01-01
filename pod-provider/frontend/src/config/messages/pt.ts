@@ -586,7 +586,7 @@ export default {
       give_own_help:
         '@%{name} terá e-mail e senha próprios e sairá desta lista. Os aplicativos que a usam vão pedir login de novo.',
       take_off: 'Tirar da lista',
-      take_off_help: '@%{name} fica como está e só abre com o próprio e-mail e senha.',
+      take_off_help: '@%{name} fica como está e só abre com o próprio e-mail e senha. Os aplicativos que a usam vão pedir login de novo.',
       add: 'Adicionar uma identidade',
       add_help: 'Escolha um nome. Ela terá um Pod novo e vazio neste servidor.',
       bring: 'Trazer um Pod que você já tem',

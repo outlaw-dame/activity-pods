@@ -28,6 +28,8 @@ interface Row {
   login: string;
   state: string;
   own_sign_in: boolean;
+  request?: string | null;
+  over?: boolean;
 }
 
 /** The store over an array, with the same answers as the SQL. */
@@ -39,16 +41,24 @@ function memoryStore() {
     ensureSchema: async () => undefined,
     ofLogin: async (login: string) => rows.filter(row => ready(row) && row.login === login),
     find: async (identity: string) => rows.find(row => ready(row) && row.identity === identity) ?? null,
-    add: async (login: string, identity: string, most: number, row: { state: string; ownSignIn: boolean }) => {
+    add: async (
+      login: string,
+      identity: string,
+      most: number,
+      row: { state: string; ownSignIn: boolean; request?: string }
+    ) => {
       const near = rows.filter(
         one => [login, identity].includes(one.identity) || [login, identity].includes(one.login)
       );
       if (near.some(one => one.identity === login || one.identity === identity || one.login === identity))
         return 'taken';
       if (near.length + 1 >= most) return 'full';
-      rows.push({ identity, login, state: row.state, own_sign_in: row.ownSignIn });
+      rows.push({ identity, login, state: row.state, own_sign_in: row.ownSignIn, request: row.request ?? null });
       return 'added';
     },
+    // Every one counts as old enough to look at.
+    unfinished: async (login: string | null) =>
+      rows.filter(row => !ready(row) && (login === null || row.login === login)).map(row => ({ over: false, ...row })),
     ready: async (_login: string, identity: string) => {
       const row = rows.find(one => one.identity === identity);
       if (row) row.state = 'ready';
@@ -78,6 +88,8 @@ function setUp({ most = 5, signup }: { most?: number; signup?: (params: any) => 
   const signed = new Map<string, any>();
   const passkeys = new Set<string>();
   const calls: [string, any][] = [];
+  /** Actions that fail. */
+  const down = new Set<string>();
   const middleware = SessionLifetimeMiddleware({ cacheMs: 0 }) as any;
   const plain: Record<string, (ctx: any) => unknown> = {
     'auth.jwt.generateServerSignedToken': ctx => {
@@ -109,7 +121,8 @@ function setUp({ most = 5, signup }: { most?: number; signup?: (params: any) => 
               '@id': `urn:${ctx.params.username}`,
               webId,
               username: ctx.params.username,
-              hashedPassword: 'random'
+              hashedPassword: 'random',
+              identityRequest: ctx.params.request
             });
             return { webId };
           })()
@@ -117,6 +130,7 @@ function setUp({ most = 5, signup }: { most?: number; signup?: (params: any) => 
   const service: any = {
     settings: { pgUrl: 'x', most },
     store,
+    broker: { call: (name: string, params: any) => call(name, params) },
     schema: null,
     logger: { info() {}, warn() {}, error() {} },
     ...LoginIdentitiesService.methods
@@ -124,6 +138,7 @@ function setUp({ most = 5, signup }: { most?: number; signup?: (params: any) => 
   const actions = LoginIdentitiesService.actions as Record<string, any>;
   const call = async (name: string, params: any = {}, opts: any = {}): Promise<any> => {
     calls.push([name, params]);
+    if (down.has(name)) throw new Error('down');
     const [, own] = name.match(/^login-identities\.(.+)$/) ?? [];
     const handler = own ? (ctx: any) => (actions[own].handler ?? actions[own]).call(service, ctx) : plain[name];
     if (!handler) return undefined;
@@ -137,7 +152,7 @@ function setUp({ most = 5, signup }: { most?: number; signup?: (params: any) => 
   const signIn = (webId: string, more = {}) =>
     call('auth.jwt.generateServerSignedToken', { payload: { webId, ...more } });
   const open = (token: string) => call('auth.jwt.verifyServerSignedToken', { token });
-  return { store, accounts, signed, passkeys, calls, call, as, signIn, open };
+  return { store, accounts, signed, passkeys, calls, down, call, as, signIn, open };
 }
 
 describe('adding and switching', () => {
@@ -215,6 +230,43 @@ describe('adding and switching', () => {
   });
 });
 
+describe('when the server stopped while a Pod was being made', () => {
+  const half = (request: string, over = false) => ({
+    identity: STUDIO,
+    login: MAIN,
+    state: 'making',
+    own_sign_in: false,
+    request,
+    over
+  });
+
+  test('a Pod that is there is put on the list', async () => {
+    const { as, signIn, store, accounts } = setUp();
+    store.rows.push(half('mark'));
+    accounts.set(STUDIO, { '@id': 'urn:studio', webId: STUDIO, username: 'studio', identityRequest: 'mark' });
+    expect((await as(await signIn(MAIN))('list')).identities).toHaveLength(2);
+  });
+
+  test("someone else's Pod of that name is not", async () => {
+    const { as, signIn, store, accounts } = setUp();
+    store.rows.push(half('mark'));
+    accounts.set(STUDIO, { '@id': 'urn:studio', webId: STUDIO, username: 'studio', email: 's@example.org' });
+    expect((await as(await signIn(MAIN))('list')).identities).toHaveLength(1);
+    expect(store.rows).toHaveLength(0);
+  });
+
+  test('one that never came to be is forgotten only when nothing can still be making it', async () => {
+    const { as, signIn, store } = setUp();
+    const main = await signIn(MAIN);
+    store.rows.push(half('mark'));
+    await as(main)('list');
+    expect(store.rows).toHaveLength(1);
+    store.rows[0]!.over = true;
+    await as(main)('create', { username: 'studio' });
+    expect(await store.find(STUDIO)).toBeTruthy();
+  });
+});
+
 describe('what ends a switched session', () => {
   const switched = async (more = {}) => {
     const all = setUp();
@@ -262,7 +314,7 @@ describe('what ends a switched session', () => {
 
 describe('bringing in a Pod that exists', () => {
   test('takes a recent sign-in to it, and it keeps its own', async () => {
-    const { as, signIn, accounts, open } = setUp();
+    const { as, signIn, accounts, open, calls, down } = setUp();
     const main = await signIn(MAIN);
     await expect(as(main)('bring', { token: 'nothing' })).rejects.toMatchObject({ type: 'IDENTITY_NOT_PROVEN' });
     await expect(as(main)('bring', { token: main })).rejects.toMatchObject({ type: 'IDENTITY_NOT_PROVEN' });
@@ -274,7 +326,17 @@ describe('bringing in a Pod that exists', () => {
     expect(await open(token)).toBeTruthy();
     // Its own sign-in opens it alone.
     await expect(as(await signIn(BOB))('switch', { webId: MAIN })).rejects.toMatchObject({ type: 'IDENTITY_NOT_MAIN' });
+    down.add('app-passwords-api.revokeAtprotoSessions');
+    await expect(as(main)('separate', { webId: BOB })).rejects.toMatchObject({ type: 'IDENTITY_APPS_SIGNED_IN' });
+    expect(await open(token)).toBeTruthy();
+    down.clear();
+    calls.length = 0;
     await as(main)('separate', { webId: BOB });
+    // Apps opened with the shared sign-in end too.
+    expect(calls.filter(([name]) => /^(triplestore|app-passwords)/.test(name)).map(([name]) => name)).toEqual([
+      'triplestore.update',
+      'app-passwords-api.revokeAtprotoSessions'
+    ]);
     expect(await open(token)).toBe(false);
     expect(accounts.get(BOB)).toMatchObject({ email: 'bob@example.org', hashedPassword: 'two' });
   });
@@ -331,11 +393,11 @@ describe('for the rest of the server', () => {
     }
     expect(given).toEqual([
       'added',
-      'BEGIN SELECT DELETE SELECT INSERT COMMIT',
+      'BEGIN SELECT SELECT INSERT COMMIT',
       'taken',
-      'BEGIN SELECT DELETE SELECT COMMIT',
+      'BEGIN SELECT SELECT COMMIT',
       'full',
-      'BEGIN SELECT DELETE SELECT COMMIT'
+      'BEGIN SELECT SELECT COMMIT'
     ]);
   });
 });

@@ -22,6 +22,7 @@
  * Needs Postgres (NOTIFICATIONS_PG_URL or DATABASE_URL). LOGIN_IDENTITIES_MAX: how many Pods one sign-in may open, its
  * own included (5); 1 stops new ones, and those that exist go on working.
  */
+import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import { raiseSignInFence } from '../utils/credential-fence.mts';
@@ -54,6 +55,7 @@ interface Account {
   email?: string;
   group?: unknown;
   deletedAt?: string | null;
+  identityRequest?: unknown;
 }
 interface Session extends OwnerSession {
   exp?: number;
@@ -73,6 +75,7 @@ interface IdentitiesThis {
   ready(): Promise<LoginIdentitiesStore>;
   mainSession(ctx: IdentitiesContext, recent?: boolean): Promise<Session>;
   liveAccount(ctx: IdentitiesContext, webId: string): Promise<Account | null>;
+  settle(login: string | null): Promise<void>;
   refuse(answer: AddAnswer): void;
 }
 
@@ -120,9 +123,11 @@ export const LoginIdentitiesService = {
     pool.on('error', error => this.logger.error('[login-identities] Postgres pool error', { error: error.message }));
     this.store = new LoginIdentitiesStore(pool);
     // The Pod must not go down with this database: it is tried again when it is needed.
-    await this.ready().catch(error =>
-      this.logger.error('[login-identities] Postgres did not answer', { error: (error as Error).message })
-    );
+    await this.ready()
+      .then(() => this.settle(null))
+      .catch(error =>
+        this.logger.error('[login-identities] Postgres did not answer', { error: (error as Error).message })
+      );
 
     await this.broker.call('api.addRoute', {
       route: {
@@ -172,6 +177,7 @@ export const LoginIdentitiesService = {
           ]
         };
       }
+      await this.settle(session.webId);
       const rows = await store.ofLogin(session.webId);
       return {
         main: true,
@@ -194,6 +200,8 @@ export const LoginIdentitiesService = {
       async handler(this: IdentitiesThis, ctx: IdentitiesContext) {
         const session = await this.mainSession(ctx, true);
         await enforceUserRateLimit(ctx as never, 'login_identity_add', session.webId, this.logger as never);
+        // First, so that a name the server stopped on is either in the list or free again.
+        await this.settle(session.webId);
         const username = String(ctx.params.username).trim().toLowerCase();
         if (!USERNAME.test(username))
           throw new MoleculerError('This name cannot be used', 400, 'IDENTITY_NAME_INVALID');
@@ -203,14 +211,20 @@ export const LoginIdentitiesService = {
         const store = await this.ready();
         // The address the Pod will have, kept first: a Pod without a password must never be left without an owner.
         const identity = `${String(CONFIG.BASE_URL).replace(/\/+$/, '')}/${username}`;
+        const request = crypto.randomUUID();
         this.refuse(
-          await store.add(session.webId, identity, this.settings.most, { state: 'making', ownSignIn: false })
+          await store.add(session.webId, identity, this.settings.most, { state: 'making', ownSignIn: false, request })
         );
         let made: { webId?: string; left?: boolean | null };
         try {
           made = await ctx.call(
             'auth.signupIdentity',
-            { username, login: session.webId, ...(ctx.params.language ? { language: ctx.params.language } : {}) },
+            {
+              username,
+              login: session.webId,
+              request,
+              ...(ctx.params.language ? { language: ctx.params.language } : {})
+            },
             { timeout: 0 }
           );
         } catch (error) {
@@ -218,7 +232,7 @@ export const LoginIdentitiesService = {
           const left = (error as { data?: { accountLeft?: unknown } })?.data?.accountLeft;
           if (left === true) await store.ready(session.webId, identity);
           else if (left === false) await store.remove(session.webId, identity);
-          else this.logger.warn('[login-identities] A Pod may have been left without an owner', { webId: identity });
+          // Not known: settle() looks again.
           throw error;
         }
         if (made.webId !== identity || !(await store.ready(session.webId, identity))) {
@@ -309,15 +323,17 @@ export const LoginIdentitiesService = {
           // The Pod stays on the list until it has both, so it can always be opened one way or the other.
           await ctx.call('auth.account.setPassword', { webId, password });
           await ctx.call('auth.account.update', { '@id': account['@id'], email });
-          // Apps that were signed in with the shared sign-in start again with the new one.
+        }
+        // Apps may have been signed in with the shared sign-in: they start again with the Pod's own. When that fails the
+        // Pod stays on the list, and separating it can be tried again.
+        try {
           await raiseSignInFence((action, params) => ctx.call(action, params), webId, Date.now());
-          await ctx
-            .call('app-passwords-api.revokeAtprotoSessions', { webId })
-            .catch(error =>
-              this.logger.warn('[login-identities] ATProto apps stay signed in to a separated Pod', {
-                error: (error as Error).message
-              })
-            );
+          await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId });
+        } catch (error) {
+          this.logger.warn('[login-identities] Apps could not be signed out of a Pod', {
+            error: (error as Error).message
+          });
+          throw new MoleculerError('Its apps could not be signed out; try again', 503, 'IDENTITY_APPS_SIGNED_IN');
         }
         await store.remove(session.webId, webId);
         return { webId };
@@ -389,6 +405,34 @@ export const LoginIdentitiesService = {
       }
       if (mustBeRecent) recent(session);
       return session;
+    },
+
+    /**
+     * Ends what a stopped server left half made: a Pod that is there is put on the list, and the row of one that never
+     * came to be goes. What can't be told yet stays for the next time.
+     */
+    async settle(this: IdentitiesThis, login: string | null) {
+      const store = await this.ready();
+      for (const row of await store.unfinished(login)) {
+        try {
+          const account = await this.broker.call<Account | null>('auth.account.findByWebId', { webId: row.identity });
+          if (account?.webId === row.identity) {
+            const theirs = typeof row.request === 'string' && account.identityRequest === row.request;
+            if (theirs && !account.deletedAt) await store.ready(row.login, row.identity);
+            else await store.remove(row.login, row.identity);
+          } else if (row.over) {
+            // An account whose Pod was never finished keeps its name, and nobody can open it.
+            if (await this.broker.call('auth.account.usernameExists', { username: nameIn(row.identity) })) {
+              this.logger.warn('[login-identities] A Pod was left unfinished', { webId: row.identity });
+            }
+            await store.remove(row.login, row.identity);
+          }
+        } catch (error) {
+          this.logger.warn('[login-identities] An unfinished identity was not settled', {
+            error: (error as Error).message
+          });
+        }
+      }
     },
 
     async liveAccount(this: IdentitiesThis, ctx: IdentitiesContext, webId: string) {

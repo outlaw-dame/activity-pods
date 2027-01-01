@@ -594,7 +594,7 @@ export default {
       give_own_help:
         "@%{name} aura son propre e-mail et son propre mot de passe, et quittera cette liste. Les applications qui l'utilisent vous demanderont de vous reconnecter.",
       take_off: 'La retirer de la liste',
-      take_off_help: "@%{name} reste telle quelle et ne s'ouvre qu'avec son propre e-mail et son propre mot de passe.",
+      take_off_help: "@%{name} reste telle quelle et ne s'ouvre qu'avec son propre e-mail et son propre mot de passe. Les applications qui l'utilisent vous demanderont de vous reconnecter.",
       add: 'Ajouter une identité',
       add_help: 'Choisissez un nom. Elle aura un nouveau Pod vide sur ce serveur.',
       bring: 'Apporter un Pod que vous avez',

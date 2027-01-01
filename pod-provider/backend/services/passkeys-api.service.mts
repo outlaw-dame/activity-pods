@@ -11,6 +11,7 @@ import {
 } from '../utils/passkey-challenges.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import { credentialFenceAt, credentialsResetError, predatesFence } from '../utils/credential-fence.mts';
+import { loginOf } from '../utils/login-of-identity.mts';
 import { passkeyMail } from '../utils/mail-texts.mts';
 import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
@@ -504,7 +505,8 @@ export const PasskeysApiService = {
     },
 
     /**
-     * Whether the passkey a session was started with (its cid) is still stored for that account. Called by
+     * Whether the passkey a session was started with (its cid) is still stored for that account, or for the one whose
+     * sign-in opens it (services/login-identities.service.mts). Throws when that can't be known. Called by
      * middlewares/session-lifetime.mts and utils/oidc-credential-fence.mts; not reachable over HTTP.
      */
     isCredentialActive: {
@@ -519,7 +521,11 @@ export const PasskeysApiService = {
           VALUES ?credential { <${uri}> }
           ?credential a apods:PasskeyCredential .
         `);
-        return records.some(record => record.webId === ctx.params.webId);
+        const { webId } = ctx.params;
+        if (records.length === 0) return false;
+        if (records.some(record => record.webId === webId)) return true;
+        const login = await loginOf(ctx as never, String(webId));
+        return login !== null && records.some(record => record.webId === login);
       }
     },
 

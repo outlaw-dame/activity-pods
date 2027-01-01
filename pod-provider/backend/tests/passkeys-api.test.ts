@@ -92,6 +92,8 @@ function setup() {
   // Tokens the fake jwt service has "signed": token string -> payload.
   const signed = new Map();
   const calls: string[] = [];
+  // Pods that open with another account's sign-in.
+  const logins = new Map<string, string>();
   const mails: Mail[] = [];
 
   const svc: PasskeysServiceDouble = {
@@ -161,6 +163,8 @@ function setup() {
       }
       case 'auth.account.findByWebId':
         return accounts.get(params.webId) || null;
+      case 'login-identities.loginOf':
+        return logins.get(params.webId) ?? null;
       case 'rate-limiter.check':
         return { allowed: true };
       case 'mail-notifications.notify':
@@ -216,6 +220,7 @@ function setup() {
     accounts,
     signed,
     calls,
+    logins,
     mails,
     valkey,
     raiseFence: (webId: string) => raiseCredentialFence(call, webId, clock),
@@ -351,6 +356,9 @@ describe('passkey sign-in', () => {
     expect(payload.cid).toBe(s.svc.credentialDigest(authenticator.id));
     await expect(s.action('isCredentialActive')(s.ctx({ webId: ALICE, cid: payload.cid }))).resolves.toBe(true);
     await expect(s.action('isCredentialActive')(s.ctx({ webId: MALLORY, cid: payload.cid }))).resolves.toBe(false);
+    // A Pod that opens with this account's sign-in opens with its passkeys (services/login-identities.service.mts).
+    s.logins.set(MALLORY, ALICE);
+    await expect(s.action('isCredentialActive')(s.ctx({ webId: MALLORY, cid: payload.cid }))).resolves.toBe(true);
   });
 
   test('a signed assertion cannot be replayed with its ticket', async () => {

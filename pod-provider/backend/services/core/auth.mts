@@ -142,7 +142,8 @@ async function settleInvitation(
  * hosted staging, holding a reserved invitation use. Runs with the auth
  * service as this.
  */
-async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: SignupProgress = {}, moveIn?: SignupMoveIn) {
+async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: SignupProgress = {}, moveIn?: SignupMoveIn,
+  identityRequest?: string) {
   // A signed dataset ticket is an operation-scoped bearer capability.
   // Never include it in rest: rest becomes account profile data,
   // WebID attributes and the auth.registered event payload.
@@ -237,6 +238,8 @@ async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: Signup
     ...this.pickAccountData(rest),
     // After the picked data: the provider sets this date, never the person signing up.
     createdAt: new Date().toISOString(),
+    // Which request made this Pod, should the server stop before it is on its owner's list (signupIdentity).
+    ...(identityRequest ? { identityRequest } : {}),
     // Persist the fence with the password, before a WebID or any external
     // identity effect exists. A failed signup must not become login-ready.
     ...(delegatedDatasetProof
@@ -483,12 +486,12 @@ export const AuthService = {
      */
     signupIdentity: {
       visibility: 'public',
-      params: { username: 'string', login: 'string', language: { type: 'string', optional: true } },
+      params: { username: 'string', login: 'string', request: 'string', language: { type: 'string', optional: true } },
       async handler(this: AuthThis, ctx: AuthContext) {
         if (!providerSignupReleased()) {
           throw new MoleculerError('New accounts are not open here', 503, 'ATPROTO_PDS_REPOSITORY_NOT_READY', { accountLeft: false });
         }
-        const { username, login, language } = ctx.params as { username: string; login: string; language?: string };
+        const { username, login, request, language } = ctx.params as { username: string; login: string; request: string; language?: string };
         ctx.params = {
           username,
           password: crypto.randomBytes(48).toString('base64url'),
@@ -497,7 +500,7 @@ export const AuthService = {
         const progress: SignupProgress = {};
         let created: Awaited<ReturnType<typeof admittedSignup>>;
         try {
-          created = await admittedSignup.call(this, ctx, progress);
+          created = await admittedSignup.call(this, ctx, progress, undefined, request);
           // Here and not as a hook, so that a Pod that is slow to complete is known to be there.
           await afterSignup.call(this, ctx, created);
         } catch (error) {

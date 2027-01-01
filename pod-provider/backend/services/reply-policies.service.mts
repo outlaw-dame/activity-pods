@@ -15,6 +15,15 @@ import {
   isMentionedActor,
   isValidApproveReply
 } from '../utils/reply-policies.mts';
+import {
+  replyInteractionPolicyOf,
+  replyStandingOf,
+  type ReplyInteractionPolicy
+} from '../utils/reply-interaction-policy.mts';
+import { isPublicAddress, namesOfPost } from '../lib/quote-authorization.mts';
+import { sameOrigin } from '../lib/actor-binding.mts';
+import { isInPodOf } from '../middlewares/local-reply-policy-gate.mts';
+import { isReplyAuthorizationFor, replyAuthorizationUriOf } from '../lib/reply-authorization.mts';
 
 /** An activity, an object or an actor, as the handlers read it. */
 type ApObject = Record<string, unknown>;
@@ -32,6 +41,13 @@ interface ReplyVerdict {
 interface PermissionInput {
   parentObject: ApObject;
   replyObject: ApObject | null;
+  replyActorUri: string;
+  authorityUri: string | null;
+}
+/** A reply checked against a post's `interactionPolicy.canReply`. */
+interface InteractionInput {
+  parentObject: ApObject;
+  policy: ReplyInteractionPolicy;
   replyActorUri: string;
   authorityUri: string | null;
 }
@@ -71,6 +87,12 @@ interface ReplyPoliciesServiceThis {
   loadObject: (ctx: ReplyPoliciesContext, resourceUri: unknown, webId?: string) => Promise<ApObject | null>;
   evaluateLocalAuthorityPermission: (ctx: ReplyPoliciesContext, input: PermissionInput) => Promise<ReplyVerdict>;
   validateThirdPartyReply: (ctx: ReplyPoliciesContext, input: PermissionInput) => Promise<ReplyVerdict>;
+  interactionVerdict: (ctx: ReplyPoliciesContext, input: InteractionInput) => Promise<ReplyVerdict>;
+  validateAuthorizedReply: (
+    ctx: ReplyPoliciesContext,
+    input: InteractionInput & { replyObject: ApObject | null }
+  ) => Promise<ReplyVerdict>;
+  mayReplyElsewhere: (ctx: ReplyPoliciesContext, input: InteractionInput) => Promise<ReplyVerdict>;
   ensureRepliesCollection: (
     ctx: ReplyPoliciesContext,
     parentObject: ApObject,
@@ -150,6 +172,27 @@ export const ReplyPoliciesService = {
           };
         }
 
+        const interactionPolicy = replyInteractionPolicyOf(parentObject);
+        if (interactionPolicy) {
+          const authority = getAuthorityActorUri(parentObject);
+          const local = authority ? this.isAuthorityLocal(authority) : false;
+          const input = { parentObject, policy: interactionPolicy, replyActorUri, authorityUri: authority };
+          const verdict = local
+            ? await this.interactionVerdict(ctx, input)
+            : await this.validateAuthorizedReply(ctx, { ...input, replyObject });
+          return {
+            ...verdict,
+            isReply: true,
+            hasPolicy: true,
+            authorityLocal: local,
+            authorityUri: authority,
+            parentObjectUri,
+            replyActorUri,
+            // The stamp is given when a server asks for it (services/reply-authorization.service.mts).
+            requiresApproval: false
+          };
+        }
+
         const canReplyState = extractCanReplyState(parentObject);
         if (!canReplyState.isSet) {
           return {
@@ -211,8 +254,32 @@ export const ReplyPoliciesService = {
           throw error;
         }
 
-        const base = describeReplyPolicy(parentObject, ctx.params.replierActorUri);
         const authorityUri = getAuthorityActorUri(parentObject);
+        const interactionPolicy = replyInteractionPolicyOf(parentObject);
+        if (interactionPolicy) {
+          const input = {
+            parentObject,
+            policy: interactionPolicy,
+            replyActorUri: ctx.params.replierActorUri,
+            authorityUri
+          };
+          const verdict =
+            authorityUri && this.isAuthorityLocal(authorityUri)
+              ? await this.interactionVerdict(ctx, input)
+              : await this.mayReplyElsewhere(ctx, input);
+          return {
+            objectUri: ctx.params.objectUri,
+            authorityUri,
+            policyLabel: verdict.accepted ? 'You can reply' : 'The author chose who can reply',
+            canReplyIsSet: true,
+            mayReply: verdict.accepted,
+            // A reply goes out at once: a server that keeps such replies for its author's approval does so itself.
+            requiresApproval: false,
+            reason: verdict.reason
+          };
+        }
+
+        const base = describeReplyPolicy(parentObject, ctx.params.replierActorUri);
         let mayReply = base.mayReply;
         let requiresApproval = base.requiresApproval;
         let reason: string = base.reason;
@@ -439,6 +506,110 @@ export const ReplyPoliciesService = {
       }
 
       return { accepted: false, reason: canReplyState.values.length === 0 ? 'replies_disabled' : 'permission_denied' };
+    },
+
+    /**
+     * Whether a reply to a post of this provider is let in by the post's own reply policy. Its collections are on the
+     * author's Pod; one that can't be read throws, so that nobody is turned away, or let in, by a failed lookup.
+     */
+    async interactionVerdict(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      { parentObject, policy, replyActorUri, authorityUri }: InteractionInput
+    ) {
+      const standing = replyStandingOf(parentObject, policy, replyActorUri);
+      if (standing.kind === 'allowed') return { accepted: true, reason: standing.reason };
+      for (const collectionUri of standing.collections) {
+        if (!authorityUri || !isInPodOf(collectionUri, authorityUri)) continue;
+        // eslint-disable-next-line no-await-in-loop
+        if (await ctx.call('activitypub.collection.includes', { collectionUri, itemUri: replyActorUri })) {
+          return { accepted: true, reason: 'collection_member' };
+        }
+      }
+      return { accepted: false, reason: 'permission_denied' };
+    },
+
+    /**
+     * A reply, received here, to a post of another server whose author limits who may reply: let in when the policy
+     * names its author, or when it carries the post's author's approval (GoToSocial's ReplyAuthorization), fetched
+     * from that author's server.
+     */
+    async validateAuthorizedReply(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      {
+        parentObject,
+        policy,
+        replyObject,
+        replyActorUri,
+        authorityUri
+      }: InteractionInput & { replyObject: ApObject | null }
+    ) {
+      const standing = replyStandingOf(parentObject, policy, replyActorUri);
+      if (standing.kind === 'allowed') return { accepted: true, reason: standing.reason };
+      const authorizationUri = replyAuthorizationUriOf(replyObject);
+      if (!authorizationUri || !authorityUri || !sameOrigin(authorizationUri, authorityUri)) {
+        return { accepted: false, reason: 'missing_reply_approval' };
+      }
+      // From its server, never from a copy kept here: an activity that embeds a document under this id could have
+      // put one there.
+      const authorization = await ctx
+        .call<unknown>('ldp.remote.get', {
+          resourceUri: authorizationUri,
+          accept: MIME_TYPES.JSON,
+          webId: 'system',
+          strategy: 'networkOnly'
+        })
+        .catch(() => null);
+      const replyObjectUri = getReplyObjectUri(replyObject);
+      const valid =
+        replyObjectUri !== null &&
+        isReplyAuthorizationFor(authorization, {
+          authorizationUri,
+          authorUri: authorityUri,
+          replyUri: replyObjectUri,
+          postNames: namesOfPost(parentObject, getInReplyToUri(replyObject))
+        });
+      return valid
+        ? { accepted: true, reason: 'valid_reply_approval' }
+        : { accepted: false, reason: 'invalid_reply_approval' };
+    },
+
+    /**
+     * Whether an account of this provider may reply to another server's post. Its followers and following lists are not
+     * read there: the account's own lists say the same. What can't be told is let through, for that server to decide.
+     */
+    async mayReplyElsewhere(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      { parentObject, policy, replyActorUri, authorityUri }: InteractionInput
+    ) {
+      const standing = replyStandingOf(parentObject, policy, replyActorUri);
+      if (standing.kind === 'allowed') return { accepted: true, reason: standing.reason };
+      if (standing.manual.some(uri => isPublicAddress(uri) || uri === replyActorUri)) {
+        return { accepted: true, reason: 'author_decides' };
+      }
+      const own = replyActorUri.replace(/\/+$/, '');
+      for (const uri of [...standing.collections, ...standing.manual]) {
+        // The account follows the author when it is in their followers; the author follows it when it has them as follower.
+        const mirror = /\/followers\/?$/.test(uri) ? 'following' : /\/following\/?$/.test(uri) ? 'followers' : null;
+        if (!mirror) {
+          // Someone else the post mentions; or a list whose members only that server knows.
+          if (isMentionedActor(parentObject, uri)) continue;
+          return { accepted: true, reason: 'permission_unknown' };
+        }
+        if (!authorityUri) return { accepted: true, reason: 'permission_unknown' };
+        // eslint-disable-next-line no-await-in-loop
+        if (
+          await ctx.call('activitypub.collection.includes', {
+            collectionUri: `${own}/${mirror}`,
+            itemUri: authorityUri
+          })
+        ) {
+          return { accepted: true, reason: 'collection_member' };
+        }
+      }
+      return { accepted: false, reason: 'permission_denied' };
     },
 
     async validateThirdPartyReply(

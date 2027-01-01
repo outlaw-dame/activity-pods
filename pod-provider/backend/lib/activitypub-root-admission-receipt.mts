@@ -8,6 +8,7 @@ import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
 import { isSafeIri, readStoredRootCreate } from '../middlewares/lazy-post-collections.mts';
 import { signStoredPublicRootCreateProof } from './activitypub-stored-create-proof.mts';
 import { CAN_REPLY_IRI, describeReplyPolicy } from '../utils/reply-policies.mts';
+import { replyInteractionPolicyOf } from '../utils/reply-interaction-policy.mts';
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import type { StoredCreateProofWitness } from './activitypub-stored-create-proof.mts';
 
@@ -440,7 +441,8 @@ export async function observeRoutedManagedRootScope(ctx: Context, input: {
     // first gate only admits its explicit positive no-policy case; an
     // existing explicit policy requiring approval remains unqualified, never bypassed.
     const policy = describeReplyPolicy(rootDoc, author);
-    if (!policy.mayReply || policy.requiresApproval || policy.reason !== 'no_policy' || policy.authorityUri !== owner) return null;
+    if (!policy.mayReply || policy.requiresApproval || policy.reason !== 'no_policy' || policy.authorityUri !== owner ||
+        replyInteractionPolicyOf(rootDoc)) return null;
     const rootCreate = await readStoredRootCreate(ctx, { rootUri: root, ownerUri: owner, dataset,
       webId: 'anon', baseUrl, jsonContext: AS_CONTEXT, fresh: true });
     if (!rootCreate) return null;

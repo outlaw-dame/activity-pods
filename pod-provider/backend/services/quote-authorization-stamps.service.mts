@@ -28,11 +28,10 @@ import {
   QUOTE_AUTHORIZATION_TYPE,
   STAMPS_PATH,
   STAMPS_SERVICE,
-  quoteAuthorizationContext,
-  stampResource
+  quoteAuthorizationContext
 } from '../lib/quote-authorization.mts';
 
-/** The quote a stamp is for. */
+/** The interaction a stamp is for. */
 interface QuoteParams {
   authorUri: string;
   quotePostUri: string;
@@ -62,12 +61,27 @@ interface StampsServiceThis {
 
 const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 
-export const QuoteAuthorizationStampsService = {
-  name: STAMPS_SERVICE,
+/**
+ * A container of stamps, one kind per service: who approved (`author`), what (`quotePostUri`: the quoting or replying
+ * post) and of which post (`quotedObjectUri`).
+ */
+export const authorizationStampsService = ({
+  name,
+  path,
+  type,
+  context
+}: {
+  name: string;
+  path: string;
+  /** The stamps' type: its full IRI, and its compact form in `context`. */
+  type: { iri: string; compact: string };
+  context: () => unknown;
+}) => ({
+  name,
   mixins: [ControlledContainerMixin],
   settings: {
-    path: STAMPS_PATH,
-    acceptedTypes: [QUOTE_AUTHORIZATION_TYPE],
+    path,
+    acceptedTypes: [type.iri],
     excludeFromMirror: true,
     // The container itself is the owner's only (its listing is no one else's business); each stamp is public.
     permissions: {},
@@ -93,7 +107,7 @@ export const QuoteAuthorizationStampsService = {
         return ctx.call('ldp.resource.get', {
           accept: this.settings.accept,
           ...params,
-          jsonContext: jsonContext || quoteAuthorizationContext()
+          jsonContext: jsonContext || context()
         });
       }
     },
@@ -142,7 +156,13 @@ export const QuoteAuthorizationStampsService = {
         'ldp.container.post',
         {
           containerUri,
-          resource: stampResource({ authorUri, quotePostUri, quotedObjectUri }),
+          resource: {
+            '@context': context(),
+            type: type.compact,
+            attributedTo: authorUri,
+            interactingObject: quotePostUri,
+            interactionTarget: quotedObjectUri
+          },
           contentType: MIME_TYPES.JSON,
           webId: 'system'
         },
@@ -178,7 +198,7 @@ export const QuoteAuthorizationStampsService = {
             SELECT ?stamp
             WHERE {
               <${containerUri}> <${LDP_CONTAINS}> ?stamp .
-              ?stamp a <${QUOTE_AUTHORIZATION_TYPE}> ;
+              ?stamp a <${type.iri}> ;
                 <${AS}attributedTo> <${authorUri}> ;
                 <${INTERACTING_OBJECT}> <${quotePostUri}> ;
                 <${INTERACTION_TARGET}> <${quotedObjectUri}> .
@@ -196,7 +216,14 @@ export const QuoteAuthorizationStampsService = {
       return typeof stampUri === 'string' && !sameIri(stampUri, containerUri) ? stampUri : null;
     }
   }
-};
+});
+
+export const QuoteAuthorizationStampsService = authorizationStampsService({
+  name: STAMPS_SERVICE,
+  path: STAMPS_PATH,
+  type: { iri: QUOTE_AUTHORIZATION_TYPE, compact: 'QuoteAuthorization' },
+  context: quoteAuthorizationContext
+});
 
 // Moleculer's service loader reads the default export.
 export default QuoteAuthorizationStampsService;

@@ -15,8 +15,12 @@
  *   canAnnounce, automaticApproval,             FEP-044f). Mastodon 4.5 lets its users quote a post only when
  *   manualApproval                              its policy says so.
  *
- * GoToSocial's canReply is left out: `canReply` already names the reply policy of utils/reply-policies.mts
- * (toot:canReply), and one key cannot name both.
+ *   canReply                                    who may reply (GoToSocial, inside interactionPolicy;
+ *                                               utils/reply-interaction-policy.mts). The older canReply at the top
+ *                                               of a post (toot:canReply, utils/reply-policies.mts) brings its own
+ *                                               context, which comes after this one and so names it there
+ *   ReplyRequest, ReplyAuthorization,           the request to reply, and the stamp that approves it (GoToSocial)
+ *   replyAuthorization
  */
 export const GTS = 'https://gotosocial.org/ns#';
 export const FEP044F = 'https://w3id.org/fep/044f#';
@@ -32,6 +36,10 @@ export const quoteJsonldTerms = Object.freeze({
   _misskey_quote: 'https://misskey-hub.net/ns#_misskey_quote',
   interactionPolicy: Object.freeze({ '@id': 'gts:interactionPolicy', '@type': '@id' }),
   canQuote: Object.freeze({ '@id': 'gts:canQuote', '@type': '@id' }),
+  canReply: Object.freeze({ '@id': 'gts:canReply', '@type': '@id' }),
+  ReplyRequest: 'gts:ReplyRequest',
+  ReplyAuthorization: 'gts:ReplyAuthorization',
+  replyAuthorization: Object.freeze({ '@id': 'gts:replyAuthorization', '@type': '@id' }),
   canLike: Object.freeze({ '@id': 'gts:canLike', '@type': '@id' }),
   canAnnounce: Object.freeze({ '@id': 'gts:canAnnounce', '@type': '@id' }),
   automaticApproval: Object.freeze({ '@id': 'gts:automaticApproval', '@type': '@id' }),

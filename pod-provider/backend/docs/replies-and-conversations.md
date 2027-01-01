@@ -72,6 +72,22 @@ w3id.org/fep/f228; w3id.org/fep/171b; helge.codeberg.page/fep/final/fep-400e;
 SocialHub "FEP-5624: Per-object reply control policies"; SocialHub "Backfilling conversations:
 two approaches"; Mastodon 4.5 release notes.
 
+## Who may reply (Jan 1, 2027)
+
+A post can limit who replies with GoToSocial's `interactionPolicy.canReply`
+([interaction controls](https://docs.gotosocial.org/en/latest/federation/interaction_controls/)). The Pod:
+
+- completes it on the way out: the author and the people the post mentions are always in the list, and "nobody" is the
+  author alone, never an empty list, which GoToSocial reads as "anyone";
+- keeps it when an edit leaves it out, and refuses the edit when the stored post can't be read;
+- refuses replies it doesn't allow, from this provider and from other servers;
+- answers a `ReplyRequest` with an `Accept` and a `ReplyAuthorization` stamp, kept in `<pod>/data/reply-authorizations/`,
+  or with a `Reject`. It says nothing when it can't tell, and nothing about posts that are not public;
+- checks another server's limit before one of its people replies, and lets through what it can't tell.
+
+The older `canReply` at the top of a post (FEP-5624) still works, and wins where a post has both. Servers that know
+neither still show their own people's replies to each other; no server can prevent that.
+
 ## Off switches
 
 All of this is on by default. `SEMAPPS_LAZY_POST_COLLECTIONS=false` makes the collections up front

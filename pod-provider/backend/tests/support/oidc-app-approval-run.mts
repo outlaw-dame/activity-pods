@@ -27,6 +27,8 @@ const baseConfig = require(path.join(backend, 'config', 'oidc.js')) as (
 ) => Record<string, unknown>;
 
 const WEB_ID = 'https://pod.example/alice';
+// Another identity of the same person, chosen on the login page.
+const SECOND_ID = 'https://pod.example/second';
 const APPROVED = 'https://paper.example/app';
 const OTHER = 'https://other.example/app';
 const redirectOf = (clientId: string): string => new URL('/callback', clientId).href;
@@ -85,7 +87,7 @@ const broker = {
     if (action === 'app-registrations.isRegistered') {
       asked.push(params);
       if (registryDown) throw new Error('registry unavailable');
-      return params.podOwner === WEB_ID && registered.has(params.appUri ?? '');
+      return [WEB_ID, SECOND_ID].includes(params.podOwner ?? '') && registered.has(params.appUri ?? '');
     }
     // The credential fence's reads: no reset, no passkey.
     return [];
@@ -122,6 +124,8 @@ let failNextRefreshTokenSave = false;
     return save.apply(this, args);
   };
 }
+// Who continues on the login page.
+let signingIn = WEB_ID;
 const callback = provider.callback();
 const service = {
   oidc: provider,
@@ -140,7 +144,7 @@ server.on('request', (req: Req, res: http.ServerResponse) => {
   if (!req.url.startsWith('/.oidc/login-completed')) return callback(req, res);
   const { searchParams } = new URL(req.url, issuer);
   req.$params = Object.fromEntries(searchParams);
-  req.$ctx = { meta: { webId: WEB_ID, user: { webId: WEB_ID, iat: Math.floor(Date.now() / 1000) } } };
+  req.$ctx = { meta: { webId: signingIn, user: { webId: signingIn, iat: Math.floor(Date.now() / 1000) } } };
   browserInteraction.call(service, req, res, req.method === 'POST').catch((error: { code?: number }) => {
     res.statusCode = error.code || 500;
     res.end(String(error));
@@ -159,9 +163,10 @@ interface Authorized {
 }
 class Browser {
   cookies = new Map<string, string>();
-  async get(url: string, method = 'GET'): Promise<Response> {
+  async get(url: string, method = 'GET', form?: URLSearchParams): Promise<Response> {
     const response = await fetch(url, {
       method,
+      body: form,
       redirect: 'manual',
       headers: { cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; ') }
     });
@@ -191,7 +196,17 @@ class Browser {
     let prompted = false;
     let appHost: string | null | undefined;
     for (let hop = 0; hop < 8; hop += 1) {
-      const response = await this.get(url);
+      let response = await this.get(url);
+      if (response.status === 200) {
+        // A page that sends its form at once: the Pod leaves the session of the identity before.
+        const page = await response.text();
+        const action = /<form method="post" action="([^"]+)"/.exec(page)?.[1];
+        if (!action) throw new Error(`stopped at ${url}: ${page}`);
+        const fields = new URLSearchParams();
+        for (const [, name = '', value = ''] of page.matchAll(/name="([^"]+)" value="([^"]*)"/g))
+          fields.append(name, value);
+        response = await this.get(action, 'POST', fields);
+      }
       const location = response.headers.get('location');
       if (!location) throw new Error(`stopped at ${url} with ${response.status}: ${await response.text()}`);
       if (location.startsWith(redirectUri)) {
@@ -408,6 +423,20 @@ try {
   out.oldCodeAfterReapproval = (await redeem(pendingCode, key)).status;
   const after = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
   out.newSignInRenews = (await refresh(APPROVED, after.refreshToken ?? '', key)).status;
+
+  // An app that shows several identities of one person (Paper) signs in once for each, in the same browser. The Pod's own
+  // session moves to the last one; the app goes on renewing for both.
+  const firstIdentity = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
+  signingIn = SECOND_ID;
+  const secondIdentity = await redeem(await browser.authorize(APPROVED, { prompt: 'consent' }), key);
+  signingIn = WEB_ID;
+  out.identities = {
+    signedIn: [firstIdentity.webid, secondIdentity.webid],
+    renewed: [
+      (await refresh(APPROVED, firstIdentity.refreshToken ?? '', key)).status,
+      (await refresh(APPROVED, secondIdentity.refreshToken ?? '', key)).status
+    ]
+  };
 
   // A replacement token that can't be saved leaves the app's token working, so its retry renews. Before
   // (scripts/patch-oidc-provider-rotate-order.js): the old token was already marked used, the retry looked like

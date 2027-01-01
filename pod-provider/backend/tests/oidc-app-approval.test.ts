@@ -67,13 +67,19 @@ const EXPECTED_SIGN_IN_RUN = {
   renewedAfterReapproval: 'invalid_grant',
   oldCodeAfterReapproval: 400,
   newSignInRenews: 200,
+  // Two identities of one person in the same app and browser: signing in to the second leaves the first one renewing.
+  identities: {
+    signedIn: ['https://pod.example/alice', 'https://pod.example/second'],
+    renewed: [200, 200]
+  },
   // A replacement that can't be saved: a 500 to retry, and the retry renews. Before: the retry ended the sign-in.
   failedReplacement: { status: 500, error: 'server_error' },
   retryAfterFailedReplacement: 200,
   registryDown: true,
   askedFor: [
     'https://pod.example/alice https://other.example/app',
-    'https://pod.example/alice https://paper.example/app'
+    'https://pod.example/alice https://paper.example/app',
+    'https://pod.example/second https://paper.example/app'
   ]
 };
 

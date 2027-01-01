@@ -98,6 +98,7 @@ interface SignUpErrors {
   password?: string;
   passwordConfirmation?: string;
   invitationCode?: string;
+  birthDate?: string;
 }
 
 type UsernameStatus = 'idle' | 'checking' | 'available' | 'taken' | 'blocked';
@@ -134,6 +135,9 @@ export const SignUpForm = ({
   // Invitation-only signup: the provider says so in its NodeInfo metadata.
   const [invitationRequired, setInvitationRequired] = useState(false);
   const [invitationCode, setInvitationCode] = useState('');
+  // The same for a birth date: who is under 13 can't sign up.
+  const [birthDateRequired, setBirthDateRequired] = useState(false);
+  const [birthDate, setBirthDate] = useState('');
   const [password, setPassword] = useState('');
   const [passwordConfirmation, setPasswordConfirmation] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -173,10 +177,13 @@ export const SignUpForm = ({
         );
       })
       .then(nodeinfo => {
-        if (!controller.signal.aborted) setInvitationRequired(nodeinfo?.metadata?.invitationRequired === true);
+        if (controller.signal.aborted) return;
+        setInvitationRequired(nodeinfo?.metadata?.invitationRequired === true);
+        setBirthDateRequired(nodeinfo?.metadata?.birthDateRequired === true);
       })
       .catch(() => {
-        // The server is the final arbiter: it answers SIGNUP_INVITATION_REQUIRED when a code is needed.
+        // The server is the final arbiter: it answers SIGNUP_INVITATION_REQUIRED when a code is needed,
+        // and SIGNUP_BIRTH_DATE_REQUIRED when a birth date is.
       });
     return () => controller.abort();
   }, [verifiedTransaction]);
@@ -262,6 +269,9 @@ export const SignUpForm = ({
     else if (!verifiedTransaction && password !== passwordConfirmation) {
       errs.passwordConfirmation = translate('app.login.passwords_differ');
     }
+    if (birthDateRequired && !verifiedTransaction && !birthDate) {
+      errs.birthDate = translate('app.login.birth_date_required');
+    }
     if (invitationRequired && !verifiedTransaction && !invitationCode.trim()) {
       errs.invitationCode = translate('app.login.invitation_required');
     } else if (invitationRequired && !verifiedTransaction && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(invitationCode.trim())) {
@@ -316,6 +326,7 @@ export const SignUpForm = ({
                   password,
                   'schema:knowsLanguage': locale,
                   ...(invitationCode.trim() ? { invitationCode: invitationCode.trim() } : {}),
+                  ...(birthDate ? { birthDate } : {}),
                   ...(movingIn ? { moveInTicket: movingIn.ticket } : {})
                 }
           )
@@ -329,7 +340,14 @@ export const SignUpForm = ({
           onMoveInEnded?.();
           return;
         }
-        if (data?.type === 'SIGNUP_INVITATION_REQUIRED' || data?.type === 'SIGNUP_INVITATION_INVALID') {
+        if (data?.type === 'SIGNUP_BIRTH_DATE_REQUIRED' || data?.type === 'SIGNUP_UNDER_AGE') {
+          setBirthDateRequired(true);
+          setErrors({
+            birthDate: translate(
+              data.type === 'SIGNUP_UNDER_AGE' ? 'app.login.birth_date_under_age' : 'app.login.birth_date_required'
+            )
+          });
+        } else if (data?.type === 'SIGNUP_INVITATION_REQUIRED' || data?.type === 'SIGNUP_INVITATION_INVALID') {
           setInvitationRequired(true);
           setErrors({
             // The provider's own text is English; these two answers have a translation here.
@@ -511,6 +529,29 @@ export const SignUpForm = ({
             sx={{ ...(errors.passwordConfirmation ? errorFieldSx : fieldSx), mb: 3 }}
             inputProps={{ 'aria-label': translate('app.login.confirm_password'), autoComplete: 'new-password' }}
           />
+        )}
+
+        {birthDateRequired && !verifiedTransaction && (
+          <>
+            <Typography sx={labelSx}>{translate('app.login.birth_date')}</Typography>
+            <TextField
+              variant="outlined"
+              margin="none"
+              fullWidth
+              size="small"
+              type="date"
+              value={birthDate}
+              onChange={e => setBirthDate(e.target.value)}
+              error={!!errors.birthDate}
+              helperText={errors.birthDate || translate('app.login.birth_date_help')}
+              sx={{ ...fieldSx, mb: 2 }}
+              inputProps={{
+                'aria-label': translate('app.login.birth_date'),
+                autoComplete: 'bday',
+                max: new Date().toISOString().slice(0, 10)
+              }}
+            />
+          </>
         )}
 
         {invitationRequired && !verifiedTransaction && (

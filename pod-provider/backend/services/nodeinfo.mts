@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { NodeinfoService } from '@semapps/nodeinfo';
 import paperReleaseMode from '../utils/paper-release-mode.mts';
-import { invitationRequired } from '../utils/provider-invitations.mts';
+import { invitationRequired, signupInvitationRequired } from '../utils/provider-invitations.mts';
 
 // config/config.js is still CommonJS, and package.json is read as require() reads it.
 const require = createRequire(import.meta.url);
@@ -41,7 +41,8 @@ export const ProviderNodeinfoService = {
       // Advertise exactly what auth.signup will do now: the staging
       // authorization can expire or be withdrawn while the process runs.
       // metadata.invitationRequired tells the signup form to ask for an
-      // invitation code (invitation-only signup on hosted staging).
+      // invitation code (invitation-only signup on hosted staging), and
+      // metadata.birthDateRequired to ask for a birth date.
       getSchema(_ctx: unknown, schema: Record<string, unknown>) {
         const openRegistrations = paperReleaseMode.providerSignupReleased();
         return {
@@ -49,7 +50,8 @@ export const ProviderNodeinfoService = {
           openRegistrations,
           metadata: {
             ...((schema.metadata as Record<string, unknown> | undefined) || {}),
-            invitationRequired: openRegistrations && invitationRequired()
+            invitationRequired: openRegistrations && invitationRequired(),
+            birthDateRequired: openRegistrations && signupInvitationRequired()
           }
         };
       }

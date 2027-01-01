@@ -29,6 +29,7 @@ import { jitteredDelay } from '../utils/backoff.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../lib/block-enforcement.mts';
 import { domainPatternMatchesHost, hostOf } from '../utils/domain-blocks.mts';
+import { serverBlocks } from '../utils/server-blocks.mts';
 import {
   idOf,
   normalizeHttpIri,
@@ -537,6 +538,7 @@ export const MastodonImportService = {
       if (!Array.isArray(state.domainBlocks)) return 'block_check_failed';
       const host = hostOf(actorUri);
       if (host && state.domainBlocks.some(source => domainPatternMatchesHost(source, host))) return 'blocked';
+      if (await serverBlocks().isSuspended(actorUri)) return 'blocked';
       const blocked = blockedCollectionOf(state.actor);
       if (!normalizeHttpIri(blocked, { allowHttp: true })) return 'block_check_failed';
       try {

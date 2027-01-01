@@ -112,6 +112,38 @@ const guardedFetchOptions = (timeout: number): Pick<RequestInit, 'timeout' | 'fo
   ...(isPrivatePreviewAllowed() ? {} : { agent: guardedWebAgent })
 });
 
+const MAX_JSON_BYTES = 1_000_000;
+
+/**
+ * A JSON document from a public server someone names, such as a list they want to trust; never from an internal
+ * address, nor from one `refuses` turns down. Both are asked again wherever it redirects to.
+ */
+export const fetchPublicJson = async (
+  value: string,
+  accept: string,
+  refuses: (url: string) => Promise<boolean>
+): Promise<unknown> => {
+  let url = new URL(value);
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (!isPreviewTargetAllowed(url)) throw new Error('not a public address');
+    if (await refuses(url.href)) throw new Error('this provider blocks that server');
+    const response = await fetch(url.href, {
+      headers: { Accept: accept },
+      size: MAX_JSON_BYTES,
+      ...guardedFetchOptions(5000),
+      redirect: 'manual'
+    });
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (!location) {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    }
+    (response.body as unknown as { destroy?: () => void } | null)?.destroy?.();
+    url = new URL(location, url);
+  }
+  throw new Error('too many redirects');
+};
+
 /** For URLs we hand on to be fetched later (the card image): every address must be public now. */
 export const isPublicUrl = async (value: unknown): Promise<boolean> => {
   const url = sanitizeHttpUrl(value);

@@ -315,6 +315,23 @@ describe('POST /inbox', () => {
     object: { id: 'https://remote.example/notes/1', type: 'Note', content: 'hi' }
   };
 
+  test('asks the sidecar before it takes an activity: dropped when refused, sent again when nobody can say', async () => {
+    const { setServerBlocks } = require('../utils/server-blocks.mts');
+    const screen = jest.fn(async (): Promise<unknown> => ({ accepted: false, by: 'spam' }));
+    setServerBlocks({ screen });
+    try {
+      const refused = makeService({ followers: [`${ORIGIN}/alice`] });
+      await expect(refused.receive(followersPost)).resolves.toEqual({ accepted: true, recipients: 0 });
+      expect(refused.posted()).toEqual([]);
+      expect(refused.ctx.meta.$statusCode).toBe(202);
+      expect(screen).toHaveBeenCalledWith(expect.objectContaining({ id: followersPost.id }), SENDER);
+      screen.mockResolvedValueOnce({ unavailable: true });
+      await expect(makeService({ followers: [`${ORIGIN}/alice`] }).receive(followersPost)).rejects.toMatchObject({ code: 503 });
+    } finally {
+      setServerBlocks(null);
+    }
+  });
+
   test('one copy is written once to each local follower’s inbox, and remote followers are left out', async () => {
     const { receive, posted, ctx } = makeService({
       followers: [`${ORIGIN}/alice`, `${ORIGIN}/bob`, 'https://elsewhere.example/zed']

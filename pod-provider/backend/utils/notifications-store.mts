@@ -13,6 +13,8 @@
  *
  * Every query is keyed by account and served by an index; nothing scans another account's rows.
  */
+import { hostOf } from './domain-blocks.mts';
+import { standingOf, type SuspendedServers } from './server-blocks.mts';
 import type { NotificationDraft, NotificationKind, NotificationRemoval } from './notifications-classifier.mts';
 
 /** The parts of a pg Pool / PoolClient this store uses (so tests can pass a real or a fake one). */
@@ -105,7 +107,23 @@ export interface ListOptions {
 export interface Exclusions {
   actorUris: string[];
   dids: string[];
+  /** The servers this provider blocks, for a notification on its way in. */
+  servers?: SuspendedServers;
+  /** Which of those the account has notifications from, as its rows name them (blockedHosts). */
+  hosts?: string[];
 }
+
+/** Whether a notification's actor is one left out. */
+export function isExcluded(exclude: Exclusions, actorUri: string | null | undefined, did: string | null | undefined): boolean {
+  if (did && exclude.dids.includes(did)) return true;
+  if (!actorUri) return false;
+  if (exclude.actorUris.includes(actorUri)) return true;
+  const host = exclude.servers ? hostOf(actorUri) : null;
+  return host !== null && standingOf(host, exclude.servers!) === 'suspended';
+}
+
+/** The server in an actor's address, as written there. */
+const ACTOR_HOST_SQL = `split_part(actor_uri, '/', 3)`;
 
 /** SQL that leaves out the excluded actors, its parameters pushed onto `values`; '' when there are none. */
 function exclusionSql(exclude: Exclusions | undefined, values: unknown[]): string {
@@ -117,6 +135,10 @@ function exclusionSql(exclude: Exclusions | undefined, values: unknown[]): strin
   if (exclude && exclude.dids.length > 0) {
     values.push(exclude.dids);
     clauses.push(`(actor_did IS NULL OR NOT (actor_did = ANY($${values.length}::text[])))`);
+  }
+  if (exclude?.hosts && exclude.hosts.length > 0) {
+    values.push(exclude.hosts);
+    clauses.push(`(actor_uri IS NULL OR NOT (${ACTOR_HOST_SQL} = ANY($${values.length}::text[])))`);
   }
   return clauses.join(' AND ');
 }
@@ -368,6 +390,18 @@ export class NotificationsStore {
       [account, lastReadId]
     );
     return res.rows[0]?.last_read_id ?? lastReadId;
+  }
+
+  /** The blocked servers an account has notifications from, as its rows name them. */
+  async blockedHosts(account: string, servers: SuspendedServers): Promise<string[]> {
+    const res = await this.pool.query<{ host: string }>(
+      `SELECT DISTINCT ${ACTOR_HOST_SQL} AS host FROM pod_notifications WHERE account = $1 AND actor_uri IS NOT NULL`,
+      [account]
+    );
+    return res.rows.map(row => row.host).filter(host => {
+      const name = hostOf(`https://${host}`);
+      return name !== null && standingOf(name, servers) === 'suspended';
+    });
   }
 
   /** Unread notifications after the marker, capped like Mastodon's unread_count. */

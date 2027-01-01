@@ -43,7 +43,8 @@ import {
   typeNames as typeList
 } from '../utils/notifications-classifier.mts';
 import type { NotificationDraft, NotificationKind } from '../utils/notifications-classifier.mts';
-import { ATPROTO_KINDS, NotificationsStore, parseId } from '../utils/notifications-store.mts';
+import { ATPROTO_KINDS, isExcluded, NotificationsStore, parseId } from '../utils/notifications-store.mts';
+import { serverBlocks } from '../utils/server-blocks.mts';
 import { isLocalAccount } from '../lib/local-account.mts';
 import type { CreatedNotification, Exclusions, PoolLike } from '../utils/notifications-store.mts';
 import { normalizeAlerts, PUSH_POLICIES, PushStore } from '../utils/push-store.mts';
@@ -1063,11 +1064,7 @@ const NotificationsService = {
       for (const [account, own] of byAccount) {
         try {
           const exclusions = await this.exclusionsFor(this.backgroundCtx(), account);
-          const actorUris = new Set(exclusions.actorUris);
-          const dids = new Set(exclusions.dids);
-          const shown = own.filter(
-            row => !(row.actorUri && actorUris.has(row.actorUri)) && !(row.actorDid && dids.has(row.actorDid))
-          );
+          const shown = own.filter(row => !isExcluded(exclusions, row.actorUri, row.actorDid));
           if (shown.length === 0) continue;
           const newest = shown.reduce((a, b) => (BigInt(b.id) > BigInt(a.id) ? b : a));
           await this.announce(
@@ -1126,15 +1123,13 @@ const NotificationsService = {
             this.logger.warn('[notifications] Mutes and blocks not read in full, no push', { account });
             continue;
           }
-          const actorUris = new Set(exclusions.actorUris);
-          const dids = new Set(exclusions.dids);
           const filters = await this.pushFiltersFor(account);
           // Posts the account wants in Stories only are not pushed (and not counted).
           const hidden = new Set(await this.hiddenKinds(account).catch(() => ['status' as NotificationKind]));
           const unread = await store.unreadCount(account, exclusions, [...hidden]).catch(() => null);
           for (const row of own) {
             if (hidden.has(row.kind)) continue;
-            if ((row.actorUri && actorUris.has(row.actorUri)) || (row.actorDid && dids.has(row.actorDid))) continue;
+            if (isExcluded(exclusions, row.actorUri, row.actorDid)) continue;
             const match = filters ? pushFilterMatch(row.excerpt, filters) : null;
             if (match === 'hide') continue;
             // A long post is kept only in part, so a filter could match the rest: with a hide filter it isn't
@@ -1546,13 +1541,16 @@ const NotificationsService = {
     ): Promise<Exclusions> {
       const cached = this.exclusionsCache.get(account);
       if (cached && Date.now() - cached.at < EXCLUSIONS_TTL_MS) return cached.value;
+      // Left out for everyone: accounts on servers blocked since they wrote.
+      const servers = await serverBlocks().suspendedServers();
+      const blockedServers = servers ? { servers, hosts: (await this.store?.blockedHosts(account, servers)) ?? [] } : {};
       let answer: ExclusionsAnswer;
       try {
         answer = await ctx.call<ExclusionsAnswer>('user-settings-api.notificationExclusions', { webId: account });
       } catch (error) {
         this.logger.warn('[notifications] Mutes and blocks unavailable, nothing left out', (error as Error).message);
         if (report) report.complete = false;
-        return { actorUris: [], dids: [] };
+        return { actorUris: [], dids: [], ...blockedServers };
       }
       // An entry Settings couldn't read: the list shows notifications anyway; push waits.
       if (report && answer?.complete === false) report.complete = false;
@@ -1588,7 +1586,7 @@ const NotificationsService = {
           else if (id.startsWith('did:')) dids.add(id);
         }
       }
-      const value = { actorUris: [...actorUris], dids: [...dids] };
+      const value = { actorUris: [...actorUris], dids: [...dids], ...blockedServers };
       // A list that failed is left out (as feeds do), and the next read tries it again.
       if (report && (!complete || failed)) report.complete = false;
       // With a list still unanswered the answer isn't kept: the next read has its members (kept by listMembers).

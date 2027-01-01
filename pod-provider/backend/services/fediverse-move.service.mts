@@ -27,6 +27,7 @@ import QueueService from 'moleculer-bull';
 import { ActivitiesHandlerMixin } from '@semapps/activitypub';
 import { assertSafeTarget, guardedAgent } from '../utils/oauth-http.mts';
 import { retryWithBackoff } from '../utils/backoff.mts';
+import { serverBlocks } from '../utils/server-blocks.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 import {
   AS_ALSO_KNOWN_AS,
@@ -1206,6 +1207,8 @@ export const FediverseMoveService = {
 
       const followsOld = await this.isFollowing(ctx, recipientUri, oldActor, dataset);
       if (!followsOld) return { status: 'not_following' };
+      // Nobody here can follow an account on a server this provider blocks: the old follow stays.
+      if (await serverBlocks().isSuspended(targetUri)) return { status: 'target_blocked', reason: 'server_blocked' };
 
       const blockState = await this.getBlockState(ctx, recipient, recipientUri, targetUri, dataset);
       if (blockState.blocked) {

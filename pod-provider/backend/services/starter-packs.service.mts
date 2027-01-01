@@ -3420,7 +3420,9 @@ export const StarterPacksService = {
       const url = this.domainUrlOf(actorUri);
       if (!url) return false;
       try {
-        return domains.has(new URL(url).hostname.toLowerCase());
+        // Each domain covers its subdomains, as the sidecar's own check does.
+        const labels = new URL(url).hostname.toLowerCase().split('.');
+        return labels.some((_, index) => domains.has(labels.slice(index).join('.')));
       } catch {
         return false;
       }

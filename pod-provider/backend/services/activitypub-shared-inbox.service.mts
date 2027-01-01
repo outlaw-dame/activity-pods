@@ -18,6 +18,7 @@ import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { describeSignature, idOf, localOwnerOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
 import { signatureKeyId } from '../middlewares/signer-key-cache.mts';
+import { serverBlocks } from '../utils/server-blocks.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -275,6 +276,21 @@ export const ActivityPubSharedInboxService = {
         const activityId = typeof activity.id === 'string' ? activity.id : null;
         if (activityId && !sameOrigin(activityId, senderUri)) {
           throw new MoleculerError("The activity id is not on its actor's server", 400, 'ID_ORIGIN_MISMATCH');
+        }
+
+        // What the sidecar takes in at its own /inbox passes its blocks, rules and listed words; this copy came here.
+        const verdict = await serverBlocks().screen(activity, senderUri);
+        if ('unavailable' in verdict) {
+          throw new MoleculerError('Service temporarily unavailable, try again later', 503, 'MODERATION_UNAVAILABLE');
+        }
+        if (!verdict.accepted) {
+          this.logger.info('[SharedInbox] Dropped an activity this provider does not take', {
+            activityId,
+            sender: senderUri,
+            by: verdict.by
+          });
+          ctx.meta.$statusCode = 202;
+          return { accepted: true, recipients: 0 };
         }
 
         return this.fanOut(ctx, activity, senderUri);

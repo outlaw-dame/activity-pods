@@ -21,7 +21,7 @@ type PgPool = PoolLike & { end: () => Promise<void> };
 
 const { ServiceBroker } = require('moleculer');
 const { classifyReceived, excerptOf, quotedUriOf } = require('../utils/notifications-classifier.mts');
-const { NotificationsStore, parseId } = require('../utils/notifications-store.mts');
+const { NotificationsStore, isExcluded, parseId } = require('../utils/notifications-store.mts');
 const { parseKinds, NotificationsService } = require('../services/notifications.service.mts');
 const {
   InternalBridgeCanonicalNotificationApiService
@@ -253,6 +253,35 @@ describePg('store (Postgres)', () => {
     const firstOnly = await store.grouped(ALICE, { limit: 1 });
     expect(firstOnly.groups).toHaveLength(1);
     expect(firstOnly.nextMaxId).not.toBeNull();
+  });
+
+  test('accounts on servers this provider blocks are left out of the list, the groups and the unread count', async () => {
+    const gone = [
+      'https://blocked.social/u/1',
+      'https://Sub.Blocked.social:443/u/2',
+      'https://a.b.c.blocked.social./u/3',
+      'https://shared.dev/u/4',
+      'https://fine.ours.social/u/5'
+    ];
+    const kept = ['https://notblocked.social/u/6', 'https://someone.shared.dev/u/7', 'https://fine.blocked.social/u/8', BOB];
+    for (const actorUri of [...gone, ...kept]) await store.insert(ALICE, [draft({ actorUri })]);
+    await store.insert(ALICE, [draft({ actorUri: null as never })]);
+    const servers = {
+      rejected: ['ours.social'],
+      suspended: [
+        { domain: 'other.social', exact: false },
+        { domain: 'blocked.social', exact: false },
+        { domain: 'shared.dev', exact: true }
+      ],
+      allowed: ['fine.blocked.social', 'fine.ours.social']
+    };
+    const exclude = { actorUris: [], dids: [], servers, hosts: await store.blockedHosts(ALICE, servers) };
+    // The check made here and the one made in SQL agree.
+    expect(gone.map(uri => isExcluded(exclude, uri, null))).toEqual(gone.map(() => true));
+    expect(kept.map(uri => isExcluded(exclude, uri, null))).toEqual(kept.map(() => false));
+    expect((await store.list(ALICE, { exclude })).items.map(item => item.account.uri).sort()).toEqual([...kept, null].sort());
+    expect((await store.grouped(ALICE, { limit: 10, exclude })).groups[0]).toMatchObject({ notifications_count: 5 });
+    expect(await store.unreadCount(ALICE, exclude)).toBe(5);
   });
 
   test('muted and blocked accounts are left out of the list, the groups, their counts and the unread count', async () => {

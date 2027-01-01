@@ -6,16 +6,15 @@ import {
   Button,
   CircularProgress,
   FormControl,
-  FormControlLabel,
   IconButton,
   MenuItem,
   Select,
   Stack,
-  Switch,
   TextField,
   Typography
 } from '@mui/material';
 import React, { useCallback, useEffect, useState } from 'react';
+import AdultContentSetting, { type AdultContentState } from './AdultContentSetting';
 import { dashboardApi } from './dashboardApi';
 
 // Label preferences, kept as Bluesky keeps them (contentLabelPref / adultContentPref) so Bluesky apps and
@@ -40,8 +39,7 @@ type LabelSettings = {
   labelers: Labeler[];
   labels: LabelPreference[];
   globalLabels: GlobalLabel[];
-  adultContentEnabled: boolean;
-};
+} & AdultContentState;
 
 const GLOBAL_LABEL_NAMES: Record<string, string> = {
   porn: 'Adult content (porn)',
@@ -150,22 +148,7 @@ const LabelPreferencesPanel = ({ refreshKey }: { refreshKey?: unknown }) => {
 
       {settings && (
         <>
-          <Box sx={{ p: 1.5, border: '1px solid', borderColor: 'divider', borderRadius: 1.5 }}>
-            <FormControlLabel
-              control={
-                <Switch
-                  checked={adultContentEnabled}
-                  onChange={e => save({ adultContentEnabled: e.target.checked })}
-                  disabled={saving}
-                />
-              }
-              label="Show adult content"
-            />
-            <Typography variant="body2" color="text.secondary">
-              Off by default. While it is off, adult content, sexually suggestive content and graphic media are always
-              hidden. Only you can turn this on, here on your Pod's Settings page: apps and Bluesky clients can't.
-            </Typography>
-          </Box>
+          <AdultContentSetting settings={settings} saving={saving} onSave={save} />
 
           <Box sx={{ p: 1.5, border: '1px solid', borderColor: 'divider', borderRadius: 1.5 }}>
             <Typography variant="subtitle2" gutterBottom>

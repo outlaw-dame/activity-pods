@@ -483,6 +483,8 @@ export const dashboardApi = {
   updateLabelPreferences: (data: {
     labels?: { labeler: string | null; label: string; visibility: 'ignore' | 'warn' | 'hide' | null }[];
     adultContentEnabled?: boolean;
+    /** YYYY-MM-DD; adult content needs one that makes the owner 18 or over. */
+    birthDate?: string;
   }) =>
     req('moderation/labels', {
       method: 'PUT',

@@ -80,6 +80,19 @@ import {
   sameLabelSnapshot,
   serializeLabelPreferences
 } from '../../lib/label-preferences.mts';
+import {
+  ADULT_CONTENT_UNDER_AGE,
+  BIRTH_DATE_CATEGORY,
+  BIRTH_DATE_CHANGED_RECENTLY,
+  BIRTH_DATE_OWNER_ONLY,
+  BIRTH_DATE_REQUIRED,
+  adultAgeOf,
+  birthDateChangeableAt,
+  parseBirthDate,
+  readBirthDate,
+  serializeBirthDate
+} from '../../lib/birth-date.mts';
+import type { BirthDateRecord } from '../../lib/birth-date.mts';
 import type { LabelKey, LabelPreferencesState, LabelPreferencesSync } from '../../lib/label-preferences.mts';
 import {
   ATPROTO_LIST_PROTOCOL,
@@ -256,7 +269,8 @@ const LABEL_REQUEST_FIELDS: ReadonlySet<string> = new Set([
   'labelers',
   'sensitiveMedia',
   'expandContentWarnings',
-  'adultContentEnabled'
+  'adultContentEnabled',
+  'birthDate'
 ]);
 // POD_LABEL_PREFERENCES_ATPROTO_SYNC=false stops writing the label preferences to the account's ATProto
 // preferences (Settings keeps them either way).
@@ -3715,7 +3729,9 @@ export const UserSettingsApiService = {
 
     async listAppModerationPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
-      return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'preferences') };
+      const preferences = await this.listByContainer(ctx, delegated.ownerWebId, 'preferences');
+      // The birth date is the owner's alone; apps read adultAge from /apps/moderation/labels.
+      return { data: preferences.filter(item => item?.category !== BIRTH_DATE_CATEGORY) };
     },
 
     async createAppModerationPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -3800,7 +3816,10 @@ export const UserSettingsApiService = {
       return { data: await this.describeLabelPreferences(ctx, owner) };
     },
 
-    /** PUT /moderation/labels: as PUT /apps/moderation/labels, and adultContentEnabled may change here. */
+    /**
+     * PUT /moderation/labels: as PUT /apps/moderation/labels, and adultContentEnabled and birthDate (YYYY-MM-DD) may
+     * change here. Adult content needs a birth date that makes the owner 18 or over, stored or in the same request.
+     */
     async updateOwnerLabelPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const owner = this.requireOwnerSession(ctx);
       return { data: await this.changeLabelPreferences(ctx, owner, ctx.params?.data || ctx.params || {}) };
@@ -5591,7 +5610,7 @@ export const UserSettingsApiService = {
       }
     },
 
-    /** An app may not change the label preferences entry through the generic preferences endpoints. */
+    /** An app may not change the label preferences or the birth date through the generic preferences endpoints. */
     assertNotLabelPreferences(this: UserSettingsApiServiceThis, category: unknown) {
       if (typeof category === 'string' && category.trim() === LABEL_PREFERENCES_CATEGORY) {
         throw new MoleculerError(
@@ -5599,6 +5618,9 @@ export const UserSettingsApiService = {
           403,
           'LABEL_PREFERENCES_ROUTE_ONLY'
         );
+      }
+      if (typeof category === 'string' && category.trim() === BIRTH_DATE_CATEGORY) {
+        throw new MoleculerError('Only the account owner gives a birth date', 403, BIRTH_DATE_OWNER_ONLY);
       }
     },
 
@@ -5638,8 +5660,10 @@ export const UserSettingsApiService = {
 
     /** The stored label preferences and the Mastodon-style sensitive-media settings, with their entries. */
     async readLabelPreferenceSettings(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
-      const preferences = await this.listByContainer(ctx, webId, 'preferences');
+      const unread = { count: 0 };
+      const preferences = await this.listByContainer(ctx, webId, 'preferences', { unread });
       const labels = pickPreference(preferences, LABEL_PREFERENCES_CATEGORY);
+      const birth = pickPreference(preferences, BIRTH_DATE_CATEGORY);
       const sensitive = pickPreference(preferences, SENSITIVE_MEDIA_CATEGORY);
       const expand = pickPreference(preferences, EXPAND_CW_CATEGORY);
       const sensitiveValue = sensitive.pref?.value;
@@ -5655,7 +5679,13 @@ export const UserSettingsApiService = {
             typeof sensitiveValue === 'string' && SENSITIVE_MEDIA_VALUES.has(sensitiveValue) ? sensitiveValue : 'warn',
           entry: sensitive.pref
         },
-        expandContentWarnings: { value: expandValue === true || expandValue === 'true', entry: expand.pref }
+        expandContentWarnings: { value: expandValue === true || expandValue === 'true', entry: expand.pref },
+        birth: {
+          record: readBirthDate(birth.pref?.value),
+          entry: birth.pref,
+          // An entry that couldn't be read may be this one: a date must not be written over it unseen.
+          unreadable: !birth.pref && unread.count > 0
+        }
       };
     },
 
@@ -5679,7 +5709,13 @@ export const UserSettingsApiService = {
           default: this.isDefaultBlueskyTrustSourceSafe(item)
         });
       }
-      const { state } = settings;
+      const { record } = settings.birth;
+      const adultAge = adultAgeOf(record);
+      // Adult content needs 18 or over. A setting turned on before the birth date was asked counts as off until then.
+      const state = {
+        ...settings.state,
+        adultContentEnabled: settings.state.adultContentEnabled && adultAge === 'over'
+      };
       return {
         labelers: [...labelers.values()],
         labels: state.labels,
@@ -5688,6 +5724,11 @@ export const UserSettingsApiService = {
         adultContentEnabled: state.adultContentEnabled,
         // Only the owner's own session, on the Pod's Settings page, may turn adult content on or off.
         adultContentChangeable: !access.clientId,
+        adultAge,
+        // The date itself only on the owner's own Settings page.
+        ...(access.clientId
+          ? {}
+          : { birthDate: record?.birthDate ?? null, birthDateChangeableAt: birthDateChangeableAt(record) }),
         sensitiveMedia: settings.sensitiveMedia.value,
         expandContentWarnings: settings.expandContentWarnings.value
       };
@@ -5708,6 +5749,12 @@ export const UserSettingsApiService = {
           );
         }
         if (typeof body.adultContentEnabled !== 'boolean') throw invalid('adultContentEnabled must be true or false');
+      }
+      if (body.birthDate !== undefined) {
+        if (access.clientId) {
+          throw new MoleculerError('Only the account owner gives a birth date', 403, BIRTH_DATE_OWNER_ONLY);
+        }
+        if (!parseBirthDate(body.birthDate)) throw invalid('birthDate must be a real date, as YYYY-MM-DD');
       }
       if (body.sensitiveMedia !== undefined && !SENSITIVE_MEDIA_VALUES.has(body.sensitiveMedia as string)) {
         throw invalid('sensitiveMedia must be hide, warn or off');
@@ -5742,6 +5789,45 @@ export const UserSettingsApiService = {
       return { body, add, remove };
     },
 
+    /**
+     * The birth date a request leaves in place (the one it gives, else the stored one), or a refusal: a date given
+     * less than 48 hours ago can't be changed yet, and adult content needs a date that makes the owner 18 or over.
+     */
+    checkBirthDateChange(
+      this: UserSettingsApiServiceThis,
+      birth: { record: BirthDateRecord | null; unreadable: boolean },
+      body: JsonObject
+    ): BirthDateRecord | null {
+      let { record } = birth;
+      if (typeof body.birthDate === 'string' && body.birthDate !== record?.birthDate) {
+        if (birth.unreadable) {
+          throw new MoleculerError('Your settings could not be read just now', 503, 'SETTINGS_UNREADABLE');
+        }
+        const changeableAt = birthDateChangeableAt(record);
+        if (changeableAt) {
+          throw new MoleculerError(
+            'The birth date was changed less than 48 hours ago',
+            409,
+            BIRTH_DATE_CHANGED_RECENTLY,
+            {
+              changeableAt
+            }
+          );
+        }
+        record = { birthDate: body.birthDate, givenAt: new Date().toISOString() };
+      }
+      if (body.adultContentEnabled === true) {
+        const adultAge = adultAgeOf(record);
+        if (adultAge === 'unknown') {
+          throw new MoleculerError('Adult content needs your birth date first', 403, BIRTH_DATE_REQUIRED);
+        }
+        if (adultAge === 'under' && typeof body.birthDate !== 'string') {
+          throw new MoleculerError('Adult content is only for people aged 18 or over', 403, ADULT_CONTENT_UNDER_AGE);
+        }
+      }
+      return record;
+    },
+
     /** Apply a checked change request; answers as describeLabelPreferences. */
     async changeLabelPreferences(
       this: UserSettingsApiServiceThis,
@@ -5753,6 +5839,9 @@ export const UserSettingsApiService = {
       const webId = access.ownerWebId;
       await this.withLabelPreferenceLock(webId, async () => {
         const settings = await this.readLabelPreferenceSettings(ctx, webId);
+        const birthDate = this.checkBirthDateChange(settings.birth, body);
+        // Under 18 turns adult content off for good, not only while the date stands.
+        const adultWanted = birthDate && adultAgeOf(birthDate) === 'under' ? false : body.adultContentEnabled;
         let state = settings.state;
         let sync = settings.sync;
         // The push replaces the account's whole contentLabelPref collection, so it is built on what the ATProto side
@@ -5762,7 +5851,7 @@ export const UserSettingsApiService = {
         let upstream: HostedAtprotoPreferencesRead = { status: 'skipped' };
         let reconciled = false;
         let refusedAdultEnable = false;
-        if (body.labels !== undefined || typeof body.adultContentEnabled === 'boolean') {
+        if (body.labels !== undefined || typeof adultWanted === 'boolean') {
           upstream = await this.readHostedAtprotoPreferences(ctx, webId);
           if (upstream.status === 'read') {
             const merged = reconcileAtprotoLabelPreferences(state, upstream.preferences, sync);
@@ -5780,9 +5869,19 @@ export const UserSettingsApiService = {
           state = result.state;
           changedLabels = result.changedKeys;
         }
-        if (typeof body.adultContentEnabled === 'boolean' && body.adultContentEnabled !== state.adultContentEnabled) {
-          state = { ...state, adultContentEnabled: body.adultContentEnabled };
+        if (typeof adultWanted === 'boolean' && adultWanted !== state.adultContentEnabled) {
+          state = { ...state, adultContentEnabled: adultWanted };
           adultChanged = true;
+        }
+        // Kept before adult content can go on, so the setting is never on without the date it rests on.
+        if (birthDate && birthDate.birthDate !== settings.birth.record?.birthDate) {
+          await this.saveSimplePreference(
+            ctx,
+            webId,
+            BIRTH_DATE_CATEGORY,
+            serializeBirthDate(birthDate.birthDate),
+            settings.birth.entry
+          );
         }
         const localChange = changedLabels.length > 0 || adultChanged;
         // Kept as pending, with what it touched, until the ATProto preferences have it: a failed push is retried by

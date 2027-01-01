@@ -131,7 +131,7 @@ function setUp({ most = 5, signup }: { most?: number; signup?: (params: any) => 
     settings: { pgUrl: 'x', most },
     store,
     broker: { call: (name: string, params: any) => call(name, params) },
-    schema: null,
+    tables: null,
     logger: { info() {}, warn() {}, error() {} },
     ...LoginIdentitiesService.methods
   };

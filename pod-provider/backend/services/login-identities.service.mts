@@ -71,7 +71,7 @@ interface IdentitiesThis {
   broker: { call: IdentitiesContext['call'] };
   logger: Record<'info' | 'warn' | 'error', (message: string, data?: object) => void>;
   store: LoginIdentitiesStore | null;
-  schema: Promise<void> | null;
+  tables: Promise<void> | null;
   ready(): Promise<LoginIdentitiesStore>;
   mainSession(ctx: IdentitiesContext, recent?: boolean): Promise<Session>;
   liveAccount(ctx: IdentitiesContext, webId: string): Promise<Account | null>;
@@ -101,7 +101,7 @@ export const LoginIdentitiesService = {
 
   created(this: IdentitiesThis) {
     this.store = null;
-    this.schema = null;
+    this.tables = null;
   },
 
   async started(this: IdentitiesThis) {
@@ -389,11 +389,11 @@ export const LoginIdentitiesService = {
     async ready(this: IdentitiesThis) {
       const { store } = this;
       if (!store) throw new MoleculerError('Several identities are not available here', 503, 'IDENTITIES_OFF');
-      this.schema ??= store.ensureSchema().catch(error => {
-        this.schema = null;
+      this.tables ??= store.ensureSchema().catch(error => {
+        this.tables = null;
         throw error;
       });
-      await this.schema;
+      await this.tables;
       return store;
     },
 

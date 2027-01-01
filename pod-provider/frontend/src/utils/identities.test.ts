@@ -11,7 +11,7 @@ const identity = (username: string, main = false) => ({
   main,
   ownSignIn: main
 });
-const fetchMock = jest.fn<(url: string, init: RequestInit) => Promise<unknown>>();
+const fetchMock = jest.fn<Promise<unknown>, [string, RequestInit]>();
 const answer = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
 const assign = jest.fn();
 const { location } = window;
@@ -24,7 +24,9 @@ beforeEach(() => {
   (global as any).fetch = fetchMock;
   Object.defineProperty(window, 'location', { configurable: true, value: { assign } });
 });
-afterEach(() => Object.defineProperty(window, 'location', { configurable: true, value: location }));
+afterEach(() => {
+  Object.defineProperty(window, 'location', { configurable: true, value: location });
+});
 
 describe('switching identities', () => {
   it('keeps the main session beside the other one, and lets it go on the way back', async () => {

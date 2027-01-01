@@ -54,6 +54,7 @@ async function startWorker(node: string, wrap = false) {
   mount('services/activitypub-delivery-reconciler.service.mts', 'services/activitypub-delivery-reconciler.service.mts');
   mount('scripts/run-moleculer-fabric.js', 'scripts/run-moleculer-fabric.js');
   mount('config/moleculer-fabric.js', 'config/moleculer-fabric.js');
+  mount('moleculer.config.js', 'moleculer.config.js');
   const diagnosticDirectory = node === 'prior' ? join(temp, 'prior-reports') : null;
   if (diagnosticDirectory) {
     mkdirSync(diagnosticDirectory, { mode: 0o777 });
@@ -105,6 +106,12 @@ const result = async (node: string) => {
   await wait(`${node} result`, async () => Boolean(await valkey('GET', nodeKey(node, 'result'))));
   return expectJSON(node, 'result');
 };
+function rootStopInvocations(log: string) {
+  const observations = [...log.matchAll(/RECON_PROOF_ROOT_STOP (\d+) sameTask=(true|false)/g)];
+  assert(observations.every(match => match[2] === 'true'), 'actual broker stop returned different promises');
+  return Math.max(0, ...observations.map(match => Number(match[1])));
+}
+
 async function stopWorker(container: string, node: string, releaseBarrierDuringStop = false) {
   const started = Date.now();
   await docker('kill', '--signal', 'TERM', container);
@@ -114,9 +121,17 @@ async function stopWorker(container: string, node: string, releaseBarrierDuringS
     const brokerPid = brokerPids.get(container);
     assert(brokerPid);
     // A second signal to the verified broker process while the first service
-    // stop is pending must enter the exact same coalesced stop promise.
+    // stop is pending must enter the same ROOT stop promise, not invoke the
+    // service again. Both original PM2 tree/launcher signals remain intact.
+    const priorLog = await docker('logs', container);
+    const beforeRootStops = rootStopInvocations(priorLog.stdout + priorLog.stderr);
+    assert(beforeRootStops >= 1);
     await docker('exec', container, 'kill', '-TERM', brokerPid);
-    await wait('simultaneous service stop invocation', async () => Number(await valkey('GET', nodeKey(node, 'reconciler-stop-invocations'))) >= 2, 1000);
+    await wait('another actual root stop invocation', async () => {
+      const log = await docker('logs', container);
+      return rootStopInvocations(log.stdout + log.stderr) > beforeRootStops;
+    }, 1000);
+    assert.equal(Number(await valkey('GET', nodeKey(node, 'reconciler-stop-invocations'))), 1);
     await unblock(node);
   }
   // Once the broker has actually stopped, inspect only the remaining launcher
@@ -155,10 +170,13 @@ async function stopWorker(container: string, node: string, releaseBarrierDuringS
   const reconcilerStopEntered = Boolean(await valkey('GET', nodeKey(node, 'reconciler-stop-entered')));
   const reconcilerDrained = Boolean(await valkey('GET', nodeKey(node, 'reconciler-stop-drained')));
   const reconcilerStopInvocations = Number(await valkey('GET', nodeKey(node, 'reconciler-stop-invocations')) || 0);
+  const brokerStopInvocations = rootStopInvocations(log.stdout + log.stderr);
+  assert(brokerStopInvocations >= 1, 'actual broker stop was not observed');
+  assert.equal(reconcilerStopInvocations, 1, 'actual service stopped more or less than once');
   assert.equal(state.Running, false);
   assert.equal(state.OOMKilled, false);
   assert.equal(Number(stdout.trim()), state.ExitCode);
-  return { elapsedMs, forced, brokerStopped, stopEntered, stopFinished, reconcilerStopEntered, reconcilerDrained, reconcilerStopInvocations, exitCode: state.ExitCode, activeReferencedHandles };
+  return { elapsedMs, forced, brokerStopped, stopEntered, stopFinished, reconcilerStopEntered, reconcilerDrained, reconcilerStopInvocations, brokerStopInvocations, exitCode: state.ExitCode, activeReferencedHandles };
 }
 
 async function expireDisposableLease(expected: string) {
@@ -273,7 +291,8 @@ async function main() {
   await authorizeRun('draining');
   const gracefulDrain = await stopWorker(draining, 'draining', true);
   assert(gracefulDrain.reconcilerDrained && gracefulDrain.brokerStopped && gracefulDrain.stopFinished);
-  assert(gracefulDrain.reconcilerStopInvocations >= 2, 'real simultaneous stops were not exercised');
+  assert(gracefulDrain.brokerStopInvocations >= 2, 'real simultaneous root stops were not exercised');
+  assert.equal(gracefulDrain.reconcilerStopInvocations, 1);
   assert(!(await lease()), 'drained run did not release its own lease');
   assert(!(await accountCursor()), 'shutdown advanced an interrupted checkpoint');
   assert.equal(await valkey('SCARD', key('handoff-ids')), '0');

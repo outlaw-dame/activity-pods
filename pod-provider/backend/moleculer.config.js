@@ -88,7 +88,12 @@ const { assertUsableInternalTokens } = require('./lib/internal-bearer-token.mts'
 // .env files are loaded, so it covers them too.
 assertUsableInternalTokens({ production: false });
 const errorHandler = require('./config/errorHandler');
-const { GROUP_POD_CELL, MODE_DISTRIBUTED, createMoleculerFabricConfig } = require('./config/moleculer-fabric');
+const {
+  GROUP_POD_CELL,
+  MODE_DISTRIBUTED,
+  createMoleculerFabricConfig,
+  coalesceMoleculerBrokerLifecycle
+} = require('./config/moleculer-fabric');
 
 Error.stackTraceLimit = Infinity;
 
@@ -344,6 +349,8 @@ if (rootEntryEvidence) middlewares.push(rootEntryEvidence);
 
 /** @type {import('moleculer').BrokerOptions} */
 module.exports = {
+  // The created hook runs before Moleculer installs its process close handlers.
+  created: coalesceMoleculerBrokerLifecycle,
   nodeID: fabric.nodeID,
   namespace: fabric.namespace,
   heartbeatInterval: fabric.heartbeatInterval,

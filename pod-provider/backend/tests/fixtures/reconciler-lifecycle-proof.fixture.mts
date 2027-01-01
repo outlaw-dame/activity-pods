@@ -81,7 +81,22 @@ const stub = (name: string) => ({ name });
 const controller = {
   name: 'reconciler-lifecycle-control',
   dependencies: ['activitypub-delivery-reconciler'],
-  async started(this: { broker: { call: (action: string, params: object, opts: object) => Promise<unknown> } }) {
+  async started(this: { broker: { call: (action: string, params: object, opts: object) => Promise<unknown>; stop: () => Promise<unknown> } }) {
+    // Observe every actual root stop invocation without changing its result.
+    // The broker's production lifecycle hook must return the same task for
+    // overlapping signals, while service stopped is invoked exactly once.
+    const nativeStop = this.broker.stop.bind(this.broker);
+    let observedRootTask: Promise<unknown> | null = null;
+    let rootInvocations = 0;
+    this.broker.stop = () => {
+      const task = nativeStop();
+      rootInvocations += 1;
+      const sameTask = !observedRootTask || observedRootTask === task;
+      process.stdout.write(`RECON_PROOF_ROOT_STOP ${rootInvocations} sameTask=${sameTask}\n`);
+      if (!sameTask) throw new Error('actual broker stop did not coalesce overlapping root invocations');
+      observedRootTask = task;
+      return task;
+    };
     await control.connect();
     await control.set(nodeKey('ready'), '1');
     timer = setInterval(() => {

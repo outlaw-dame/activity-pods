@@ -8,6 +8,9 @@ on:
       - 'pod-provider/backend/middlewares/adsp-action-locality.mts'
       - 'pod-provider/backend/p1-fixtures/services/locality-probe.service.js'
       - 'pod-provider/backend/scripts/proof-adsp-p1-prefer-local.js'
+      - 'pod-provider/backend/scripts/proof-adsp-ontology-registry.mts'
+      - 'pod-provider/backend/services/core/ontologies.mts'
+      - 'pod-provider/backend/services/core/ontologies-registry.mts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
@@ -29,6 +32,8 @@ jobs:
   duplicate-cell-prefer-local:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      ADSP_ONTOLOGY_STORE_PASSWORD: 'adsp-ontology-proof-${{ github.run_id }}'
 
     services:
       redis:
@@ -67,6 +72,37 @@ jobs:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379
         run: node scripts/proof-adsp-p1-prefer-local.js
 
+      - name: Start disposable configured registry store
+        run: |
+          set -euo pipefail
+          docker run --detach --name "adsp-ontology-proof-$GITHUB_RUN_ID" \
+            --publish 127.0.0.1:3042:3030 --env ADMIN_PASSWORD="$ADSP_ONTOLOGY_STORE_PASSWORD" \
+            semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+          for attempt in $(seq 1 120); do
+            if curl -fsS --max-time 2 -u "admin:$ADSP_ONTOLOGY_STORE_PASSWORD" 'http://127.0.0.1:3042/$/datasets' >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Qualify actual configured ontology registry on separate store
+        working-directory: pod-provider/backend
+        env:
+          NODE_ENV: test
+          ADSP_ONTOLOGY_REGISTRY_DISPOSABLE: confirmed
+          SEMAPPS_HOME_URL: 'http://localhost:3000/'
+          SEMAPPS_AVAILABLE_LOCALES: en
+          SEMAPPS_DEFAULT_LOCALE: en
+          SEMAPPS_AUTH_RESERVED_USER_NAMES: admin
+          SEMAPPS_SPARQL_ENDPOINT: 'http://127.0.0.1:3042/'
+          SEMAPPS_AUTH_ACCOUNTS_DATASET: adsp-ontology-proof-alt
+          SEMAPPS_JENA_USER: admin
+          SEMAPPS_JENA_PASSWORD: ${{ env.ADSP_ONTOLOGY_STORE_PASSWORD }}
+        run: node scripts/proof-adsp-ontology-registry.mts
+
+      - name: Remove disposable registry store
+        if: always()
+        run: docker rm -f "adsp-ontology-proof-$GITHUB_RUN_ID" || true
+
   production-pod-cell-locality:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -94,8 +130,8 @@ jobs:
       - name: Prepare isolated evidence directory
         run: |
           set -euo pipefail
-          rm -rf measurements/adsp-p1
-          mkdir -p measurements/adsp-p1
+          rm -rf measurements/adsp-p1 measurements/adsp-p1-diagnostics
+          mkdir -p measurements/adsp-p1 measurements/adsp-p1-diagnostics
           rm -f measurements/apdm-p8-10.jsonl
 
       - name: Build ActivityPods backend image
@@ -150,8 +186,17 @@ jobs:
         run: |
           set -euo pipefail
           rm -f measurements/adsp-p1/pod-cell-locality.json measurements/apdm-p8-10.jsonl
+          # Diagnostic support only in this disposable measured container.
+          # Raw reports are written outside the evidence artifact and never
+          # printed. No PM2 setting, workload or request policy changes.
+          cat > "$RUNNER_TEMP/adsp-p1-node-diagnostics.yml" <<'YAML'
+          services:
+            backend:
+              environment:
+                NODE_OPTIONS: '--report-on-signal --report-signal=SIGUSR2 --report-directory=/app/backend/measurements/adsp-p1-diagnostics --report-exclude-env --report-exclude-network'
+          YAML
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml \
-            up -d --force-recreate --no-deps backend
+            -f "$RUNNER_TEMP/adsp-p1-node-diagnostics.yml" up -d --force-recreate --no-deps backend
           ready=false
           for attempt in $(seq 1 120); do
             if curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1; then ready=true; break; fi
@@ -173,13 +218,113 @@ jobs:
       - name: Gracefully stop backend and flush locality telemetry
         run: |
           set -euo pipefail
-          docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml stop -t 30 backend
+          compose=(docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml)
+          cid="$("${compose[@]}" ps -q backend)"
+          test -n "$cid"
+          test "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$cid")" = backend
+          process_tree="$(docker exec "$cid" ps -o pid,ppid,args)"
+          launcher_pid="$(printf '%s\n' "$process_tree" | awk '/[n]ode .*run-moleculer-fabric\.js/ {print $1}')"
+          broker_pid="$(printf '%s\n' "$process_tree" | awk '/[n]ode .*moleculer-runner\.js/ {print $1}')"
+          [[ "$launcher_pid" =~ ^[1-9][0-9]*$ && "$broker_pid" =~ ^[1-9][0-9]*$ && "$launcher_pid" != "$broker_pid" ]]
+          shutdown_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+          shutdown_epoch_ms="$(date +%s%3N)"
+          diagnostic_requested_ms=0
+          "${compose[@]}" stop -t 30 backend &
+          compose_stop_pid=$!
+          # The normal workload/PM2 grace are unchanged. If the actual broker
+          # says Good bye while its process tree remains, observe the remaining
+          # handles only in this isolated container. No signal targets PID1,
+          # a different service, or a process with a mismatched command line.
+          for attempt in $(seq 1 40); do
+            if ! kill -0 "$compose_stop_pid" 2>/dev/null; then break; fi
+            partial="$(docker logs --since "$shutdown_started" "$cid" 2>&1 || true)"
+            if grep -Fq 'ServiceBroker is stopped. Good bye.' <<< "$partial"; then
+              diagnostic_requested_ms="$(date +%s%3N)"
+              docker exec "$cid" sh -c '
+                for pair in "$@"; do
+                  pid=${pair%%:*}; expected=${pair#*:}
+                  if [ -r "/proc/$pid/cmdline" ] && tr "\000" " " < "/proc/$pid/cmdline" | grep -Fq "$expected"; then
+                    kill -USR2 "$pid" 2>/dev/null || true
+                  fi
+                done
+              ' sh "$launcher_pid:run-moleculer-fabric.js" "$broker_pid:moleculer-runner.js" >/dev/null 2>&1 || true
+              break
+            fi
+            sleep 0.05
+          done
+          wait "$compose_stop_pid"
+          "${compose[@]}" logs --no-color --since "$shutdown_started" backend > "$RUNNER_TEMP/adsp-p1-shutdown.log"
+          "${compose[@]}" logs --no-color backend > "$RUNNER_TEMP/adsp-p1-complete.log"
+          SHUTDOWN_LOG="$RUNNER_TEMP/adsp-p1-shutdown.log" COMPLETE_LOG="$RUNNER_TEMP/adsp-p1-complete.log" \
+            LAUNCHER_PID="$launcher_pid" BROKER_PID="$broker_pid" SHUTDOWN_EPOCH_MS="$shutdown_epoch_ms" \
+            DIAGNOSTIC_REQUESTED_MS="$diagnostic_requested_ms" node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const assert = require('node:assert/strict');
+          const log = fs.readFileSync(process.env.SHUTDOWN_LOG, 'utf8');
+          const completeLog = fs.readFileSync(process.env.COMPLETE_LOG, 'utf8');
+          const services = [...log.matchAll(/Service '([^']+)' stopped\./g)].map(match => match[1]);
+          const serviceCounts = new Map();
+          for (const name of services) serviceCounts.set(name, (serviceCounts.get(name) || 0) + 1);
+          const duplicateStops = [...serviceCounts].filter(([, count]) => count > 1).map(([name]) => name);
+          const brokerStops = (log.match(/ServiceBroker is stopped\. Good bye\./g) || []).length;
+          const ontologyRegistryStarted = (completeLog.match(/Service 'ontologies\.registry' started\./g) || []).length;
+          const ontologyRegistryStopped = serviceCounts.get('ontologies.registry') || 0;
+          const shutdownErrors = {
+            duplicateStopFailure: /Unable to stop all services|Cannot read properties of null \(reading 'disconnect'\)/.test(log),
+            cacherCloseFailure: /ERROR\s+CACHER:|write EPIPE/.test(log),
+            closedConnection: /Connection is closed\./.test(log),
+            forcedProcessExit: /sending SIGKILL|Process with pid .* could not be killed|via signal \[SIGKILL\]/.test(log)
+          };
+          // Reports are disposable, outside the artifact, and never printed.
+          // Keep only the observed role and active referenced handle type/fd,
+          // with relative timing; no command lines, arguments, env or endpoints.
+          const reportDir = 'measurements/adsp-p1-diagnostics';
+          const reports = [];
+          let incompleteReports = 0;
+          for (const name of fs.readdirSync(reportDir).filter(name => name.endsWith('.json'))) {
+            let report;
+            try {
+              report = JSON.parse(fs.readFileSync(path.join(reportDir, name), 'utf8'));
+            } catch {
+              incompleteReports += 1;
+              continue;
+            }
+            assert(!report.environmentVariables || Object.keys(report.environmentVariables).length === 0, 'diagnostic environment was not excluded');
+            const pid = String(report.header?.processId);
+            const role = pid === process.env.LAUNCHER_PID ? 'launcher' : pid === process.env.BROKER_PID ? 'broker' : null;
+            assert(role, 'unexpected diagnostic process role');
+            const timestamp = Number(report.header?.dumpEventTimeStamp);
+            const handles = (report.libuv || [])
+              .filter(handle => handle.is_active && handle.is_referenced)
+              .map(handle => ({ type: handle.type, ...(Number.isInteger(handle.fd) ? { fd: handle.fd } : {}) }));
+            reports.push({ role, elapsedSinceShutdownMs: Number.isFinite(timestamp) ? timestamp - Number(process.env.SHUTDOWN_EPOCH_MS) : null, activeReferencedHandles: handles });
+          }
+          const diagnosticRequestedMs = Number(process.env.DIAGNOSTIC_REQUESTED_MS);
+          const postBrokerDiagnostic = {
+            instrumented: true,
+            requestedAfterBrokerStopped: diagnosticRequestedMs > 0,
+            requestedElapsedMs: diagnosticRequestedMs > 0 ? diagnosticRequestedMs - Number(process.env.SHUTDOWN_EPOCH_MS) : null,
+            incompleteReports, reports
+          };
+          const evidence = {
+            servicesStopped: services.length, uniqueServicesStopped: serviceCounts.size, duplicateStops,
+            brokerStops, ontologyRegistryStarted, ontologyRegistryStopped, shutdownErrors, postBrokerDiagnostic
+          };
+          fs.writeFileSync('measurements/adsp-p1/shutdown-lifecycle.json', JSON.stringify(evidence, null, 2));
+          console.log(JSON.stringify(evidence, null, 2));
+          assert(services.length > 0, 'no actual service stop records');
+          assert.equal(brokerStops, 1, 'actual broker stop must finish exactly once');
+          assert.equal(ontologyRegistryStarted, 1, 'one authoritative registry must start');
+          assert.equal(ontologyRegistryStopped, 1, 'one authoritative registry must stop');
+          assert.deepEqual(duplicateStops, [], 'duplicate service stop callbacks during real workload shutdown');
+          assert(Object.values(shutdownErrors).every(value => !value), 'actual broker graceful stop had close/force errors');
+          NODE
           for attempt in $(seq 1 30); do
             if [ -s measurements/adsp-p1/pod-cell-locality.json ]; then break; fi
             sleep 1
           done
           test -s measurements/adsp-p1/pod-cell-locality.json
-
       - name: Validate production Pod cell stayed local
         run: |
           set -euo pipefail
@@ -223,4 +368,4 @@ jobs:
         if: always()
         run: |
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml down -v || true
-          sudo rm -rf data/fuseki_test data/redis_test
+          sudo rm -rf data/fuseki_test data/redis_test measurements/adsp-p1-diagnostics

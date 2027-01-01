@@ -23,6 +23,11 @@ function resolveMoleculerRunner() {
   return runner;
 }
 
+/** Release only the supervisor IPC reference when no broker child remains. */
+function disconnectCompletedSupervisorChannel(supervisor = process) {
+  if (supervisor.connected && typeof supervisor.disconnect === 'function') supervisor.disconnect();
+}
+
 function childExitCode(code, signal) {
   if (signal) {
     const signalNumber = os.constants.signals[signal];
@@ -136,6 +141,9 @@ function run() {
   child.on('error', error => {
     console.error('Failed to start Moleculer fabric runner', error);
     process.exitCode = 1;
+    // A spawn failure with no PID is terminal. A failed signal/other error
+    // on an existing child must not disconnect the supervisor prematurely.
+    if (child.pid === undefined) disconnectCompletedSupervisorChannel();
   });
 
   child.on('exit', (code, signal) => {
@@ -144,6 +152,10 @@ function run() {
     // a listener exists, which can leave a launcher alive after its broker
     // child has died. Preserve conventional shell exit status instead.
     process.exitCode = childExitCode(code, signal);
+    // PM2's child IPC pipe can remain referenced after the broker has exited.
+    // Close it only now, allowing natural event-loop exit with the status
+    // above. Never force process.exit or disconnect an active broker child.
+    disconnectCompletedSupervisorChannel();
   });
 
   return child;
@@ -151,4 +163,4 @@ function run() {
 
 if (require.main === module) run();
 
-module.exports = { childExitCode, createFabricChildEnvironment, resolveFabricEnvironment, resolveMoleculerRunner, run };
+module.exports = { childExitCode, createFabricChildEnvironment, disconnectCompletedSupervisorChannel, resolveFabricEnvironment, resolveMoleculerRunner, run };

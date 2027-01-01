@@ -13,6 +13,7 @@ const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped
 const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const { RemoteFetchRouterMiddleware } = require('./middlewares/remote-fetch-router.mts');
+const { ServerBlocksMiddleware } = require('./middlewares/server-blocks.mts');
 const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
 const { UndoOwnershipMiddleware } = require('./middlewares/undo-ownership.mts');
 const { HashtagNormalizationMiddleware } = require('./middlewares/hashtag-normalization.mts');
@@ -251,6 +252,9 @@ function createPodCellMiddlewares() {
     LdpWritePermissionsMiddleware(),
     // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
     RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // The servers this provider blocks and its listed words, for what doesn't pass through the sidecar: direct
+    // deliveries, follows, recipients, reads. Outside the router above. Off switch: POD_SERVER_BLOCKS=false.
+    ServerBlocksMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
     // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
     BlockEnforcementMiddleware(),

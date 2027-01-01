@@ -13,6 +13,7 @@
  *
  * Every query is keyed by account and served by an index; nothing scans another account's rows.
  */
+import { hostOf } from './domain-blocks.mts';
 import type { NotificationDraft, NotificationKind, NotificationRemoval } from './notifications-classifier.mts';
 
 /** The parts of a pg Pool / PoolClient this store uses (so tests can pass a real or a fake one). */
@@ -105,6 +106,17 @@ export interface ListOptions {
 export interface Exclusions {
   actorUris: string[];
   dids: string[];
+  /** Servers this provider blocks, subdomains included. */
+  domains?: string[];
+}
+
+/** Whether a notification's actor is one left out. */
+export function isExcluded(exclude: Exclusions, actorUri: string | null | undefined, did: string | null | undefined): boolean {
+  if (did && exclude.dids.includes(did)) return true;
+  if (!actorUri) return false;
+  if (exclude.actorUris.includes(actorUri)) return true;
+  const host = exclude.domains?.length ? hostOf(actorUri) : null;
+  return Boolean(host) && exclude.domains!.some(domain => host === domain || host!.endsWith(`.${domain}`));
 }
 
 /** SQL that leaves out the excluded actors, its parameters pushed onto `values`; '' when there are none. */
@@ -117,6 +129,14 @@ function exclusionSql(exclude: Exclusions | undefined, values: unknown[]): strin
   if (exclude && exclude.dids.length > 0) {
     values.push(exclude.dids);
     clauses.push(`(actor_did IS NULL OR NOT (actor_did = ANY($${values.length}::text[])))`);
+  }
+  if (exclude?.domains && exclude.domains.length > 0) {
+    values.push(exclude.domains);
+    const host = `lower(split_part(split_part(actor_uri, '/', 3), ':', 1))`;
+    clauses.push(
+      `(actor_uri IS NULL OR NOT EXISTS (SELECT 1 FROM unnest($${values.length}::text[]) AS blocked(domain)` +
+        ` WHERE ${host} = blocked.domain OR right(${host}, length(blocked.domain) + 1) = '.' || blocked.domain))`
+    );
   }
   return clauses.join(' AND ');
 }

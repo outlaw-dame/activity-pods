@@ -255,6 +255,17 @@ describePg('store (Postgres)', () => {
     expect(firstOnly.nextMaxId).not.toBeNull();
   });
 
+  test('accounts on servers this provider blocks are left out of the list, the groups and the unread count', async () => {
+    for (const actorUri of ['https://blocked.social/u/1', 'https://Sub.Blocked.social:443/u/2', 'https://notblocked.social/u/3', BOB]) {
+      await store.insert(ALICE, [draft({ actorUri })]);
+    }
+    await store.insert(ALICE, [draft({ actorUri: null as never })]);
+    const exclude = { actorUris: [], dids: [], domains: ['other.social', 'blocked.social'] };
+    expect((await store.list(ALICE, { exclude })).items).toHaveLength(3);
+    expect((await store.grouped(ALICE, { limit: 10, exclude })).groups[0]).toMatchObject({ notifications_count: 3 });
+    expect(await store.unreadCount(ALICE, exclude)).toBe(3);
+  });
+
   test('muted and blocked accounts are left out of the list, the groups, their counts and the unread count', async () => {
     const MUTED = `${BOB}muted`;
     const MUTED_DID = 'did:plc:mutedmutedmuted';

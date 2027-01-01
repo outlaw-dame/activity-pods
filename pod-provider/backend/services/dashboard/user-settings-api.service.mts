@@ -3697,9 +3697,8 @@ export const UserSettingsApiService = {
 
       let body: JsonObject;
       try {
-        if (await serverBlocks().isSuspended(url)) throw new Error('this provider blocks that server');
         const accept = 'application/activity+json, application/ld+json;q=0.9, application/json;q=0.8';
-        body = ((await fetchPublicJson(url, accept)) ?? {}) as JsonObject;
+        body = ((await fetchPublicJson(url, accept, to => serverBlocks().isSuspended(to))) ?? {}) as JsonObject;
       } catch (err) {
         throw new MoleculerError(`Preview fetch failed: ${(err as Error).message}`, 502);
       }

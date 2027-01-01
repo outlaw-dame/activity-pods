@@ -12,9 +12,10 @@ describe('the settings preview', () => {
   let server: Server;
   let asked = 0;
   beforeAll(async () => {
-    server = http.createServer((_: unknown, response: import('node:http').ServerResponse) => {
+    server = http.createServer((request: { url?: string }, response: import('node:http').ServerResponse) => {
       asked += 1;
-      response.setHeader('content-type', 'application/json');
+      if (request.url === '/moved') response.writeHead(302, { location: 'https://blocked.social/list' });
+      else response.setHeader('content-type', 'application/json');
       response.end('{"name":"internal"}');
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -35,9 +36,18 @@ describe('the settings preview', () => {
       'http://user:pass@example.com/',
       'file:///etc/passwd'
     ]) {
-      await expect(fetchPublicJson(url, 'application/json')).rejects.toThrow('not a public address');
+      await expect(fetchPublicJson(url, 'application/json', async () => false)).rejects.toThrow('not a public address');
     }
     expect(asked).toBe(0);
+  });
+
+  it('checks again where an address leads to', async () => {
+    const { port } = server.address() as AddressInfo;
+    process.env.ALLOW_PRIVATE_PREVIEW_FETCHES = '1';
+    const refuses = jest.fn(async (url: string) => url.startsWith('https://blocked.social/'));
+    await expect(fetchPublicJson(`http://127.0.0.1:${port}/moved`, 'application/json', refuses)).rejects.toThrow('this provider blocks that server');
+    expect(await fetchPublicJson(`http://127.0.0.1:${port}/`, 'application/json', refuses)).toEqual({ name: 'internal' });
+    delete process.env.ALLOW_PRIVATE_PREVIEW_FETCHES;
   });
 
   it('reads nothing from a server this provider blocks', async () => {

@@ -38,6 +38,7 @@ const { AuthService: authService } = requireWithStubs(path.join(__dirname, '../s
   'url-join': require('url-join'),
   moleculer: require('moleculer'),
   '@semapps/auth': require('@semapps/auth'),
+  '../../lib/birth-date.mts': require('../lib/birth-date.mts'),
   '../../utils/credential-fence.mts': require('../utils/credential-fence.mts'),
   '../../utils/account-signup-rollback-policy.mts': require('../utils/account-signup-rollback-policy.mts'),
   '../../utils/jwt-key-dir.mts': require('../utils/jwt-key-dir.mts'),
@@ -184,7 +185,7 @@ function signupHarness({ redis, table, accountLeft = async () => false }) {
   };
   async function signup(params, { gate } = {}) {
     const ctx = {
-      params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123', ...params },
+      params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123', birthDate: '1990-05-17', ...params },
       meta: {},
       async call(action, callParams) {
         calls.push([action, callParams]);
@@ -193,6 +194,8 @@ function signupHarness({ redis, table, accountLeft = async () => false }) {
             return Object.hasOwn(table, callParams.code) ? table[callParams.code] : null;
           case 'user-settings-api.recordInvitationUse':
             return { recorded: true };
+          case 'user-settings-api.keepSignupBirthDate':
+            return { kept: true };
           case 'username-moderation.assertSafe':
             if (gate) await gate;
             return {};
@@ -466,10 +469,36 @@ test('outside hosted staging an invitation is not required, and a given code is 
       assert.equal((await signup(params)).error, undefined);
     }
     assert.equal(redis.evals, 0);
-    assert.ok(calls.every(([action]) => !action.startsWith('user-settings-api.')));
+    assert.ok(calls.every(([action]) => action !== 'user-settings-api.resolveInvitationForSignup' && action !== 'user-settings-api.recordInvitationUse'));
     assert.ok(calls.filter(([action]) => action === 'auth.account.create')
       .every(([, params]) => !Object.hasOwn(params, 'invitationCode')));
   }
+});
+
+test('hosted staging: a signup needs the birth date of someone 13 or over, before its invitation is used', async () => {
+  hostedProvider();
+  const redis = new ScriptRedis();
+  const { signup, calls, logs } = signupHarness({ redis, table: { [CODE]: invitation() } });
+  const now = new Date();
+  const born = (years, days = 0) => new Date(Date.UTC(now.getUTCFullYear() - years, now.getUTCMonth(), now.getUTCDate() + days)).toISOString().slice(0, 10);
+  for (const birthDate of [undefined, '', '2001-02-30', 'yesterday', born(-1), 19900517]) {
+    assert.equal((await signup({ invitationCode: CODE, birthDate })).error.type, 'SIGNUP_BIRTH_DATE_REQUIRED');
+  }
+  assert.equal((await signup({ invitationCode: CODE, birthDate: born(13, 1) })).error.type, 'SIGNUP_UNDER_AGE');
+  assert.deepEqual([calls.length, redis.evals], [0, 0]);
+  const birthDate = born(14);
+  assert.equal((await signup({ invitationCode: CODE, birthDate })).error, undefined);
+  const withDate = calls.filter(([, params]) => JSON.stringify(params ?? {}).includes(birthDate));
+  assert.deepEqual(withDate, [['user-settings-api.keepSignupBirthDate', { webId: 'https://paper-provider-staging.up.railway.app/alice', birthDate }]]);
+  assert.ok(logs.every(line => !line.includes(birthDate)));
+});
+
+test('outside production a birth date is optional, but someone under 13 is still refused', async () => {
+  setEnv({ NODE_ENV: 'test' });
+  const { signup, calls } = signupHarness({ redis: new ScriptRedis(), table: {} });
+  assert.equal((await signup({ birthDate: undefined })).error, undefined);
+  assert.ok(calls.every(([action]) => action !== 'user-settings-api.keepSignupBirthDate'));
+  assert.equal((await signup({ birthDate: `${new Date().getUTCFullYear() - 5}-01-01` })).error.type, 'SIGNUP_UNDER_AGE');
 });
 
 test('NodeInfo tells the signup form when an invitation is required', async () => {
@@ -486,13 +515,14 @@ test('NodeInfo tells the signup form when an invitation is required', async () =
   let answer = await schema();
   assert.equal(answer.openRegistrations, true);
   assert.equal(answer.metadata.invitationRequired, true);
+  assert.equal(answer.metadata.birthDateRequired, true);
   assert.equal(answer.metadata.frontend_url, 'https://paper-frontend-staging.up.railway.app/');
   setEnv({ NODE_ENV: 'production' });
   answer = await schema();
   assert.deepEqual([answer.openRegistrations, answer.metadata.invitationRequired], [false, false]);
   setEnv({ NODE_ENV: 'test' });
   answer = await schema();
-  assert.deepEqual([answer.openRegistrations, answer.metadata.invitationRequired], [true, false]);
+  assert.deepEqual([answer.openRegistrations, answer.metadata.invitationRequired, answer.metadata.birthDateRequired], [true, false, false]);
 });
 
 test('the dashboard store answers an invitation by its code without ever returning the code', async () => {

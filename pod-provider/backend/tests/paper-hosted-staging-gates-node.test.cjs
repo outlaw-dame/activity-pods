@@ -164,7 +164,7 @@ const LOCKED = 'ATPROTO_PDS_REPOSITORY_NOT_READY';
 async function authSignup(params = { invitationCode: 'a'.repeat(40) }) {
   const calls = [];
   const ctx = {
-    params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123', ...params },
+    params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123', birthDate: '1990-05-17', ...params },
     meta: {},
     async call(action) { calls.push(action); throw Object.assign(new Error('stop'), { type: 'TEST_STOP' }); },
     emit() { calls.push('emit'); }

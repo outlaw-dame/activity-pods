@@ -3,6 +3,7 @@ import path from 'path';
 import urlJoin from 'url-join';
 import moleculer from 'moleculer';
 import { AuthLocalService } from '@semapps/auth';
+import { signupBirthDate } from '../../lib/birth-date.mts';
 import { raiseCredentialFence } from '../../utils/credential-fence.mts';
 import { mustPreserveFailedSignup } from '../../utils/account-signup-rollback-policy.mts';
 import { resolveJwtKeyDir } from '../../utils/jwt-key-dir.mts';
@@ -56,6 +57,7 @@ interface SignupParams {
   accountCoordinatorAdmission?: CoordinatorAdmission;
   invitationCode?: unknown;
   moveInTicket?: unknown;
+  birthDate?: unknown;
   [key: string]: unknown;
 }
 /** How far a signup got: the username of the account it created, once there is one. */
@@ -266,6 +268,17 @@ async function signupWithTicket(this: AuthThis, ctx: AuthContext, ticket: unknow
   }
 }
 
+/**
+ * Keeps the birth date of a new account in its own Settings. Not awaited, like the other entries a new account gets: the
+ * account exists already, and without the date adult content stays off until the Settings page is given one.
+ */
+function keepBirthDate(service: AuthThis, ctx: AuthContext, webId: unknown, birthDate: string | null) {
+  if (!birthDate || typeof webId !== 'string') return;
+  void ctx
+    .call('user-settings-api.keepSignupBirthDate', { webId, birthDate }, { meta: { webId: null, dataset: null } })
+    .catch(() => service.logger.warn(`[Auth] The birth date given at signup was not stored for ${webId}`));
+}
+
 export const AuthService = {
   mixins: [AuthLocalService],
   dependencies: ['dataset-provisioning', 'activitypub-provisioning', 'atproto-provisioning'],
@@ -394,9 +407,16 @@ export const AuthService = {
       // counted once the account exists (or is kept for reconciliation), and
       // freed when the signup leaves no account behind.
       // The same goes for the ticket of an account that moves in.
-      const { invitationCode, moveInTicket, ...signupParams } = (ctx.params || {}) as SignupParams;
+      const { invitationCode, moveInTicket, birthDate: givenBirthDate, ...signupParams } = (ctx.params || {}) as SignupParams;
       ctx.params = signupParams;
-      if (!signupInvitationRequired()) return signupWithTicket.call(this, ctx, moveInTicket);
+      // Nor is the birth date: it goes to the owner's Settings alone (lib/birth-date.mts). Checked before an invitation
+      // is reserved. Required wherever an invitation is, so development and test signups work without one.
+      const birthDate = signupBirthDate(givenBirthDate, signupInvitationRequired());
+      if (!signupInvitationRequired()) {
+        const created = await signupWithTicket.call(this, ctx, moveInTicket);
+        keepBirthDate(this, ctx, created.webId, birthDate);
+        return created;
+      }
       const redeemer = createInvitationRedeemer({
         redis: this.invitationRedis || providerInvitationRedis,
         lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code }) as ReturnType<InvitationLookup>,
@@ -415,6 +435,7 @@ export const AuthService = {
         throw error;
       }
       await settleInvitation(this, ctx, redeemer, reservation, true);
+      keepBirthDate(this, ctx, result.webId, birthDate);
       return result;
     },
 

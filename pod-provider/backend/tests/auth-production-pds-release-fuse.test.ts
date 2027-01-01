@@ -31,7 +31,8 @@ describe('production new-account signed-PDS release fuse', () => {
   const params = {
     username: 'new-account',
     email: 'new-account@example.invalid',
-    password: 'DisposableOnlyPassword123'
+    password: 'DisposableOnlyPassword123',
+    birthDate: '1990-05-17'
   };
 
   test.each(['true', 'false', undefined])(

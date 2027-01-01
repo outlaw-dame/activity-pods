@@ -43,6 +43,7 @@ function loadSignup() {
 const SPECIFIERS = [
   '../../config/config.js',
   '../../config/transport.js',
+  '../../lib/birth-date.mts',
   '../../utils/account-signup-rollback-policy.mts',
   '../../utils/credential-fence.mts',
   '../../utils/jwt-key-dir.mts',

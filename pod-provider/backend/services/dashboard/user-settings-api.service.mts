@@ -2598,6 +2598,24 @@ export const UserSettingsApiService = {
       return { seeded };
     },
 
+    /**
+     * Keeps the birth date someone signed up with (lib/birth-date.mts). Never over a date that is there, or may be.
+     *
+     * Internal: called after signup, never from the API.
+     */
+    async keepSignupBirthDate(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = typeof ctx.params?.webId === 'string' ? ctx.params.webId : '';
+      const birthDate = parseBirthDate(ctx.params?.birthDate);
+      if (!webId || !birthDate) throw new MoleculerError('webId and birthDate are required', 400, 'VALIDATION_ERROR');
+      return this.withLabelPreferenceLock(webId, async () => {
+        const unread = { count: 0 };
+        const preferences = await this.listByContainer(ctx, webId, 'preferences', { unread });
+        if (unread.count > 0 || pickPreference(preferences, BIRTH_DATE_CATEGORY).pref) return { kept: false };
+        await this.saveSimplePreference(ctx, webId, BIRTH_DATE_CATEGORY, serializeBirthDate(birthDate), null);
+        return { kept: true };
+      });
+    },
+
     async providerDefaultModerationSourceStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);

@@ -850,6 +850,21 @@ describe('label preferences: the routes', () => {
     expect((await read()).data).toMatchObject({ adultContentEnabled: true, adultAge: 'over' });
   });
 
+  test('the date given at sign-up is kept once, never over another, and no route reaches it', async () => {
+    const service = createService();
+    const keep = (birthDate: string) =>
+      actions.keepSignupBirthDate.call(service, createCtx({ app: false, params: { webId: OWNER, birthDate } }));
+    await expect(keep('1990-05-17')).resolves.toEqual({ kept: true });
+    expect(storedBirth(service).birthDate).toBe('1990-05-17');
+    await expect(keep('1980-01-01')).resolves.toEqual({ kept: false });
+    expect(storedBirth(service).birthDate).toBe('1990-05-17');
+    const source = require('fs').readFileSync(
+      require('path').join(__dirname, '../services/dashboard/user-settings-api.service.mts'),
+      'utf8'
+    );
+    expect(source).not.toMatch(/'[A-Z]+ [^']*':\s*'user-settings-api\.keepSignupBirthDate'/);
+  });
+
   test('an app never reads or writes the birth date', async () => {
     const service = createService();
     giveBirthDate(service);

@@ -27,7 +27,7 @@ type Params = Record<string, unknown>;
 
 function sidecar({ lists = LISTS as unknown, screen = { accepted: true } as unknown, screenStatus = 200 } = {}) {
   const state = { down: false, now: 1_000_000, lists };
-  const asked: Array<{ path: string; body: unknown }> = [];
+  const asked: { path: string; body: unknown }[] = [];
   const logger = { warn: jest.fn(), error: jest.fn() };
   const fetchImpl = jest.fn(async (url: string, init: RequestInit) => {
     if (state.down) throw new Error('connect ECONNREFUSED');
@@ -132,6 +132,17 @@ describe('an activity delivered straight to a Pod', () => {
     expect(await run('activitypub.inbox.post', delivery(LIMITED).params, { meta: delivery(LIMITED).meta }).result).toBe('went on');
   });
 
+  it('the blocks are asked for again within seconds until there is a first answer', async () => {
+    const { blocks, state } = sidecar();
+    state.down = true;
+    expect(await blocks.isSuspended(BLOCKED)).toBe(false);
+    state.down = false;
+    expect(await blocks.isSuspended(BLOCKED)).toBe(false);
+    state.now += 5_000;
+    expect(await blocks.isSuspended(BLOCKED)).toBe(true);
+    expect(await blocks.suspendedServers()).toMatchObject({ allowed: ['fine.parent.social', 'threads.net'] });
+  });
+
   it('is sent again later when nobody can say', async () => {
     const { state } = sidecar();
     state.down = true;
@@ -152,7 +163,7 @@ describe('an activity delivered straight to a Pod', () => {
       [{ ...meta, webId: 'anon' }, true],
       [{ webId: OPEN }, true],
       [meta, false]
-    ] as Array<[Params, boolean]>) {
+    ] as [Params, boolean][]) {
       expect(await run('activitypub.inbox.post', params, { meta: other, digest }).result).toBe('went on');
     }
     expect(await run('activitypub.inbox.post', { ...params, actor: ALICE }, { meta: { ...meta, webId: ALICE } }).result).toBe('went on');
@@ -187,6 +198,10 @@ describe('everything else between a Pod and another server', () => {
     const fromBlocked = signed(BLOCKED);
     expect(await fromBlocked.result).toEqual({ isValid: false });
     expect(fromBlocked.next).not.toHaveBeenCalled();
+    // A header with two keys: the one it was verified with counts.
+    const next = jest.fn(async () => ({ isValid: true, actorUri: BLOCKED })) as never;
+    const headers = { signature: `keyId="${OPEN}#main-key",keyId="${BLOCKED}#main-key",signature="x"` };
+    expect(await run('signature.verifyHttpSignature', { headers }, { next }).result).toEqual({ isValid: false });
     for (const uri of [OPEN, LIMITED, ALICE]) {
       expect(await run('signature.proxy.query', { url: uri }).result).toBe('went on');
       expect(await run('ldp.remote.getNetwork', { resourceUri: uri }).result).toBe('went on');
@@ -195,7 +210,8 @@ describe('everything else between a Pod and another server', () => {
   });
 
   it('notifications from a server blocked since are left out', () => {
-    const exclude = { actorUris: [OPEN], dids: ['did:plc:x'], domains: ['blocked.social'] };
+    const servers = { rejected: [], suspended: [{ domain: 'blocked.social', exact: false }], allowed: [] };
+    const exclude = { actorUris: [OPEN], dids: ['did:plc:x'], servers };
     expect(isExcluded(exclude, BLOCKED, null)).toBe(true);
     expect(isExcluded(exclude, 'https://sub.blocked.social/u', null)).toBe(true);
     expect(isExcluded(exclude, OPEN, null)).toBe(true);

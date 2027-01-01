@@ -1542,8 +1542,8 @@ const NotificationsService = {
       const cached = this.exclusionsCache.get(account);
       if (cached && Date.now() - cached.at < EXCLUSIONS_TTL_MS) return cached.value;
       // Left out for everyone: accounts on servers blocked since they wrote.
-      const domains = await serverBlocks().suspendedDomains();
-      const blockedServers = domains.length > 0 ? { domains } : {};
+      const servers = await serverBlocks().suspendedServers();
+      const blockedServers = servers ? { servers, hosts: (await this.store?.blockedHosts(account, servers)) ?? [] } : {};
       let answer: ExclusionsAnswer;
       try {
         answer = await ctx.call<ExclusionsAnswer>('user-settings-api.notificationExclusions', { webId: account });

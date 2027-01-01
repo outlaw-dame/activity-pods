@@ -36,6 +36,8 @@ interface Logger {
 }
 
 const REFRESH_MS = 60_000;
+/** Until the first answer, when nothing is known yet. */
+const FIRST_RETRY_MS = 5_000;
 const READ_TIMEOUT_MS = 5_000;
 /** A word with more than one meaning is judged by a model, which the sidecar gives up to 20 seconds. */
 const SCREEN_TIMEOUT_MS = 25_000;
@@ -56,20 +58,21 @@ function suffixesOf(host: string): string[] {
   return labels.slice(0, -1).map((_, index) => labels.slice(index).join('.'));
 }
 
-export function standingOf(host: string, blocks: BlocksAnswer): ServerStanding {
+/** What a check made elsewhere (in SQL) needs to tell who is on a blocked server, as standingOf does here. */
+export type SuspendedServers = Pick<BlocksAnswer, 'rejected' | 'suspended' | 'allowed'>;
+
+export function standingOf(host: string, blocks: SuspendedServers & { limited?: ListedServer[] }): ServerStanding {
   const suffixes = new Set(suffixesOf(host));
   // This server's own rules come before the allow list, which only corrects the block lists.
   if (blocks.rejected.some(domain => suffixes.has(domain))) return 'suspended';
   if (blocks.allowed.some(domain => suffixes.has(domain))) return null;
   const covers = ({ domain, exact }: ListedServer) => (exact ? domain === host : suffixes.has(domain));
   if (blocks.suspended.some(covers)) return 'suspended';
-  return blocks.limited.some(covers) ? 'limited' : null;
+  return blocks.limited?.some(covers) ? 'limited' : null;
 }
 
 export class ServerBlocks {
   private blocks: BlocksAnswer | null = null;
-  /** As the sidecar lists them for callers that match subdomains too. */
-  private domains: string[] = [];
   private readAt = Number.NEGATIVE_INFINITY;
   private reading: Promise<void> | null = null;
   private saidAt = Number.NEGATIVE_INFINITY;
@@ -114,7 +117,6 @@ export class ServerBlocks {
     if (!response.ok) throw new Error(`sidecar answered ${response.status}`);
     const body = (await response.json()) as { domains?: unknown; servers?: Record<string, unknown> };
     if (!Array.isArray(body?.domains)) throw new Error('sidecar answered without a list');
-    this.domains = strings(body.domains);
     this.blocks = body.servers
       ? {
           rejected: strings(body.servers.rejected),
@@ -123,13 +125,13 @@ export class ServerBlocks {
           allowed: strings(body.servers.allowed)
         }
       : // A sidecar from before it told them apart.
-        { rejected: this.domains, suspended: [], limited: [], allowed: [] };
+        { rejected: strings(body.domains), suspended: [], limited: [], allowed: [] };
     this.standings.clear();
   }
 
-  /** Reads the blocks when they are a minute old. Waits only for the first answer. */
+  /** Reads the blocks when they are a minute old, or after a few seconds while there has been no answer yet. Waits only for the first answer. */
   private async fresh(): Promise<void> {
-    if (this.now() - this.readAt >= REFRESH_MS && !this.reading) {
+    if (this.now() - this.readAt >= (this.blocks ? REFRESH_MS : FIRST_RETRY_MS) && !this.reading) {
       this.reading = this.read()
         .catch(error =>
           this.say('[server-blocks] The servers this provider blocks could not be read', {
@@ -163,11 +165,13 @@ export class ServerBlocks {
     return (await this.standing(uri)) === 'suspended';
   }
 
-  /** The blocked domains, subdomains included, for a check made elsewhere (in SQL). */
-  async suspendedDomains(): Promise<string[]> {
-    if (!this.enabled) return [];
+  /** The blocked servers for a check made elsewhere; null when there are none. */
+  async suspendedServers(): Promise<SuspendedServers | null> {
+    if (!this.enabled) return null;
     await this.fresh();
-    return this.domains;
+    if (!this.blocks || this.blocks.rejected.length + this.blocks.suspended.length === 0) return null;
+    const { rejected, suspended, allowed } = this.blocks;
+    return { rejected, suspended, allowed };
   }
 
   /** Whether an activity another server delivered here itself may come in; who sent it is already verified. */

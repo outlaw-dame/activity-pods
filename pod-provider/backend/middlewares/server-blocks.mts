@@ -3,7 +3,8 @@
  * sidecar in between:
  *
  *   activitypub.inbox.post                an activity delivered straight to a Pod's inbox gets the sidecar's check.
- *                                         Refused: answered 202, as the sidecar does, so the sender learns nothing.
+ *                                         Refused: answered 202, as the sidecar does, so the sender learns nothing
+ *                                         (one from a blocked server got a 401 before, for its signature).
  *                                         Nobody to ask: 503, so it is sent again. What the sidecar passes on, and
  *                                         what the shared inbox took in, is checked already.
  *   signature.verifyHttpSignature         a request signed by a blocked server isn't valid; its key isn't fetched.
@@ -36,7 +37,8 @@ const typesOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : [
 
 function wrapInboxPost(next: ActionHandler, ownOrigin: string | null): ActionHandler {
   return async ctx => {
-    const { collectionUri: _inbox, ...activity } = ctx.params || {};
+    const activity: JsonRecord = { ...ctx.params };
+    delete activity.collectionUri;
     const actorUri = idOf(activity.actor);
     // inbox.post itself refuses an activity whose sender isn't its actor.
     if (ctx.meta?.skipSignatureValidation || !actorUri || actorUri !== ctx.meta?.webId || originOf(actorUri) === ownOrigin) {
@@ -108,8 +110,12 @@ export const ServerBlocksMiddleware = ({ baseUrl }: { baseUrl?: string } = {}) =
         case 'activitypub.activity.getRecipients':
           return wrapGetRecipients(next);
         case 'signature.verifyHttpSignature':
-          return async ctx =>
-            (await serverBlocks().isSuspended(signatureKeyId(ctx.params?.headers))) ? { isValid: false } : next(ctx);
+          return async ctx => {
+            if (await serverBlocks().isSuspended(signatureKeyId(ctx.params?.headers))) return { isValid: false };
+            // A header can name two keys: whoever the signature turned out to be from counts.
+            const verified = (await next(ctx)) as { actorUri?: unknown } | undefined;
+            return (await serverBlocks().isSuspended(verified?.actorUri)) ? { isValid: false } : verified;
+          };
         case 'signature.proxy.query':
           return async ctx =>
             (await serverBlocks().isSuspended(ctx.params?.url))

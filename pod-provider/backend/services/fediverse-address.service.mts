@@ -25,6 +25,7 @@ import { ownAddressProblem, parseAcct } from '../lib/fediverse-own-address.mts';
 import type { AddressProblem } from '../lib/fediverse-own-address.mts';
 import { FediverseAddressesStore } from '../utils/fediverse-addresses-store.mts';
 import type { PoolLike } from '../utils/notifications-store.mts';
+import { mailboxOf } from '../utils/login-of-identity.mts';
 import { mailLanguage, pickTranslation } from '../utils/mail-language.mts';
 import { fediverseAddressLostMail } from '../utils/mail-texts.mts';
 import { verifyOwnerSession } from '../utils/owner-session.mts';
@@ -283,7 +284,8 @@ export const FediverseAddressService = {
       if (!account?.username || account.deletedAt) {
         throw new MoleculerError('No local account', 404, 'ACCOUNT_NOT_FOUND');
       }
-      return { webId, username: account.username, ...(account.email ? { email: account.email } : {}) };
+      const { to } = await mailboxOf(ctx, webId, account);
+      return { webId, username: account.username, ...(to ? { email: to } : {}) };
     },
 
     problem(this: AddressServiceThis, username: string, domain: string, webId: string) {

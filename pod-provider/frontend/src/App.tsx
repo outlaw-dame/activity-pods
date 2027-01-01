@@ -47,6 +47,7 @@ import PrivateProfilePage from './pages/SettingsPage/ProfilesPage/PrivateProfile
 import ModerationPage from './pages/SettingsPage/ModerationPage';
 import ModerationListsPage from './pages/SettingsPage/ModerationListsPage';
 import AccountMovePage from './pages/SettingsPage/AccountMovePage';
+import IdentitiesPage from './pages/SettingsPage/IdentitiesPage';
 import DomainPage from './pages/SettingsPage/DomainPage';
 import IdentityPage from './pages/SettingsPage/IdentityPage';
 import MastodonImportPage from './pages/SettingsPage/MastodonImportPage';
@@ -147,6 +148,7 @@ const App = () => {
               <Route path="delete" element={<SettingsDeletePage />} />
               <Route path="move" element={<AccountMovePage />} />
               <Route path="domain" element={<DomainPage />} />
+              <Route path="identities" element={<IdentitiesPage />} />
               <Route path="identity" element={<IdentityPage />} />
               <Route path="import" element={<MastodonImportPage />} />
               <Route path="moderation" element={<ModerationListsPage />} />

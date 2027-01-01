@@ -2616,6 +2616,23 @@ export const UserSettingsApiService = {
       });
     },
 
+    /**
+     * Another Pod of the same person (services/login-identities.service.mts) starts with the birth date they gave. Only
+     * auth.signupIdentity calls it; the date is not answered.
+     */
+    copySignupBirthDate: {
+      visibility: 'public',
+      params: { from: 'string', to: 'string' },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+        const { from, to } = ctx.params as { from: string; to: string };
+        const preferences = await this.listByContainer(ctx, from, 'preferences', { unread: { count: 0 } });
+        const record = readBirthDate(pickPreference(preferences, BIRTH_DATE_CATEGORY).pref?.value);
+        return record
+          ? ctx.call('user-settings-api.keepSignupBirthDate', { webId: to, birthDate: record.birthDate })
+          : { kept: false };
+      }
+    },
+
     async providerDefaultModerationSourceStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);

@@ -329,6 +329,8 @@ export default {
       export: 'Exporter les données',
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
+      identities: 'Vos identités',
+      identities_description: 'Plusieurs identités avec une seule connexion',
       own_domain: 'Votre propre domaine',
       own_domain_description: 'Utiliser un domaine à vous sur Bluesky et dans le fédivers',
       atproto_identity: 'Identité ATProto',
@@ -571,6 +573,59 @@ export default {
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
       profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}'
+    },
+    identities: {
+      title: 'Vos identités',
+      intro:
+        "Gardez plusieurs identités, par exemple une pour vos proches et une pour le travail, et passez de l'une à l'autre avec une seule connexion. Chacune est un Pod à part, avec ses abonné·es, ses publications et ses applications.",
+      privacy:
+        "Personne d'autre n'apprend qu'elles sont à la même personne. Le fournisseur de ce serveur peut le voir.",
+      unavailable: 'Ce serveur garde une identité par connexion.',
+      from_main:
+        "Cette identité s'ouvre avec la principale. Connectez-vous à votre identité principale pour en ajouter ou en modifier d'autres.",
+      shared_sign_in:
+        "Cette identité n'a ni e-mail ni mot de passe à elle : elle s'ouvre avec ceux de votre identité principale. C'est là qu'ils se changent.",
+      is_main: 'Identité principale : son e-mail et son mot de passe ouvrent les autres',
+      has_own: 'A aussi sa propre connexion',
+      opens_with_main: "S'ouvre avec votre identité principale",
+      on_screen: 'Utilisée en ce moment',
+      switch: 'Passer à elle',
+      give_own: 'Lui donner sa propre connexion',
+      give_own_help:
+        "@%{name} aura son propre e-mail et son propre mot de passe, et quittera cette liste. Les applications qui l'utilisent vous demanderont de vous reconnecter.",
+      take_off: 'La retirer de la liste',
+      take_off_help: "@%{name} reste telle quelle et ne s'ouvre qu'avec son propre e-mail et son propre mot de passe.",
+      add: 'Ajouter une identité',
+      add_help: 'Choisissez un nom. Elle aura un nouveau Pod vide sur ce serveur.',
+      bring: 'Apporter un Pod que vous avez',
+      bring_help: 'Connectez-vous-y une fois. Il garde aussi son e-mail et son mot de passe.',
+      name: 'Nom',
+      name_or_email: 'Son nom ou son e-mail',
+      email: 'Son adresse e-mail',
+      password: 'Son mot de passe',
+      confirm: 'Confirmer',
+      making: 'Création du Pod. Cela prend quelques secondes.',
+      added: '@%{name} est prête. Passez à elle pour compléter son profil.',
+      brought: "@%{name} s'ouvre maintenant aussi avec cette connexion.",
+      separated: "@%{name} n'a plus que sa propre connexion.",
+      no_room: 'Sur ce serveur, une connexion peut ouvrir %{count} identités.',
+      which_for_app: "Quelle identité l'application doit-elle utiliser ?",
+      sign_in_again: 'Reconnectez-vous pour modifier vos identités.',
+      delete_others_first:
+        "D'autres identités s'ouvrent avec cette connexion. Donnez d'abord à chacune la sienne, ou supprimez-la.",
+      delete_failed: "Le Pod n'a pas pu être supprimé. Rien n'est perdu ; réessayez dans quelques minutes.",
+      refused: {
+        name_invalid: 'Utilisez 3 à 30 lettres minuscules, chiffres, points, tirets ou tirets bas.',
+        name_taken: 'Ce nom est déjà pris.',
+        full: "Il n'y a plus de place pour une autre identité.",
+        belongs: "Ce Pod appartient déjà à une connexion, ou en ouvre d'autres.",
+        not_proven: "Le nom ou le mot de passe n'est pas correct.",
+        email_invalid: 'Saisissez une adresse e-mail valide.',
+        email_taken: 'Cette adresse e-mail ne peut pas être utilisée.',
+        password_weak: 'Le mot de passe doit avoir au moins 8 caractères.',
+        too_often: "Trop d'essais pour aujourd'hui. Réessayez demain.",
+        failed: "Cela n'a pas marché. Réessayez dans quelques minutes."
+      }
     },
     own_domain: {
       title: 'Votre propre domaine',

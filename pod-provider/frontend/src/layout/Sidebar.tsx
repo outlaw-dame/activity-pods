@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useGetIdentity, useLogout, useTranslate } from 'react-admin';
+import { useGetIdentity, useLogout, useNotify, useTranslate } from 'react-admin';
 import { Link, useLocation } from 'react-router-dom';
 import { Avatar, Box, ButtonBase, Collapse, ListItemIcon, Menu, MenuItem, Typography } from '@mui/material';
 import PeopleAltIcon from '@mui/icons-material/PeopleAlt';
@@ -17,12 +17,15 @@ import LogoutIcon from '@mui/icons-material/Logout';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import UnfoldMoreIcon from '@mui/icons-material/UnfoldMore';
 import GroupAddIcon from '@mui/icons-material/GroupAdd';
+import SwitchAccountIcon from '@mui/icons-material/SwitchAccount';
 import SurfaceCard from './SurfaceCard';
 import Wordmark from './Wordmark';
 import ShareContactCard from '../common/cards/ShareContactCard';
 import useIsProvider from '../hooks/useIsProvider';
+import useIdentities from '../hooks/useIdentities';
 import useOwnedGroups from '../hooks/useOwnedGroups';
 import useRealmContext from '../hooks/useRealmContext';
+import { switchTo } from '../utils/identities';
 import { colors, radii } from '../config/tokens';
 import type { SvgIconComponent } from '@mui/icons-material';
 import type { SystemStyleObject } from '@mui/system';
@@ -116,12 +119,16 @@ const AccountRow = () => {
   const { data: identity } = useGetIdentity();
   const { data, isGroup } = useRealmContext();
   const groups = useOwnedGroups();
+  const identities = useIdentities();
+  const notify = useNotify();
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
   const close = () => setAnchorEl(null);
 
   if (!identity?.id) return null;
 
-  const canSwitch = groups.length > 0 || CONFIG.ENABLE_GROUPS || isGroup;
+  const others = identities?.main ? identities.identities.filter(one => one.webId !== identity.id) : [];
+  const canAdd = Boolean(identities?.main && identities.most > identities.identities.length);
+  const canSwitch = groups.length > 0 || others.length > 0 || canAdd || CONFIG.ENABLE_GROUPS || isGroup;
   const handle = (isGroup ? data?.webfingerId : String(identity.id).split('/').pop()) || '';
   const shortHandle = `@${handle.replace(/^@/, '').split('@')[0]}`;
 
@@ -178,6 +185,20 @@ const AccountRow = () => {
           </ListItemIcon>
           {identity.fullName}
         </MenuItem>
+        {others.map(other => (
+          <MenuItem
+            key={other.webId}
+            onClick={() => {
+              close();
+              switchTo(other).catch(() => notify('app.identities.refused.failed', { type: 'error' }));
+            }}
+          >
+            <ListItemIcon>
+              <Avatar sx={{ width: 24, height: 24, fontSize: 12 }}>{other.username[0]?.toUpperCase()}</Avatar>
+            </ListItemIcon>
+            @{other.username}
+          </MenuItem>
+        ))}
         {groups.map(group => (
           <MenuItem
             key={group.id}
@@ -193,6 +214,14 @@ const AccountRow = () => {
             {group['foaf:name']}
           </MenuItem>
         ))}
+        {(others.length > 0 || canAdd) && (
+          <MenuItem component={Link} to="/settings/identities" onClick={close}>
+            <ListItemIcon>
+              <SwitchAccountIcon />
+            </ListItemIcon>
+            {translate('app.setting.identities')}
+          </MenuItem>
+        )}
         {CONFIG.ENABLE_GROUPS && (
           <MenuItem component={Link} to="/groups/create" onClick={close}>
             <ListItemIcon>

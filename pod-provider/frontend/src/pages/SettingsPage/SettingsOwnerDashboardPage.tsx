@@ -15,6 +15,7 @@ import ContrastIcon from '@mui/icons-material/Contrast';
 import TranslateIcon from '@mui/icons-material/Translate';
 import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import AlternateEmailIcon from '@mui/icons-material/AlternateEmail';
+import SwitchAccountIcon from '@mui/icons-material/SwitchAccount';
 import AppsIcon from '@mui/icons-material/Apps';
 import FileCopyIcon from '@mui/icons-material/FileCopy';
 import ViewListIcon from '@mui/icons-material/ViewList';
@@ -95,6 +96,13 @@ const SettingsOwnerDashboardPage = () => {
             icon={<ContrastIcon />}
             label="app.setting.appearance"
             value={translate(`app.setting.appearance_${colorChoice}`)}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/identities')}
+            icon={<SwitchAccountIcon />}
+            label="app.setting.identities"
+            value={translate('app.setting.identities_description')}
+            actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem
             onClick={() => navigate('/settings/domain')}

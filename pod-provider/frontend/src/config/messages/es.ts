@@ -334,6 +334,8 @@ export default {
       export: 'Exportar todos mis datos',
       delete: 'Eliminar mi Pod',
       developer_mode: 'Modo de desarrollo',
+      identities: 'Tus identidades',
+      identities_description: 'Varias identidades con un solo inicio de sesión',
       own_domain: 'Tu propio dominio',
       own_domain_description: 'Usa un dominio tuyo en Bluesky y en el fediverso',
       atproto_identity: 'Identidad de ATProto',
@@ -568,6 +570,58 @@ export default {
       already_connected: 'Ya estás en contacto con la persona que te invitó.',
       export_failed: 'La exportación falló: %{error}',
       profile_metadata_verification_summary: '%{verified} de %{total} enlaces verificados'
+    },
+    identities: {
+      title: 'Tus identidades',
+      intro:
+        'Ten varias identidades, por ejemplo una para amistades y otra para el trabajo, y cambia entre ellas con un solo inicio de sesión. Cada una es un Pod propio, con sus seguidores, publicaciones y aplicaciones.',
+      privacy: 'No se le dice a nadie más que son de la misma persona. El proveedor de este servidor puede verlo.',
+      unavailable: 'Este servidor tiene una identidad por cada inicio de sesión.',
+      from_main:
+        'Esta identidad se abre con la principal. Inicia sesión en tu identidad principal para añadir o cambiar otras.',
+      shared_sign_in:
+        'Esta identidad no tiene correo ni contraseña propios: se abre con los de tu identidad principal. Cámbialos allí.',
+      is_main: 'Identidad principal: su correo y contraseña abren las demás',
+      has_own: 'También tiene su propio inicio de sesión',
+      opens_with_main: 'Se abre con tu identidad principal',
+      on_screen: 'En uso ahora',
+      switch: 'Cambiar a ella',
+      give_own: 'Darle su propio inicio de sesión',
+      give_own_help:
+        '@%{name} tendrá su propio correo y contraseña, y saldrá de esta lista. Las aplicaciones que la usan te pedirán iniciar sesión de nuevo.',
+      take_off: 'Quitarla de la lista',
+      take_off_help: '@%{name} se queda como está y solo se abre con su propio correo y contraseña.',
+      add: 'Añadir una identidad',
+      add_help: 'Elige un nombre. Tendrá un Pod nuevo y vacío en este servidor.',
+      bring: 'Traer un Pod que ya tienes',
+      bring_help: 'Inicia sesión en él una vez. También conserva su propio correo y contraseña.',
+      name: 'Nombre',
+      name_or_email: 'Su nombre o correo',
+      email: 'Su correo electrónico',
+      password: 'Su contraseña',
+      confirm: 'Confirmar',
+      making: 'Creando el Pod. Tarda unos segundos.',
+      added: '@%{name} está lista. Cambia a ella para completar su perfil.',
+      brought: '@%{name} también se abre ahora con este inicio de sesión.',
+      separated: '@%{name} ahora solo tiene su propio inicio de sesión.',
+      no_room: 'En este servidor, un inicio de sesión puede abrir %{count} identidades.',
+      which_for_app: '¿Qué identidad debe usar la aplicación?',
+      sign_in_again: 'Inicia sesión de nuevo para cambiar tus identidades.',
+      delete_others_first:
+        'Otras identidades se abren con este inicio de sesión. Primero da a cada una el suyo, o elimínala.',
+      delete_failed: 'No se pudo eliminar el Pod. No se ha perdido nada; inténtalo de nuevo en unos minutos.',
+      refused: {
+        name_invalid: 'Usa de 3 a 30 letras minúsculas, números, puntos, guiones o guiones bajos.',
+        name_taken: 'Este nombre ya está en uso.',
+        full: 'No hay sitio para otra identidad.',
+        belongs: 'Este Pod ya pertenece a un inicio de sesión, o abre otros.',
+        not_proven: 'El nombre o la contraseña no son correctos.',
+        email_invalid: 'Escribe un correo electrónico válido.',
+        email_taken: 'Este correo electrónico no se puede usar.',
+        password_weak: 'La contraseña necesita 8 caracteres o más.',
+        too_often: 'Demasiados intentos por hoy. Inténtalo de nuevo mañana.',
+        failed: 'No ha funcionado. Inténtalo de nuevo en unos minutos.'
+      }
     },
     own_domain: {
       title: 'Tu propio dominio',

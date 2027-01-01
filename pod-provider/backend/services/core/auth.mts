@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'path';
 import urlJoin from 'url-join';
@@ -6,6 +7,7 @@ import { AuthLocalService } from '@semapps/auth';
 import { signupBirthDate } from '../../lib/birth-date.mts';
 import { raiseCredentialFence } from '../../utils/credential-fence.mts';
 import { mustPreserveFailedSignup } from '../../utils/account-signup-rollback-policy.mts';
+import { podsOfSignIn } from '../../utils/login-of-identity.mts';
 import { resolveJwtKeyDir } from '../../utils/jwt-key-dir.mts';
 import { consumeCoordinatedSignup } from '../utils/atproto-account-coordinator-client.mts';
 import type { CoordinatorAdmission } from '../utils/atproto-account-coordinator-client.mts';
@@ -279,6 +281,36 @@ function keepBirthDate(service: AuthThis, ctx: AuthContext, webId: unknown, birt
     .catch(() => service.logger.warn(`[Auth] The birth date given at signup was not stored for ${webId}`));
 }
 
+/** Answers a signup once the Pod is complete. */
+async function afterSignup(this: AuthThis, ctx: AuthContext, res: { webId: string }) {
+  const forceCompleteSignupBootstrap = process.env.APODS_FORCE_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
+  const deferCompleteSignupBootstrap =
+    process.env.NODE_ENV !== 'production' && process.env.APODS_DEFER_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
+  if (process.env.NODE_ENV !== 'production' && !forceCompleteSignupBootstrap) return res;
+
+  // Deferral is structurally non-production and additionally requires the
+  // explicit forced-completeness mode. Production always executes the
+  // authoritative barrier in the request lifecycle even if a defer flag
+  // is accidentally present in its environment.
+  if (forceCompleteSignupBootstrap && deferCompleteSignupBootstrap) return res;
+
+  const allowIncompleteSignupBootstrap =
+    !forceCompleteSignupBootstrap &&
+    (process.env.SEMAPPS_ALLOW_INCOMPLETE_SIGNUP_BOOTSTRAP === 'true' || process.env.NODE_ENV !== 'production');
+
+  const bootstrapStarted = Date.now();
+  try {
+    await ctx.call('auth.awaitBootstrapComplete', { webId: res.webId });
+    if (process.env.SIGNUP_TIMING_LOG !== 'false' && typeof this.logger?.info === 'function')
+      this.logger.info(`[signup] timing podBootstrapBarrier=${Date.now() - bootstrapStarted}ms webId=${res.webId}`);
+  } catch (e) {
+    if (!allowIncompleteSignupBootstrap) throw e;
+    this.logger.warn(`[Auth] Continuing signup with incomplete local bootstrap for ${res.webId}: ${(e as Error).message}`);
+  }
+
+  return res;
+}
+
 export const AuthService = {
   mixins: [AuthLocalService],
   dependencies: ['dataset-provisioning', 'activitypub-provisioning', 'atproto-provisioning'],
@@ -351,13 +383,17 @@ export const AuthService = {
           // Fence first: a passkey or app password that a session from before the fence adds while this runs is
           // refused, even if it lands after the lists were read (utils/credential-fence.mts). App passwords go
           // before passkeys: removing them signs ATProto apps out, so it can still fail on the sidecar.
-          const removals = [
-            () => raiseCredentialFence((action, input) => ctx.call(action, input as Record<string, unknown>), webId, Date.now()),
-            () => ctx.call('app-passwords-api.removeAllForWebId', { webId }),
-            () => ctx.call('passkeys-api.removeAllForWebId', { webId })
+          // The same for the other Pods this sign-in opens (services/login-identities.service.mts).
+          const removalsFor = (pod: string) => [
+            () => raiseCredentialFence((action, input) => ctx.call(action, input as Record<string, unknown>), pod, Date.now()),
+            () => ctx.call('app-passwords-api.removeAllForWebId', { webId: pod }),
+            () => ctx.call('passkeys-api.removeAllForWebId', { webId: pod })
           ];
+          let removals: (() => Promise<unknown>)[] = [];
           try {
-            await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId });
+            const pods = await podsOfSignIn(ctx, webId);
+            removals = pods.flatMap(removalsFor);
+            for (const pod of pods) await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: pod });
             for (const remove of removals) await remove();
           } catch (_error) {
             throw new MoleculerError('Password reset is unavailable right now; ask for a new link in a few minutes',
@@ -437,6 +473,43 @@ export const AuthService = {
       await settleInvitation(this, ctx, redeemer, reservation, true);
       keepBirthDate(this, ctx, result.webId, birthDate);
       return result;
+    },
+
+    /**
+     * Another Pod for someone who has one here (services/login-identities.service.mts). It opens with the sign-in of
+     * `login`, so it has no email, and a password nobody knows. No invitation is used up: the server let this person in
+     * already, and the number of Pods for each sign-in is limited. When it fails, `data.accountLeft` says whether the
+     * Pod is there all the same (null: not known). No API route exposes this action.
+     */
+    signupIdentity: {
+      visibility: 'public',
+      params: { username: 'string', login: 'string', language: { type: 'string', optional: true } },
+      async handler(this: AuthThis, ctx: AuthContext) {
+        if (!providerSignupReleased()) {
+          throw new MoleculerError('New accounts are not open here', 503, 'ATPROTO_PDS_REPOSITORY_NOT_READY', { accountLeft: false });
+        }
+        const { username, login, language } = ctx.params as { username: string; login: string; language?: string };
+        ctx.params = {
+          username,
+          password: crypto.randomBytes(48).toString('base64url'),
+          ...(language ? { 'schema:knowsLanguage': language } : {})
+        };
+        const progress: SignupProgress = {};
+        let created: Awaited<ReturnType<typeof admittedSignup>>;
+        try {
+          created = await admittedSignup.call(this, ctx, progress);
+          // Here and not as a hook, so that a Pod that is slow to complete is known to be there.
+          await afterSignup.call(this, ctx, created);
+        } catch (error) {
+          const { message, code, type } = error as { message?: string; code?: number; type?: string };
+          throw new MoleculerError(message || 'The Pod could not be made', Number.isInteger(code) ? code! : 500,
+            type || 'ACCOUNT_CREATE_FAILED', { accountLeft: await failedSignupLeftAccount(ctx, error, progress) });
+        }
+        void ctx
+          .call('user-settings-api.copySignupBirthDate', { from: login, to: created.webId }, { meta: { webId: null, dataset: null } })
+          .catch(() => this.logger.warn(`[Auth] The birth date was not carried over to ${created.webId}`));
+        return { webId: created.webId };
+      }
     },
 
     /**
@@ -574,34 +647,7 @@ export const AuthService = {
   },
   hooks: {
     after: {
-      async signup(this: AuthThis, ctx: AuthContext, res: { webId: string }) {
-        const forceCompleteSignupBootstrap = process.env.APODS_FORCE_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
-        const deferCompleteSignupBootstrap =
-          process.env.NODE_ENV !== 'production' && process.env.APODS_DEFER_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
-        if (process.env.NODE_ENV !== 'production' && !forceCompleteSignupBootstrap) return res;
-
-        // Deferral is structurally non-production and additionally requires the
-        // explicit forced-completeness mode. Production always executes the
-        // authoritative barrier in the request lifecycle even if a defer flag
-        // is accidentally present in its environment.
-        if (forceCompleteSignupBootstrap && deferCompleteSignupBootstrap) return res;
-
-        const allowIncompleteSignupBootstrap =
-          !forceCompleteSignupBootstrap &&
-          (process.env.SEMAPPS_ALLOW_INCOMPLETE_SIGNUP_BOOTSTRAP === 'true' || process.env.NODE_ENV !== 'production');
-
-        const bootstrapStarted = Date.now();
-        try {
-          await ctx.call('auth.awaitBootstrapComplete', { webId: res.webId });
-          if (process.env.SIGNUP_TIMING_LOG !== 'false' && typeof this.logger?.info === 'function')
-            this.logger.info(`[signup] timing podBootstrapBarrier=${Date.now() - bootstrapStarted}ms webId=${res.webId}`);
-        } catch (e) {
-          if (!allowIncompleteSignupBootstrap) throw e;
-          this.logger.warn(`[Auth] Continuing signup with incomplete local bootstrap for ${res.webId}: ${(e as Error).message}`);
-        }
-
-        return res;
-      }
+      signup: afterSignup
     }
   }
 };

@@ -3,6 +3,8 @@ import { useCheckAuthenticated } from '@semapps/auth-provider';
 import { email, required, useAuthProvider, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
 import { Box, Card, Typography } from '@mui/material';
 import type { FieldValues } from 'react-hook-form';
+import useSharedSignIn from '../../hooks/useSharedSignIn';
+import SharedSignInNote from './SharedSignInNote';
 
 const validateEmail = [required(), email('app.validation.email')];
 
@@ -11,6 +13,7 @@ const SettingsEmailPage = () => {
   const notify = useNotify();
   const { identity } = useCheckAuthenticated(undefined);
   const authProvider = useAuthProvider();
+  const shared = useSharedSignIn();
 
   const [formDefaultValue, setFormDefaultValue] = useState({
     email: '',
@@ -42,7 +45,8 @@ const SettingsEmailPage = () => {
       <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
         {translate('app.page.settings_email')}
       </Typography>
-      <Box mt={1}>
+      {shared && <SharedSignInNote />}
+      <Box mt={1} sx={shared ? { display: 'none' } : undefined}>
         <Card>
           <SimpleForm defaultValues={formDefaultValue} onSubmit={onSubmit}>
             <TextInput

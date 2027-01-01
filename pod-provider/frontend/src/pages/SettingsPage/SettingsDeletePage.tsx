@@ -4,6 +4,7 @@ import { useLogout, useNotify, useTranslate } from 'react-admin';
 import { Box, Card, Typography, TextField, Button, CircularProgress } from '@mui/material';
 import { useNavigate } from 'react-router-dom';
 import useRealmContext from '../../hooks/useRealmContext';
+import { hasMainSession, readIdentities, switchTo } from '../../utils/identities';
 
 const SettingsDeletePage = () => {
   const translate = useTranslate();
@@ -20,13 +21,28 @@ const SettingsDeletePage = () => {
     const host = new URL(String(data!.id)).origin;
     const username = data!.webIdData.preferredUsername;
 
-    await fetch(urlJoin(host, '/.account/', username), {
+    const answer = await fetch(urlJoin(host, '/.account/', username), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
-    });
+    }).catch(() => null);
+    if (!answer?.ok) {
+      const why = await answer?.json().catch(() => null);
+      notify(
+        why?.type === 'ACCOUNT_HAS_IDENTITIES' ? 'app.identities.delete_others_first' : 'app.identities.delete_failed',
+        {
+          type: 'error'
+        }
+      );
+      setDeletedClicked(false);
+      return;
+    }
 
     if (isGroup) {
       window.location.href = '/network';
+    } else if (hasMainSession()) {
+      const main = (await readIdentities())?.identities.find(one => one.main);
+      if (main) await switchTo(main);
+      else logout();
     } else {
       logout();
     }

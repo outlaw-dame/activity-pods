@@ -4394,7 +4394,15 @@ export const UserSettingsApiService = {
     async listTasteChoices(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const { ownerWebId: webId } = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
-      const { choices } = await this.getTasteChoicesPreference(ctx, webId);
+      const { choices, expired } = await this.getTasteChoicesPreference(ctx, webId);
+      if (expired) {
+        // What is past its days is deleted, not only left out. Should that fail, the next listing tries again.
+        await this.changeTasteChoices(ctx, webId, current => current).catch((error: unknown) => {
+          this.logger.warn('[taste-choices] Could not delete the expired choices', {
+            error: error instanceof Error ? error.message : String(error)
+          });
+        });
+      }
       return this.tasteChoicesAnswer(canonicalAccountId, choices);
     },
 
@@ -9239,10 +9247,11 @@ export const UserSettingsApiService = {
       }
       const raw = decodePreferenceObject(pref?.value);
       const oldest = Date.now() - TASTE_CHOICES_DAYS * 24 * 60 * 60 * 1000;
-      const choices = (Array.isArray(raw.choices) ? raw.choices : [])
+      const stored = (Array.isArray(raw.choices) ? raw.choices : [])
         .map(item => this.normalizeTasteChoice(item))
-        .filter((item): item is TasteChoice => item !== null && Date.parse(item.at) > oldest);
-      return { resourceUri, duplicateUris, choices };
+        .filter((item): item is TasteChoice => item !== null);
+      const choices = stored.filter(({ at }) => Date.parse(at) > oldest);
+      return { resourceUri, duplicateUris, choices, expired: choices.length < stored.length };
     },
 
     /** Changes the list, one change at a time, and answers it as kept: the newest, up to the limit. */

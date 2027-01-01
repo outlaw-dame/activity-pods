@@ -103,6 +103,26 @@ describe('user-settings taste choices', () => {
     expect(stored().some(({ post }: Choice) => post === NOTE || post === `${BSKY}499`)).toBe(false);
   });
 
+  test('listing deletes what is past its days, writes nothing otherwise, and answers even if that fails', async () => {
+    const at = (days: number) => new Date(Date.now() - days * DAY).toISOString();
+    const mine = { post: BSKY, event: 'more', reason: null, at: at(1) };
+    const old = { post: NOTE, event: 'less', reason: null, at: at(91) };
+    const { run, call, stored } = setUp([mine, old]);
+    const works = call.getMockImplementation()!;
+    call.mockImplementation(async (action: string, params: unknown) => {
+      if (action === 'ldp.resource.put') throw new Error('no answer');
+      return works(action, params);
+    });
+    expect((await run('listTasteChoices')).data.choices).toEqual([mine]);
+    call.mockImplementation(works);
+    expect(stored()).toHaveLength(2);
+    expect((await run('listTasteChoices')).data.choices).toEqual([mine]);
+    expect(stored()).toEqual([mine]);
+    call.mockClear();
+    await run('listTasteChoices');
+    expect(call).not.toHaveBeenCalledWith('ldp.resource.put', expect.anything());
+  });
+
   test('refuses what is not a choice, and writes nothing', async () => {
     const { run, call, service } = setUp();
     for (const data of [

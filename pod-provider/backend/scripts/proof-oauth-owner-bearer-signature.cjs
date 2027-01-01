@@ -85,7 +85,8 @@ async function main(){
  await rejected(context('Bearer '+forged,cookie));
  await rejected(context('Bearer '+token({webId,iat:now,exp:now-10}),cookie));
  await rejected(context('Bearer '+token({webId,iat:now-3601}),cookie));
- await rejected(context('Bearer '+token({webId,iat:now+61}),cookie));
+ // 60 seconds ahead is allowed for clock skew. Well past that, or a second passing since `now` makes it valid.
+ await rejected(context('Bearer '+token({webId,iat:now+120}),cookie));
  await rejected(context('Bearer '+token({webId,exp:now+300}),cookie));
  await rejected(context('Bearer '+token({webId,exp:now+300},null,'none'),cookie));
  await rejected(context('Basic '+good,cookie));

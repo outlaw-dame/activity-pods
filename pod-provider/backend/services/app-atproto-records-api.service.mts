@@ -13,11 +13,13 @@
  *  - the account itself (its own Pod session), or
  *  - an app the account registered that holds `apods:PostOutbox`: an ATProto post, like or repost is as public as
  *    an outbox post, so it takes the same right. The account is the token's `webid`, never one the app names.
- * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost and app.bsky.graph.follow
+ * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost, the gates and app.bsky.graph.follow
  * records, in the account's own repo (the DID the mint returns), with a `$type` that matches the collection. A follow
  * is the same right as an ActivityPub Follow through /api/followable (the same acting-account check): it is how an
  * app follows an account that has only a Bluesky identity. The sidecar turns it into one canonical follow, so an
  * account on both networks is followed once, not twice. A follow's subject must be a DID, never the account's own.
+ * Who may reply to one of the account's posts and quote it (app.bsky.feed.threadgate, app.bsky.feed.postgate) is written
+ * under that post's own key, as their lexicons ask, and never for anyone else's post.
  * Only a post can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
  * fediverse version with it, and refuses the edit where AT_POST_EDITING=false.
  *
@@ -44,8 +46,11 @@ export const WRITABLE_COLLECTIONS = new Set([
   'app.bsky.feed.post',
   'app.bsky.feed.like',
   'app.bsky.feed.repost',
+  'app.bsky.feed.threadgate',
+  'app.bsky.feed.postgate',
   'app.bsky.graph.follow'
 ]);
+const GATE_COLLECTIONS = new Set(['app.bsky.feed.threadgate', 'app.bsky.feed.postgate']);
 const EDITABLE_COLLECTION = 'app.bsky.feed.post';
 const FOLLOW_SUBJECT = /^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253}(%3A[0-9]{1,5})?)$/u;
 const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
@@ -178,14 +183,22 @@ const AppAtprotoRecordsApiService = {
         if (collection === 'app.bsky.graph.follow' && record.subject === session.did) {
           throw new MoleculerError('An account cannot follow itself', 400, 'InvalidRequest');
         }
+        if (GATE_COLLECTIONS.has(collection) && record.post !== `at://${session.did}/app.bsky.feed.post/${rkey}`) {
+          throw new MoleculerError("A gate is for the account's own post under the same key", 400, 'InvalidRequest');
+        }
         return relay(
           ctx,
-          await this.xrpc('com.atproto.repo.createRecord', session.accessJwt, {
-            repo: session.did,
-            collection,
-            rkey,
-            record
-          })
+          // A gate is put, so that a second try of a post that failed after it finds it replaced, not in the way.
+          await this.xrpc(
+            GATE_COLLECTIONS.has(collection) ? 'com.atproto.repo.putRecord' : 'com.atproto.repo.createRecord',
+            session.accessJwt,
+            {
+              repo: session.did,
+              collection,
+              rkey,
+              record
+            }
+          )
         );
       }
     },

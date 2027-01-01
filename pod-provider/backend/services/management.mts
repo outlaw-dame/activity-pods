@@ -180,6 +180,11 @@ export const ManagementService = {
           }
         }
 
+        // Other Pods that open with this account's sign-in would be left with no way in: refused while there are any.
+        if (this.broker.registry.hasService('login-identities')) {
+          await ctx.call('login-identities.refuseWhileOpeningOthers', { webId: account.webId });
+        }
+
         // An account that was still moving in was never announced, so nothing else tells the blob store to forget it.
         if (this.broker.registry.hasService('atproto-move-in')) {
           await ctx.call('atproto-move-in.forget', { canonicalAccountId: account.webId });
@@ -233,6 +238,15 @@ export const ManagementService = {
             .call('fediverse-address.forgetAccount', { webId: account.webId })
             .catch((error: unknown) =>
               this.logger.warn(`[management] own domains not cleared for a deleted account: ${(error as Error)?.message}`)
+            );
+        }
+
+        // The sign-in it opened with.
+        if (this.broker.registry.hasService('login-identities')) {
+          await ctx
+            .call('login-identities.forgetAccount', { webId: account.webId })
+            .catch((error: unknown) =>
+              this.logger.warn(`[management] sign-in not cleared for a deleted account: ${(error as Error)?.message}`)
             );
         }
 

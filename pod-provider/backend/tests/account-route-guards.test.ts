@@ -141,7 +141,9 @@ describe('auth.account.updateAccountSettings', () => {
     };
   }
   const signOuts = (calls: RecordedCall[]) =>
-    calls.map(call => call.action).filter(action => !action.startsWith('auth.account.'));
+    calls
+      .map(call => call.action)
+      .filter(action => !action.startsWith('auth.account.') && action !== 'login-identities.ofLogin');
 
   test('a new password signs out Solid-OIDC apps before and after, and ATProto apps, and keeps app passwords', async () => {
     const { handler, calls, ctx } = wrap('auth.account.updateAccountSettings', { callImpl: withPassword() });
@@ -154,6 +156,26 @@ describe('auth.account.updateAccountSettings', () => {
     const { query } = calls.find(call => call.action === 'triplestore.update')!.p;
     expect(query).toContain('/_sign-in-fence/');
     expect(query).not.toContain('/_credential-fence/');
+  });
+
+  test('a new password signs out the other Pods that the sign-in opens too', async () => {
+    const plain = withPassword();
+    const { handler, calls, ctx } = wrap('auth.account.updateAccountSettings', {
+      callImpl: (action, params) =>
+        action === 'login-identities.ofLogin' ? [`${WEBID}-studio`] : plain(action, params)
+    });
+    await handler(ctx(change));
+    const revoked = calls.filter(call => call.action === 'app-passwords-api.revokeAtprotoSessions');
+    expect(revoked.map(call => call.p.webId)).toEqual([WEBID, `${WEBID}-studio`]);
+    expect(calls.filter(call => call.action === 'triplestore.update')).toHaveLength(4);
+  });
+
+  test('keeps the old password when the Pods of the sign-in are not known', async () => {
+    const { handler, seen, ctx } = wrap('auth.account.updateAccountSettings', {
+      callImpl: withPassword({ 'login-identities.ofLogin': 'down' })
+    });
+    await expect(handler(ctx(change))).rejects.toMatchObject({ code: 503, type: 'ACCOUNT_SETTINGS_UNAVAILABLE' });
+    expect(seen).toHaveLength(0);
   });
 
   test('keeps the old password when Solid-OIDC apps cannot be signed out', async () => {

@@ -7,6 +7,7 @@ import MailService from 'moleculer-mail';
 import QueueService from 'moleculer-bull';
 import { ActivitiesHandlerMixin } from '@semapps/activitypub';
 import { arrayOf, isObject } from '@semapps/ldp';
+import { mailboxOf } from '../utils/login-of-identity.mts';
 import { pickTranslation } from '../utils/mail-language.mts';
 import { isUndeliverableEmail } from '../utils/mail-recipient.mts';
 
@@ -113,6 +114,7 @@ export const MailNotificationsService = {
       const { template, recipientUri, activity, context, ...rest } = ctx.params;
 
       const account = (await ctx.call('auth.account.findByWebId', { webId: recipientUri })) as { email: string };
+      const { to, about } = await mailboxOf(ctx, recipientUri, account);
       const recipient = (await ctx.call('activitypub.actor.get', { actorUri: recipientUri })) as ActorDocument;
       const locale = recipient['schema:knowsLanguage'] || 'en';
 
@@ -138,11 +140,12 @@ export const MailNotificationsService = {
       const templateParams = { activity, emitter, emitterProfile, ...rest };
 
       const values = this.parseTemplate(template, templateParams, locale);
+      const title = about ? `@${about}: ${values.title}` : values.title;
 
-      return await this.queueMail(ctx, values.title, {
-        to: account.email,
+      return await this.queueMail(ctx, title, {
+        to: to!,
         data: {
-          title: values.title,
+          title,
           content: values.content,
           contentWithBr: values.content ? (values.content as string).replace(/\r\n|\r|\n/g, '<br />') : undefined,
           actions: arrayOf(values.actions).map((action: TemplateAction) => ({
@@ -172,11 +175,13 @@ export const MailNotificationsService = {
         // }
 
         const account = (await ctx.call('auth.account.findByWebId', { webId: recipientUri })) as { email: string };
+        const { to, about } = await mailboxOf(ctx, recipientUri, account);
+        const title = about ? `@${about}: ${activity.name}` : activity.name;
 
-        await this.queueMail(ctx, activity.name, {
-          to: account.email,
+        await this.queueMail(ctx, title, {
+          to: to!,
           data: {
-            title: activity.name,
+            title,
             content: activity.content,
             contentWithBr: activity.content ? activity.content.replace(/\r\n|\r|\n/g, '<br />') : undefined,
             actions: arrayOf(activity.url).map((url: NotificationLink) => ({ caption: url.name, link: url.href })),

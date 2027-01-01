@@ -69,6 +69,7 @@ import { callRepo, hasRepoService } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 import { plcSubmissionEnabled, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
+import { mailboxOf } from '../utils/login-of-identity.mts';
 import { mailLanguage, pickTranslation } from '../utils/mail-language.mts';
 import { identityChangeTexts, identityCodeMail } from '../utils/mail-texts.mts';
 import type { MailTexts } from '../utils/mail-texts.mts';
@@ -445,7 +446,8 @@ export const AtprotoPlcIdentityService = {
         const account = await ctx.call<{ email?: string } | null>('auth.account.findByWebId', {
           webId: canonicalAccountId
         });
-        if (!account?.email) {
+        const { to } = await mailboxOf(ctx, canonicalAccountId, account);
+        if (!to) {
           throw new MoleculerError('account does not have an email address', 400, 'InvalidRequest');
         }
         const token = createPlcOperationToken();
@@ -468,7 +470,7 @@ export const AtprotoPlcIdentityService = {
         try {
           // Sent directly, not through the mail queue, so the code is not kept in the queue's store.
           await ctx.call('mail-notifications.send', {
-            to: account.email,
+            to,
             template: 'single-mail',
             data: {
               // The title is also the subject, which the mailer logs: never the code.

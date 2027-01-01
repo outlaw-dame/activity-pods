@@ -21,6 +21,7 @@ import moleculer from 'moleculer';
 import { retryWithBackoff } from '../utils/backoff.mts';
 import { mailLanguage, pickTranslation } from '../utils/mail-language.mts';
 import { verificationCodeMail } from '../utils/mail-texts.mts';
+import { loginOf } from '../utils/login-of-identity.mts';
 import { verifyOwnerSession } from '../utils/owner-session.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
 import {
@@ -137,8 +138,10 @@ export const EmailVerificationApiService = {
   },
   methods: {
     async ownerWebId(this: EmailVerificationThis, ctx: EmailVerificationContext) {
-      const session = await verifyOwnerSession(ctx);
-      return session.webId;
+      const { webId } = await verifyOwnerSession(ctx);
+      // A Pod without an address of its own opens with another account's sign-in, and that address is the one to prove.
+      const account = await ctx.call<VerificationAccount | null>('auth.account.findByWebId', { webId });
+      return account && !account.email ? (await loginOf(ctx, webId)) ?? webId : webId;
     },
     async findAccount(this: EmailVerificationThis, ctx: EmailVerificationContext, webId: string) {
       const account = await ctx.call<VerificationAccount | null | undefined>('auth.account.findByWebId', { webId });

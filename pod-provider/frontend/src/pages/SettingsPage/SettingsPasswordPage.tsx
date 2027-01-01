@@ -27,7 +27,9 @@ import {
 import scorer from '../../config/scorer';
 import { deletePasskey, listPasskeys, registerPasskey } from '../../utils/passkeys';
 import { SIGNED_OUT_NOTICE_KEY } from '../../utils/signedOutNotice';
+import useSharedSignIn from '../../hooks/useSharedSignIn';
 import AppPasswordsCard from './AppPasswordsCard';
+import SharedSignInNote from './SharedSignInNote';
 
 /** A passkey as the account lists it. */
 interface PasskeySummary {
@@ -56,6 +58,7 @@ const SettingsPasswordPage = () => {
   const notify = useNotify();
   const { identity } = useCheckAuthenticated(undefined);
   const authProvider = useAuthProvider();
+  const shared = useSharedSignIn();
   const logout = useLogout();
 
   const [newPassword, setNewPassword] = React.useState('');
@@ -179,7 +182,8 @@ const SettingsPasswordPage = () => {
       <Typography variant="h2" component="h1" noWrap sx={{ mt: 2 }}>
         {translate('app.page.settings_password')}
       </Typography>
-      <Box mt={1}>
+      {shared && <SharedSignInNote />}
+      <Box mt={1} sx={shared ? { display: 'none' } : undefined}>
         <Card>
           <SimpleForm onSubmit={onSubmit}>
             <TextInput

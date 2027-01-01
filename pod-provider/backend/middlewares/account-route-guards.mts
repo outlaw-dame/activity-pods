@@ -22,6 +22,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import { raiseSignInFence } from '../utils/credential-fence.mts';
+import { podsOfSignIn } from '../utils/login-of-identity.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 const { Errors: { MoleculerError } } = moleculer;
@@ -222,7 +223,12 @@ export function AccountRouteGuardsMiddleware({
           }
           ctx.params = params;
           const webId = typeof ctx.meta?.webId === 'string' ? ctx.meta.webId : '';
-          const endOidcSignIns = () => raiseSignInFence((action, input) => ctx.call(action, input), webId, Date.now());
+          // Of the other Pods this sign-in opens too (services/login-identities.service.mts).
+          const endOidcSignIns = async () => {
+            for (const pod of await podsOfSignIn(ctx, webId)) {
+              await raiseSignInFence((action, input) => ctx.call(action, input), pod, Date.now());
+            }
+          };
           // A new password signs out Solid-OIDC apps. They are signed out before the change, so when that fails
           // the password stays and the owner is told, but only once the current password is proven right.
           if (params.newPassword && webId && await currentPasswordMatches(ctx, webId, params.currentPassword)) {
@@ -245,7 +251,9 @@ export function AccountRouteGuardsMiddleware({
               logger?.warn?.(`[AccountRouteGuards] could not sign out OIDC apps after a password change: ${(error as Error)?.message}`);
             }
             try {
-              await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId });
+              for (const pod of await podsOfSignIn(ctx, webId)) {
+                await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: pod });
+              }
             } catch (error) {
               logger?.warn?.(`[AccountRouteGuards] could not sign out ATProto apps after a password change: ${(error as Error)?.message}`);
             }

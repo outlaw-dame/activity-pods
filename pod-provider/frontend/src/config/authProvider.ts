@@ -1,6 +1,7 @@
 import type { AuthProvider } from 'react-admin';
 import { authProvider } from '@semapps/auth-provider';
 import dataProvider from './dataProvider';
+import { forgetMainSession } from '../utils/identities';
 import { PodDisabledError, saysPodDisabled } from '../utils/podDisabled';
 
 // SemApps replaces every sign-in error with "wrong password", so note here when the Pod is disabled instead.
@@ -32,11 +33,18 @@ const provider: ReturnType<typeof authProvider> = authProvider({
 const login: AuthProvider['login'] = async params => {
   podDisabled = false;
   try {
-    return await (provider as AuthProvider).login(params);
+    const answer = await (provider as AuthProvider).login(params);
+    forgetMainSession();
+    return answer;
   } catch (error) {
     if (podDisabled) throw new PodDisabledError();
     throw error;
   }
 };
 
-export default { ...provider, login } as typeof provider & AuthProvider;
+const logout: AuthProvider['logout'] = async params => {
+  forgetMainSession();
+  return (provider as AuthProvider).logout(params);
+};
+
+export default { ...provider, login, logout } as typeof provider & AuthProvider;

@@ -47,6 +47,7 @@ const SPECIFIERS = [
   '../../utils/account-signup-rollback-policy.mts',
   '../../utils/credential-fence.mts',
   '../../utils/jwt-key-dir.mts',
+  '../../utils/login-of-identity.mts',
   '../../utils/mail-language.mts',
   '../../utils/mail-texts.mts',
   '../../utils/paper-release-mode.mts',
@@ -57,6 +58,7 @@ const SPECIFIERS = [
   '../utils/signup-identity-provisioning.mts',
   '@semapps/auth',
   'moleculer',
+  'node:crypto',
   'node:module',
   'path',
   'url-join'
@@ -444,7 +446,7 @@ describe('completing a password reset', () => {
   const webId = 'https://paper.example.org/alice';
   const account = { webId, email: 'alice@mail.provider.net', hashedPassword: 'old', resetPasswordToken: token };
 
-  async function complete(failing?: string, failsAfterReset = false) {
+  async function complete(failing?: string, failsAfterReset = false, others: string[] = []) {
     const { resetMarker } = require('../utils/password-reset.mts');
     const actions: string[] = [];
     const ctx = {
@@ -454,6 +456,7 @@ describe('completing a password reset', () => {
         if (action === 'auth.account.findByEmail') return account;
         if (action === failing && (!failsAfterReset || actions.includes('auth.account.setNewPassword')))
           throw new Error('sidecar down');
+        if (action === 'login-identities.ofLogin') return others;
         return {};
       }
     };
@@ -471,7 +474,11 @@ describe('completing a password reset', () => {
   test('changes nothing when ATProto apps cannot be signed out', async () => {
     const { actions, outcome } = await complete('app-passwords-api.revokeAtprotoSessions');
     expect(outcome).toMatchObject({ code: 503, type: 'PASSWORD_RESET_UNAVAILABLE' });
-    expect(actions).toEqual(['auth.account.findByEmail', 'app-passwords-api.revokeAtprotoSessions']);
+    expect(actions).toEqual([
+      'auth.account.findByEmail',
+      'login-identities.ofLogin',
+      'app-passwords-api.revokeAtprotoSessions'
+    ]);
   });
 
   test('keeps the passkeys and the password when app passwords cannot be removed', async () => {
@@ -487,11 +494,33 @@ describe('completing a password reset', () => {
     const { actions, outcome } = await complete();
     expect(outcome).toEqual({ ok: true });
     expect(actions.slice(1)).toEqual([
+      'login-identities.ofLogin',
       'app-passwords-api.revokeAtprotoSessions',
       ...removals,
       'auth.account.setNewPassword',
       ...removals
     ]);
+  });
+
+  test('covers every Pod that the sign-in opens', async () => {
+    const { actions, outcome } = await complete(undefined, false, ['https://paper.example.org/studio']);
+    expect(outcome).toEqual({ ok: true });
+    const revoke = 'app-passwords-api.revokeAtprotoSessions';
+    expect(actions.slice(2)).toEqual([
+      revoke,
+      revoke,
+      ...removals,
+      ...removals,
+      'auth.account.setNewPassword',
+      ...removals,
+      ...removals
+    ]);
+  });
+
+  test('changes nothing when the Pods of the sign-in are not known', async () => {
+    const { actions, outcome } = await complete('login-identities.ofLogin');
+    expect(outcome).toMatchObject({ code: 503, type: 'PASSWORD_RESET_UNAVAILABLE' });
+    expect(actions).toEqual(['auth.account.findByEmail', 'login-identities.ofLogin']);
   });
 
   test('a failure after the password is set stops neither the reset nor the other removals', async () => {

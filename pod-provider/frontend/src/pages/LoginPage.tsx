@@ -29,6 +29,8 @@ import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
 import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
 import { readPodSession } from '../utils/podSession';
+import { listIdentities, mainToken, sessionFor, startSession } from '../utils/identities';
+import type { Identity } from '../utils/identities';
 import { PodDisabledError, saysPodDisabled } from '../utils/podDisabled';
 import { moveInOpen, suggestedUsername } from '../utils/moveIn';
 import type { MovingAccount } from '../utils/moveIn';
@@ -376,8 +378,7 @@ export const SignUpForm = ({
         return;
       }
 
-      if (token) localStorage.setItem('token', token);
-      if (webId) localStorage.setItem('webId', webId);
+      startSession(token, webId);
 
       const redirectParam = interactionId
         ? await finishInteraction(interactionId, token)
@@ -650,6 +651,21 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
   const [passwordError, setPasswordError] = useState('');
   // An app is asking for a sign-in and this browser is already signed in to the Pod: offer that account.
   const [podSession, setPodSession] = useState(() => (interactionId ? readPodSession(CONFIG.BACKEND_URL) : null));
+  // The identities this sign-in opens, for an app that is to get one of them.
+  const [choice, setChoice] = useState<{ token: string; identities: Identity[] } | null>(null);
+
+  // Who is signed in here already may have several. Until that is known the one on screen is offered, as ever.
+  useEffect(() => {
+    const token = podSession && mainToken();
+    if (!token) return undefined;
+    let shown = true;
+    listIdentities(token)
+      .then(({ main, identities }) => shown && main && identities.length > 1 && setChoice({ token, identities }))
+      .catch(() => undefined);
+    return () => {
+      shown = false;
+    };
+  }, [podSession]);
 
   // A password change ends every sign-in, this one included, and changing passkeys needs a recent sign-in; the
   // settings page leaves a note to show here.
@@ -662,6 +678,9 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
       } else if (notice === 'passkey_reauth') {
         window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
         notify('app.notification.passkey_sign_in_again', { type: 'info' });
+      } else if (notice === 'identities_reauth') {
+        window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
+        notify('app.identities.sign_in_again', { type: 'info' });
       }
     } catch (_error) {
       // Storage may be unavailable (private mode); the form still works.
@@ -718,7 +737,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
         }
         const { token } = await response.json();
         if (typeof token !== 'string' || !token) throw new Error('Provider credential missing');
-        window.location.assign(await finishInteraction(interactionId, token));
+        await chooseOrFinish(token);
         return;
       }
       await login(
@@ -738,6 +757,26 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
           err instanceof TypeError ? translate('app.login.login_unreachable') : translate('app.login.login_invalid')
         );
     } finally {
+      setLoading(false);
+    }
+  };
+
+  /** After a sign-in for an app: straight on, or the question which identity the app gets. */
+  const chooseOrFinish = async (token: string) => {
+    const known = await listIdentities(token).catch(() => null);
+    if (known?.main && known.identities.length > 1) setChoice({ token, identities: known.identities });
+    else window.location.assign(await finishInteraction(interactionId!, token));
+  };
+
+  const handleIdentity = async (identity: Identity) => {
+    setLoading(true);
+    try {
+      window.location.assign(await finishInteraction(interactionId!, await sessionFor(choice!.token, identity)));
+    } catch (err) {
+      // That sign-in has ended: it is made again with the password.
+      setChoice(null);
+      setPodSession(null);
+      setPasswordError(translate('app.login.enter_password_to_continue'));
       setLoading(false);
     }
   };
@@ -766,11 +805,10 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
         throw new Error(translate('app.passkey.no_token'));
       }
 
-      localStorage.setItem('token', token);
-      localStorage.setItem('webId', webId);
+      startSession(token, webId);
 
       if (interactionId) {
-        window.location.assign(await finishInteraction(interactionId, token));
+        await chooseOrFinish(token);
         return;
       }
       const redirectTargetResolved = resolvePostLoginTarget(redirectTarget || '/network');
@@ -799,7 +837,30 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
           </Typography>
         )}
 
-        {podSession && (
+        {choice && (
+          <Box sx={{ mb: 2 }}>
+            <Typography sx={{ ...labelSx, textAlign: 'center' }}>
+              {translate('app.identities.which_for_app')}
+            </Typography>
+            {choice.identities.map(identity => (
+              <Button
+                key={identity.webId}
+                type="button"
+                fullWidth
+                variant="contained"
+                onClick={() => handleIdentity(identity)}
+                disabled={loading || passkeyLoading}
+                sx={{ mb: 1 }}
+              >
+                {translate('app.login.continue_as', { username: identity.username })}
+              </Button>
+            ))}
+            <Typography sx={{ fontSize: 14, color: colors.muted, textAlign: 'center' }}>
+              {translate('app.login.or_other_account')}
+            </Typography>
+          </Box>
+        )}
+        {podSession && !choice && (
           <>
             <Button
               type="button"

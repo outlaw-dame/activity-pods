@@ -108,6 +108,8 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // The same for the fediverse address (services/fediverse-address.service.mts). A change writes to every follower.
   fediverse_address_check: { windowSec: 3_600, max: 400 }, // 400 looks at a domain / user / hour
   fediverse_address_change: { windowSec: 86_400, max: 10 }, // 10 address changes / user / day
+  // Adding an identity makes a whole Pod (services/login-identities.service.mts).
+  login_identity_add: { windowSec: 86_400, max: 10 }, // 10 tries / sign-in / day
   // Starter packs (services/starter-packs.service.mts): each write rewrites a pack and may write in members' Pods.
   starter_pack_write: { windowSec: 3_600, max: 300 }, // 300 starter pack changes / user / hour
   // Feature requests from one server to one account: a server cannot fill an account's requests or its fetches.

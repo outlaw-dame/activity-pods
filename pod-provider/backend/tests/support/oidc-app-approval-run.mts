@@ -202,11 +202,10 @@ class Browser {
         const page = await response.text();
         const action = /<form method="post" action="([^"]+)"/.exec(page)?.[1];
         if (!action) throw new Error(`stopped at ${url}: ${page}`);
-        const fields = [...page.matchAll(/name="([^"]+)" value="([^"]*)"/g)].map(([, name = '', value = '']) => [
-          name,
-          value
-        ]);
-        response = await this.get(action, 'POST', new URLSearchParams(fields));
+        const fields = new URLSearchParams();
+        for (const [, name = '', value = ''] of page.matchAll(/name="([^"]+)" value="([^"]*)"/g))
+          fields.append(name, value);
+        response = await this.get(action, 'POST', fields);
       }
       const location = response.headers.get('location');
       if (!location) throw new Error(`stopped at ${url} with ${response.status}: ${await response.text()}`);

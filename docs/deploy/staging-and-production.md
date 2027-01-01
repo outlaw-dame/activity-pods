@@ -243,6 +243,12 @@ LibreTranslate in Docker starts `LT_THREADS` processes (4 unless set), and each 
 1.11.0, about 120 MB for a process and 130 MB more for each direction it has translated. Each
 language has two, to and from English.
 
+Set `ARGOS_INTRA_THREADS=1` and `OMP_NUM_THREADS=1` on LibreTranslate. Without them it starts a thread for every processor
+of the machine, however few the container may use: on Railway (48 seen, 2 allowed) a post of 240 characters took 3.6 s,
+and 0.3 s with them (there, MiniSBD's `max_threads` was set too). Its image also restarts each process after 250
+requests, health checks included, and the next text waits some 9 s for its models. Staging raises `--max-requests` in
+`scripts/entrypoint.sh` in its start command, and translates a word from each language every 5 minutes.
+
 ## Moving Pods between stores: the mirror
 
 Oxigraph is the default store. A provider still on Fuseki moves its Pods with the backend's triplestore mirror

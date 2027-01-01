@@ -160,6 +160,9 @@ services:
     environment:
       LT_LOAD_ONLY: '${LIBRETRANSLATE_LANGUAGES:-en,fr,es,de,pt}'
       LT_DISABLE_WEB_UI: 'true'
+      # One thread a text: more only wait for each other, and made translating several times slower.
+      ARGOS_INTRA_THREADS: '1'
+      OMP_NUM_THREADS: '1'
 
   arena:
     profiles: ['admin']

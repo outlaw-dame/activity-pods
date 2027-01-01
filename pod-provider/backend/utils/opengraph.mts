@@ -112,6 +112,17 @@ const guardedFetchOptions = (timeout: number): Pick<RequestInit, 'timeout' | 'fo
   ...(isPrivatePreviewAllowed() ? {} : { agent: guardedWebAgent })
 });
 
+const MAX_JSON_BYTES = 1_000_000;
+
+/** A JSON document from a public server someone names, such as a list they want to trust; never from an internal address. */
+export const fetchPublicJson = async (value: string, accept: string): Promise<unknown> => {
+  const url = new URL(value);
+  if (!isPreviewTargetAllowed(url)) throw new Error('not a public address');
+  const response = await fetch(url.href, { headers: { Accept: accept }, size: MAX_JSON_BYTES, ...guardedFetchOptions(5000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+};
+
 /** For URLs we hand on to be fetched later (the card image): every address must be public now. */
 export const isPublicUrl = async (value: unknown): Promise<boolean> => {
   const url = sanitizeHttpUrl(value);

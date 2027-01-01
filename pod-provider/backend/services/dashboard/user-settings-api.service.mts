@@ -92,6 +92,8 @@ import {
   readBirthDate,
   serializeBirthDate
 } from '../../lib/birth-date.mts';
+import { fetchPublicJson } from '../../utils/opengraph.mts';
+import { serverBlocks } from '../../utils/server-blocks.mts';
 import type { BirthDateRecord } from '../../lib/birth-date.mts';
 import type { LabelKey, LabelPreferencesState, LabelPreferencesSync } from '../../lib/label-preferences.mts';
 import {
@@ -3695,13 +3697,9 @@ export const UserSettingsApiService = {
 
       let body: JsonObject;
       try {
-        const response = await fetch(url, {
-          headers: { Accept: 'application/activity+json, application/ld+json;q=0.9, application/json;q=0.8' },
-          redirect: 'follow',
-          timeout: 5000
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        body = (await response.json()) as JsonObject;
+        if (await serverBlocks().isSuspended(url)) throw new Error('this provider blocks that server');
+        const accept = 'application/activity+json, application/ld+json;q=0.9, application/json;q=0.8';
+        body = ((await fetchPublicJson(url, accept)) ?? {}) as JsonObject;
       } catch (err) {
         throw new MoleculerError(`Preview fetch failed: ${(err as Error).message}`, 502);
       }

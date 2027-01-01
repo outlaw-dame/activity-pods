@@ -161,7 +161,10 @@ export function SessionLifetimeMiddleware({
           const payload = ctx.params?.payload;
           if (!plainObject(payload) || typeof payload.webId !== 'string' || !payload.webId) return next(ctx);
           // Ours alone to write: who opened the session is never in the token, and lsv never comes from a caller.
-          const { login, lsv: _given, ...claims } = payload;
+          const { login } = payload;
+          const claims = { ...payload };
+          delete claims.login;
+          delete claims.lsv;
           let fingerprint: string | null;
           let opened: string | null = null;
           try {

@@ -179,6 +179,12 @@ describe('everything else between a Pod and another server', () => {
     await expect(follow(BLOCKED, BLOCKED)).rejects.toMatchObject({ code: 403, type: 'SERVER_BLOCKED' });
     await expect(follow({ type: 'Person', id: BLOCKED })).rejects.toMatchObject({ code: 403 });
     await expect(follow('https://friend.social/list', BLOCKED)).rejects.toMatchObject({ code: 403 });
+    for (const activity of [
+      { type: 'as:Follow', object: BLOCKED },
+      { '@type': ['https://www.w3.org/ns/activitystreams#Follow'], 'as:object': { '@id': BLOCKED } }
+    ]) {
+      await expect(run('activitypub.outbox.post', { ...activity, actor: ALICE }).result).rejects.toMatchObject({ code: 403 });
+    }
     expect(await follow(LIMITED, LIMITED)).toBe('went on');
     // Leaving an account on a server blocked since still works here.
     expect(await run('activitypub.outbox.post', { type: 'Undo', actor: ALICE, object: { type: 'Follow', object: BLOCKED }, to: BLOCKED }).result).toBe('went on');

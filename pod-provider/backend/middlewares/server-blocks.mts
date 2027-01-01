@@ -16,7 +16,7 @@
  * A limited server's accounts can be followed and read, as on Mastodon; discovery leaves them out.
  */
 import moleculer from 'moleculer';
-import { idOf } from '../lib/block-enforcement.mts';
+import { hasType, idOf } from '../lib/block-enforcement.mts';
 import { serverBlocks } from '../utils/server-blocks.mts';
 import { signatureKeyId } from './signer-key-cache.mts';
 
@@ -33,7 +33,10 @@ interface ServerBlocksContext {
 }
 type ActionHandler = (ctx: ServerBlocksContext) => unknown;
 
-const typesOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : [value]);
+const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : [value]);
+/** A property of an activity, its name written short or the long way. */
+const stated = (activity: JsonRecord, name: string): unknown[] =>
+  [name, `as:${name}`, `https://www.w3.org/ns/activitystreams#${name}`].flatMap(key => listOf(activity[key]));
 
 function wrapInboxPost(next: ActionHandler, ownOrigin: string | null): ActionHandler {
   return async ctx => {
@@ -76,8 +79,8 @@ function originOf(value: unknown): string | null {
 
 function wrapOutboxPost(next: ActionHandler): ActionHandler {
   return async ctx => {
-    if (typesOf(ctx.params?.type).includes('Follow')) {
-      const wanted = [...typesOf(ctx.params.object), ...typesOf(ctx.params.to)].map(target => idOf(target));
+    if (hasType(ctx.params, 'Follow')) {
+      const wanted = [...stated(ctx.params, 'object'), ...stated(ctx.params, 'to')].map(target => idOf(target));
       for (const target of wanted) {
         if (await serverBlocks().isSuspended(target)) {
           throw new MoleculerError('This provider blocks the server of that account', 403, 'SERVER_BLOCKED');

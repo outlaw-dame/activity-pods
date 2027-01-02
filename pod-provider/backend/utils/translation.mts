@@ -298,6 +298,8 @@ const RETRIED = new Set([429, 500, 503, 529]);
 
 /** Of the time a request has, what Hy-MT3 may use: LibreTranslate needs the rest for what is not done by then. */
 const HYMT_SHARE = 0.65;
+/** And what telling the languages may take of that: when LibreTranslate hangs, Hy-MT3 translates without them. */
+const DETECT_SHARE = 0.15;
 /** Texts sent to Hy-MT3 at the same time: as many as its server works on. */
 const HYMT_AT_ONCE = 2;
 /** Characters under way at Hy-MT3, for everyone and for one account; it does 60 to 90 a second, so more would be late. */
@@ -650,7 +652,7 @@ function createHymtClient(
       const signal = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
 
       // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
-      const sources = source ? texts.map(() => source) : await libre.detect!(texts, format, signal);
+      const sources = source ? texts.map(() => source) : await libre.detect!(texts, format, AbortSignal.timeout(Math.ceil(timeoutMs * DETECT_SHARE)));
       const results: TranslatedText[] = texts.map((text, index) => ({ text, source: canonicalTag(sources[index]) }));
       const left = texts.flatMap((text, index) => {
         const from = sources[index];

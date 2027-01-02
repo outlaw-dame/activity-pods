@@ -275,7 +275,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   const says = (content: string, finish_reason = 'stop') =>
     Response.json({ choices: [{ finish_reason, message: { role: 'assistant', content } }] });
   /** Both servers: the model answers as told, LibreTranslate takes every text for German unless it is "hmm". */
-  const both = (model: Says, env: Record<string, string> = {}, libreIsAway = false, offers = ['de', 'en', 'zh'], stateless = false) => {
+  const both = (model: Says, env: Record<string, string> = {}, libreIs: 'there' | 'away' | 'hangs' = 'there', offers = ['de', 'en', 'zh'], stateless = false) => {
     const asked: { body: any; init: RequestInit }[] = [];
     const libre: string[] = [];
     const stoodIn: [number, string][] = [];
@@ -291,7 +291,8 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
       }
       const path = url.replace('http://translate.internal:5000', '');
       libre.push(path);
-      if (libreIsAway) throw new TypeError('fetch failed');
+      if (libreIs === 'away') throw new TypeError('fetch failed');
+      if (libreIs === 'hangs') return never('', init.signal as AbortSignal);
       if (path === '/languages') {
         return Response.json(offers.map(code => ({ code, name: code, targets: offers })));
       }
@@ -333,7 +334,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   });
 
   test('it translates also when LibreTranslate is away', async () => {
-    const { translate } = both(() => says('hello'), {}, true);
+    const { translate } = both(() => says('hello'), {}, 'away');
     expect(await translate(['hallo', '#tag @ana'])).toEqual([
       { text: 'hello', source: null, passing: true },
       { text: '#tag @ana', source: null }
@@ -428,6 +429,11 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect((await translate([text], { source: 'ja', target: 'zh-Hans' }))[0].text).not.toContain('. ');
   });
 
+  test('it translates also when LibreTranslate hangs', async () => {
+    const { translate } = both(() => says('hello'), { TRANSLATION_TIMEOUT_MS: '400' }, 'hangs');
+    expect(await translate(['hallo'])).toEqual([{ text: 'hello', source: null, passing: true }]);
+  });
+
   test('a word that only keeps it awake sends no text to LibreTranslate', async () => {
     const { client, translate } = both(part => says(part.toUpperCase()));
     client.wake();
@@ -435,7 +441,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   });
 
   test('a server that does not say whether it sleeps costs little of the time', async () => {
-    const { translate } = both((part, signal) => (part ? says('hello') : never(part, signal)), { TRANSLATION_TIMEOUT_MS: '500' }, false, undefined, true);
+    const { translate } = both((part, signal) => (part ? says('hello') : never(part, signal)), { TRANSLATION_TIMEOUT_MS: '500' }, 'there', undefined, true);
     const started = Date.now();
     expect((await translate(['hallo']))[0]).toEqual({ text: 'hello', source: 'de' });
     expect(Date.now() - started).toBeLessThan(300);
@@ -462,7 +468,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   });
 
   test('LibreTranslate is asked for the language as the app named it', async () => {
-    const { translate } = both(() => says(''), {}, false, ['de', 'pt', 'pt-BR']);
+    const { translate } = both(() => says(''), {}, 'there', ['de', 'pt', 'pt-BR']);
     expect((await translate(['hallo'], { target: 'pt', askedTarget: 'pt-BR' }))[0].text).toBe('libre pt-BR:hallo');
   });
 

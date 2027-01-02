@@ -55,6 +55,8 @@ import { enforceUserRateLimit, hashIdentifier } from '../utils/user-rate-limit.m
 const { MoleculerError } = moleculer.Errors;
 
 const DAY_MS = 86_400_000;
+/** For a translation a better one may soon take the place of, as one by the service that stood in. */
+const PASSING_MS = 10 * 60_000;
 /** Kept translations: at most this many characters (source and translation), the least recently used leave first. */
 const MAX_KEPT_CHARACTERS = 5_000_000;
 /** Accounts whose own service is kept ready in memory; the others are read again when they translate. */
@@ -151,7 +153,14 @@ export const TranslationApiService = {
     this.ownEngines = new Map();
     this.createClient = createTranslationClient;
     const { settings, problem } = readTranslationSettings();
-    this.provider = settings && { own: null, settings, client: createTranslationClient(settings), offered: null };
+    const onStandIn = (texts: number, why: string) =>
+      this.logger.warn(`[Translation] LibreTranslate stood in for ${texts} text(s): ${why}`);
+    this.provider = settings && {
+      own: null,
+      settings,
+      client: createTranslationClient(settings, { onStandIn }),
+      offered: null
+    };
     if (problem) this.logger.error(`[Translation] Off: ${problem}`);
     if (settings) this.logger.info(`[Translation] On, with ${TRANSLATION_SERVICES[settings.service].name}`);
   },
@@ -207,7 +216,10 @@ export const TranslationApiService = {
   },
   actions: {
     async status(this: TranslationApiThis, ctx: ApiContext) {
-      return this.statusFor(await this.requireAccount(ctx));
+      const status = await this.statusFor(await this.requireAccount(ctx));
+      // Apps ask this when someone opens them: by the time they translate, the model is there.
+      if (!status.own) this.provider?.client.wake?.();
+      return status;
     },
 
     async removeOwn(this: TranslationApiThis, ctx: ApiContext) {
@@ -273,7 +285,9 @@ export const TranslationApiService = {
       const asIs = (text: string) => !text.trim() || source === target;
       // What came from someone's own key is theirs, and a new key or service starts afresh.
       const scope = own && [own.account, own.row.sealed];
-      const keyOf = (text: string) => hashIdentifier(JSON.stringify([scope, source, target, format, text]));
+      // The service that stands in may tell apart what is one language to the chosen one (pt-BR and pt-PT).
+      const asked = settings.fallback ? canonicalTag(ctx.params.target) : null;
+      const keyOf = (text: string) => hashIdentifier(JSON.stringify([scope, source, target, asked, format, text]));
       const results = texts.map(text =>
         asIs(text) ? { text, source: canonicalTag(source) } : this.recall(keyOf(text))
       );
@@ -289,7 +303,14 @@ export const TranslationApiService = {
             );
         let fresh: TranslatedText[];
         try {
-          fresh = await client.translate({ texts: missing, source, target, format });
+          fresh = await client.translate({
+            texts: missing,
+            source,
+            target,
+            format,
+            askedTarget: canonicalTag(ctx.params.target) ?? target,
+            account
+          });
         } catch (error) {
           if (!translationError(error).data.billed) await giveBack?.();
           return this.fail(error, engine);
@@ -301,7 +322,16 @@ export const TranslationApiService = {
         });
       }
 
-      return { service: serviceInfo(settings.service), target: canonicalTag(target) ?? target, translations: results };
+      // Each translation says so when another service than the named one made it; when all were, that one is named.
+      const made = (results as TranslatedText[]).filter((_result, index) => !asIs(texts[index] as string));
+      const stoodIn = made.length > 0 && made.every(({ by }) => by && by === made[0]!.by) ? made[0]!.by : null;
+      const service = stoodIn ?? settings.service;
+      const translations = (results as TranslatedText[]).map(({ text, source: from, by }) => ({
+        text,
+        source: from,
+        ...(by && by !== service ? { service: serviceInfo(by) } : {})
+      }));
+      return { service: serviceInfo(service), target: canonicalTag(target) ?? target, translations };
     }
   },
   methods: {
@@ -411,10 +441,13 @@ export const TranslationApiService = {
       return found.translated;
     },
     keep(this: TranslationApiThis, key: string, original: string, translated: TranslatedText) {
-      this.keptCharacters -= this.kept.get(key)?.characters ?? 0;
+      const before = this.kept.get(key);
+      // Another request had the chosen service's meanwhile.
+      if (translated.passing && before && !before.translated.passing && before.until > Date.now()) return;
+      this.keptCharacters -= before?.characters ?? 0;
       this.kept.delete(key);
       const characters = original.length + translated.text.length;
-      this.kept.set(key, { translated, characters, until: Date.now() + DAY_MS });
+      this.kept.set(key, { translated, characters, until: Date.now() + (translated.passing ? PASSING_MS : DAY_MS) });
       this.keptCharacters += characters;
       for (const [oldest, { characters: freed }] of this.kept) {
         if (this.keptCharacters <= MAX_KEPT_CHARACTERS) break;

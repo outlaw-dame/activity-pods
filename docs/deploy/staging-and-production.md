@@ -204,6 +204,7 @@ choose, and keeps its key. It is off until `TRANSLATION_SERVICE` is set:
 
 | `TRANSLATION_SERVICE` | Also set | Where the texts go |
 | --- | --- | --- |
+| `hymt` | `HYMT_URL` and `HYMT_API_KEY`, and LibreTranslate's settings below | Your own servers: [Hy-MT3](https://huggingface.co/tencent/Hy-MT3-1.8B) 1.8B (Apache 2.0), from `translation-sidecar` in mastopod-federation-architecture, with LibreTranslate behind it |
 | `libretranslate` | `LIBRETRANSLATE_URL`, and `LIBRETRANSLATE_API_KEY` if that server asks for one | Your own server, if you run it (AGPL-3.0; the `translation` profile in `docker-compose.yml`) |
 | `deepl` | `DEEPL_API_KEY`, from a paid plan | DeepL. It [must be named](https://www.deepl.com/en/pro-license) where a translation is shown |
 | `proton` | `PROTON_TRANSLATE_API_KEY`, a [Lumo API key](https://developer.proton.me/translate-api/guides/get-started) | Proton, which says it keeps [no logs and no data](https://developer.proton.me/translate-api) |
@@ -238,6 +239,14 @@ Paper keeps them locked on people's devices, with a copy in the account's end-to
 from the device. A key set here before that is in Postgres (`NOTIFICATIONS_PG_URL` or `DATABASE_URL`), encrypted with a key
 derived from `ATPROTO_SYNC_SECRET_KEY`. It stays in use, for its account only, until that account removes it with
 `DELETE /api/translation/own`; the key itself is never answered. `TRANSLATION_OWN_KEYS=false` turns such keys off.
+
+With `hymt`, LibreTranslate tells the language of a text and stands in when Hy-MT3 fails, takes more than 65% of
+`TRANSLATION_TIMEOUT_MS`, is asleep, has too many characters under way (1,200 for everyone, 800 for one account, so a longer text goes to LibreTranslate), or changes an address. It also does `html`. The answer's
+`service` is the one that translated; in a mixed answer each translation by the other has a `service` of its own. A
+translation by the one that stood in is kept for ten minutes, not a day, and the log says how many texts it did and why.
+On 210 public posts in seven language pairs Hy-MT3 scored 84 of 100 for meaning (COMET) and LibreTranslate 77; from
+Japanese to English 81 and 66. Its server lets go of the model after half an hour without work. An app that asks for the
+status wakes it, and LibreTranslate translates until it is ready. It took some 1.7 s a post on 4 processors, and 1.9 GB while awake.
 
 LibreTranslate in Docker starts `LT_THREADS` processes (4 unless set), and each loads the models it uses: measured with
 1.11.0, about 120 MB for a process and 130 MB more for each direction it has translated. Each

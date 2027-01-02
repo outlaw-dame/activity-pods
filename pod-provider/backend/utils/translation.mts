@@ -12,7 +12,7 @@
 import moleculer from 'moleculer';
 import { retryWithBackoff } from './backoff.mts';
 import { decodeHtmlEntities } from './text-sanitize.mts';
-import { HYMT_LANGUAGES, hymtAnswer, hymtRequest, keepsAddresses, partsOf } from './translation-hymt.mts';
+import { HYMT_LANGUAGES, hymtAnswer, hymtRequest, joinParts, keepsAddresses, partsOf } from './translation-hymt.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -601,7 +601,7 @@ function createHymtClient(
     if (texts.length === 0) return [];
     if (restUntil > Date.now()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is left alone after failing' }));
     if (await sleeps()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is waking up' }));
-    const work = texts.map(text => ({ text, parts: partsOf(text), why: '' }));
+    const work = texts.map(text => ({ text, parts: partsOf(text), done: partsOf(text), why: '' }));
     const jobs = work.flatMap(each => each.parts.map((part, at) => ({ each, part, at })));
     let answered = false;
     let away = '';
@@ -618,7 +618,7 @@ function createHymtClient(
           answered = true;
           if (answer === null) each.why = 'no whole translation';
           // The model answers without the spaces and lines around a part.
-          else each.parts[at] = `${/^\s*/u.exec(part)![0]}${answer}${/\s*$/u.exec(part)![0]}`;
+          else each.done[at] = `${/^\s*/u.exec(part)![0]}${answer}${/\s*$/u.exec(part)![0]}`;
         } catch (error) {
           each.why = signal.aborted ? 'out of time' : String((error as Error)?.message);
           // A refused text says nothing about the next one; no answer at all does.
@@ -630,8 +630,8 @@ function createHymtClient(
     // Counted by the request, however many texts it had: many that are late are one overrun.
     strikes = answered ? 0 : strikes + 1;
     if (strikes >= HYMT_STRIKES) restUntil = Date.now() + HYMT_REST_MS;
-    return work.map(({ text, parts, why }) => {
-      const translated = parts.join('');
+    return work.map(({ text, parts, done, why }) => {
+      const translated = joinParts(parts, done, target);
       if (!why && !keepsAddresses(text, translated)) return { text: null, why: 'an address was changed' };
       return { text: why ? null : translated, why };
     });

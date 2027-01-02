@@ -121,6 +121,18 @@ export function partsOf(text: string): string[] {
   return rest ? [...parts, rest] : parts;
 }
 
+/** Languages written without spaces between words or sentences. */
+const WITHOUT_SPACES = new Set(['ja', 'km', 'lo', 'my', 'th', 'yue', 'zh-Hans', 'zh-Hant']);
+
+/** The translated parts as one text. Where a text without spaces was cut, a language with spaces needs one. */
+export function joinParts(parts: string[], translated: string[], target: string): string {
+  return translated.reduce((text, next, at) => {
+    const spaced = WITHOUT_SPACES.has(target) || /\s$/u.test(text) || /^\s/u.test(next);
+    // Cut within a word of a language with spaces, it goes on as it was.
+    return text + (!spaced && /[^\x20-\x7e]$/u.test(parts[at - 1] as string) ? ' ' : '') + next;
+  });
+}
+
 /**
  * The request for one part, in the words of the model's own page. Longer prompts (style, slang, keep this and that)
  * scored worse in our test. The prompt is not kept: it holds a post.

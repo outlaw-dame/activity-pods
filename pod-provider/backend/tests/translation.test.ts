@@ -421,6 +421,13 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect(await translating).toEqual([{ text: 'hello', source: 'de' }]);
   });
 
+  test('parts of a text without spaces are set apart in a language with spaces', async () => {
+    const text = `${'猫が好きです。'.repeat(60)}\n終わり。`;
+    const { translate } = both(part => says(part.includes('終') ? 'The end.' : 'I like cats.'));
+    expect((await translate([text], { source: 'ja' }))[0].text).toMatch(/^I like cats\. (?:I like cats\.\n)?The end\.$/u);
+    expect((await translate([text], { source: 'ja', target: 'zh-Hans' }))[0].text).not.toContain('. ');
+  });
+
   test('a word that only keeps it awake sends no text to LibreTranslate', async () => {
     const { client, translate } = both(part => says(part.toUpperCase()));
     client.wake();

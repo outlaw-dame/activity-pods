@@ -151,7 +151,7 @@ export function hymtAnswer(answer: unknown): string | null {
  * Letters outside ASCII belong to an address after one of its separators (/猫, 例え.テスト). Right after an ASCII letter they
  * are the next word of a language written without spaces.
  */
-const ADDRESS = /https?:\/\/(?:[\x21-\x7e]|(?<=[/=_.\-]|[^\x00-\x7f])[\p{L}\p{N}\p{M}])+/giu;
+const ADDRESS = /[Hh][Tt][Tt][Pp][Ss]?:\/\/(?:[\x21-\x7e]|(?<=[-/=_.]|\P{ASCII})[\p{L}\p{N}\p{M}])+/gu;
 
 /** The web addresses in a text, without the punctuation of the sentence around them. */
 const addressesIn = (text: string): Set<string> =>

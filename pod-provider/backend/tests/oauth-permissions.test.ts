@@ -114,6 +114,12 @@ describe('the approval page', () => {
     expect(describePermissions('atproto repo:app.bsky.feed.generator?action=create&action=delete')[1]).toBe(
       'Publish and delete feeds as me'
     );
+    expect(describePermissions('atproto repo:social.coves.community.comment')[1]).toBe(
+      'Comment in communities, and edit and delete comments as me'
+    );
+    expect(describePermissions('atproto repo:social.coves.feed.vote?action=create&action=delete')[1]).toBe(
+      'Vote on posts in communities for me'
+    );
     // Without both create and delete, the actions are named as they are.
     expect(describePermissions('atproto repo:app.bsky.graph.follow?action=create')[1]).toBe('Create follows for me');
   });

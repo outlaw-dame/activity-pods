@@ -14,9 +14,11 @@
  *                                                                "name": "Cloud Strife" } it means that one thing, by its
  *                                                                Wikidata item (only what goes in)
  *   { "type": "account", "value": <actor URI or DID>, "handle"? } an account on either network
- *   { "type": "list", "value": <at:// list>, "name"? }            everyone on a public ATProto list
+ *   { "type": "list", "value": <at:// or https URI>, "name"? }    everyone on a public ATProto list, or on a list a
+ *                                                                person made here (lib/people-lists.mts)
  *   { "type": "pack", "value": <at:// or https URI>, "name"? }    everyone in a starter pack of either network
- *   { "type": "community", "value": <actor URI>, "name"? }        what people post to a fediverse group
+ *   { "type": "community", "value": <actor URI>, "name"? }        what people post to a group: a fediverse one by its
+ *                                                                actor, an ATProto one by its at:// profile record
  * The last three only go in. A list or pack is named itself: who is on it is read when the feed is, so it keeps up.
  * With "together": true beside the entries, a post must have one of the words and be by one of the people or in one
  * of the communities.
@@ -25,10 +27,12 @@
  */
 import {
   ModerationListInputError,
+  isListId,
   normalizeListDescription,
   normalizeMember,
   sameMember
 } from './moderation-lists.mts';
+import { isSparqlSafeIri } from './actor-binding.mts';
 import { APODS, AS_CONTEXT, graphemeLength, isDirectChild, isPackId } from './starter-packs.mts';
 import { normalizeHashtag } from '../utils/hashtags.mts';
 
@@ -162,13 +166,22 @@ export const entryKey = (entry: FeedEntry): string =>
 const AT_RECORD =
   /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/app\.bsky\.graph\.(list|starterpack)\/[A-Za-z0-9._:~-]{1,512}$/;
 
+/** A community of its own on ATProto (Coves): its profile record, in the community's own repo. */
+const AT_COMMUNITY =
+  /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/social\.coves\.community\.profile\/self$/;
+
 /** The address of a list, starter pack or community, or null when it can't be one. */
-function sourceAddress(type: FeedSource['type'], raw: unknown): string | null {
+function sourceAddress(type: FeedSource['type'], raw: unknown, localOrigin: string | null): string | null {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (value.length > 2048) return null;
   const record = AT_RECORD.exec(value);
   if (record) return record[1] === { list: 'list', pack: 'starterpack', community: null }[type] ? value : null;
-  if (type === 'list') return null;
+  if (type === 'community' && AT_COMMUNITY.test(value)) return value;
+  if (type === 'list') {
+    // One a person made on this provider: its own Pod says who may see it.
+    const cut = localOrigin && value.startsWith(`${localOrigin}/`) ? value.indexOf('/data/people-lists/') : -1;
+    return cut > (localOrigin?.length ?? 0) && isListId(value.slice(cut + 19)) && isSparqlSafeIri(value) ? value : null;
+  }
   try {
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
@@ -210,12 +223,8 @@ function normalizeEntry(raw: unknown, field: string, localOrigin: string | null)
   }
   if (entry.type === 'list' || entry.type === 'pack' || entry.type === 'community') {
     if (field !== 'include') throw new FeedInputError(field, 'a list, starter pack or community can only go in');
-    const value = sourceAddress(entry.type, entry.value);
-    if (!value)
-      throw new FeedInputError(
-        field,
-        'a list needs its at:// address, a starter pack its at:// or https one, a community its https one'
-      );
+    const value = sourceAddress(entry.type, entry.value, localOrigin);
+    if (!value) throw new FeedInputError(field, 'a list, starter pack or community needs its at:// or https address');
     const name = typeof entry.name === 'string' ? oneLine(entry.name).slice(0, SOURCE_NAME_MAX_LENGTH).trim() : '';
     return { type: entry.type, value, ...(name ? { name } : {}) };
   }

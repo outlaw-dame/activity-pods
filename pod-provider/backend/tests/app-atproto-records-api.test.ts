@@ -83,7 +83,9 @@ describe('validateTarget and validateRecord', () => {
       'app.bsky.feed.like',
       'app.bsky.feed.repost',
       'app.bsky.graph.follow',
-      'app.bsky.feed.generator'
+      'app.bsky.feed.generator',
+      'social.coves.feed.vote',
+      'social.coves.community.comment'
     ]) {
       expect(validateTarget({ collection, rkey: '3lbbbbbbbbbb2' })).toEqual({ collection, rkey: '3lbbbbbbbbbb2' });
     }
@@ -121,6 +123,52 @@ describe('validateTarget and validateRecord', () => {
       expect(() => validateRecord('app.bsky.graph.follow', { ...ok, subject })).toThrow('subject');
     }
     expect(() => validateRecord('app.bsky.graph.follow', { ...ok, createdAt: 'soon' })).toThrow('createdAt');
+  });
+
+  describe('in a community', () => {
+    const at = '2027-01-02T11:20:00.000Z';
+    const post = { uri: 'at://did:plc:bob/social.coves.community.postv2/3p', cid: 'bafyreipost' };
+    const answer = { uri: 'at://did:web:carol.example/social.coves.community.comment/3c', cid: 'bafyreicomment' };
+    const like = { $type: 'social.coves.feed.vote', subject: post, direction: 'up', createdAt: at };
+    const comment = {
+      $type: 'social.coves.community.comment',
+      reply: { root: post, parent: answer },
+      content: 'Same here',
+      createdAt: at
+    };
+
+    test('a vote is up, for a post or comment there', () => {
+      const check = (record: object) => () => validateRecord('social.coves.feed.vote', record);
+      expect(validateTarget({ collection: 'social.coves.feed.vote', rkey: '3v' }).rkey).toBe('3v');
+      expect(check(like)()).toEqual(like);
+      expect(check({ ...like, subject: answer })()).toBeTruthy();
+      expect(check({ ...like, direction: 'down' })).toThrow('only be up');
+      expect(check({ ...like, createdAt: undefined })).toThrow('createdAt');
+      for (const subject of [
+        undefined,
+        post.uri,
+        { uri: post.uri },
+        { ...post, uri: 'at://did:plc:bob/app.bsky.feed.post/3p' },
+        { ...post, uri: 'https://coves.social/p/1' }
+      ]) {
+        expect(check({ ...like, subject })).toThrow('subject');
+      }
+    });
+
+    test('a comment says what it answers, and something', () => {
+      const check = (record: object) => () => validateRecord('social.coves.community.comment', record);
+      expect(check(comment)()).toEqual(comment);
+      expect(check({ ...comment, reply: { root: post, parent: post } })()).toBeTruthy();
+      expect(check({ ...comment, content: '', embed: { $type: 'social.coves.embed.images' } })()).toBeTruthy();
+      // A family emoji is one character to people, and eleven to a computer.
+      expect(check({ ...comment, content: '👨‍👩‍👧‍👦'.repeat(10_000) })()).toBeTruthy();
+      expect(check({ ...comment, content: 'a'.repeat(10_001) })).toThrow('at most');
+      expect(check({ ...comment, content: '  ' })).toThrow('content');
+      expect(check({ ...comment, createdAt: 'soon' })).toThrow('createdAt');
+      for (const reply of [undefined, { root: post }, { parent: post }, { root: answer, parent: answer }]) {
+        expect(check({ ...comment, reply })).toThrow('reply.root');
+      }
+    });
   });
 
   test('use the sidecar default upstream and refuse a non-http one', () => {
@@ -294,6 +342,22 @@ describe('update', () => {
     expect(bodies[1]).toEqual({ repo: 'did:plc:alice', ...params });
     const gone = update(params, new Response(JSON.stringify({ error: 'RecordNotFound' }), { status: 404 }));
     await expect(gone.answer).rejects.toThrow('no such feed');
+  });
+
+  test('changes a comment in a community too', async () => {
+    const post = { uri: 'at://did:plc:bob/social.coves.community.postv2/3p', cid: 'bafyreipost' };
+    const record = {
+      $type: 'social.coves.community.comment',
+      reply: { root: post, parent: post },
+      content: 'Fixed',
+      createdAt: '2027-01-02T11:20:00.000Z'
+    };
+    const params = { collection: 'social.coves.community.comment', rkey: 'c1', record };
+    const { bodies, answer } = update(params, new Response('{}'));
+    await answer;
+    expect(bodies[1]).toEqual({ repo: 'did:plc:alice', ...params });
+    const gone = update(params, new Response(JSON.stringify({ error: 'RecordNotFound' }), { status: 404 }));
+    await expect(gone.answer).rejects.toThrow('no such comment');
   });
 
   test('changes nothing else', async () => {

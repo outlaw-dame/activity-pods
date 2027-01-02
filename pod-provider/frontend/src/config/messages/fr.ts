@@ -829,7 +829,8 @@ export default {
       read_trust: 'Lire les sources de confiance',
       read_trust_help: 'Peut lire vos listes de modération de confiance et vos listes externes',
       read_feeds: 'Lire vos fils',
-      read_feeds_help: 'Peut voir les fils que vous avez enregistrés, épinglés et créés, y compris les fils privés',
+      read_feeds_help:
+        'Peut voir vos listes et les fils que vous avez enregistrés, épinglés et créés, y compris les fils privés',
       write_feeds: 'Modifier vos fils',
       write_feeds_help:
         'Peut enregistrer, épingler, désépingler et retirer des fils pour vous, et créer, modifier et supprimer les vôtres. Les applications Bluesky de votre compte affichent les mêmes fils épinglés',

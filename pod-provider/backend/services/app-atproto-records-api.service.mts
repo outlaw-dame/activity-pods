@@ -1,6 +1,6 @@
 /**
  * ATProto record writes for the signed-in account's own apps: POST /api/atproto/records (create),
- * POST /api/atproto/records/update (posts and feeds only) and POST /api/atproto/records/delete. A post's pictures and video come
+ * POST /api/atproto/records/update (posts, comments and feeds only) and POST /api/atproto/records/delete. A post's pictures and video come
  * first, through POST /api/atproto/records/media.
  *
  * An app signs in to the Pod with Solid-OIDC and holds no ATProto credential, yet a reply, like or repost of a
@@ -13,12 +13,20 @@
  *  - the account itself (its own Pod session), or
  *  - an app the account registered that holds `apods:PostOutbox`: an ATProto post, like or repost is as public as
  *    an outbox post, so it takes the same right. The account is the token's `webid`, never one the app names.
- * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost, app.bsky.graph.follow and
- * app.bsky.feed.generator (a feed the account publishes; the sidecar checks it against its lexicon) records, in the account's own repo (the DID the mint returns), with a `$type` that matches the collection. A follow
+ * What may be written: app.bsky.feed.post, app.bsky.feed.like, app.bsky.feed.repost, app.bsky.graph.follow,
+ * app.bsky.feed.generator (a feed the account publishes; the sidecar checks it against its lexicon),
+ * social.coves.feed.vote and social.coves.community.comment records, in the account's own repo (the DID the mint
+ * returns), with a `$type` that matches the collection.
+ *
+ * The last two are how a post in an ATProto community (Coves, https://coves.social) is liked and answered. Coves reads
+ * them from the network out of any account's repo, so no account there is needed, and drops one that isn't whole
+ * without telling anyone: they are checked here. A vote is only ever up.
+ *
+ * A follow
  * is the same right as an ActivityPub Follow through /api/followable (the same acting-account check): it is how an
  * app follows an account that has only a Bluesky identity. The sidecar turns it into one canonical follow, so an
  * account on both networks is followed once, not twice. A follow's subject must be a DID, never the account's own.
- * Only a post or feed can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
+ * Only a post, comment or feed can be updated: a like, repost or follow is made or ended, never changed. The sidecar edits the post's
  * fediverse version with it, and refuses the edit where AT_POST_EDITING=false.
  *
  * Media: `{ url }` names a file on the account's own Pod (one the app uploaded there). The answer is the blob to put in
@@ -47,9 +55,23 @@ export const WRITABLE_COLLECTIONS = new Set([
   'app.bsky.feed.like',
   'app.bsky.feed.repost',
   'app.bsky.graph.follow',
-  'app.bsky.feed.generator'
+  'app.bsky.feed.generator',
+  'social.coves.feed.vote',
+  'social.coves.community.comment'
 ]);
-const EDITABLE_COLLECTIONS = new Set(['app.bsky.feed.post', 'app.bsky.feed.generator']);
+/** What can be updated, and what a missing one is called. */
+const EDITABLE_COLLECTIONS: ReadonlyMap<string, string> = new Map([
+  ['app.bsky.feed.post', 'post'],
+  ['app.bsky.feed.generator', 'feed'],
+  ['social.coves.community.comment', 'comment']
+]);
+/** What a vote or comment in a community can be about: a post there, or a comment on one. */
+const COMMUNITY_POST =
+  /^at:\/\/did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}\/social\.coves\.community\.postv2\/[A-Za-z0-9._:~-]{1,512}$/u;
+const COMMUNITY_COMMENT =
+  /^at:\/\/did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}\/social\.coves\.community\.comment\/[A-Za-z0-9._:~-]{1,512}$/u;
+const CID = /^[A-Za-z0-9]{10,256}$/u;
+const COMMENT_MAX_GRAPHEMES = 10_000;
 const FOLLOW_SUBJECT = /^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253}(%3A[0-9]{1,5})?)$/u;
 const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/u;
 const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
@@ -98,6 +120,49 @@ export function validateTarget(params: Record<string, unknown>): { collection: s
   return { collection, rkey };
 }
 
+const invalid = (message: string) => new MoleculerError(message, 400, 'InvalidRequest');
+
+/** Whether this is a strong reference (address and version) to one of these kinds of record. */
+function refersTo(value: unknown, kinds: readonly RegExp[]): boolean {
+  const { uri, cid } = (value && typeof value === 'object' ? value : {}) as { uri?: unknown; cid?: unknown };
+  return typeof uri === 'string' && typeof cid === 'string' && CID.test(cid) && kinds.some(kind => kind.test(uri));
+}
+
+function requireDate(record: Record<string, unknown>, what: string) {
+  const { createdAt } = record;
+  if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
+    throw invalid(`${what} needs a createdAt date`);
+  }
+}
+
+function validateVote(record: Record<string, unknown>) {
+  if (!refersTo(record.subject, [COMMUNITY_POST, COMMUNITY_COMMENT])) {
+    throw invalid('A vote needs the uri and cid of a community post or comment as its subject');
+  }
+  if (record.direction !== 'up') throw invalid('A vote can only be up');
+  requireDate(record, 'A vote');
+}
+
+function validateComment(record: Record<string, unknown>) {
+  const { root, parent } = (record.reply && typeof record.reply === 'object' ? record.reply : {}) as {
+    root?: unknown;
+    parent?: unknown;
+  };
+  if (!refersTo(root, [COMMUNITY_POST]) || !refersTo(parent, [COMMUNITY_POST, COMMUNITY_COMMENT])) {
+    throw invalid('A comment needs the community post it is under (reply.root) and what it answers (reply.parent)');
+  }
+  const { content } = record;
+  if (typeof content !== 'string' || (!content.trim() && !record.embed)) throw invalid('A comment needs content');
+  // No text has more graphemes than UTF-16 units: only a long one is counted.
+  if (
+    content.length > COMMENT_MAX_GRAPHEMES &&
+    [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(content)].length > COMMENT_MAX_GRAPHEMES
+  ) {
+    throw invalid('A comment can have at most 10,000 characters');
+  }
+  requireDate(record, 'A comment');
+}
+
 export function validateRecord(collection: string, record: unknown): Record<string, unknown> {
   if (!record || typeof record !== 'object' || Array.isArray(record)) {
     throw new MoleculerError('record must be an object', 400, 'InvalidRequest');
@@ -110,11 +175,10 @@ export function validateRecord(collection: string, record: unknown): Record<stri
     if (typeof subject !== 'string' || !FOLLOW_SUBJECT.test(subject)) {
       throw new MoleculerError('A follow needs a did:plc or did:web subject', 400, 'InvalidRequest');
     }
-    const createdAt = (record as Record<string, unknown>).createdAt;
-    if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
-      throw new MoleculerError('A follow needs a createdAt date', 400, 'InvalidRequest');
-    }
+    requireDate(record as Record<string, unknown>, 'A follow');
   }
+  if (collection === 'social.coves.feed.vote') validateVote(record as Record<string, unknown>);
+  if (collection === 'social.coves.community.comment') validateComment(record as Record<string, unknown>);
   return record as Record<string, unknown>;
 }
 
@@ -226,20 +290,15 @@ const AppAtprotoRecordsApiService = {
     update: {
       async handler(this: ServiceThis, ctx: ApiContext) {
         const { collection, rkey } = validateTarget(ctx.params);
-        if (!EDITABLE_COLLECTIONS.has(collection)) {
-          throw new MoleculerError('Only posts and feeds can be updated', 400, 'InvalidRequest');
-        }
+        const kind = EDITABLE_COLLECTIONS.get(collection);
+        if (!kind) throw invalid('Only posts, comments and feeds can be updated');
         const record = validateRecord(collection, ctx.params.record);
         const account = await this.resolveWriter(ctx);
         const session = await this.mintSession(account);
         // A record that is gone answers a plain 404. A post deleted after this look isn't brought back either: for a post,
         // the sidecar's putRecord commits an update, which the repository refuses when the record isn't there.
         if (!(await this.recordExists(session.did, collection, rkey))) {
-          throw new MoleculerError(
-            collection === 'app.bsky.feed.post' ? 'There is no such post' : 'There is no such feed',
-            404,
-            'RecordNotFound'
-          );
+          throw new MoleculerError(`There is no such ${kind}`, 404, 'RecordNotFound');
         }
         return relay(
           ctx,

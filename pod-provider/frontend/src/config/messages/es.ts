@@ -822,7 +822,7 @@ export default {
       read_trust: 'Leer las fuentes de confianza',
       read_trust_help: 'Puede leer tus paquetes de moderación de confianza y tus listas externas',
       read_feeds: 'Leer tus canales',
-      read_feeds_help: 'Puede ver los canales que guardaste, fijaste y creaste, también los privados',
+      read_feeds_help: 'Puede ver tus listas y los canales que guardaste, fijaste y creaste, también los privados',
       write_feeds: 'Cambiar tus canales',
       write_feeds_help:
         'Puede guardar, fijar, dejar de fijar y quitar canales por ti, y crear, cambiar y eliminar los tuyos. Las aplicaciones de Bluesky de tu cuenta muestran los mismos canales fijados',

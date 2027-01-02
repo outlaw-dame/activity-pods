@@ -117,7 +117,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.
   stories_post: { windowSec: 3_600, max: 60 }, // 60 stories / user / hour
   // Private feeds (services/custom-feeds.service.mts): each change writes one feed.
-  custom_feed_write: { windowSec: 3_600, max: 300 } // 300 feed changes / user / hour
+  custom_feed_write: { windowSec: 3_600, max: 300 }, // 300 feed changes / user / hour
+  // Lists of people (services/people-lists.service.mts): each change writes one list.
+  people_list_write: { windowSec: 3_600, max: 600 } // 600 list changes / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

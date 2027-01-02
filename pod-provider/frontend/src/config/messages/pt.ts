@@ -816,7 +816,7 @@ export default {
       read_trust: 'Ler as fontes de confiança',
       read_trust_help: 'Pode ler seus pacotes de moderação confiáveis e listas externas',
       read_feeds: 'Ler os seus feeds',
-      read_feeds_help: 'Pode ver os feeds que você salvou, fixou e criou, inclusive os privados',
+      read_feeds_help: 'Pode ver as suas listas e os feeds que você salvou, fixou e criou, inclusive os privados',
       write_feeds: 'Alterar os seus feeds',
       write_feeds_help:
         'Pode salvar, fixar, desafixar e remover feeds por você, e criar, alterar e excluir os seus. Os aplicativos de Bluesky da sua conta mostram os mesmos feeds fixados',

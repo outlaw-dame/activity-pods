@@ -13,8 +13,8 @@
  *     SemApps gives read on the post itself.
  *
  * For a non-public post it also rewrites the attachment URL to an expiring
- * capability link (`<file>?cap=<exp>.<sig>`) when POD_MEDIA_CAPABILITY_SECRET
- * is set. Mastodon and Pleroma download media without signing the request, so
+ * capability link (`<file>?cap=<exp>.<sig>`), when the pod has a key for it
+ * (utils/media-privacy-settings.mts). Mastodon and Pleroma download media without signing the request, so
  * without this a followers-only post's media would not load on their servers.
  * The link is accepted until it expires (POD_MEDIA_FEDERATION_LINK_TTL_SECONDS,
  * 30 days by default); after that only readers the pod can authenticate get

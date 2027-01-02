@@ -145,6 +145,16 @@ describe('exposure on the previous code', () => {
 });
 
 describe('media signing', () => {
+  test('capability links have a key wherever the pod has a binding secret, and it is not that secret', () => {
+    const binding = 'b'.repeat(40);
+    const keyOf = (env: Record<string, string>) => readMediaPrivacySettings(env).capabilitySecret;
+    expect(keyOf({ POD_MEDIA_BINDING_SECRET: binding })).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(keyOf({ POD_MEDIA_BINDING_SECRET: binding })).not.toBe(keyOf({ POD_MEDIA_BINDING_SECRET: 'c'.repeat(40) }));
+    expect(keyOf({ POD_MEDIA_BINDING_SECRET: binding, POD_MEDIA_CAPABILITY_SECRET: 'own' })).toBe('own');
+    expect(keyOf({ POD_MEDIA_BINDING_SECRET: 'short' })).toBe('');
+    expect(keyOf({})).toBe('');
+  });
+
   test('private CDN links match the vector pinned in the media pipeline sidecar', () => {
     const url = `https://media.example/media/private/${PRIVATE_NAME}/original.webp`;
     expect(signing.isPrivateMediaUrl(url)).toBe(true);

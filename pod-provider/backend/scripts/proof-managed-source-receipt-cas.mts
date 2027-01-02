@@ -5,8 +5,9 @@ import {createRequire} from 'node:module';
 import {fork,type ChildProcess} from 'node:child_process';
 import {readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManagedScope,withdrawDisposablePublishedManagedScope,readDisposableManagedRootSearchSource} from '../lib/activitypub-managed-birth-reservation.mts';
+import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManagedScope,withdrawDisposablePublishedManagedScope,readDisposableManagedRootSearchSource,readDisposableManagedAdmittedSearchSource} from '../lib/activitypub-managed-birth-reservation.mts';
 import {DELIVERY_HANDOFF_QUEUE,DELIVERY_HANDOFF_JOB_NAME} from '../utils/activitypub-delivery-handoff.mts';
+import {deliveryPlanFingerprint} from '../utils/activitypub-delivery-plan.mts';
 import { AS_PUBLIC, SEARCHABLE_BY_IRI, TOOT_INDEXABLE_IRI, getIndexableValue, getSearchableBy, resolvePublicSearchConsent } from '../utils/search-consent.mts';
 const require=createRequire(import.meta.url);
 const NS='urn:apods:managed-conversation:v2';
@@ -43,7 +44,21 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
   };
   const state=async()=>String((await readRows()).state.value);
   const assertStored=async(r:Receipt)=>{const row=await readRows();assert.equal(row.state.value,'sidecar-accepted');assert.deepEqual([row.binding.value,row.admission.value,row.raw.value,row.published.value],[r.bindingDigest,r.messageId,r.rawSha,r.sourcePublished]);};
-  const observeSearch=()=>readDisposableManagedRootSearchSource(ctx,input,baseUrl);
+  let selector:Parameters<typeof readDisposableManagedAdmittedSearchSource>[1]|undefined;
+  const sourceCtx={meta:{},call:ctx.call};
+  const observeAdmitted=()=>selector?readDisposableManagedAdmittedSearchSource(sourceCtx,selector,baseUrl):Promise.resolve(null);
+  const observeSearch=async()=>{
+    const direct=await readDisposableManagedRootSearchSource(ctx,input,baseUrl);
+    if(selector){
+      const admitted=await observeAdmitted();
+      if(!direct)assert.equal(admitted,null);
+      else {
+        assert.ok(admitted,'exact source-derived native policy pair');
+        assert.deepEqual([admitted.actor,admitted.object],[direct.actor,direct.object]);
+      }
+    }
+    return direct;
+  };
   const checkCurrent=async()=>{
     const row=await observeSearch();
     if(!row){
@@ -144,6 +159,33 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
     mixin.created.call(service);queue=service.getQueue(DELIVERY_HANDOFF_QUEUE);
     assert.ok(queue);
     const job=await queue.getJob(source.intentId);assert.ok(job);assert.equal(job.data.deliveryPlan.activityId,create);
+    const signed=job.data.deliveryPlan.activity;
+    selector={actorUri:owner,rootUri:root,activityUri:create,intentId:source.intentId,sourceId:source.sourceId,
+      epoch:current.epoch,rootRawSha:current.rawSha,rawSha:source.rawSha,providerPlanDigest:source.planDigest,
+      sourcePublished:signed.published,activityDigest:deliveryPlanFingerprint(signed)};
+    const proveAdmittedBinding=async()=>{
+      const exact=await observeAdmitted();assert.ok(exact,'actual admitted source binding');
+      assert.deepEqual([exact.actorUri,exact.objectUri,exact.activityUri,exact.sourceId,exact.intentId,exact.rootRawSha,exact.rawSha,exact.activityDigest],
+        [owner,root,create,source.sourceId,source.intentId,current.rawSha,source.rawSha,selector!.activityDigest]);
+      assert.notEqual(exact.rawSha,exact.rootRawSha);
+      for(const patch of [{actorUri:'https://managed-provider.example/other'},{rootUri:owner},{activityUri:root},
+        {sourceId:'urn:apods:managed-conversation:v2:event-source:'+'0'.repeat(64)},{intentId:'wrong'},
+        {epoch:'0'.repeat(64)},{rootRawSha:source.rawSha},{rawSha:current.rawSha},
+        {providerPlanDigest:'0'.repeat(64)},{sourcePublished:'2000-01-01T00:00:00Z'},
+        {activityDigest:deliveryPlanFingerprint({...signed,object:{...signed.object,content:'changed fixture'}})}]){
+        assert.equal(await readDisposableManagedAdmittedSearchSource(sourceCtx,{...selector!,...patch},baseUrl),null);
+      }
+      // Exact persisted marker corruption cannot be masked by a matching
+      // caller or warm current policy. Restore before incumbent CAS replay.
+      const pred=NS+':rawSha';
+      const replaceRaw=(from:string,to:string)=>system('triplestore.update',{query:`DELETE { GRAPH <${NS}> { <${source.sourceId}> <${pred}> ${JSON.stringify(from)} } }
+        INSERT { GRAPH <${NS}> { <${source.sourceId}> <${pred}> ${JSON.stringify(to)} } } WHERE { GRAPH <${NS}> { <${source.sourceId}> <${pred}> ${JSON.stringify(from)} } }`,dataset,webId:'system'});
+      await replaceRaw(source.rawSha,'0'.repeat(64));
+      try{assert.equal(await observeAdmitted(),null);}finally{await replaceRaw('0'.repeat(64),source.rawSha);}
+      assert.ok(await observeAdmitted());
+      console.log('ok actual admitted native source-derived identity and separate Add/Create/canonical event digests; wrong scope and corrupt source denied, receipt preserved');
+    };
+
     const snapshot=async()=>{const pending=waitPeer(child,'snapshot');child.send({type:'snapshot'});return pending;};
     let manualProgress=0;
     const manual={data:job.data,progress(){manualProgress++;}};
@@ -195,6 +237,7 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       const durable=await queue.getJob(source.intentId);assert.ok(durable);assert.equal(durable.progress(),100);assert.equal(durable.attemptsMade,1);
       const observed=await snapshot();assert.equal(observed.requests,7);assert.deepEqual(observed.receipt,result.receipt);assert.equal(observed.outbox,1);assert.equal(observed.outbound,0);
       assert.equal(await queue.getCompletedCount(),1);assert.equal(await queue.getWaitingCount(),0);
+      await proveAdmittedBinding();
       await proveCurrentSearch();
       await assertStored(result.receipt);
       await writeFile(file,JSON.stringify({receipt:result.receipt,sourceId:source.sourceId,planDigest:source.planDigest}),{mode:0o600});
@@ -213,6 +256,7 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       await replace(saved.receipt.messageId,badId);
       await assert.rejects(process(manual));assert.equal(manualProgress,1);assert.equal((await snapshot()).requests,(observed.requests??0)+1);
       await replace(badId,saved.receipt.messageId);await assertStored(saved.receipt);
+      await proveAdmittedBinding();
       const restoredSearch=await checkCurrent();
       assert.equal(getIndexableValue(restoredSearch.actor),null);
       assert.equal(getSearchableBy(restoredSearch.object).length,0);

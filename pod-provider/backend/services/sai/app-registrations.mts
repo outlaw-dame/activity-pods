@@ -1,4 +1,5 @@
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { inPodOf } from '../utils/sai-pod-dataset.mts';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { applicationRegistrationRecord } from '../utils/sai-native-records.mts';
 import { parseApprovedApps } from '../utils/collective-access-policy.mts';
@@ -42,7 +43,7 @@ interface HeldRegistration {
 }
 type LocalAction = <T = unknown>(
   params: Record<string, unknown>,
-  opts: { parentCtx: AppRegistrationsContext }
+  opts: { parentCtx: AppRegistrationsContext; meta?: { dataset?: string } }
 ) => Promise<T>;
 /** The parts of the service the actions use. */
 interface AppRegistrationsServiceThis {
@@ -189,7 +190,7 @@ export const AppRegistrationsService = {
           },
           webId: 'system'
         },
-        { parentCtx: ctx }
+        inPodOf(podOwner, ctx)
       );
 
       return exactNativeAppRegistration(filteredContainer['ldp:contains'], podOwner, appUri);

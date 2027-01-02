@@ -1,5 +1,6 @@
 const { AccessAuthorizationsService } = require('../services/sai/access-authorizations.mts');
 const { AccessGrantsService } = require('../services/sai/access-grants.mts');
+const { AppRegistrationsService } = require('../services/sai/app-registrations.mts');
 const { DataAuthorizationsService } = require('../services/sai/data-authorizations.mts');
 const { findScopedRecord } = require('../services/utils/sai-scoped-lookup.mts');
 
@@ -44,7 +45,8 @@ describe.each([
           filters: { [namespace + ownerProperty]: owner, [namespace + 'grantee']: app },
           webId: 'system'
         },
-        { parentCtx: f.ctx }
+        // In the owner's own Pod, whichever Pod the caller is in.
+        { parentCtx: f.ctx, meta: { dataset: 'alice' } }
       );
     }
   });
@@ -108,4 +110,32 @@ test('single-need lookup also rejects malformed IDs and contradictory JSON-LD id
     list.mockResolvedValueOnce({ 'ldp:contains': { ...row, ...patch } });
     await expect(read()).rejects.toThrow('Ambiguous or mismatched SAI grant scope');
   }
+});
+
+describe('app registrations read from another Pod', () => {
+  const registration = {
+    id: owner + '/data/registration',
+    'interop:registeredBy': owner,
+    'interop:registeredAgent': app
+  };
+  const fixture = (contains: unknown) => {
+    const ctx = { params: { podOwner: owner, appUri: app }, meta: { webId: other, dataset: 'bob' } };
+    const actions = {
+      getContainerUri: jest.fn(async () => owner + '/data/interop/application-registration'),
+      list: jest.fn(async () => ({ 'ldp:contains': contains }))
+    };
+    return { ctx, actions, run: () => AppRegistrationsService.actions.getForApp.call({ actions }, ctx) };
+  };
+  test("lists the owner's container in the owner's Pod and leaves the caller in its own", async () => {
+    const f = fixture([registration]);
+    await expect(f.run()).resolves.toEqual(registration);
+    expect(f.actions.list).toHaveBeenCalledWith(expect.objectContaining({ webId: 'system' }), {
+      parentCtx: f.ctx,
+      meta: { dataset: 'alice' }
+    });
+    expect(f.ctx.meta).toEqual({ webId: other, dataset: 'bob' });
+  });
+  test('a reader who is not a registered app gets no registration', async () => {
+    await expect(fixture([]).run()).resolves.toBeUndefined();
+  });
 });

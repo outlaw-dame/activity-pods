@@ -5,6 +5,7 @@ import {
 import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { inPodOf } from '../utils/sai-pod-dataset.mts';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
 import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
@@ -29,7 +30,7 @@ interface DataAuthorizationsContext extends SaiMutationContext {
 interface DeleteResult {
   oldData: LdResource;
 }
-type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { parentCtx: DataAuthorizationsContext }) =>
+type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { parentCtx: DataAuthorizationsContext; meta?: { dataset?: string } }) =>
   Promise<T>;
 /** The parts of the service the actions and the hooks use. */
 interface DataAuthorizationsServiceThis {
@@ -208,7 +209,7 @@ export const DataAuthorizationsService = {
           },
           webId: 'system'
         },
-        { parentCtx: ctx }
+        inPodOf(podOwner, ctx)
       );
 
       return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'dataOwner', storageRoot);

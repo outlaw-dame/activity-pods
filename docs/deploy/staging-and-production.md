@@ -241,7 +241,9 @@ derived from `ATPROTO_SYNC_SECRET_KEY`. It stays in use, for its account only, u
 `DELETE /api/translation/own`; the key itself is never answered. `TRANSLATION_OWN_KEYS=false` turns such keys off.
 
 With `hymt`, LibreTranslate tells the language of a text and stands in when Hy-MT3 fails, takes more than 65% of
-`TRANSLATION_TIMEOUT_MS`, is asleep, has too many characters under way (1,200 for everyone, 800 for one account, so a longer text goes to LibreTranslate), or changes an address. It also does `html`. The answer's
+`TRANSLATION_TIMEOUT_MS`, is asleep, has too many characters under way (1,500 for everyone, 1,200 for one account, so a longer text goes to LibreTranslate;
+one of Chinese, Japanese, Korean, Thai, Khmer or Burmese counts as three), or changes an address. It also does `html`,
+and every language that isn't one of the 33 Hy-MT3 is used for. The answer's
 `service` is the one that translated; in a mixed answer each translation by the other has a `service` of its own. A
 translation by the one that stood in is kept for ten minutes, not a day, and the log says how many texts it did and why.
 On 210 public posts in seven language pairs Hy-MT3 scored 84 of 100 for meaning (COMET) and LibreTranslate 77; from

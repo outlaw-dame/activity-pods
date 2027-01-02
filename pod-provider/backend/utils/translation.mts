@@ -12,7 +12,15 @@
 import moleculer from 'moleculer';
 import { retryWithBackoff } from './backoff.mts';
 import { decodeHtmlEntities } from './text-sanitize.mts';
-import { HYMT_LANGUAGES, hymtAnswer, hymtRequest, joinParts, keepsAddresses, partsOf } from './translation-hymt.mts';
+import {
+  HYMT_LANGUAGES,
+  hymtAnswer,
+  hymtRequest,
+  joinParts,
+  keepsAddresses,
+  partsOf,
+  workOf
+} from './translation-hymt.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -302,9 +310,9 @@ const HYMT_SHARE = 0.65;
 const DETECT_SHARE = 0.15;
 /** Texts sent to Hy-MT3 at the same time: as many as its server works on. */
 const HYMT_AT_ONCE = 2;
-/** Characters under way at Hy-MT3, for everyone and for one account; it does 60 to 90 a second, so more would be late. */
-const HYMT_CHARACTERS = 1_200;
-const HYMT_CHARACTERS_PER_ACCOUNT = 800;
+/** Work under way at Hy-MT3 (see workOf), for everyone and for one account. It does some 90 a second: more would be late. */
+const HYMT_CHARACTERS = 1_500;
+const HYMT_CHARACTERS_PER_ACCOUNT = 1_200;
 /** After this many requests in a row that got nothing from Hy-MT3, it is left alone for a while. */
 const HYMT_STRIKES = 3;
 const HYMT_REST_MS = 60_000;
@@ -584,15 +592,18 @@ function createHymtClient(
     if (asleep) wake();
     return asleep;
   };
-  let libreOffers: { codes: string[]; until: number } | null = null;
+  let libreOffers: { languages: ServiceLanguage[]; until: number } | null = null;
+  const libreLanguages = async (signal: AbortSignal): Promise<ServiceLanguage[]> => {
+    if (!libreOffers || libreOffers.until <= Date.now()) {
+      libreOffers = { languages: await libre.languages(signal), until: Date.now() + LIBRE_LANGUAGES_MS };
+    }
+    return libreOffers.languages;
+  };
 
   const byLibre = async (request: TranslationRequest, signal: AbortSignal): Promise<TranslatedText[]> => {
-    if (!libreOffers || libreOffers.until <= Date.now()) {
-      const found = (await libre.languages(signal)).map(({ code }) => code);
-      libreOffers = { codes: found, until: Date.now() + LIBRE_LANGUAGES_MS };
-    }
-    const target = matchLanguage(request.askedTarget ?? request.target, libreOffers.codes);
-    const source = request.source && matchLanguage(request.source, libreOffers.codes);
+    const offered = (await libreLanguages(signal)).map(({ code }) => code);
+    const target = matchLanguage(request.askedTarget ?? request.target, offered);
+    const source = request.source && matchLanguage(request.source, offered);
     if (!target) throw new UnsupportedError();
     const translated = await libre.translate({ ...request, source, target, signal });
     return translated.map(each => ({ ...each, by: 'libretranslate' as const }));
@@ -641,14 +652,22 @@ function createHymtClient(
 
   return {
     wake,
+    /** Hy-MT3's, and those only LibreTranslate is used for. */
     async languages() {
-      return HYMT_LANGUAGES;
+      const others = await libreLanguages(AbortSignal.timeout(Math.min(timeoutMs, 5_000))).catch(() => []);
+      return [
+        ...HYMT_LANGUAGES,
+        ...others
+          .filter(({ code }) => !matchLanguage(code, codes))
+          .map(({ code, name, source, target }) => ({ code, name, source, target }))
+      ];
     },
     async translate(request) {
       const { texts, source, target, format, account = '' } = request;
       // One deadline for everything, and an earlier one for Hy-MT3: LibreTranslate needs time for what is not done by then.
       const deadline = AbortSignal.timeout(timeoutMs);
-      if (format === 'html') return byLibre(request, deadline);
+      const known = (code: string) => matchLanguage(code, codes) !== null;
+      if (format === 'html' || !known(target) || (source && !known(source))) return byLibre(request, deadline);
       const signal = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
 
       // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
@@ -661,17 +680,23 @@ function createHymtClient(
       });
 
       const why = new Map<number, string>();
+      const others: number[] = [];
       const taken: number[] = [];
       let characters = 0;
       for (const index of left) {
-        const { length } = texts[index] as string;
+        const from = sources[index];
+        if (from && !known(from)) {
+          others.push(index);
+          continue;
+        }
+        const work = workOf(texts[index] as string);
         const all = [...underWay.values()].reduce((sum, each) => sum + each, 0);
-        if (all + length > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + length > HYMT_CHARACTERS_PER_ACCOUNT) {
+        if (all + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT) {
           why.set(index, 'too much at once');
         } else {
           taken.push(index);
-          count(account, length);
-          characters += length;
+          count(account, work);
+          characters += work;
         }
       }
       try {
@@ -686,13 +711,13 @@ function createHymtClient(
         count(account, -characters);
       }
 
-      if (why.size > 0) {
-        const rest = [...why.keys()];
-        onStandIn?.(rest.length, [...new Set(why.values())].join(', '));
+      if (why.size > 0) onStandIn?.(why.size, [...new Set(why.values())].join(', '));
+      const rest = [...why.keys(), ...others];
+      if (rest.length > 0) {
         try {
           const stoodIn = await byLibre({ ...request, texts: rest.map(index => texts[index] as string) }, deadline);
           rest.forEach((index, at) => {
-            results[index] = { ...(stoodIn[at] as TranslatedText), passing: true };
+            results[index] = { ...(stoodIn[at] as TranslatedText), ...(why.has(index) ? { passing: true } : {}) };
           });
         } catch (error) {
           throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;

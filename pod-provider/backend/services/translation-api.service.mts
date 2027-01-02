@@ -314,7 +314,8 @@ export const TranslationApiService = {
             target,
             format,
             askedTarget: canonicalTag(ctx.params.target) ?? target,
-            account
+            account,
+            onBetter: (text, translated) => this.keep(keyOf(text), text, translated)
           });
         } catch (error) {
           if (!translationError(error).data.billed) await giveBack?.();

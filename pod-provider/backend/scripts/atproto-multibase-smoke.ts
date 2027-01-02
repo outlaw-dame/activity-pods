@@ -1,17 +1,16 @@
 #!/usr/bin/env node
-"use strict";
+'use strict';
 
-
-const crypto = require("crypto");
+const crypto = require('crypto');
 
 const SECP256K1_MULTICODEC_PREFIX = Buffer.from([0xe7, 0x01]);
-const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
-function toBase58(buffer) {
-  if (!buffer || buffer.length === 0) return "";
+function toBase58(buffer: Buffer): string {
+  if (!buffer || buffer.length === 0) return '';
 
-  let value = BigInt(`0x${buffer.toString("hex")}`);
-  let out = "";
+  let value = BigInt(`0x${buffer.toString('hex')}`);
+  let out = '';
   while (value > 0n) {
     out = BASE58_ALPHABET[Number(value % 58n)] + out;
     value /= 58n;
@@ -24,13 +23,13 @@ function toBase58(buffer) {
   return out;
 }
 
-function secp256k1PublicPemToMultibase(publicKeyPem) {
+function secp256k1PublicPemToMultibase(publicKeyPem: string): string {
   const publicKey = crypto.createPublicKey(publicKeyPem);
-  const spkiDer = publicKey.export({ type: "spki", format: "der" });
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
   const point = spkiDer.slice(-65);
 
   if (point.length !== 65 || point[0] !== 0x04) {
-    throw new Error("Invalid secp256k1 SPKI key encoding");
+    throw new Error('Invalid secp256k1 SPKI key encoding');
   }
 
   const x = point.slice(1, 33);
@@ -42,32 +41,50 @@ function secp256k1PublicPemToMultibase(publicKeyPem) {
 }
 
 function generateSecp256k1Pair() {
-  return crypto.generateKeyPairSync("ec", {
-    namedCurve: "secp256k1",
-    publicKeyEncoding: { type: "spki", format: "pem" },
-    privateKeyEncoding: { type: "pkcs8", format: "pem" }
+  return crypto.generateKeyPairSync('ec', {
+    namedCurve: 'secp256k1',
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
   });
 }
 
-function assert(condition, message) {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(message);
   }
 }
 
-async function fetchPublicKeyFromService({ baseUrl, token, canonicalAccountId, purpose }) {
+// What the public-key endpoint answered, or why it was not asked.
+interface PublicKeyResponse {
+  status: number | null;
+  unavailable?: boolean;
+  error?: string;
+  body: { publicKeyMultibase?: unknown };
+}
+
+async function fetchPublicKeyFromService({
+  baseUrl,
+  token,
+  canonicalAccountId,
+  purpose
+}: {
+  baseUrl: string;
+  token: string;
+  canonicalAccountId: string;
+  purpose: string;
+}): Promise<PublicKeyResponse> {
   const url = `${baseUrl}/api/internal/atproto/public-key?canonicalAccountId=${encodeURIComponent(canonicalAccountId)}&purpose=${encodeURIComponent(purpose)}`;
   let response;
   try {
     response = await fetch(url, {
-      method: "GET",
+      method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`
       }
     });
   } catch (err) {
     // Service not reachable — return a sentinel so callers can skip service-dependent checks.
-    return { status: null, unavailable: true, error: err.message, body: {} };
+    return { status: null, unavailable: true, error: (err as Error).message, body: {} };
   }
 
   const body = await response.text();
@@ -85,56 +102,62 @@ async function fetchPublicKeyFromService({ baseUrl, token, canonicalAccountId, p
 }
 
 async function main() {
-  const baseUrl = process.env.ATPROTO_SMOKE_BASE_URL || "http://localhost:3000";
+  const baseUrl = process.env.ATPROTO_SMOKE_BASE_URL || 'http://localhost:3000';
   // The service check is optional; it needs the backend's own internal token
   // and is skipped without one. There is no default token.
   const token = String(process.env.ACTIVITYPODS_TOKEN || '').trim();
-  const canonicalAccountId = process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || "http://localhost:3000/atproto365133";
+  const canonicalAccountId = process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || 'http://localhost:3000/atproto365133';
 
   // 1) Generated secp256k1 PEM converts to multibase starting with z
   const commitPair = generateSecp256k1Pair();
   const commitMultibase = secp256k1PublicPemToMultibase(commitPair.publicKey);
-  assert(commitMultibase.startsWith("z"), "Expected commit multibase to start with z");
+  assert(commitMultibase.startsWith('z'), 'Expected commit multibase to start with z');
 
   // 2) Same key should produce stable multibase across repeated conversion
   const commitMultibase2 = secp256k1PublicPemToMultibase(commitPair.publicKey);
-  assert(commitMultibase === commitMultibase2, "Expected stable multibase across repeated reads");
+  assert(commitMultibase === commitMultibase2, 'Expected stable multibase across repeated reads');
 
   // 3) Distinct generated key should produce a different multibase value
   const rotationPair = generateSecp256k1Pair();
   const rotationMultibase = secp256k1PublicPemToMultibase(rotationPair.publicKey);
-  assert(commitMultibase !== rotationMultibase, "Expected commit and rotation generated keys to differ");
+  assert(commitMultibase !== rotationMultibase, 'Expected commit and rotation generated keys to differ');
 
   // 4) Service public key endpoint should return multibase with z prefix for both purposes
-  const noToken = { status: null, unavailable: true, error: "ACTIVITYPODS_TOKEN not set", body: {} };
-  const commitKeyResponse = !token ? noToken : await fetchPublicKeyFromService({
-    baseUrl,
-    token,
-    canonicalAccountId,
-    purpose: "commit"
-  });
+  const noToken: PublicKeyResponse = { status: null, unavailable: true, error: 'ACTIVITYPODS_TOKEN not set', body: {} };
+  const commitKeyResponse = !token
+    ? noToken
+    : await fetchPublicKeyFromService({
+        baseUrl,
+        token,
+        canonicalAccountId,
+        purpose: 'commit'
+      });
 
-  const rotationKeyResponse = !token ? noToken : await fetchPublicKeyFromService({
-    baseUrl,
-    token,
-    canonicalAccountId,
-    purpose: "rotation"
-  });
+  const rotationKeyResponse = !token
+    ? noToken
+    : await fetchPublicKeyFromService({
+        baseUrl,
+        token,
+        canonicalAccountId,
+        purpose: 'rotation'
+      });
 
   const serviceAvailable = !commitKeyResponse.unavailable && !rotationKeyResponse.unavailable;
 
   if (serviceAvailable && commitKeyResponse.status === 200 && rotationKeyResponse.status === 200) {
     assert(
-      typeof commitKeyResponse.body.publicKeyMultibase === "string" && commitKeyResponse.body.publicKeyMultibase.startsWith("z"),
-      "Expected commit endpoint publicKeyMultibase to start with z"
+      typeof commitKeyResponse.body.publicKeyMultibase === 'string' &&
+        commitKeyResponse.body.publicKeyMultibase.startsWith('z'),
+      'Expected commit endpoint publicKeyMultibase to start with z'
     );
     assert(
-      typeof rotationKeyResponse.body.publicKeyMultibase === "string" && rotationKeyResponse.body.publicKeyMultibase.startsWith("z"),
-      "Expected rotation endpoint publicKeyMultibase to start with z"
+      typeof rotationKeyResponse.body.publicKeyMultibase === 'string' &&
+        rotationKeyResponse.body.publicKeyMultibase.startsWith('z'),
+      'Expected rotation endpoint publicKeyMultibase to start with z'
     );
     assert(
       commitKeyResponse.body.publicKeyMultibase !== rotationKeyResponse.body.publicKeyMultibase,
-      "Expected commit and rotation endpoint public keys to be distinct"
+      'Expected commit and rotation endpoint public keys to be distinct'
     );
   }
 
@@ -143,7 +166,7 @@ async function main() {
       {
         ok: true,
         localConversion: {
-          commitStartsWithZ: commitMultibase.startsWith("z"),
+          commitStartsWithZ: commitMultibase.startsWith('z'),
           stableAcrossReads: commitMultibase === commitMultibase2,
           commitVsRotationDistinct: commitMultibase !== rotationMultibase
         },
@@ -160,7 +183,7 @@ async function main() {
                   ? commitKeyResponse.body.publicKeyMultibase !== rotationKeyResponse.body.publicKeyMultibase
                   : null
             }
-          : { skipped: true, reason: commitKeyResponse.error || "service unavailable" }
+          : { skipped: true, reason: commitKeyResponse.error || 'service unavailable' }
       },
       null,
       2

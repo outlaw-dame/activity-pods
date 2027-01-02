@@ -3,13 +3,13 @@
 /* eslint-disable no-console */
 const fetch = require('node-fetch');
 
-function env(name, fallback) {
+function env(name: string, fallback?: string): string {
   const value = process.env[name] || fallback;
   if (!value) throw new Error(`Missing env ${name}`);
   return value;
 }
 
-async function asJson(response) {
+async function asJson(response: { text(): Promise<string> }) {
   const text = await response.text();
   try {
     return text ? JSON.parse(text) : {};
@@ -18,7 +18,7 @@ async function asJson(response) {
   }
 }
 
-function redact(value) {
+function redact(value: unknown) {
   return JSON.parse(
     JSON.stringify(value || {})
       .replace(/"sourceAccessToken"\s*:\s*"[^"]+"/g, '"sourceAccessToken":"[redacted]"')
@@ -53,13 +53,16 @@ function redact(value) {
     throw new Error(`repo migration start failed: ${start.status} ${JSON.stringify(redact(started))}`);
   }
 
-  const statusRes = await fetch(`${base}/api/accounts/migrate-atproto/status?canonicalAccountId=${encodeURIComponent(canonicalAccountId)}`, {
-    method: 'GET',
-    headers: {
-      authorization: `Bearer ${userToken}`,
-      'x-request-id': `proof-repo-status-${Date.now()}`
+  const statusRes = await fetch(
+    `${base}/api/accounts/migrate-atproto/status?canonicalAccountId=${encodeURIComponent(canonicalAccountId)}`,
+    {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${userToken}`,
+        'x-request-id': `proof-repo-status-${Date.now()}`
+      }
     }
-  });
+  );
   const status = await asJson(statusRes);
   if (!statusRes.ok) {
     throw new Error(`repo migration status failed: ${statusRes.status} ${JSON.stringify(redact(status))}`);

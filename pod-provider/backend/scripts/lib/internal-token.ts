@@ -6,7 +6,7 @@
  * literal would be a working credential on any backend that forgot to set
  * its own.
  */
-function requireInternalToken(name = 'ACTIVITYPODS_TOKEN') {
+function requireInternalToken(name = 'ACTIVITYPODS_TOKEN'): string {
   const value = String(process.env[name] || '').trim();
   if (!value) {
     console.error(

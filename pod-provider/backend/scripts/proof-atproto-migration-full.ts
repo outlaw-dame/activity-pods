@@ -3,13 +3,18 @@
 /* eslint-disable no-console */
 const fetch = require('node-fetch');
 
-function env(name, fallback) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+function env(name: string, fallback?: string): string {
   const value = process.env[name] || fallback;
   if (!value) throw new Error(`Missing env ${name}`);
   return value;
 }
 
-async function asJson(response) {
+async function asJson(response: TextBody) {
   const text = await response.text();
   try {
     return text ? JSON.parse(text) : {};
@@ -18,7 +23,7 @@ async function asJson(response) {
   }
 }
 
-function redact(value) {
+function redact(value: unknown) {
   return JSON.parse(
     JSON.stringify(value || {})
       .replace(/"sourceAccessToken"\s*:\s*"[^"]+"/g, '"sourceAccessToken":"[redacted]"')
@@ -28,7 +33,7 @@ function redact(value) {
   );
 }
 
-async function startMigration(base, token, payload) {
+async function startMigration(base: string, token: string, payload: Record<string, unknown>) {
   const response = await fetch(`${base}/api/accounts/migrate-atproto`, {
     method: 'POST',
     headers: {
@@ -45,7 +50,7 @@ async function startMigration(base, token, payload) {
   return body;
 }
 
-async function confirmMigration(base, token, payload) {
+async function confirmMigration(base: string, token: string, payload: Record<string, unknown>) {
   const response = await fetch(`${base}/api/accounts/migrate-atproto/confirm`, {
     method: 'POST',
     headers: {
@@ -88,19 +93,28 @@ async function confirmMigration(base, token, payload) {
     throw new Error(`full migration did not complete: ${JSON.stringify(redact(confirmed))}`);
   }
 
-  const statusRes = await fetch(`${base}/api/accounts/migrate-atproto/status?canonicalAccountId=${encodeURIComponent(canonicalAccountId)}`, {
-    method: 'GET',
-    headers: {
-      authorization: `Bearer ${userToken}`,
-      'x-request-id': `proof-full-status-${Date.now()}`
+  const statusRes = await fetch(
+    `${base}/api/accounts/migrate-atproto/status?canonicalAccountId=${encodeURIComponent(canonicalAccountId)}`,
+    {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${userToken}`,
+        'x-request-id': `proof-full-status-${Date.now()}`
+      }
     }
-  });
+  );
   const status = await asJson(statusRes);
   if (!statusRes.ok || String(status.migrationState) !== 'completed') {
     throw new Error(`full migration status check failed: ${statusRes.status} ${JSON.stringify(redact(status))}`);
   }
 
-  console.log(JSON.stringify({ ok: true, kind: 'full', started: redact(started), confirmed: redact(confirmed), status: redact(status) }, null, 2));
+  console.log(
+    JSON.stringify(
+      { ok: true, kind: 'full', started: redact(started), confirmed: redact(confirmed), status: redact(status) },
+      null,
+      2
+    )
+  );
 })().catch(error => {
   console.error(JSON.stringify({ ok: false, kind: 'full', error: error.message }, null, 2));
   process.exit(1);

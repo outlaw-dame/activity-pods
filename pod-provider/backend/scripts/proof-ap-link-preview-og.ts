@@ -13,10 +13,10 @@
  *   6. LinkPreviewMiddleware — skips non-Note activities, enriches Notes
  *
  * Usage:
- *   node scripts/proof-ap-link-preview-og.js
+ *   node scripts/proof-ap-link-preview-og.ts
  */
 
-const assert = require('assert');
+const assert: typeof import('node:assert') = require('assert');
 const http = require('http');
 const { fetchOpenGraph } = require('../utils/opengraph.mts');
 const { normalizeActorAuthorAttributionForOutput } = require('../utils/author-attribution.mts');
@@ -30,20 +30,38 @@ const {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const startServer = (html, statusCode = 200, contentType = 'text/html; charset=utf-8') =>
+type Server = import('node:http').Server;
+type AddressInfo = import('node:net').AddressInfo;
+
+// The parts of a Link attachment and of an activity these checks read.
+interface LinkAttachment {
+  type?: string;
+  href?: string;
+  name?: string;
+  summary?: string;
+  icon?: unknown;
+}
+
+interface CapturedParams {
+  collectionUri?: string;
+  attachment?: unknown;
+  object: { attachment?: LinkAttachment | LinkAttachment[] };
+}
+
+const startServer = (html: string, statusCode = 200, contentType = 'text/html; charset=utf-8'): Promise<Server> =>
   new Promise(resolve => {
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer((_req: unknown, res: import('node:http').ServerResponse) => {
       res.writeHead(statusCode, { 'Content-Type': contentType });
       res.end(html);
     });
     server.listen(0, '127.0.0.1', () => resolve(server));
   });
 
-const stopServer = server => new Promise(resolve => server.close(() => resolve()));
+const stopServer = (server: Server): Promise<void> => new Promise(resolve => server.close(() => resolve()));
 
-const serverUrl = server => `http://127.0.0.1:${server.address().port}/page`;
+const serverUrl = (server: Server): string => `http://127.0.0.1:${(server.address() as AddressInfo).port}/page`;
 
-const startRouterServer = handler =>
+const startRouterServer = (handler: import('node:http').RequestListener): Promise<Server> =>
   new Promise(resolve => {
     const server = http.createServer(handler);
     server.listen(0, '127.0.0.1', () => resolve(server));
@@ -144,7 +162,9 @@ async function run() {
     );
     assert.ok(Array.isArray(actor['@context']), 'author attribution context added');
     assert.ok(
-      actor['@context'].some(entry => entry?.attributionDomains === 'toot:attributionDomains'),
+      actor['@context'].some(
+        (entry: { attributionDomains?: unknown } | null) => entry?.attributionDomains === 'toot:attributionDomains'
+      ),
       'Mastodon attributionDomains context mapping added'
     );
 
@@ -163,7 +183,7 @@ async function run() {
         res.end(`<!DOCTYPE html><html><head>
           <meta property="og:title" content="Verified Story" />
           <meta property="og:description" content="Byline-aware story preview." />
-          <meta name="fediverse:creator" content="@alice@127.0.0.1:${server.address().port}" />
+          <meta name="fediverse:creator" content="@alice@127.0.0.1:${(server.address() as AddressInfo).port}" />
         </head><body>story</body></html>`);
         return;
       }
@@ -172,16 +192,16 @@ async function run() {
         res.writeHead(200, { 'Content-Type': 'application/jrd+json' });
         res.end(
           JSON.stringify({
-            subject: `acct:alice@127.0.0.1:${server.address().port}`,
+            subject: `acct:alice@127.0.0.1:${(server.address() as AddressInfo).port}`,
             links: [
               {
                 rel: 'self',
                 type: 'application/activity+json',
-                href: `http://127.0.0.1:${server.address().port}/users/alice`
+                href: `http://127.0.0.1:${(server.address() as AddressInfo).port}/users/alice`
               },
               {
                 rel: 'http://webfinger.net/rel/profile-page',
-                href: `http://127.0.0.1:${server.address().port}/@alice`
+                href: `http://127.0.0.1:${(server.address() as AddressInfo).port}/@alice`
               }
             ]
           })
@@ -202,12 +222,12 @@ async function run() {
               }
             ],
             type: 'Person',
-            id: `http://127.0.0.1:${server.address().port}/users/alice`,
+            id: `http://127.0.0.1:${(server.address() as AddressInfo).port}/users/alice`,
             name: 'Alice Example',
-            url: `http://127.0.0.1:${server.address().port}/@alice`,
+            url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/@alice`,
             icon: {
               type: 'Image',
-              url: `http://127.0.0.1:${server.address().port}/media/alice.png`
+              url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/media/alice.png`
             },
             attributionDomains: ['127.0.0.1']
           })
@@ -223,7 +243,11 @@ async function run() {
       const og = await fetchOpenGraph(serverUrl(server));
       assert.ok(og, 'author-attributed page resolves OG metadata');
       assert.strictEqual(og.authorName, 'Alice Example', 'primary author name set');
-      assert.strictEqual(og.authorUrl, `http://127.0.0.1:${server.address().port}/@alice`, 'primary author URL set');
+      assert.strictEqual(
+        og.authorUrl,
+        `http://127.0.0.1:${(server.address() as AddressInfo).port}/@alice`,
+        'primary author URL set'
+      );
       assert.ok(Array.isArray(og.authors) && og.authors.length === 1, 'authors array populated');
       assert.strictEqual(og.authors[0].verificationState, 'verified', 'author marked verified');
       assert.strictEqual(og.authors[0].verificationReason, 'domain_authorized', 'verification reason preserved');
@@ -233,7 +257,7 @@ async function run() {
       assert.strictEqual(attachment.authorName, 'Alice Example', 'attachment keeps authorName');
       assert.strictEqual(
         attachment.authorUrl,
-        `http://127.0.0.1:${server.address().port}/@alice`,
+        `http://127.0.0.1:${(server.address() as AddressInfo).port}/@alice`,
         'attachment keeps authorUrl'
       );
       assert.ok(Array.isArray(attachment.authors) && attachment.authors.length === 1, 'attachment keeps authors array');
@@ -271,6 +295,7 @@ async function run() {
     assert.strictEqual(extractFirstPreviewUrl(note1), 'https://example.com/article', 'URL from source.content');
 
     // From source.content Markdown
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the case the next comment says the scan cannot find
     const note2 = {
       type: 'Note',
       source: { mediaType: 'text/markdown', content: '[link](https://example.com/md-article) foo' }
@@ -399,7 +424,9 @@ async function run() {
     const attachments2 = Array.isArray(enrichedAgain.attachment)
       ? enrichedAgain.attachment
       : [enrichedAgain.attachment];
-    const linkCount = attachments2.filter(a => a && a.type === 'Link' && a.href === ogData.uri).length;
+    const linkCount = attachments2.filter(
+      (a: LinkAttachment | null) => a && a.type === 'Link' && a.href === ogData.uri
+    ).length;
     assert.strictEqual(linkCount, 1, 'no duplicate Link attachment on re-enrich');
 
     // Merges with existing attachments
@@ -413,11 +440,11 @@ async function run() {
       : [enrichedWithImage.attachment];
     assert.strictEqual(mergedArr.length, 2, 'existing Image + new Link = 2 attachments');
     assert.ok(
-      mergedArr.some(a => a.type === 'Image'),
+      mergedArr.some((a: LinkAttachment) => a.type === 'Image'),
       'existing Image preserved'
     );
     assert.ok(
-      mergedArr.some(a => a.type === 'Link'),
+      mergedArr.some((a: LinkAttachment) => a.type === 'Link'),
       'new Link added'
     );
 
@@ -461,8 +488,8 @@ async function run() {
       const middleware = LinkPreviewMiddleware();
 
       // Build a dummy next that captures ctx.params
-      let capturedParams = null;
-      const dummyNext = async ctx => {
+      let capturedParams = null as CapturedParams | null;
+      const dummyNext = async (ctx: { params: CapturedParams }) => {
         capturedParams = ctx.params;
         return 'ok';
       };
@@ -513,8 +540,8 @@ async function run() {
     // Inbox post → passthrough without enrichment
     {
       const middleware = require('../middlewares/link-preview.mts').LinkPreviewMiddleware();
-      let capturedParams = null;
-      const dummyNext = async ctx => {
+      let capturedParams = null as CapturedParams | null;
+      const dummyNext = async (ctx: { params: CapturedParams }) => {
         capturedParams = ctx.params;
         return 'ok';
       };
@@ -528,15 +555,15 @@ async function run() {
         }
       };
       await wrappedInbox(ctx);
-      assert.ok(!capturedParams.object.attachment, 'inbox post: no attachment added');
+      assert.ok(!capturedParams!.object.attachment, 'inbox post: no attachment added');
       console.log('  [ok] LinkPreviewMiddleware inbox passthrough');
     }
 
     // Activity with no Note → passthrough
     {
       const middleware = require('../middlewares/link-preview.mts').LinkPreviewMiddleware();
-      let capturedParams = null;
-      const dummyNext = async ctx => {
+      let capturedParams = null as CapturedParams | null;
+      const dummyNext = async (ctx: { params: CapturedParams }) => {
         capturedParams = ctx.params;
         return 'ok';
       };
@@ -551,7 +578,7 @@ async function run() {
         }
       };
       await wrappedHandler(ctx);
-      assert.ok(!capturedParams.attachment, 'Follow activity: no attachment added');
+      assert.ok(!capturedParams!.attachment, 'Follow activity: no attachment added');
       console.log('  [ok] LinkPreviewMiddleware non-Note passthrough');
     }
   }

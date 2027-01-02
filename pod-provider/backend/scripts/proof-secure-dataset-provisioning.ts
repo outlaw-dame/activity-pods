@@ -8,7 +8,7 @@ const fusekiBase = triplestore.url || 'http://localhost:3030/';
 const jenaUser = triplestore.user || 'admin';
 const jenaPassword = triplestore.password || 'admin';
 
-async function parseJsonSafe(response) {
+async function parseJsonSafe(response: Response) {
   const text = await response.text();
   try {
     return JSON.parse(text);
@@ -17,7 +17,7 @@ async function parseJsonSafe(response) {
   }
 }
 
-function basicAuth(user, pass) {
+function basicAuth(user: string, pass: string): string {
   return Buffer.from(`${user}:${pass}`).toString('base64');
 }
 

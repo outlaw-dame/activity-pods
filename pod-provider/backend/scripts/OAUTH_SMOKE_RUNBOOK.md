@@ -6,8 +6,8 @@ This runbook documents how to run the OAuth smoke proofs safely in local/dev and
 
 The smoke suite validates two flows:
 
-1. Managed login flow (`proof-oauth-managed-login.js`)
-2. Backend-to-sidecar bridge flow (`proof-oauth-backend-sidecar-bridge.js`)
+1. Managed login flow (`proof-oauth-managed-login.ts`)
+2. Backend-to-sidecar bridge flow (`proof-oauth-backend-sidecar-bridge.ts`)
 
 The combined runner is:
 

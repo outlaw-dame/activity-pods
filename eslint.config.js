@@ -168,6 +168,15 @@ module.exports = tsEslint.config(
       '@typescript-eslint/no-explicit-any': 'warn'
     }
   },
+  {
+    // Backend scripts in TypeScript stay CommonJS, like the backend tests: they require() what they run.
+    files: ['pod-provider/backend/scripts/**/*.{ts,cts}'],
+    rules: {
+      '@typescript-eslint/no-var-requires': 'off',
+      '@typescript-eslint/no-require-imports': 'off',
+      '@typescript-eslint/no-explicit-any': 'warn'
+    }
+  },
   // Prettier
   {
     plugins: {

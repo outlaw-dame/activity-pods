@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-"use strict";
+'use strict';
 
-const { requireInternalToken } = require('./lib/internal-token');
+const { requireInternalToken } = require('./lib/internal-token.ts');
 
 /**
- * atproto-signing-smoke.js
+ * atproto-signing-smoke.ts
  *
  * Full Part-6 smoke test for the ActivityPods ATProto signing backend.
  *
@@ -29,66 +29,91 @@ const { requireInternalToken } = require('./lib/internal-token');
  *   ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID  default: http://localhost:3000/atproto365133
  */
 
-
-const BASE_URL = process.env.ATPROTO_SMOKE_BASE_URL || "http://localhost:3000";
+const BASE_URL = process.env.ATPROTO_SMOKE_BASE_URL || 'http://localhost:3000';
 const TOKEN = requireInternalToken();
-const CANONICAL_ACCOUNT_ID =
-  process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || "http://localhost:3000/atproto365133";
+const CANONICAL_ACCOUNT_ID = process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || 'http://localhost:3000/atproto365133';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function assert(condition, message) {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`ASSERT FAILED: ${message}`);
 }
 
 const BASE64URL_RE = /^[A-Za-z0-9\-_]+$/;
-function isBase64Url(str) {
-  return typeof str === "string" && str.length > 0 && BASE64URL_RE.test(str);
+function isBase64Url(str: unknown): boolean {
+  return typeof str === 'string' && str.length > 0 && BASE64URL_RE.test(str);
 }
 
 /** Derive a slug from a canonical account ID URL (last path segment). */
-function slugFromUrl(url) {
-  return new URL(url).pathname.split("/").filter(Boolean).pop() || "account";
+function slugFromUrl(url: string): string {
+  return new URL(url).pathname.split('/').filter(Boolean).pop() || 'account';
 }
 
-async function postJson(path, body) {
+async function postJson(path: string, body: unknown) {
   const res = await fetch(`${BASE_URL}${path}`, {
-    method: "POST",
+    method: 'POST',
     headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${TOKEN}`,
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TOKEN}`
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(body)
   });
   const text = await res.text();
   let json;
-  try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = { raw: text };
+  }
   return { status: res.status, body: json };
 }
 
-async function getJson(path) {
+async function getJson(path: string) {
   const res = await fetch(`${BASE_URL}${path}`, {
-    headers: { Authorization: `Bearer ${TOKEN}` },
+    headers: { Authorization: `Bearer ${TOKEN}` }
   });
   const text = await res.text();
   let json;
-  try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = { raw: text };
+  }
   return { status: res.status, body: json };
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
+// What each step answered, printed when a step fails.
+interface StepResult {
+  status: number;
+  body?: unknown;
+  atprotoDid?: string;
+  didUsed?: string;
+}
+
+interface SmokeResults {
+  provision?: StepResult;
+  commitKey?: StepResult;
+  rotationKey?: StepResult;
+  keysDistinct?: boolean;
+  commitSign?: StepResult;
+  plcSign?: StepResult;
+  signingKeysDistinct?: boolean;
+  plcSignNegative?: StepResult;
+}
+
 async function main() {
   const slug = slugFromUrl(CANONICAL_ACCOUNT_ID);
-  const results = {};
+  const results: SmokeResults = {};
 
   // ── Step 1: Provision ──────────────────────────────────────────────────────
-  console.error("[1] Provisioning identity binding...");
-  const provision = await postJson("/api/internal/atproto/provision", {
+  console.error('[1] Provisioning identity binding...');
+  const provision = await postJson('/api/internal/atproto/provision', {
     canonicalAccountId: CANONICAL_ACCOUNT_ID,
     webId: CANONICAL_ACCOUNT_ID,
     did: `did:plc:${slug}`,
-    handle: `${slug}.test`,
+    handle: `${slug}.test`
   });
   results.provision = { status: provision.status };
 
@@ -96,7 +121,7 @@ async function main() {
   // If neither, abort early with full body for diagnosis.
   if (provision.status !== 200 && provision.status !== 409) {
     results.provision.body = provision.body;
-    console.log(JSON.stringify({ ok: false, failedAt: "provision", results }, null, 2));
+    console.log(JSON.stringify({ ok: false, failedAt: 'provision', results }, null, 2));
     process.exit(1);
   }
 
@@ -109,7 +134,7 @@ async function main() {
   results.provision.atprotoDid = atprotoDid;
 
   // ── Step 2: Commit public key ──────────────────────────────────────────────
-  console.error("[2] Fetching commit public key...");
+  console.error('[2] Fetching commit public key...');
   const commitKey = await getJson(
     `/api/internal/atproto/public-key?canonicalAccountId=${encodeURIComponent(CANONICAL_ACCOUNT_ID)}&purpose=commit`
   );
@@ -117,13 +142,12 @@ async function main() {
 
   assert(commitKey.status === 200, `commit public-key status expected 200, got ${commitKey.status}`);
   assert(
-    typeof commitKey.body.publicKeyMultibase === "string" &&
-      commitKey.body.publicKeyMultibase.startsWith("z"),
+    typeof commitKey.body.publicKeyMultibase === 'string' && commitKey.body.publicKeyMultibase.startsWith('z'),
     `commit publicKeyMultibase must start with 'z', got: ${commitKey.body.publicKeyMultibase}`
   );
 
   // ── Step 3: Rotation public key ───────────────────────────────────────────
-  console.error("[3] Fetching rotation public key...");
+  console.error('[3] Fetching rotation public key...');
   const rotationKey = await getJson(
     `/api/internal/atproto/public-key?canonicalAccountId=${encodeURIComponent(CANONICAL_ACCOUNT_ID)}&purpose=rotation`
   );
@@ -131,31 +155,30 @@ async function main() {
 
   assert(rotationKey.status === 200, `rotation public-key status expected 200, got ${rotationKey.status}`);
   assert(
-    typeof rotationKey.body.publicKeyMultibase === "string" &&
-      rotationKey.body.publicKeyMultibase.startsWith("z"),
+    typeof rotationKey.body.publicKeyMultibase === 'string' && rotationKey.body.publicKeyMultibase.startsWith('z'),
     `rotation publicKeyMultibase must start with 'z', got: ${rotationKey.body.publicKeyMultibase}`
   );
 
   // ── Step 3a: Commit and rotation keys must be distinct ────────────────────
   assert(
     commitKey.body.publicKeyMultibase !== rotationKey.body.publicKeyMultibase,
-    "commit and rotation publicKeyMultibase must be distinct"
+    'commit and rotation publicKeyMultibase must be distinct'
   );
   results.keysDistinct = true;
 
   // ── Step 4: Commit sign ───────────────────────────────────────────────────
-  console.error("[4] Posting commit-sign...");
+  console.error('[4] Posting commit-sign...');
   // Use plausible-looking commit bytes (does not need to be a real MST commit for this
   // smoke test — we are verifying the signing path and key selection, not ATProto semantics).
   const fakeCommitBytes = Buffer.from(
-    JSON.stringify({ did: atprotoDid, rev: "2222222222222", dataRoot: "bafyreiabc" })
-  ).toString("base64");
+    JSON.stringify({ did: atprotoDid, rev: '2222222222222', dataRoot: 'bafyreiabc' })
+  ).toString('base64');
 
-  const commitSign = await postJson("/api/internal/atproto/commit-sign", {
+  const commitSign = await postJson('/api/internal/atproto/commit-sign', {
     canonicalAccountId: CANONICAL_ACCOUNT_ID,
     did: atprotoDid,
     unsignedCommitBytesBase64: fakeCommitBytes,
-    rev: "2222222222222",
+    rev: '2222222222222'
   });
   results.commitSign = { status: commitSign.status, body: commitSign.body };
 
@@ -168,25 +191,25 @@ async function main() {
     `commit-sign signatureBase64Url must be non-empty base64url, got: ${commitSign.body.signatureBase64Url}`
   );
   assert(
-    commitSign.body.algorithm === "k256",
+    commitSign.body.algorithm === 'k256',
     `commit-sign algorithm expected 'k256', got: ${commitSign.body.algorithm}`
   );
   // keyId must end with exactly #atproto (NOT #atproto-rotation-key)
   assert(
-    typeof commitSign.body.keyId === "string" && commitSign.body.keyId.endsWith("#atproto"),
+    typeof commitSign.body.keyId === 'string' && commitSign.body.keyId.endsWith('#atproto'),
     `commit-sign keyId must end with '#atproto', got: ${commitSign.body.keyId}`
   );
 
   // ── Step 5: PLC sign ──────────────────────────────────────────────────────
-  console.error("[5] Posting plc-sign...");
+  console.error('[5] Posting plc-sign...');
   const fakePlcOpBytes = Buffer.from(
-    JSON.stringify({ type: "plc_operation", rotationKeys: [], verificationMethods: {} })
-  ).toString("base64");
+    JSON.stringify({ type: 'plc_operation', rotationKeys: [], verificationMethods: {} })
+  ).toString('base64');
 
-  const plcSign = await postJson("/api/internal/atproto/plc-sign", {
+  const plcSign = await postJson('/api/internal/atproto/plc-sign', {
     canonicalAccountId: CANONICAL_ACCOUNT_ID,
     did: atprotoDid,
-    operationBytesBase64: fakePlcOpBytes,
+    operationBytesBase64: fakePlcOpBytes
   });
   results.plcSign = { status: plcSign.status, body: plcSign.body };
 
@@ -198,14 +221,10 @@ async function main() {
     isBase64Url(plcSign.body.signatureBase64Url),
     `plc-sign signatureBase64Url must be non-empty base64url, got: ${plcSign.body.signatureBase64Url}`
   );
-  assert(
-    plcSign.body.algorithm === "k256",
-    `plc-sign algorithm expected 'k256', got: ${plcSign.body.algorithm}`
-  );
+  assert(plcSign.body.algorithm === 'k256', `plc-sign algorithm expected 'k256', got: ${plcSign.body.algorithm}`);
   // keyId should point to the rotation key fragment (#atproto-rotation-key)
   assert(
-    typeof plcSign.body.keyId === "string" &&
-      plcSign.body.keyId.includes("#atproto-rotation-key"),
+    typeof plcSign.body.keyId === 'string' && plcSign.body.keyId.includes('#atproto-rotation-key'),
     `plc-sign keyId should include '#atproto-rotation-key', got: ${plcSign.body.keyId}`
   );
 
@@ -214,17 +233,17 @@ async function main() {
   // but the keyId fragments must differ — that is the authoritative check.
   assert(
     commitSign.body.keyId !== plcSign.body.keyId,
-    "commit-sign and plc-sign keyId values must differ (different key slots)"
+    'commit-sign and plc-sign keyId values must differ (different key slots)'
   );
   results.signingKeysDistinct = true;
 
   // ── Step 6: Negative — PLC sign rejects non-matching DID ─────────────────
-  console.error("[6] Negative: plc-sign with non-matching DID...");
-  const wrongDid = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
-  const plcSignNeg = await postJson("/api/internal/atproto/plc-sign", {
+  console.error('[6] Negative: plc-sign with non-matching DID...');
+  const wrongDid = 'did:plc:zzzzzzzzzzzzzzzzzzzzzzzz';
+  const plcSignNeg = await postJson('/api/internal/atproto/plc-sign', {
     canonicalAccountId: CANONICAL_ACCOUNT_ID,
     did: wrongDid,
-    operationBytesBase64: fakePlcOpBytes,
+    operationBytesBase64: fakePlcOpBytes
   });
   results.plcSignNegative = { status: plcSignNeg.status, didUsed: wrongDid };
 
@@ -244,26 +263,26 @@ async function main() {
         atprotoDid,
         checks: {
           provision: results.provision.status,
-          commitKeyZ: commitKey.body.publicKeyMultibase?.startsWith("z") ?? false,
-          rotationKeyZ: rotationKey.body.publicKeyMultibase?.startsWith("z") ?? false,
+          commitKeyZ: commitKey.body.publicKeyMultibase?.startsWith('z') ?? false,
+          rotationKeyZ: rotationKey.body.publicKeyMultibase?.startsWith('z') ?? false,
           keysDistinct: results.keysDistinct,
           commitSignStatus: commitSign.status,
           commitSignBase64Url: isBase64Url(commitSign.body.signatureBase64Url),
           plcSignStatus: plcSign.status,
           plcSignBase64Url: isBase64Url(plcSign.body.signatureBase64Url),
           signingKeysDistinctKeyIds: results.signingKeysDistinct,
-          negativeRejected: plcSignNeg.status === 400,
+          negativeRejected: plcSignNeg.status === 400
         },
         publicKeys: {
           commit: commitKey.body.publicKeyMultibase,
           rotation: rotationKey.body.publicKeyMultibase,
           commitKeyId: commitKey.body.keyId,
-          rotationKeyId: rotationKey.body.keyId,
+          rotationKeyId: rotationKey.body.keyId
         },
         signatures: {
           commitKeyId: commitSign.body.keyId,
-          plcKeyId: plcSign.body.keyId,
-        },
+          plcKeyId: plcSign.body.keyId
+        }
       },
       null,
       2

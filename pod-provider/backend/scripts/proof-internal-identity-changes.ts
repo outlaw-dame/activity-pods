@@ -1,7 +1,6 @@
 'use strict';
 
-const { requireInternalToken } = require('./lib/internal-token');
-
+const { requireInternalToken } = require('./lib/internal-token.ts');
 
 const fetch = require('node-fetch');
 
@@ -12,7 +11,12 @@ const DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_POLL_ATTEMPTS = 8;
 
-function env(name, fallback) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+function env(name: string, fallback?: string): string {
   const value = process.env[name] || fallback;
   if (!value) {
     throw new Error(`Missing env ${name}`);
@@ -20,27 +24,27 @@ function env(name, fallback) {
   return value;
 }
 
-function assert(condition, message) {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(message);
   }
 }
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isRetryableStatus(status) {
+function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function computeBackoffMs(attempt) {
+function computeBackoffMs(attempt: number): number {
   const base = 250 * Math.pow(2, attempt - 1);
   const jitter = Math.floor(Math.random() * 200);
   return Math.min(base + jitter, 2_500);
 }
 
-async function asJson(res) {
+async function asJson(res: TextBody) {
   const text = await res.text();
   try {
     return JSON.parse(text);
@@ -49,7 +53,7 @@ async function asJson(res) {
   }
 }
 
-async function fetchJsonWithRetry(url, options = {}) {
+async function fetchJsonWithRetry(url: string, options: Record<string, unknown> = {}) {
   const maxAttempts = Number(process.env.PROOF_MAX_ATTEMPTS || DEFAULT_MAX_ATTEMPTS);
   const timeoutMs = Number(options.timeout || process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
   let lastError = null;
@@ -75,11 +79,9 @@ async function fetchJsonWithRetry(url, options = {}) {
   throw lastError || new Error('Request failed');
 }
 
-async function createAccountWithRetries(base, password) {
+async function createAccountWithRetries(base: string, password: string) {
   const maxAttempts = Number(process.env.PROOF_ACCOUNT_CREATE_ATTEMPTS || 5);
-  const timeoutMs = Number(
-    process.env.PROOF_ACCOUNT_CREATE_TIMEOUT_MS || DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS
-  );
+  const timeoutMs = Number(process.env.PROOF_ACCOUNT_CREATE_TIMEOUT_MS || DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const username = `u${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
@@ -134,7 +136,11 @@ async function createAccountWithRetries(base, password) {
   throw new Error('Unable to create a unique unified account for changes proof');
 }
 
-async function getChanges(base, token, { since = null, limit = 100 } = {}) {
+async function getChanges(
+  base: string,
+  token: string,
+  { since = null, limit = 100 }: { since?: string | null; limit?: number } = {}
+) {
   const query = new URLSearchParams();
   query.set('limit', String(limit));
   if (since) {
@@ -146,17 +152,16 @@ async function getChanges(base, token, { since = null, limit = 100 } = {}) {
   });
 }
 
-async function drainChangesFeed(base, token, limit) {
-  let cursor = null;
+async function drainChangesFeed(base: string, token: string, limit: number): Promise<string | null> {
+  let cursor: string | null = null;
 
   for (;;) {
     const { response, body } = await getChanges(base, token, { since: cursor, limit });
     assert(response.status === 200, `changes feed returned ${response.status}: ${JSON.stringify(body)}`);
     assert(Array.isArray(body.items), 'changes feed items must be an array');
 
-    const nextCursor = typeof body.nextCursor === 'string' || body.nextCursor === null
-      ? body.nextCursor
-      : cursor;
+    const nextCursor: string | null =
+      typeof body.nextCursor === 'string' || body.nextCursor === null ? body.nextCursor : cursor;
 
     if (body.items.length === 0 || nextCursor === cursor) {
       return cursor;
@@ -192,10 +197,11 @@ async function drainChangesFeed(base, token, limit) {
     assert(response.status === 200, `changes feed returned ${response.status}: ${JSON.stringify(body)}`);
     assert(Array.isArray(body.items), 'changes feed items must be an array');
 
-    matchedItem = body.items.find(item => item.canonicalAccountId === createBody.canonicalAccountId) || null;
-    nextCursor = typeof body.nextCursor === 'string' || body.nextCursor === null
-      ? body.nextCursor
-      : nextCursor;
+    matchedItem =
+      body.items.find(
+        (item: { canonicalAccountId?: unknown }) => item.canonicalAccountId === createBody.canonicalAccountId
+      ) || null;
+    nextCursor = typeof body.nextCursor === 'string' || body.nextCursor === null ? body.nextCursor : nextCursor;
 
     if (matchedItem) break;
 
@@ -211,10 +217,10 @@ async function drainChangesFeed(base, token, limit) {
   assert(matchedItem.repo.rootCid, 'changes item missing repo.rootCid');
   assert(matchedItem.repo.rev, 'changes item missing repo.rev');
 
-  const badAuthRes = await fetch(
-    `${base}/api/internal/identity/changes?limit=1`,
-    { headers: { Authorization: 'Bearer wrong-token' }, timeout: DEFAULT_TIMEOUT_MS }
-  );
+  const badAuthRes = await fetch(`${base}/api/internal/identity/changes?limit=1`, {
+    headers: { Authorization: 'Bearer wrong-token' },
+    timeout: DEFAULT_TIMEOUT_MS
+  });
   const badAuthBody = await asJson(badAuthRes);
   assert(
     badAuthRes.status === 401,

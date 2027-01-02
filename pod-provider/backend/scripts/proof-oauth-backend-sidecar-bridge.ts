@@ -3,7 +3,11 @@ const crypto = require('crypto');
 const fetch = require('node-fetch');
 const { SignJWT, exportJWK, generateKeyPair } = require('jose');
 
-const backendBase = (process.env.OAUTH_PROOF_BASE_URL || process.env.SEMAPPS_HOME_URL || 'http://localhost:3000').replace(/\/$/, '');
+const backendBase = (
+  process.env.OAUTH_PROOF_BASE_URL ||
+  process.env.SEMAPPS_HOME_URL ||
+  'http://localhost:3000'
+).replace(/\/$/, '');
 const sidecarBase = (process.env.OAUTH_PROOF_SIDECAR_BASE_URL || 'http://localhost:8085').replace(/\/$/, '');
 const canonicalAccountId = process.env.OAUTH_PROOF_CANONICAL_ACCOUNT_ID;
 const clientId = process.env.OAUTH_PROOF_CLIENT_ID;
@@ -16,23 +20,37 @@ function randomBase64Url(size = 32) {
   return crypto.randomBytes(size).toString('base64url');
 }
 
-function base64UrlSha256(input) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+// jose's private key and its public JWK, passed through to jose unchanged.
+interface DpopKeyPair {
+  privateKey: unknown;
+  publicJwk: unknown;
+}
+
+function base64UrlSha256(input: string): string {
   return crypto.createHash('sha256').update(String(input), 'utf8').digest('base64url');
 }
 
-function firstCookieValue(response, cookieName) {
+function firstCookieValue(
+  response: { headers: { raw(): Record<string, string[] | undefined> } },
+  cookieName: string
+): string | null {
   const setCookie = response.headers.raw()['set-cookie'] || [];
   for (const cookie of setCookie) {
     const [pair] = String(cookie).split(';');
-    const [name, ...rest] = pair.split('=');
+    const [name, ...rest] = pair!.split('=');
     if (String(name).trim() === cookieName) {
-      return `${name.trim()}=${rest.join('=').trim()}`;
+      return `${name!.trim()}=${rest.join('=').trim()}`;
     }
   }
   return null;
 }
 
-async function readJson(response) {
+async function readJson(response: TextBody) {
   const text = await response.text();
   if (!text) return null;
   try {
@@ -42,7 +60,14 @@ async function readJson(response) {
   }
 }
 
-async function createDpopProof({ privateKey, publicJwk, htm, htu, nonce, accessToken }) {
+async function createDpopProof({
+  privateKey,
+  publicJwk,
+  htm,
+  htu,
+  nonce,
+  accessToken
+}: DpopKeyPair & { htm: string; htu: string; nonce?: string; accessToken?: string }): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const jwt = new SignJWT({
     htm,
@@ -52,10 +77,7 @@ async function createDpopProof({ privateKey, publicJwk, htm, htu, nonce, accessT
     ath: accessToken ? base64UrlSha256(accessToken) : undefined
   });
 
-  return jwt
-    .setProtectedHeader({ alg: 'ES256', typ: 'dpop+jwt', jwk: publicJwk })
-    .setIssuedAt(now)
-    .sign(privateKey);
+  return jwt.setProtectedHeader({ alg: 'ES256', typ: 'dpop+jwt', jwk: publicJwk }).setIssuedAt(now).sign(privateKey);
 }
 
 async function fetchNonce() {
@@ -67,9 +89,17 @@ async function fetchNonce() {
   return json.nonce;
 }
 
-async function exchangeCodeForToken({ code, codeVerifier, keyPair }) {
+async function exchangeCodeForToken({
+  code,
+  codeVerifier,
+  keyPair
+}: {
+  code: string;
+  codeVerifier: string;
+  keyPair: DpopKeyPair;
+}) {
   const tokenUrl = `${backendBase}/oauth/token`;
-  let nonce;
+  let nonce: string | undefined;
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const dpopProof = await createDpopProof({
@@ -113,10 +143,18 @@ async function exchangeCodeForToken({ code, codeVerifier, keyPair }) {
   throw new Error('token exchange failed after nonce retry');
 }
 
-async function callSidecarWrite({ accessToken, did, keyPair }) {
+async function callSidecarWrite({
+  accessToken,
+  did,
+  keyPair
+}: {
+  accessToken: string;
+  did: string;
+  keyPair: DpopKeyPair;
+}) {
   const writePath = '/xrpc/com.atproto.repo.createRecord';
   const writeUrl = `${sidecarBase}${writePath}`;
-  let nonce;
+  let nonce: string | undefined;
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const dpopProof = await createDpopProof({
@@ -166,7 +204,9 @@ async function callSidecarWrite({ accessToken, did, keyPair }) {
 
 async function main() {
   if (!canonicalAccountId || !clientId || !redirectUri) {
-    throw new Error('Missing required env vars: OAUTH_PROOF_CANONICAL_ACCOUNT_ID, OAUTH_PROOF_CLIENT_ID, OAUTH_PROOF_REDIRECT_URI');
+    throw new Error(
+      'Missing required env vars: OAUTH_PROOF_CANONICAL_ACCOUNT_ID, OAUTH_PROOF_CLIENT_ID, OAUTH_PROOF_REDIRECT_URI'
+    );
   }
 
   const useInternalAuthorize = !userToken;
@@ -213,7 +253,9 @@ async function main() {
     throw new Error(`PAR failed: ${parResponse.status} ${JSON.stringify(parJson)}`);
   }
 
-  const authorizeGet = await fetch(`${backendBase}/oauth/authorize?request_uri=${encodeURIComponent(parJson.request_uri)}`);
+  const authorizeGet = await fetch(
+    `${backendBase}/oauth/authorize?request_uri=${encodeURIComponent(parJson.request_uri)}`
+  );
   const authorizeContext = await readJson(authorizeGet);
   if (!authorizeGet.ok || !authorizeContext || !authorizeContext.consent_challenge) {
     throw new Error(`authorize context failed: ${authorizeGet.status} ${JSON.stringify(authorizeContext)}`);
@@ -289,7 +331,7 @@ async function main() {
   console.log(JSON.stringify(summary, null, 2));
 }
 
-main().catch((error) => {
+main().catch(error => {
   console.error('[proof-oauth-backend-sidecar-bridge] FAIL', error.message);
   process.exit(1);
 });

@@ -3,7 +3,10 @@ const crypto = require('crypto');
 const fetch = require('node-fetch');
 const { SignJWT, exportJWK, generateKeyPair } = require('jose');
 
-const baseUrl = (process.env.OAUTH_PROOF_BASE_URL || process.env.SEMAPPS_HOME_URL || 'http://localhost:3000').replace(/\/$/, '');
+const baseUrl = (process.env.OAUTH_PROOF_BASE_URL || process.env.SEMAPPS_HOME_URL || 'http://localhost:3000').replace(
+  /\/$/,
+  ''
+);
 const canonicalAccountId = process.env.OAUTH_PROOF_CANONICAL_ACCOUNT_ID;
 const clientId = process.env.OAUTH_PROOF_CLIENT_ID;
 const redirectUri = process.env.OAUTH_PROOF_REDIRECT_URI;
@@ -16,23 +19,37 @@ function randomBase64Url(size = 32) {
   return crypto.randomBytes(size).toString('base64url');
 }
 
-function base64UrlSha256(input) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+// jose's private key and its public JWK, passed through to jose unchanged.
+interface DpopKeyPair {
+  privateKey: unknown;
+  publicJwk: unknown;
+}
+
+function base64UrlSha256(input: string): string {
   return crypto.createHash('sha256').update(String(input), 'utf8').digest('base64url');
 }
 
-function firstCookieValue(response, cookieName) {
+function firstCookieValue(
+  response: { headers: { raw(): Record<string, string[] | undefined> } },
+  cookieName: string
+): string | null {
   const setCookie = response.headers.raw()['set-cookie'] || [];
   for (const cookie of setCookie) {
     const [pair] = String(cookie).split(';');
-    const [name, ...rest] = pair.split('=');
+    const [name, ...rest] = pair!.split('=');
     if (String(name).trim() === cookieName) {
-      return `${name.trim()}=${rest.join('=').trim()}`;
+      return `${name!.trim()}=${rest.join('=').trim()}`;
     }
   }
   return null;
 }
 
-async function readJson(response) {
+async function readJson(response: TextBody) {
   const text = await response.text();
   if (!text) return null;
   try {
@@ -42,7 +59,14 @@ async function readJson(response) {
   }
 }
 
-async function createDpopProof({ privateKey, publicJwk, htm, htu, nonce, accessToken }) {
+async function createDpopProof({
+  privateKey,
+  publicJwk,
+  htm,
+  htu,
+  nonce,
+  accessToken
+}: DpopKeyPair & { htm: string; htu: string; nonce?: string; accessToken?: string }): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const jwt = new SignJWT({
     htm,
@@ -52,10 +76,7 @@ async function createDpopProof({ privateKey, publicJwk, htm, htu, nonce, accessT
     ath: accessToken ? base64UrlSha256(accessToken) : undefined
   });
 
-  return jwt
-    .setProtectedHeader({ alg: 'ES256', typ: 'dpop+jwt', jwk: publicJwk })
-    .setIssuedAt(now)
-    .sign(privateKey);
+  return jwt.setProtectedHeader({ alg: 'ES256', typ: 'dpop+jwt', jwk: publicJwk }).setIssuedAt(now).sign(privateKey);
 }
 
 async function fetchDpopNonce() {
@@ -67,9 +88,21 @@ async function fetchDpopNonce() {
   return json.nonce;
 }
 
-async function exchangeCodeForToken({ code, codeVerifier, clientId: proofClientId, redirectUri: proofRedirectUri, keyPair }) {
+async function exchangeCodeForToken({
+  code,
+  codeVerifier,
+  clientId: proofClientId,
+  redirectUri: proofRedirectUri,
+  keyPair
+}: {
+  code: string;
+  codeVerifier: string;
+  clientId: string;
+  redirectUri: string;
+  keyPair: DpopKeyPair;
+}) {
   const tokenUrl = `${baseUrl}/oauth/token`;
-  let nonce;
+  let nonce: string | undefined;
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const dpopProof = await createDpopProof({
@@ -115,7 +148,9 @@ async function exchangeCodeForToken({ code, codeVerifier, clientId: proofClientI
 
 async function main() {
   if (!canonicalAccountId || !clientId || !redirectUri) {
-    throw new Error('Missing required env vars: OAUTH_PROOF_CANONICAL_ACCOUNT_ID, OAUTH_PROOF_CLIENT_ID, OAUTH_PROOF_REDIRECT_URI');
+    throw new Error(
+      'Missing required env vars: OAUTH_PROOF_CANONICAL_ACCOUNT_ID, OAUTH_PROOF_CLIENT_ID, OAUTH_PROOF_REDIRECT_URI'
+    );
   }
 
   const useInternalAuthorize = !userToken;
@@ -229,14 +264,20 @@ async function main() {
   }
 
   console.log('[proof-oauth-managed-login] PASS');
-  console.log(JSON.stringify({
-    sub: tokenJson.sub,
-    scope: tokenJson.scope,
-    token_type: tokenJson.token_type
-  }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        sub: tokenJson.sub,
+        scope: tokenJson.scope,
+        token_type: tokenJson.token_type
+      },
+      null,
+      2
+    )
+  );
 }
 
-main().catch((error) => {
+main().catch(error => {
   console.error('[proof-oauth-managed-login] FAIL', error.message);
   process.exit(1);
 });

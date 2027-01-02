@@ -39,13 +39,19 @@ async function main() {
   }
 
   console.log('[proof-oauth-metadata] PASS');
-  console.log(JSON.stringify({
-    authorizationServer: asJson.issuer,
-    protectedResource: rsJson.resource
-  }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        authorizationServer: asJson.issuer,
+        protectedResource: rsJson.resource
+      },
+      null,
+      2
+    )
+  );
 }
 
-main().catch((error) => {
+main().catch(error => {
   console.error('[proof-oauth-metadata] FAIL', error.message);
   process.exit(1);
 });

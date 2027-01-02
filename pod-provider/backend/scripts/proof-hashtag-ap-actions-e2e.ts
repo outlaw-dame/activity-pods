@@ -1,6 +1,17 @@
-const assert = require('assert');
+const assert: typeof import('node:assert') = require('assert');
 const { ServiceBroker } = require('moleculer');
 const { HashtagNormalizationMiddleware } = require('../middlewares/hashtag-normalization.mts');
+
+interface HashtagTag {
+  type?: string;
+  name?: string;
+  href?: string;
+}
+
+// The activity each stand-in collection received.
+interface CapturedActivity {
+  object?: { tag?: HashtagTag[] };
+}
 
 async function run() {
   const broker = new ServiceBroker({
@@ -8,14 +19,15 @@ async function run() {
     middlewares: [HashtagNormalizationMiddleware()]
   });
 
-  let outboxCaptured = null;
-  let inboxCaptured = null;
+  // Set by the handlers below; `as` keeps TypeScript from treating them as always null.
+  let outboxCaptured = null as CapturedActivity | null;
+  let inboxCaptured = null as CapturedActivity | null;
 
   broker.createService({
     name: 'activitypub.outbox',
     actions: {
       post: {
-        async handler(ctx) {
+        async handler(ctx: { params: CapturedActivity }) {
           outboxCaptured = ctx.params;
           return ctx.params;
         }
@@ -27,7 +39,7 @@ async function run() {
     name: 'activitypub.inbox',
     actions: {
       post: {
-        async handler(ctx) {
+        async handler(ctx: { params: CapturedActivity }) {
           inboxCaptured = ctx.params;
           return ctx.params;
         }
@@ -60,23 +72,23 @@ async function run() {
 
     const outboxTags = outboxCaptured.object.tag;
     assert.ok(
-      outboxTags.some(t => t.type === 'Mention'),
+      outboxTags.some((t: HashtagTag) => t.type === 'Mention'),
       'outbox should preserve mention tags'
     );
     assert.ok(
-      outboxTags.some(t => t.type === 'Hashtag' && t.name === '#world'),
+      outboxTags.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#world'),
       'outbox should include #world'
     );
     assert.ok(
-      outboxTags.some(t => t.type === 'Hashtag' && t.name === '#activitypods'),
+      outboxTags.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#activitypods'),
       'outbox should include #activitypods'
     );
     assert.ok(
-      outboxTags.some(t => t.type === 'Hashtag' && t.name === '#mixed_case'),
+      outboxTags.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#mixed_case'),
       'outbox should normalize mixed-case hashtag tag object'
     );
     assert.ok(
-      !outboxTags.some(t => t.type === 'Hashtag' && t.name === '#bad-tag'),
+      !outboxTags.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#bad-tag'),
       'outbox should remove invalid hashtag punctuation form'
     );
 
@@ -95,7 +107,7 @@ async function run() {
     assert.ok(inboxCaptured.object, 'inbox payload should contain object');
     assert.ok(Array.isArray(inboxCaptured.object.tag), 'inbox object.tag should be an array');
     assert.ok(
-      inboxCaptured.object.tag.some(t => t.type === 'Hashtag' && t.name === '#remote_tag'),
+      inboxCaptured.object.tag.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#remote_tag'),
       'inbox should include normalized hashtag from inbound content'
     );
 

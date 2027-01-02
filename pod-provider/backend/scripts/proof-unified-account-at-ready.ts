@@ -1,19 +1,24 @@
-"use strict";
+'use strict';
 
-const fetch = require("node-fetch");
+const fetch = require('node-fetch');
 
-const DEFAULT_BASE_URL = "http://localhost:3000";
-const DEFAULT_PASSWORD = "Phase7LivePass123";
+const DEFAULT_BASE_URL = 'http://localhost:3000';
+const DEFAULT_PASSWORD = 'Phase7LivePass123';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
+
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
 
 function uniqueUsername() {
   const rand = Math.random().toString(36).slice(2, 11);
   return `u${Date.now()}${rand}`;
 }
 
-function env(name, fallback) {
+function env(name: string, fallback?: string): string {
   const value = process.env[name] || fallback;
   if (!value) {
     throw new Error(`Missing env ${name}`);
@@ -21,17 +26,17 @@ function env(name, fallback) {
   return value;
 }
 
-function assert(condition, message) {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(message);
   }
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function asJson(res) {
+async function asJson(res: TextBody) {
   const text = await res.text();
   try {
     return JSON.parse(text);
@@ -40,29 +45,27 @@ async function asJson(res) {
   }
 }
 
-function truncateForLogs(value, maxLength = 500) {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
+function truncateForLogs(value: unknown, maxLength = 500): string {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
   if (text.length <= maxLength) {
     return text;
   }
   return `${text.slice(0, maxLength)}...`;
 }
 
-function isRetryableStatus(status) {
+function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function computeBackoffMs(attempt) {
+function computeBackoffMs(attempt: number): number {
   const base = 250 * Math.pow(2, attempt - 1);
   const jitter = Math.floor(Math.random() * 200);
   return Math.min(base + jitter, 2_500);
 }
 
-async function createAccountWithRetries(base, password) {
+async function createAccountWithRetries(base: string, password: string) {
   const maxAttempts = Number(process.env.PROOF_ACCOUNT_CREATE_ATTEMPTS || 5);
-  const createTimeoutMs = Number(
-    process.env.PROOF_ACCOUNT_CREATE_TIMEOUT_MS || DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS
-  );
+  const createTimeoutMs = Number(process.env.PROOF_ACCOUNT_CREATE_TIMEOUT_MS || DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const username = process.env.UNIFIED_USERNAME || uniqueUsername();
@@ -72,13 +75,13 @@ async function createAccountWithRetries(base, password) {
       password,
       profile: {
         displayName: username,
-        summary: "Signup should immediately provision AT identity"
+        summary: 'Signup should immediately provision AT identity'
       },
       solid: { enabled: true },
       activitypub: { enabled: true },
       atproto: {
         enabled: true,
-        didMethod: "plc"
+        didMethod: 'plc'
       }
     };
 
@@ -87,9 +90,9 @@ async function createAccountWithRetries(base, password) {
 
     try {
       response = await fetch(`${base}/api/accounts/create`, {
-        method: "POST",
+        method: 'POST',
         headers: {
-          "Content-Type": "application/json"
+          'Content-Type': 'application/json'
         },
         timeout: createTimeoutMs,
         body: JSON.stringify(payload)
@@ -111,10 +114,11 @@ async function createAccountWithRetries(base, password) {
     return { response, body };
   }
 
-  throw new Error("Unable to create a unique unified account for AT-ready proof");
+  throw new Error('Unable to create a unique unified account for AT-ready proof');
 }
 
-async function fetchJsonWithRetry(url, options = {}) {
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- not called at present; kept as it was in the JavaScript
+async function fetchJsonWithRetry(url: string, options: Record<string, unknown> = {}) {
   const maxAttempts = Number(process.env.PROOF_MAX_ATTEMPTS || DEFAULT_MAX_ATTEMPTS);
   const timeoutMs = Number(options.timeout || process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
 
@@ -143,11 +147,11 @@ async function fetchJsonWithRetry(url, options = {}) {
     }
   }
 
-  throw lastError || new Error("Request failed");
+  throw lastError || new Error('Request failed');
 }
 
 (async () => {
-  const base = env("BACKEND_BASE_URL", DEFAULT_BASE_URL).replace(/\/$/, "");
+  const base = env('BACKEND_BASE_URL', DEFAULT_BASE_URL).replace(/\/$/, '');
   const password = process.env.UNIFIED_PASSWORD || process.env.UNIFIED_TEST_PASSWORD || DEFAULT_PASSWORD;
   const { response, body } = await createAccountWithRetries(base, password);
 
@@ -156,24 +160,18 @@ async function fetchJsonWithRetry(url, options = {}) {
     `create account failed: ${response.status} ${truncateForLogs(body)}`
   );
 
-  assert(body && typeof body === "object", "missing JSON response body");
-  assert(body.canonicalAccountId, "missing canonicalAccountId");
-  assert(body.webId, "missing webId");
+  assert(body && typeof body === 'object', 'missing JSON response body');
+  assert(body.canonicalAccountId, 'missing canonicalAccountId');
+  assert(body.webId, 'missing webId');
 
-  assert(body.activitypub, "missing activitypub block");
-  assert(body.activitypub.actorId, "missing activitypub.actorId");
+  assert(body.activitypub, 'missing activitypub block');
+  assert(body.activitypub.actorId, 'missing activitypub.actorId');
 
-  assert(body.atproto, "missing atproto block");
-  assert(body.atproto.did, "missing atproto.did");
-  assert(body.atproto.handle, "missing atproto.handle");
-  assert(
-    body.atproto.repoInitialized === true,
-    "atproto.repoInitialized must be true"
-  );
-  assert(
-    body.atproto.signingReady === true,
-    "atproto.signingReady must be true"
-  );
+  assert(body.atproto, 'missing atproto block');
+  assert(body.atproto.did, 'missing atproto.did');
+  assert(body.atproto.handle, 'missing atproto.handle');
+  assert(body.atproto.repoInitialized === true, 'atproto.repoInitialized must be true');
+  assert(body.atproto.signingReady === true, 'atproto.signingReady must be true');
 
   console.log(
     JSON.stringify(
@@ -196,7 +194,7 @@ async function fetchJsonWithRetry(url, options = {}) {
       2
     )
   );
-})().catch((error) => {
+})().catch(error => {
   console.error(
     JSON.stringify(
       {

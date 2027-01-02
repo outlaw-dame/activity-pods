@@ -53,6 +53,9 @@ async function startWorker(node: string, wrap = false) {
   mount('tests/fixtures/reconciler-lifecycle-proof.fixture.mts', 'tests/fixtures/reconciler-lifecycle-proof.fixture.mts');
   mount('services/activitypub-delivery-reconciler.service.mts', 'services/activitypub-delivery-reconciler.service.mts');
   mount('scripts/run-moleculer-fabric.ts', 'scripts/run-moleculer-fabric.ts');
+  // The pinned runtime's own PM2 file still names the old .js launcher, so
+  // bind the checked-out one that starts the .ts launcher.
+  mount('../docker/ecosystem.config.js', 'ecosystem.config.js');
   mount('config/moleculer-fabric.js', 'config/moleculer-fabric.js');
   const diagnosticDirectory = node === 'prior' ? join(temp, 'prior-reports') : null;
   if (diagnosticDirectory) {

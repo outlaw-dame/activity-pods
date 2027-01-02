@@ -357,7 +357,7 @@ interface ClientOptions {
   fetchImpl?: TranslationFetch;
   retryDelayMs?: number;
   /** Told when LibreTranslate translates for Hy-MT3: how many texts, and why. Never the texts. */
-  onStandIn?: (texts: number, why: string) => void;
+  onStandIn?: (texts: number, why: string, done: boolean) => void;
 }
 
 export function createTranslationClient(
@@ -622,16 +622,23 @@ function createHymtClient(
     const offered = languages.map(({ code }) => code);
     const target = matchLanguage(request.askedTarget ?? request.target, offered);
     const source = from && matchLanguage(from, offered);
+    // Sent without it, LibreTranslate would take the text for one of its own languages, and mostly answer it as it is.
+    if (from && !source) throw new UnsupportedError();
     const pairs = languages.find(({ code }) => code === source)?.targets;
     if (!target || (source !== target && pairs && !pairs.includes(target))) throw new UnsupportedError();
     return { source, target };
   };
 
   /** Each text's translation, or why there is none. */
-  const byHymt = async (texts: string[], target: string, signal: AbortSignal): Promise<{ text: string | null; why: string }[]> => {
+  const byHymt = async (
+    texts: string[],
+    target: string,
+    signal: AbortSignal,
+    alone: boolean
+  ): Promise<{ text: string | null; why: string }[]> => {
     if (texts.length === 0) return [];
     if (restUntil > Date.now()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is left alone after failing' }));
-    if (await sleeps(texts.some(text => isHardForLibre(text, target)))) {
+    if (await sleeps(alone || texts.some(text => isHardForLibre(text, target)))) {
       return texts.map(() => ({ text: null, why: 'Hy-MT3 is waking up' }));
     }
     const work = texts.map(text => ({ text, parts: partsOf(text), done: partsOf(text), why: '' }));
@@ -661,7 +668,8 @@ function createHymtClient(
     };
     await Promise.all(Array.from({ length: HYMT_AT_ONCE }, worker));
     // Counted by the request, however many texts it had: many that are late are one overrun.
-    strikes = answered ? 0 : strikes + 1;
+    // Long ones that nobody else can do may just be slow, and leaving it alone would help nobody.
+    strikes = answered || (alone && signal.aborted) ? 0 : strikes + 1;
     if (strikes >= HYMT_STRIKES) restUntil = Date.now() + HYMT_REST_MS;
     return work.map(({ text, parts, done, why }) => {
       const translated = joinParts(parts, done, target);
@@ -690,7 +698,7 @@ function createHymtClient(
       const deadline = AbortSignal.timeout(timeoutMs);
       const known = (code: string) => matchLanguage(code, codes) !== null;
       const notForHymt = format === 'html' || !known(target);
-      const signal = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
+      const earlier = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
 
       // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
       const sources = source ? texts.map(() => source) : await libre.detect!(texts, format, AbortSignal.timeout(Math.ceil(timeoutMs * DETECT_SHARE)));
@@ -700,6 +708,18 @@ function createHymtClient(
         const asIs = from === null || !wordsOf(text, format) || (from && matchLanguage(from, codes) === target);
         return asIs ? [] : [index];
       });
+
+      // Without its list, LibreTranslate is taken to have the language, and tried.
+      const libreHas = left.length > 0 ? await libreLanguages(AbortSignal.timeout(stateMs)).catch(() => null) : null;
+      const standsIn = (index: number): boolean => {
+        if (!libreHas) return true;
+        try {
+          librePair(libreHas, sources[index] ?? null, request);
+          return true;
+        } catch {
+          return false;
+        }
+      };
 
       const why = new Map<number, string>();
       const others: number[] = [];
@@ -713,7 +733,11 @@ function createHymtClient(
         }
         const work = workOf(texts[index] as string, target);
         const all = [...underWay.values()].reduce((sum, each) => sum + each, 0);
-        if (all + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT) {
+        // A long one that nobody else can do is taken when nothing else is under way.
+        const longAlone = all === 0 && work <= 2 * HYMT_CHARACTERS && !standsIn(index);
+        const tooMuch =
+          all + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT;
+        if (tooMuch && !longAlone) {
           why.set(index, 'too much at once');
         } else {
           taken.push(index);
@@ -722,7 +746,9 @@ function createHymtClient(
         }
       }
       try {
-        const done = await byHymt(taken.map(index => texts[index] as string), target, signal);
+        // With nobody to do the rest, Hy-MT3 has all the time there is.
+        const alone = ![...taken, ...others, ...why.keys()].some(standsIn);
+        const done = await byHymt(taken.map(index => texts[index] as string), target, alone ? deadline : earlier, alone);
         taken.forEach((index, at) => {
           const { text, why: reason } = done[at]!;
           if (text === null) why.set(index, reason);
@@ -733,7 +759,15 @@ function createHymtClient(
         count(account, -characters);
       }
 
-      if (why.size > 0) onStandIn?.(why.size, [...new Set(why.values())].join(', '));
+      // Nobody can do these now: they stay as they are, and may be asked for again soon.
+      const undone = [...why.keys()].filter(index => !standsIn(index));
+      const undoneWhy = undone.map(index => why.get(index) as string);
+      for (const index of undone) {
+        results[index] = { ...results[index]!, passing: true };
+        why.delete(index);
+      }
+      if (undone.length > 0) onStandIn?.(undone.length, [...new Set(undoneWhy)].join(', '), false);
+      if (why.size > 0) onStandIn?.(why.size, [...new Set(why.values())].join(', '), true);
       const rest = [...why.keys(), ...others];
       // Each with the language already told, so it is not asked again and a pair it lacks is refused.
       const groups = [...new Set(rest.map(index => sources[index] ?? null))].map(from => ({

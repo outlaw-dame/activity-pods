@@ -92,20 +92,32 @@ export const workOf = (text: string, target: string): number =>
 /** A small model loses its way in a long text, and one that is cut is done by several requests at once. */
 const PART_CHARACTERS = 400;
 
-/** The text in parts of at most PART_CHARACTERS, cut after a line, else a sentence, else a word. Joined they are the text. */
+/** How much of a text is PART_CHARACTERS of work, and never half a character. */
+function partLength(text: string): number {
+  let work = 0;
+  let length = 0;
+  for (const character of text) {
+    work += workOf(character, '');
+    if (work > PART_CHARACTERS) break;
+    length += character.length;
+  }
+  return length;
+}
+
+/** The text in parts of at most PART_CHARACTERS of work, cut after a line, a sentence or a word. Joined they are the text. */
 export function partsOf(text: string): string[] {
   const parts: string[] = [];
   let rest = text;
-  while (rest.length > PART_CHARACTERS) {
-    const most = rest.slice(0, PART_CHARACTERS);
+  for (let length = partLength(rest); length < rest.length; length = partLength(rest)) {
+    const most = rest.slice(0, length);
     let cut = most.lastIndexOf('\n') + 1;
     if (!/\S/u.test(most.slice(0, cut))) {
       cut = 0;
       for (const end of most.matchAll(/[.!?…](?=\s)|[。！？]/gu)) cut = end.index + end[0].length;
     }
     if (cut === 0) cut = most.lastIndexOf(' ') + 1;
-    // No space anywhere: then between two characters, not within one.
-    if (cut === 0) cut = /[\uD800-\uDBFF]$/u.test(most) ? PART_CHARACTERS - 1 : PART_CHARACTERS;
+    // No space anywhere: then between two characters.
+    if (cut === 0) cut = length;
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }

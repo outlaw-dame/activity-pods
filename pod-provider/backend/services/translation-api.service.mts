@@ -154,8 +154,12 @@ export const TranslationApiService = {
     this.ownEngines = new Map();
     this.createClient = createTranslationClient;
     const { settings, problem } = readTranslationSettings();
-    const onStandIn = (texts: number, why: string) =>
-      this.logger.warn(`[Translation] LibreTranslate stood in for ${texts} text(s): ${why}`);
+    const onStandIn = (texts: number, why: string, done: boolean) =>
+      this.logger.warn(
+        done
+          ? `[Translation] LibreTranslate stood in for ${texts} text(s): ${why}`
+          : `[Translation] ${texts} text(s) left as they were, as LibreTranslate lacks the language: ${why}`
+      );
     this.provider = settings && {
       own: null,
       settings,
@@ -445,6 +449,8 @@ export const TranslationApiService = {
       return found.translated;
     },
     keep(this: TranslationApiThis, key: string, original: string, translated: TranslatedText) {
+      // Nobody could translate it just now: the next one who asks may have more luck.
+      if (translated.passing && translated.source && !translated.by && translated.text === original) return;
       const before = this.kept.get(key);
       // Another request had the chosen service's meanwhile.
       if (translated.passing && before && !before.translated.passing && before.until > Date.now()) return;

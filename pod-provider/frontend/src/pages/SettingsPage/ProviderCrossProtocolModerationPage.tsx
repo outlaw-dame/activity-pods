@@ -38,6 +38,7 @@ import {
   caseForwardingNotes,
   caseReporterLines,
   caseStatusColor,
+  caseObjectType,
   caseSubjectKindLabel,
   caseTargetLines,
   decisionEnforcementLines,
@@ -405,16 +406,12 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
   };
 
   const prepareDecisionFromCase = (entry: ModerationCase, nextAction: ModerationAction) => {
-    const targetWebId =
-      entry.subject.kind === 'account' ? entry.subject.actor.webId || '' : entry.subject.owner?.webId || '';
-    const targetActorUri =
-      entry.subject.kind === 'account'
-        ? entry.subject.actor.activityPubActorUri || ''
-        : entry.subject.owner?.activityPubActorUri || '';
-    const nextTargetAtDid =
-      entry.subject.kind === 'account' ? entry.subject.actor.did || '' : entry.subject.owner?.did || '';
-    const nextTargetHandle =
-      entry.subject.kind === 'account' ? entry.subject.actor.handle || '' : entry.subject.owner?.handle || '';
+    const { subject } = entry;
+    const account = subject.kind === 'account' ? subject.actor : subject.kind === 'object' ? subject.owner : null;
+    const targetWebId = account?.webId || '';
+    const targetActorUri = account?.activityPubActorUri || '';
+    const nextTargetAtDid = account?.did || '';
+    const nextTargetHandle = account?.handle || '';
 
     if (!targetWebId && !targetActorUri && !nextTargetAtDid && !nextTargetHandle) {
       setError('This report does not include a subject account we can target directly yet.');
@@ -472,24 +469,42 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
     }
   };
 
-  const dismissCase = async (entry: ModerationCase) => {
-    const nextStatus = entry.status === 'dismissed' ? 'open' : 'dismissed';
-    setDismissingCases(prev => ({ ...prev, [entry.id]: true }));
+  const decideCase = async (id: string, work: () => Promise<unknown>, done: string) => {
+    setDismissingCases(prev => ({ ...prev, [id]: true }));
     setError(null);
     setSuccess(null);
     try {
-      await dashboardApi.updateModerationCaseStatus(entry.id, nextStatus);
-      setSuccess(nextStatus === 'dismissed' ? 'Case dismissed.' : 'Case reopened.');
+      await work();
+      setSuccess(done);
       await loadAll();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to update case status.');
+      setError(err instanceof Error ? err.message : 'Failed to update the case.');
     } finally {
       setDismissingCases(prev => {
         const next = { ...prev };
-        delete next[entry.id];
+        delete next[id];
         return next;
       });
     }
+  };
+
+  const dismissCase = (entry: ModerationCase) => {
+    const nextStatus = entry.status === 'dismissed' ? 'open' : 'dismissed';
+    return decideCase(
+      entry.id,
+      () => dashboardApi.updateModerationCaseStatus(entry.id, nextStatus),
+      nextStatus === 'dismissed' ? 'Case dismissed.' : 'Case reopened.'
+    );
+  };
+
+  const blockServer = (entry: ModerationCase, host: string, blocked: boolean) => {
+    const question = `Block ${host} for everyone on this provider? Nothing from it will be accepted any more. You can unblock it here later.`;
+    if (blocked && !window.confirm(question)) return undefined;
+    return decideCase(
+      entry.id,
+      () => dashboardApi.blockReportedServer(entry.id, blocked),
+      blocked ? `${host} is blocked.` : `${host} is unblocked and the report is open again.`
+    );
   };
 
   const persistPdqPolicyPatch = async (configPatch: Record<string, unknown>, successMessage: string) => {
@@ -841,7 +856,11 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                       const forwardingNotes = caseForwardingNotes(entry);
                       const forwardingControl = caseForwardingControl(entry);
                       const retryingCase = Boolean(retryingCases[entry.id]);
-                      const post = entry.status === 'open' ? postOfReport(entry) : null;
+                      // A list or pack kept on a Pod isn't a post, and can't be taken down as one; its at:// record can.
+                      const reported = entry.status === 'open' ? postOfReport(entry) : null;
+                      const post =
+                        reported && 'apObjectId' in reported && caseObjectType(entry) !== null ? null : reported;
+                      const reportedServer = entry.subject.kind === 'server' ? entry.subject.host : null;
                       return (
                         <TableRow key={entry.id} hover>
                           <TableCell>
@@ -962,12 +981,22 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                                   {translate('app.takedown.post.action')}
                                 </Button>
                               )}
-                              {entry.status !== 'resolved' && (
+                              {reportedServer && entry.status !== 'dismissed' && (
+                                <Button
+                                  size="small"
+                                  color={entry.status === 'open' ? 'error' : 'inherit'}
+                                  disabled={Boolean(dismissingCases[entry.id])}
+                                  onClick={() => blockServer(entry, reportedServer, entry.status === 'open')}
+                                >
+                                  {entry.status === 'open' ? 'Block server' : 'Unblock server'}
+                                </Button>
+                              )}
+                              {entry.status !== 'resolved' && !reportedServer && (
                                 <Button size="small" onClick={() => prepareDecisionFromCase(entry, 'filter')}>
                                   Prepare filter
                                 </Button>
                               )}
-                              {entry.status !== 'resolved' && (
+                              {entry.status !== 'resolved' && !reportedServer && (
                                 <Button
                                   size="small"
                                   color="warning"
@@ -976,7 +1005,7 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                                   Prepare block
                                 </Button>
                               )}
-                              {entry.status !== 'resolved' && (
+                              {entry.status !== 'resolved' && !reportedServer && (
                                 <Button
                                   size="small"
                                   color="error"
@@ -985,18 +1014,20 @@ export const ProviderCrossProtocolModerationPage: React.FC = () => {
                                   Prepare suspend
                                 </Button>
                               )}
-                              <Button
-                                size="small"
-                                color={entry.status === 'dismissed' ? 'inherit' : 'secondary'}
-                                disabled={Boolean(dismissingCases[entry.id])}
-                                onClick={() => dismissCase(entry)}
-                              >
-                                {dismissingCases[entry.id]
-                                  ? 'Working…'
-                                  : entry.status === 'dismissed'
-                                    ? 'Reopen'
-                                    : 'Dismiss'}
-                              </Button>
+                              {!(reportedServer && entry.status === 'resolved') && (
+                                <Button
+                                  size="small"
+                                  color={entry.status === 'dismissed' ? 'inherit' : 'secondary'}
+                                  disabled={Boolean(dismissingCases[entry.id])}
+                                  onClick={() => dismissCase(entry)}
+                                >
+                                  {dismissingCases[entry.id]
+                                    ? 'Working…'
+                                    : entry.status === 'dismissed'
+                                      ? 'Reopen'
+                                      : 'Dismiss'}
+                                </Button>
+                              )}
                             </Stack>
                           </TableCell>
                         </TableRow>

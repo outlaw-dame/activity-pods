@@ -1,5 +1,6 @@
 /**
- * Reports people make from an app (Paper): a post, a comment or an account, on any network.
+ * Reports people make from an app (Paper): a post, a comment, a feed, a list, a starter pack or an account, on any
+ * network.
  *
  * Every report is a moderation case for this provider's moderators. One about an account elsewhere is also passed on,
  * unless the reporter says not to: to the admins of the account's fediverse server (an ActivityPub Flag from the
@@ -155,6 +156,20 @@ export async function atprotoReasonFor(category: ReportCategory, labelerDid: str
 const DID_RE = /^did:(?:plc:[a-z2-7]{24}|web:[a-zA-Z0-9.-]+(?::[a-zA-Z0-9._~%-]+)*)$/;
 const AT_RECORD_RE = /^at:\/\/(did:[a-z]+:[a-zA-Z0-9._:%-]+)\/([a-zA-Z][a-zA-Z0-9.-]+)\/([a-zA-Z0-9._:~-]{1,512})$/;
 
+/** What a reported record can be, next to a post. The Bluesky record types that are always one of these. */
+const COLLECTION_TYPES: Record<string, string> = {
+  'app.bsky.feed.generator': 'feed',
+  'app.bsky.graph.list': 'list',
+  'app.bsky.graph.starterpack': 'pack'
+};
+const OBJECT_TYPES = ['feed', 'list', 'pack'];
+
+/** What a reported record is called in what another service's moderators read. */
+export const recordWord = (type?: string | null) => (type === 'pack' ? 'starter pack' : type || 'post');
+
+export const objectTypeOf = (value: unknown): string | null =>
+  typeof value === 'string' && OBJECT_TYPES.includes(value) ? value : null;
+
 const invalid = (message: string) => new MoleculerError(message, 400, 'VALIDATION_ERROR');
 
 function httpUrlOf(value: unknown): URL | null {
@@ -187,6 +202,16 @@ async function accountHereByDid(ctx: Ctx, did: string): Promise<Binding | null> 
   return binding && !elsewhere ? binding : null;
 }
 
+/** The host name of a fediverse server, from its name or any address on it; null for anything else. */
+export function serverHostOf(value: unknown): string | null {
+  const text = typeof value === 'string' ? value.trim() : '';
+  const host = httpUrlOf(/^https?:\/\//i.test(text) ? text : `https://${text}`)?.hostname.toLowerCase() ?? '';
+  // A name with a dot that doesn't end in a number, so no IP address and nothing on a local network by its short name.
+  return /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/.test(host) && host.length <= 253
+    ? host
+    : null;
+}
+
 const actorHere = (binding: Binding, did: string) => ({
   ...(binding.canonicalAccountId ? { canonicalAccountId: binding.canonicalAccountId } : {}),
   webId: binding.webId || binding.canonicalAccountId,
@@ -196,12 +221,24 @@ const actorHere = (binding: Binding, did: string) => ({
 });
 
 /**
- * The subject of a case, from the address of what is reported: `{ kind: 'post', uri, cid?, account? }` or
- * `{ kind: 'account', uri }`, where an address is an at:// record, a DID or a fediverse URL.
+ * The subject of a case, from the address of what is reported: `{ kind: 'post', uri, cid?, account? }`, the same with
+ * the kind `feed`, `list` or `pack` (a starter pack, or a Mastodon collection), or `{ kind: 'account', uri }`, where an address is an at:// record, a DID or a fediverse URL. `{ kind: 'server', uri }`
+ * is the whole fediverse server that an address is on. Its own admins are who such a report is about, so it stays here.
  */
 export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Json> {
   const input = (value && typeof value === 'object' ? value : {}) as Json;
-  if (input.kind !== 'post' && input.kind !== 'account') throw invalid('subject.kind must be post or account');
+  if (input.kind === 'server') {
+    const host = serverHostOf(input.uri);
+    if (!host) throw invalid('subject.uri must be a server, or an address on it');
+    if (host === httpUrlOf(process.env.SEMAPPS_HOME_URL)?.hostname) {
+      throw new MoleculerError('This server can’t be reported to its own moderators', 400, 'OWN_SERVER');
+    }
+    return { kind: 'server', host, authoritativeProtocol: 'local' };
+  }
+  const type = objectTypeOf(input.kind);
+  if (input.kind !== 'post' && input.kind !== 'account' && !type) {
+    throw invalid('subject.kind must be post, feed, list, pack, account or server');
+  }
 
   if (input.kind === 'account') {
     if (typeof input.uri === 'string' && DID_RE.test(input.uri)) {
@@ -227,10 +264,17 @@ export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Js
     // The repository a record is in is its owner's, whatever the app says.
     const did = record[1]!;
     const here = await accountHereByDid(ctx, did);
+    // What it is, is in its address too, which counts for more than the app's word.
+    const recordType = COLLECTION_TYPES[record[2]!];
     const cid = typeof input.cid === 'string' && /^[a-z2-7]{20,200}$/.test(input.cid) ? input.cid : null;
     return {
       kind: 'object',
-      object: { canonicalObjectId: input.uri, atUri: input.uri, ...(cid ? { cid } : {}) },
+      object: {
+        canonicalObjectId: input.uri,
+        atUri: input.uri,
+        ...(cid ? { cid } : {}),
+        ...(recordType ? { type: recordType } : {})
+      },
       owner: here ? actorHere(here, did) : { did },
       authoritativeProtocol: here ? 'local' : 'at'
     };
@@ -247,7 +291,12 @@ export async function resolveReportSubject(ctx: Ctx, value: unknown): Promise<Js
       : null;
   return {
     kind: 'object',
-    object: { canonicalObjectId: url.href, activityPubObjectId: url.href, canonicalUrl: url.href },
+    object: {
+      canonicalObjectId: url.href,
+      activityPubObjectId: url.href,
+      canonicalUrl: url.href,
+      ...(type ? { type } : {})
+    },
     ...(owner ? { owner: { ...(here ? { webId: owner } : {}), activityPubActorUri: owner } } : {}),
     authoritativeProtocol: here ? 'local' : 'ap'
   };
@@ -288,8 +337,16 @@ export interface ReportCase {
   reporter?: Actor | null;
   subject: {
     kind: string;
+    /** Of a report about a whole server. */
+    host?: string;
     actor?: Actor | null;
-    object?: { canonicalObjectId?: string; atUri?: string | null; activityPubObjectId?: string | null };
+    object?: {
+      canonicalObjectId?: string;
+      atUri?: string | null;
+      activityPubObjectId?: string | null;
+      /** A feed, a list or a starter pack; none for a post. */
+      type?: string;
+    };
     owner?: Actor | null;
     authoritativeProtocol?: unknown;
   };
@@ -343,8 +400,9 @@ export function reportView(entry: ReportCase, now = Date.now()): Json {
     createdAt: entry.createdAt || entry.receivedAt,
     closedAt: entry.status === 'open' ? null : entry.resolvedAt || entry.updatedAt || null,
     subject: {
-      kind: subject.kind === 'account' ? 'account' : 'post',
+      kind: subject.kind === 'object' ? subject.object?.type || 'post' : subject.kind,
       uri: subject.kind === 'account' ? uri : subject.object?.canonicalObjectId || null,
+      ...(subject.kind === 'server' ? { host: subject.host } : {}),
       account: { uri, did: account?.did || null, handle: account?.handle || null }
     },
     to
@@ -546,6 +604,125 @@ export function caseForModerator<C extends Pick<ReportCase, 'subject' | 'reporte
 /** Ends the dedupe of a closed case: the same report made again after it is a new one. */
 export const dedupeKeyAfter = (dedupeKey: string, closedCaseId: string) =>
   crypto.createHash('sha256').update(`${dedupeKey}:after:${closedCaseId}`, 'utf8').digest('hex');
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What a moderator does with a case
+// ---------------------------------------------------------------------------------------------------------------------
+
+type Service = ReportsService & {
+  requireWebId(ctx: Ctx): string;
+  requireProvider(webId: string): void;
+  mrfProxy(ctx: Ctx, request: { method: string; path: string; permission: string; body?: Json }): Promise<unknown>;
+  emitModerationCaseUpdateNotifications(ctx: Ctx, before: ReportCase, after: ReportCase): Promise<unknown>;
+};
+
+async function setCaseStatus(service: Service, ctx: Ctx, id: string, status: string, webId: string) {
+  return service.enqueueModerationCaseOperation(id, async () => {
+    const before = service._moderationCases.find(entry => entry.id === id);
+    if (!before) throw new MoleculerError('Moderation case not found', 404, 'NOT_FOUND');
+    if (before.status === status) return before;
+    const now = new Date().toISOString();
+    const after = await service.patchStoredModerationCase(id, {
+      status,
+      updatedAt: now,
+      resolvedAt: status === 'open' ? undefined : now,
+      resolvedBy: status === 'open' ? undefined : webId
+    });
+    if (after) await service.emitModerationCaseUpdateNotifications(ctx, before, after);
+    return after ?? before;
+  });
+}
+
+function caseToDecide(service: Service, ctx: Ctx) {
+  const webId = service.requireWebId(ctx);
+  service.requireProvider(webId);
+  const entry = service._moderationCases.find(({ id }) => id === ctx.params.id);
+  if (!entry) throw new MoleculerError('Moderation case not found', 404, 'NOT_FOUND');
+  const input = (ctx.params.data && typeof ctx.params.data === 'object' ? ctx.params.data : ctx.params) as Json;
+  return { webId, entry, input };
+}
+
+/** Dismisses a case, or opens it again. The Pod keeps the cases, so nothing else has to be asked. */
+export async function updateCaseStatus(service: ReportsService, ctx: Ctx) {
+  const svc = service as Service;
+  const { webId, entry, input } = caseToDecide(svc, ctx);
+  if (input.status !== 'open' && input.status !== 'dismissed') {
+    throw invalid('status must be open or dismissed');
+  }
+  await refuseOwnCase(ctx, entry, webId);
+  const updated = await setCaseStatus(svc, ctx, entry.id, input.status, webId);
+  svc.recordAuditEvent(webId, 'moderation_case_status_update', { caseId: entry.id, status: input.status });
+  return { case: updated };
+}
+
+const SUBJECT_POLICY = '/internal/admin/mrf/modules/activitypub-subject-policy';
+const MAX_POLICY_RULES = 1000;
+
+/**
+ * Blocks the server a case is about for everyone here, which settles every open report about it, or takes that block
+ * away and opens the case again. A block that a list or another rule makes is not touched.
+ */
+export async function blockReportedServer(service: ReportsService, ctx: Ctx) {
+  const svc = service as Service;
+  const { webId, entry, input } = caseToDecide(svc, ctx);
+  const host = entry.subject.kind === 'server' ? entry.subject.host : null;
+  if (!host) throw invalid('This case is not about a server');
+  if (typeof input.blocked !== 'boolean') throw invalid('blocked must be true or false');
+  const { blocked } = input;
+
+  const answer = (await svc.mrfProxy(ctx, { method: 'GET', path: SUBJECT_POLICY, permission: 'provider:read' })) as {
+    data?: { config?: { revision?: number; mode?: string; config?: { rules?: Json[] } } };
+  } | null;
+  const policy = answer?.data?.config;
+  // Without the rules there are now, writing would drop them.
+  if (!Array.isArray(policy?.config?.rules)) {
+    throw new MoleculerError('The server rules could not be read. Try again.', 502, 'SERVER_RULES_UNAVAILABLE');
+  }
+  if (blocked && policy.mode === 'dry-run') {
+    throw new MoleculerError(
+      'Server rules are in trial mode, so a block would do nothing. Set them to enforce first.',
+      409,
+      'SERVER_RULES_NOT_ENFORCED'
+    );
+  }
+  const id = `reported-server:${host}`;
+  const others = policy.config.rules.filter(rule => rule.id !== id);
+  if (blocked && others.length >= MAX_POLICY_RULES) {
+    throw new MoleculerError('There are too many server rules already', 409, 'SERVER_RULES_FULL');
+  }
+  const rule = {
+    id,
+    action: 'reject',
+    domain: host,
+    reason: `Reported server (case ${entry.id})`,
+    createdAt: new Date().toISOString(),
+    createdBy: webId
+  };
+  await svc.mrfProxy(ctx, {
+    method: 'PATCH',
+    path: SUBJECT_POLICY,
+    permission: 'provider:write',
+    body: {
+      ...(blocked ? { enabled: true, mode: 'enforce' } : {}),
+      config: { rules: blocked ? [...others, rule] : others },
+      expectedRevision: Number.isInteger(policy.revision) ? policy.revision : 0
+    }
+  });
+  svc.recordAuditEvent(webId, blocked ? 'moderation_server_block' : 'moderation_server_unblock', {
+    caseId: entry.id,
+    host
+  });
+
+  const settled = blocked
+    ? svc._moderationCases.filter(
+        ({ subject, status }) => subject.kind === 'server' && subject.host === host && status === 'open'
+      )
+    : [entry];
+  for (const { id: caseId } of settled) {
+    await setCaseStatus(svc, ctx, caseId, blocked ? 'resolved' : 'open', webId);
+  }
+  return { case: svc._moderationCases.find(({ id: caseId }) => caseId === entry.id) ?? entry, settled: settled.length };
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // How many cases are kept

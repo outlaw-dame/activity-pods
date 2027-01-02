@@ -58,6 +58,11 @@ export interface ModerationCase {
   clientContext?: { app?: string | null; surface?: string | null } | null;
   subject:
     | {
+        kind: 'server';
+        authoritativeProtocol?: 'local';
+        host: string;
+      }
+    | {
         kind: 'account';
         authoritativeProtocol?: 'local' | 'ap' | 'at';
         actor: {
@@ -77,6 +82,7 @@ export interface ModerationCase {
           cid?: string;
           activityPubObjectId?: string;
           canonicalUrl?: string;
+          type?: string;
         };
         owner?: {
           canonicalAccountId?: string;
@@ -188,8 +194,19 @@ export const caseStatusColor = (status: ModerationCase['status']): ModerationChi
 export const describeCaseSource = (entry: ModerationCase) =>
   entry.source === 'activitypub-flag' ? 'Inbound ActivityPub Flag' : 'Local user report';
 
-export const caseSubjectKindLabel = (entry: ModerationCase) =>
-  entry.subject.kind === 'account' ? 'Account report' : 'Object report';
+/** What a reported record is when it isn't a post: a feed, a list or a starter pack. */
+export const caseObjectType = ({ subject }: ModerationCase) =>
+  subject.kind === 'object' ? (subject.object.type ?? null) : null;
+
+export const caseSubjectKindLabel = ({ subject }: ModerationCase) => {
+  if (subject.kind === 'object') {
+    return (
+      { feed: 'Feed report', list: 'List report', pack: 'Starter pack report' }[subject.object.type ?? ''] ??
+      'Object report'
+    );
+  }
+  return { account: 'Account report', server: 'Server report' }[subject.kind];
+};
 
 export const caseAuthorityLabel = (entry: ModerationCase) => {
   switch (entry.subject.authoritativeProtocol) {
@@ -221,6 +238,7 @@ export const caseReporterLines = (entry: ModerationCase) => {
 };
 
 export const caseTargetLines = (entry: ModerationCase) => {
+  if (entry.subject.kind === 'server') return [entry.subject.host];
   if (entry.subject.kind === 'account') {
     return [
       firstNonEmpty(
@@ -259,7 +277,8 @@ export const caseTargetLines = (entry: ModerationCase) => {
 export const caseForwardingBadges = (entry: ModerationCase): ForwardingBadge[] => {
   const badges: ForwardingBadge[] = [];
 
-  if (entry.canonicalEvent?.status) {
+  // A report about a server isn't passed on.
+  if (entry.canonicalEvent?.status && entry.subject.kind !== 'server') {
     badges.push({
       key: `${entry.id}-canonical`,
       label: `Canonical ${entry.canonicalEvent.status}`,

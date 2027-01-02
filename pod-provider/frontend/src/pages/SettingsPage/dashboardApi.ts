@@ -382,6 +382,13 @@ export const dashboardApi = {
       body: JSON.stringify({ data: { status } })
     }),
 
+  /** Blocks the server a report is about for everyone here, or takes that block away. */
+  blockReportedServer: (id: string, blocked: boolean) =>
+    req(`provider/moderation/cases/${encodeURIComponent(id)}/server-block`, {
+      method: 'POST',
+      body: JSON.stringify({ data: { blocked } })
+    }),
+
   retryModerationCaseForwarding: (
     id: string,
     data: {

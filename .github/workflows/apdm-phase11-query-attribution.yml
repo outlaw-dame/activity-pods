@@ -22,9 +22,9 @@ on:
       - 'pod-provider/backend/lib/apdm-phase11-query-attribution.mts'
       - 'pod-provider/backend/middlewares/apdm-local-delivery-dataset-exist-memo.mts'
       - 'pod-provider/backend/moleculer.config.js'
-      - 'pod-provider/backend/scripts/apdm-phase11-runtime-validate.js'
-      - 'pod-provider/backend/scripts/apdm-phase11-summarize.js'
-      - 'pod-provider/backend/scripts/apdm-phase11-overhead-compare.js'
+      - 'pod-provider/backend/scripts/apdm-phase11-runtime-validate.ts'
+      - 'pod-provider/backend/scripts/apdm-phase11-summarize.ts'
+      - 'pod-provider/backend/scripts/apdm-phase11-overhead-compare.ts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
@@ -184,7 +184,7 @@ jobs:
               [[ "${ready}" == true ]] || { echo "Backend not reachable for arm=${arm} N=${count}" >&2; exit 1; }
 
               docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-                node scripts/apdm-phase11-runtime-validate.js "${attribution}" "${count}" \
+                node scripts/apdm-phase11-runtime-validate.ts "${attribution}" "${count}" \
                 | tee -a "measurements/apdm-p11-runtime-${arm}.jsonl"
               docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
                 node scripts/apdm-phase8-warm-restart-ready.js
@@ -244,7 +244,7 @@ jobs:
 
       - name: Validate and summarize privacy-safe query attribution
         run: |
-          node backend/scripts/apdm-phase11-summarize.js \
+          node backend/scripts/apdm-phase11-summarize.ts \
             measurements/apdm-p11-query-summary.json \
             measurements/attributed/apdm-p8-1.jsonl measurements/attributed/apdm-p11-1.jsonl \
             measurements/attributed/apdm-p8-10.jsonl measurements/attributed/apdm-p11-10.jsonl \
@@ -254,7 +254,7 @@ jobs:
 
       - name: Quantify attribution overhead for this arm order
         run: |
-          node backend/scripts/apdm-phase11-overhead-compare.js \
+          node backend/scripts/apdm-phase11-overhead-compare.ts \
             measurements/control/apdm-p11-control-summary.json \
             measurements/attributed/apdm-p11-attributed-summary.json \
             measurements/apdm-p11-overhead.json measurements/apdm-p11-overhead.md

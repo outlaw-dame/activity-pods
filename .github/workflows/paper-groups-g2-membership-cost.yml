@@ -3,7 +3,7 @@ name: Paper Groups G2 — Disposable Membership Cost Evidence
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/scripts/benchmark-collective-membership-tdb2.js'
+      - 'pod-provider/backend/scripts/benchmark-collective-membership-tdb2.ts'
       - '.github/workflows/paper-groups-g2-membership-cost.yml'
   workflow_dispatch:
     inputs:
@@ -33,7 +33,8 @@ jobs:
         with:
           node-version: '22.18.0'
       - name: Static-check cost probe
-        run: node --check backend/scripts/benchmark-collective-membership-tdb2.js
+        run: |
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/scripts/benchmark-collective-membership-tdb2.ts && node --check /tmp/chk.cjs
       - name: Run ordered cardinalities on one physical runner
         env:
           FUSEKI_URL: http://127.0.0.1:3040
@@ -58,7 +59,7 @@ jobs:
             mkdir -p data/fuseki_test
             docker compose -f docker-compose-test.yml up -d fuseki_test
             FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
-            G2_BENCH_MEMBERS="$members" node backend/scripts/benchmark-collective-membership-tdb2.js |
+            G2_BENCH_MEMBERS="$members" node backend/scripts/benchmark-collective-membership-tdb2.ts |
               tee -a /tmp/g2-membership-cost.jsonl
           done
       - name: Upload measured cost evidence

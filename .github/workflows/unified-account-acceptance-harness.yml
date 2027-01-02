@@ -2,7 +2,7 @@ name: Unified account acceptance harness
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/scripts/unified-account-live-proof.js'
+      - 'pod-provider/backend/scripts/unified-account-live-proof.ts'
       - 'pod-provider/backend/tests/unified-account-live-proof-node.test.cjs'
       - '.github/workflows/unified-account-acceptance-harness.yml'
   push:

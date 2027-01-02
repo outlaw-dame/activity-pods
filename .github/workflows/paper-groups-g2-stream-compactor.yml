@@ -5,7 +5,7 @@ on:
     paths:
       - 'pod-provider/backend/utils/collective-membership-stream-compactor.mts'
       - 'pod-provider/backend/tests/collective-membership-stream-compactor.test.ts'
-      - 'pod-provider/backend/scripts/proof-collective-stream-compaction-fuseki.js'
+      - 'pod-provider/backend/scripts/proof-collective-stream-compaction-fuseki.ts'
       - '.github/workflows/paper-groups-g2-stream-compactor.yml'
   workflow_dispatch:
 
@@ -26,7 +26,7 @@ jobs:
           node -e "require('./pod-provider/backend/utils/collective-membership-stream-compactor.mts')"
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/tests/collective-membership-stream-compactor.test.ts
           node --check /tmp/chk.cjs
-          node --check pod-provider/backend/scripts/proof-collective-stream-compaction-fuseki.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-collective-stream-compaction-fuseki.ts && node --check /tmp/chk.cjs
       - name: Execute bounded staged snapshot correctness tests
         run: |
           set -euo pipefail
@@ -48,7 +48,7 @@ jobs:
           mkdir -p data/fuseki_test
           docker compose -f docker-compose-test.yml up -d fuseki_test
           FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
-          node backend/scripts/proof-collective-stream-compaction-fuseki.js
+          node backend/scripts/proof-collective-stream-compaction-fuseki.ts
       - name: Print local Fuseki diagnostics on failure
         if: failure()
         working-directory: pod-provider

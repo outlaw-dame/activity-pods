@@ -9,7 +9,7 @@ on:
       - 'pod-provider/backend/package.json'
       - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/backend/services/activitypub-provisioning.mts'
-      - 'pod-provider/backend/scripts/adsp-p2-w3-horizontal-provisioning-proof.js'
+      - 'pod-provider/backend/scripts/adsp-p2-w3-horizontal-provisioning-proof.ts'
       - 'pod-provider/backend/scripts/adsp-p2-w3-remote-origin-fixture.js'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/patch-semapps-ldp-special-endpoint-race.js'
@@ -153,7 +153,7 @@ jobs:
               SEMAPPS_REDIS_TRANSPORTER_URL=redis://127.0.0.1:6379/12 \
               ADSP_P2_W3_READY_TIMEOUT_MS=120000 \
               ADSP_P2_W3_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${replicas}r" \
-              node scripts/adsp-p2-w3-horizontal-provisioning-proof.js \
+              node scripts/adsp-p2-w3-horizontal-provisioning-proof.ts \
                 > "$arm_dir/proof.json" 2> "$arm_dir/proof.stderr.log"
             )
             status=$?

@@ -3,7 +3,7 @@ name: APDM Pre-createJob Benchmark
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/scripts/apdm-pre-createjob-benchmark.js'
+      - 'pod-provider/backend/scripts/apdm-pre-createjob-benchmark.ts'
       - 'pod-provider/backend/tests/apdm-pre-createjob-benchmark.test.ts'
       - '.github/workflows/apdm-pre-createjob-benchmark.yml'
   workflow_dispatch:
@@ -61,7 +61,7 @@ jobs:
           APDM_PRE_CREATEJOB_BENCHMARK_OUTPUT: ../../measurements/apdm-pre-createjob/benchmark.json
         run: |
           mkdir -p ../../measurements/apdm-pre-createjob
-          node --expose-gc scripts/apdm-pre-createjob-benchmark.js | tee ../../measurements/apdm-pre-createjob/benchmark.stdout.json
+          node --expose-gc scripts/apdm-pre-createjob-benchmark.ts | tee ../../measurements/apdm-pre-createjob/benchmark.stdout.json
 
       - name: Validate benchmark evidence
         working-directory: .

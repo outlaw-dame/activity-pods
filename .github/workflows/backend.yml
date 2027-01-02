@@ -132,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           SIDECAR_TOKEN="$(openssl rand -hex 24)" OAUTH_REFRESH_TOKEN_ENC_KEY_HEX="$(openssl rand -hex 32)" \
-            node scripts/check-service-loading.js
+            node scripts/check-service-loading.ts
 
       - name: Check that every called Moleculer action exists
         # Calling an action no service defines throws ServiceNotFoundError, which code that catches errors hides
@@ -140,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           SIDECAR_TOKEN="$(openssl rand -hex 24)" OAUTH_REFRESH_TOKEN_ENC_KEY_HEX="$(openssl rand -hex 32)" \
-            node scripts/check-action-names.js
+            node scripts/check-action-names.ts
 
       - name: Type-check backend TypeScript
         run: sh scripts/typecheck.sh
@@ -178,12 +178,12 @@ jobs:
           create() { curl -fsS -u admin:name-audit-local-only -X POST "http://127.0.0.1:$1/\$/datasets" --data-urlencode "dbName=$2" -d dbType=tdb2 >/dev/null; }
           create 3048 alice; create 3048 'a+b'; create 3049 alice; create 3049 bob.smith
           status=0
-          STORE_URL=http://127.0.0.1:3048/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.js --json > /tmp/audit-fuseki.json || status=$?
+          STORE_URL=http://127.0.0.1:3048/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.ts --json > /tmp/audit-fuseki.json || status=$?
           cat /tmp/audit-fuseki.json
           test "$status" = 1
           node -e "const r=require('/tmp/audit-fuseki.json'); if (r.total<2 || r.invalid.map(i=>i.name).join()!=='a+b') process.exit(1)"
           # Oxigraph refuses "a+b" at creation, so its audit must see the two valid datasets and flag nothing
-          STORE_URL=http://127.0.0.1:3049/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.js --json > /tmp/audit-oxigraph.json
+          STORE_URL=http://127.0.0.1:3049/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.ts --json > /tmp/audit-oxigraph.json
           cat /tmp/audit-oxigraph.json
           node -e "const r=require('/tmp/audit-oxigraph.json'); if (r.total<2 || r.invalid.length) process.exit(1)"
 
@@ -233,9 +233,9 @@ jobs:
             for i in $(seq 1 60); do curl -fs "http://127.0.0.1:$port/\$/ping" >/dev/null && break; sleep 2; done
           done
           STORE_URL=http://127.0.0.1:3046/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=fuseki \
-            DATA_DIR=/tmp/delete-proof-fuseki node scripts/proof-triplestore-dataset-delete.js
+            DATA_DIR=/tmp/delete-proof-fuseki node scripts/proof-triplestore-dataset-delete.ts
           STORE_URL=http://127.0.0.1:3047/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=oxigraph \
-            DATA_DIR=/tmp/delete-proof-oxigraph node scripts/proof-triplestore-dataset-delete.js
+            DATA_DIR=/tmp/delete-proof-oxigraph node scripts/proof-triplestore-dataset-delete.ts
 
       - name: Remove Pod deletion proof containers
         if: always()

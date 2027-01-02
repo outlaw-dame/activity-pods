@@ -17,7 +17,7 @@ const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveHostedScopedC
 const appCredentials = require('./lib/proof-app-credentials.mts');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify, calculateJwkThumbprint } = require('jose');
 
-const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
+const base = require('./fixtures/g1-provider-origin.cts').providerOrigin();
 const app = 'https://app-e2e.test:3443';
 const callback = app + '/callback';
 const timeoutMs = 30000;
@@ -204,7 +204,7 @@ async function main() {
   // ID Documents. Use the very same URI registered through native SAI.
   // Never substitute an unrelated dynamically assigned opaque client ID.
   const canonicalClientId = app + '/app';
-  const hostedProof = await require('./proof-hosted-sai-native-readback.cjs').prepareHostedSaiProof({
+  const hostedProof = await require('./proof-hosted-sai-native-readback.cts').prepareHostedSaiProof({
     appUri: canonicalClientId, returnUri: callback, owner: person.webId, query: providerDatasetQuery
   });
   await hostedProof.assertNoDirectAcl();

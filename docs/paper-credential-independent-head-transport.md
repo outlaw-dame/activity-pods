@@ -38,7 +38,7 @@ not the WebID or account password. It enforces:
   `fixtureOnly=true`. Neither the backend service registry nor
   production middleware imports it.
 
-`pod-provider/backend/scripts/proof-paper-credential-head-https.cjs`
+`pod-provider/backend/scripts/proof-paper-credential-head-https.cts`
 uses Node's real HTTPS stack and an ephemeral OpenSSL-generated certificate,
 plus a separate ephemeral Ed25519 signer, to exercise valid signed heads,
 concurrent distinct challenges, replayed but correctly signed old response,

@@ -3,7 +3,7 @@
 const {
   REQUIRED_CONCURRENCY,
   validateEnvironment
-} = require('../scripts/apdm-phase10-validate-environment');
+} = require('../scripts/apdm-phase10-validate-environment.ts');
 
 function manifest(overrides = {}) {
   return {

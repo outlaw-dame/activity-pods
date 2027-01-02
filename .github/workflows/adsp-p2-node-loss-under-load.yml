@@ -12,10 +12,10 @@ on:
       - 'pod-provider/backend/services/outbox-emitter.service.mts'
       - 'pod-provider/backend/utils/search-consent-actor.mts'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-load.js'
-      - 'pod-provider/backend/scripts/adsp-p2-node-loss-removal-clock.js'
-      - 'pod-provider/backend/scripts/adsp-p2-node-loss-persistence-audit.js'
-      - 'pod-provider/backend/scripts/adsp-p2-node-loss-redis-audit.js'
-      - 'pod-provider/backend/scripts/adsp-p2-preload-bull-scripts.js'
+      - 'pod-provider/backend/scripts/adsp-p2-node-loss-removal-clock.ts'
+      - 'pod-provider/backend/scripts/adsp-p2-node-loss-persistence-audit.ts'
+      - 'pod-provider/backend/scripts/adsp-p2-node-loss-redis-audit.ts'
+      - 'pod-provider/backend/scripts/adsp-p2-preload-bull-scripts.ts'
       - 'pod-provider/backend/scripts/adsp-p2-semantic-probe.js'
       - 'pod-provider/backend/services/adsp-p2-redis-script-preload.service.mts'
       - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-context-cache.js'
@@ -105,10 +105,10 @@ jobs:
           const localOntologyRegistration = require('./middlewares/adsp-local-ontology-registration.mts');
           const { AdspRootEntryEvidenceMiddleware: middleware } = require('./middlewares/adsp-root-entry-evidence.mts');
           const load = require('./scripts/adsp-p2-node-loss-load');
-          const removalClock = require('./scripts/adsp-p2-node-loss-removal-clock');
-          const persistence = require('./scripts/adsp-p2-node-loss-persistence-audit');
-          const redis = require('./scripts/adsp-p2-node-loss-redis-audit');
-          const bullPreload = require('./scripts/adsp-p2-preload-bull-scripts');
+          const removalClock = require('./scripts/adsp-p2-node-loss-removal-clock.ts');
+          const persistence = require('./scripts/adsp-p2-node-loss-persistence-audit.ts');
+          const redis = require('./scripts/adsp-p2-node-loss-redis-audit.ts');
+          const bullPreload = require('./scripts/adsp-p2-preload-bull-scripts.ts');
           const { AdspP2RedisScriptPreloadService: bullPreloadService } = require('./services/adsp-p2-redis-script-preload.service.mts');
           const semanticProbe = require('./scripts/adsp-p2-semantic-probe');
           const contextCachePatch = require('./scripts/patch-semapps-jsonld-distributed-context-cache');
@@ -308,7 +308,7 @@ jobs:
           docker compose $files run --rm -T --no-deps --entrypoint node \
             -e ADSP_P2_BARRIER_DIR="$barrier_container" \
             -e ADSP_P2_RECOVERY_BOUND_MS=30000 \
-            backend scripts/adsp-p2-node-loss-removal-clock.js \
+            backend scripts/adsp-p2-node-loss-removal-clock.ts \
               /app/backend/measurements/adsp-p2-node-loss/removal-clock.json \
               > "$removal_clock_log" 2>&1 &
           removal_clock_pid=$!
@@ -382,7 +382,7 @@ jobs:
         run: |
           set -euo pipefail
           ADSP_P2_FUSEKI_BASE=http://127.0.0.1:3040/ \
-            node backend/scripts/adsp-p2-node-loss-persistence-audit.js \
+            node backend/scripts/adsp-p2-node-loss-persistence-audit.ts \
               measurements/adsp-p2-node-loss/actors.json \
               measurements/adsp-p2-node-loss/result.json \
               measurements/adsp-p2-node-loss/persistence-audit.json
@@ -401,7 +401,7 @@ jobs:
           set -euo pipefail
           files='-f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p2-horizontal.yml'
           docker compose $files exec -T redis valkey-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats.txt
-          node backend/scripts/adsp-p2-node-loss-redis-audit.js \
+          node backend/scripts/adsp-p2-node-loss-redis-audit.ts \
             measurements/adsp-p2-node-loss/redis-commandstats.txt \
             measurements/adsp-p2-node-loss/redis-audit.json
 

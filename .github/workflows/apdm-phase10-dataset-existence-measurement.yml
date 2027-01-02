@@ -20,8 +20,8 @@ on:
       - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
       - 'pod-provider/backend/middlewares/apdm-local-delivery-dataset-exist-memo.mts'
       - 'pod-provider/backend/moleculer.config.js'
-      - 'pod-provider/backend/scripts/apdm-phase10-compare.js'
-      - 'pod-provider/backend/scripts/apdm-phase10-validate-environment.js'
+      - 'pod-provider/backend/scripts/apdm-phase10-compare.ts'
+      - 'pod-provider/backend/scripts/apdm-phase10-validate-environment.ts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
@@ -221,7 +221,7 @@ jobs:
 
       - name: Validate evidence provenance
         run: |
-          node backend/scripts/apdm-phase10-validate-environment.js \
+          node backend/scripts/apdm-phase10-validate-environment.ts \
             measurements/off/apdm-p10-environment-off.json \
             measurements/on/apdm-p10-environment-on.json \
             measurements/apdm-p10-environment-validation.json
@@ -229,7 +229,7 @@ jobs:
 
       - name: Produce Phase 10 comparison
         run: |
-          node backend/scripts/apdm-phase10-compare.js \
+          node backend/scripts/apdm-phase10-compare.ts \
             measurements/off/apdm-p10-off-summary.json \
             measurements/on/apdm-p10-on-summary.json \
             measurements/apdm-p10-comparison.json \

@@ -7,7 +7,7 @@ const {
   exactBooleanString,
   positiveIntegerString,
   validatePhase11Runtime
-} = require('../scripts/apdm-phase11-runtime-validate');
+} = require('../scripts/apdm-phase11-runtime-validate.ts');
 
 function runtime(overrides = {}) {
   return {

@@ -5,7 +5,7 @@ const {
   MIN_MEASURED_SAMPLES,
   compare,
   renderMarkdown
-} = require('../scripts/apdm-phase9-compare');
+} = require('../scripts/apdm-phase9-compare.ts');
 
 const COUNTS = [1, 10, 100, 200, 1000];
 

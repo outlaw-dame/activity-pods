@@ -22,7 +22,7 @@ jobs:
           node-version: '22'
       - name: Refuse committed runtime credentials and Redis persistence
         run: |
-          node pod-provider/backend/scripts/proof-no-tracked-runtime-artifacts.cjs
+          node pod-provider/backend/scripts/proof-no-tracked-runtime-artifacts.cts
           node --test pod-provider/backend/tests/tracked-runtime-artifacts-node.test.cjs
       - name: Install locked application dependencies
         run: |

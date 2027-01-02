@@ -370,7 +370,7 @@ jobs:
         run: mkdir -p /tmp/sb && cd /tmp/sb && npm init -y >/dev/null && npm install --no-audit --no-fund ioredis@5
       - name: Benchmark
         run: |
-          NODE_PATH=/tmp/sb/node_modules node scripts/stream-bench.js --url redis://127.0.0.1:6379/0 \
+          NODE_PATH=/tmp/sb/node_modules node scripts/stream-bench.ts --url redis://127.0.0.1:6379/0 \
             --messages 200000 --size 1024 --producers 4 --consumers 4 --duration 60 --out /tmp/streams.json
           docker stats --no-stream --format 'container memory={{.MemUsage}}' kv
 

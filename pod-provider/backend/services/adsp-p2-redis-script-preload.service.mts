@@ -1,8 +1,8 @@
 import { createRequire } from 'node:module';
 
-// scripts/adsp-p2-preload-bull-scripts.js is still CommonJS.
+// scripts/adsp-p2-preload-bull-scripts.ts is CommonJS.
 const require = createRequire(import.meta.url);
-const { preloadBullScripts } = require('../scripts/adsp-p2-preload-bull-scripts.js') as {
+const { preloadBullScripts } = require('../scripts/adsp-p2-preload-bull-scripts.ts') as {
   preloadBullScripts: (options: { redisUrl: string }) => Promise<{ scriptCount: number }>;
 };
 

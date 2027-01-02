@@ -8,7 +8,7 @@ on:
       - 'pod-provider/backend/tests/collective-membership-cursor.node-test.js'
       - 'pod-provider/backend/tests/collective-fanout-plan.test.ts'
       - 'pod-provider/backend/tests/collective-fanout-plan.node-test.js'
-      - 'pod-provider/backend/scripts/benchmark-collective-fanout-plan.js'
+      - 'pod-provider/backend/scripts/benchmark-collective-fanout-plan.ts'
       - 'docs/paper-groups-g2-delivery-architecture.md'
       - '.github/workflows/paper-groups-g2-fanout.yml'
   workflow_dispatch:
@@ -34,12 +34,12 @@ jobs:
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/tests/collective-fanout-plan.test.ts
           node --check /tmp/chk.cjs
           node --check pod-provider/backend/tests/collective-fanout-plan.node-test.js
-          node --check pod-provider/backend/scripts/benchmark-collective-fanout-plan.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/benchmark-collective-fanout-plan.ts && node --check /tmp/chk.cjs
       - name: Run real native Node contract tests without backend dependencies
         run: node --test pod-provider/backend/tests/collective-fanout-plan.node-test.js pod-provider/backend/tests/collective-membership-cursor.node-test.js
       - name: Run planning workload at 1, 10, 100 and 1000 local/remote recipients
         run: |
-          node pod-provider/backend/scripts/benchmark-collective-fanout-plan.js > /tmp/g2-plan-results.json
+          node pod-provider/backend/scripts/benchmark-collective-fanout-plan.ts > /tmp/g2-plan-results.json
           cat /tmp/g2-plan-results.json
       - name: Assert no network and service call paths exist
         run: |

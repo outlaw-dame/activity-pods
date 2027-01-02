@@ -6,7 +6,7 @@ on:
       - 'pod-provider/backend/config/moleculer-fabric.js'
       - 'pod-provider/backend/moleculer.config.js'
       - 'pod-provider/backend/scripts/run-moleculer-fabric.js'
-      - 'pod-provider/backend/scripts/proof-adsp-p2-horizontal-pod-cells.js'
+      - 'pod-provider/backend/scripts/proof-adsp-p2-horizontal-pod-cells.ts'
       - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
       - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/docker/ecosystem.config.js'
@@ -78,7 +78,7 @@ jobs:
           done
           test "$ready" = true
           docker compose $files exec -T backend \
-            node scripts/proof-adsp-p2-horizontal-pod-cells.js 1 adsp-p2-pod-cell-1
+            node scripts/proof-adsp-p2-horizontal-pod-cells.ts 1 adsp-p2-pod-cell-1
 
       - name: Add replica 2 and prove two-node Redis fabric
         run: |
@@ -92,7 +92,7 @@ jobs:
           done
           test "$ready" = true
           docker compose $files exec -T backend \
-            node scripts/proof-adsp-p2-horizontal-pod-cells.js 2 \
+            node scripts/proof-adsp-p2-horizontal-pod-cells.ts 2 \
               adsp-p2-pod-cell-1 adsp-p2-pod-cell-2
 
       - name: Add replicas 3 and 4 and prove four-node Redis fabric
@@ -109,7 +109,7 @@ jobs:
             test "$ready" = true
           done
           docker compose $files exec -T backend \
-            node scripts/proof-adsp-p2-horizontal-pod-cells.js 4 \
+            node scripts/proof-adsp-p2-horizontal-pod-cells.ts 4 \
               adsp-p2-pod-cell-1 adsp-p2-pod-cell-2 adsp-p2-pod-cell-3 adsp-p2-pod-cell-4
 
       - name: Remove replicas 3 and 4 and prove registry contracts back to two
@@ -118,7 +118,7 @@ jobs:
           files='-f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p2-horizontal.yml'
           docker compose $files stop -t 10 backend_p2_3 backend_p2_4
           docker compose $files exec -T backend \
-            node scripts/proof-adsp-p2-horizontal-pod-cells.js 2 \
+            node scripts/proof-adsp-p2-horizontal-pod-cells.ts 2 \
               adsp-p2-pod-cell-1 adsp-p2-pod-cell-2
 
       - name: Capture topology diagnostics on failure

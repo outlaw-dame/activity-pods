@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs'
       - 'pod-provider/backend/candidates/oauth-r2-receipt-archive.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mts'
       - 'pod-provider/backend/candidates/oauth-r2-signed-checkpoint.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-r2-signed-checkpoint.mjs'
       - 'pod-provider/backend/candidates/oauth-s3-independent-custody.mjs'
@@ -16,12 +16,12 @@ on:
       - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs'
-      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mts'
+      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mts'
       - 'pod-provider/backend/scripts/probe-storj-cli-readonly.sh'
       - 'pod-provider/backend/scripts/proof-storj-cli-readonly.mjs'
       - 'pod-provider/backend/candidates/oauth-portable-s3-receipt-writer.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mts'
       - 'pod-provider/backend/candidates/oauth-pre-deny-signed-head.mjs'
       - 'pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-pre-deny-intent.mjs'
@@ -35,13 +35,13 @@ on:
       - 'pod-provider/backend/scripts/proof-signed-generation-high-water.mjs'
       - 'docs/paper-independent-generation-journal-gate.md'
       - 'pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mts'
       - 'pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs'
       - 'pod-provider/backend/candidates/oauth-portable-s3-writeonce-probe.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs'
-      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs'
+      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mts'
       - 'pod-provider/backend/candidates/oauth-portable-s3-hostile-lock-probe.mjs'
-      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs'
+      - 'pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts'
       - 'pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs'
       - 'docs/paper-s3-archive-provider-qualification.md'
   workflow_dispatch:
@@ -76,8 +76,8 @@ jobs:
           node --check pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs
           node --check pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
           node --check pod-provider/backend/candidates/oauth-r2-receipt-archive.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mjs
-          node pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mts && node --check /tmp/chk.mjs
+          node pod-provider/backend/scripts/proof-oauth-r2-receipt-archive.mts
           node --check pod-provider/backend/candidates/oauth-r2-signed-checkpoint.mjs
           node --check pod-provider/backend/scripts/proof-oauth-r2-signed-checkpoint.mjs
           node pod-provider/backend/scripts/proof-oauth-r2-signed-checkpoint.mjs
@@ -85,14 +85,14 @@ jobs:
           node --check pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs
           node --check pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs
           node --check pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
-          node --check pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mts && node --check /tmp/chk.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mts && node --check /tmp/chk.mjs
           bash -n pod-provider/backend/scripts/probe-storj-cli-readonly.sh
           node --check pod-provider/backend/scripts/proof-storj-cli-readonly.mjs
           node pod-provider/backend/scripts/proof-storj-cli-readonly.mjs
           node --check pod-provider/backend/candidates/oauth-portable-s3-receipt-writer.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs
-          PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mts && node --check /tmp/chk.mjs
+          PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mts
           node --check pod-provider/backend/candidates/oauth-pre-deny-signed-head.mjs
           node --check pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs
           node --check pod-provider/backend/scripts/proof-oauth-pre-deny-intent.mjs
@@ -100,7 +100,7 @@ jobs:
           node --check pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs
           PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_WITNESS_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs
           node --check pod-provider/backend/candidates/oauth-portable-pre-deny-inventory.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mts && node --check /tmp/chk.mjs
           node --check pod-provider/independent-authority/immutable-denial-head-signer.mjs
           node --check pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs
           node --check pod-provider/independent-authority/oauth-generation-worm-journal.mjs
@@ -125,7 +125,7 @@ jobs:
             echo '::error::Independent signer must not be imported by ordinary provider services'
             exit 1
           fi
-          NODE_ENV=test PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs
+          NODE_ENV=test PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mts
           grep -q 'NONACTIVATED' pod-provider/backend/candidates/oauth-portable-pre-deny-inventory.mjs
           if grep -R -n 'oauth-portable-pre-deny-inventory' pod-provider/backend/services pod-provider/backend/moleculer.config.js; then
             echo '::error::Independent denial inventory is NOT a production service'
@@ -145,13 +145,13 @@ jobs:
           fi
           node --check pod-provider/backend/candidates/oauth-portable-s3-writeonce-probe.mjs
           node --check pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs
-          node --check pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mts && node --check /tmp/chk.mjs
           node pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs
           node --check pod-provider/backend/candidates/oauth-portable-s3-hostile-lock-probe.mjs
-          node --check pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts && node --check /tmp/chk.mjs
           node --check pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
           node pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
-          node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
+          node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mts
           node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-archive.test.mjs
           if grep -R -nE 'oauth-portable-s3-custody-readonly|probe-oauth-portable-s3-custody|probe-storj-cli-readonly|proof-storj-cli-readonly|oauth-portable-s3-receipt-writer|oauth-portable-s3-writeonce-probe|probe-oauth-portable-s3-writeonce|oauth-portable-s3-hostile-lock-probe|probe-oauth-portable-s3-hostile-lock' pod-provider/backend/services; then
             echo '::error::Do not wire unapproved portable S3 evidence into production'
@@ -212,7 +212,7 @@ jobs:
             node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
           NODE_ENV=test PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed \
             PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
-            node pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mjs
+            node pod-provider/backend/scripts/proof-oauth-portable-pre-deny-inventory.mts
           NODE_ENV=test PAPER_INDEPENDENT_DENIAL_SIGNER_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_INVENTORY_DISPOSABLE=confirmed PAPER_OAUTH_PRE_DENY_DISPOSABLE=confirmed PAPER_OAUTH_WORM_READBACK_DISPOSABLE=confirmed \
             PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
             node pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs
@@ -221,7 +221,7 @@ jobs:
             node pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mjs
           PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
             node pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs
-          node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
+          node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mts
           PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
             node pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
           if env PAPER_PORTABLE_WORM_HOSTILE_PHASE=hostile \
@@ -232,7 +232,7 @@ jobs:
             PAPER_PORTABLE_WORM_ADVERSARY_PROFILE=not-real-hostile \
             PAPER_PORTABLE_WORM_PLANNED_ADVERSARY_PROFILE=not-real-hostile \
             PAPER_WORM_SDK_ROOT="$RUNNER_TEMP/paper-s3-contract" \
-            node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs \
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts \
             > /tmp/portable-hostile-unsafe.log 2>&1; then
             echo '::error::Missing hostile-operator approval admitted'
             exit 1
@@ -246,7 +246,7 @@ jobs:
             PAPER_PORTABLE_WORM_READER_PROFILE=not-real \
             PAPER_PORTABLE_WORM_BUCKET=not-real-test \
             PAPER_PORTABLE_WORM_PHASE=preflight \
-            node pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs > /tmp/portable-worm-unqualified.log 2>&1; then
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mts > /tmp/portable-worm-unqualified.log 2>&1; then
             echo '::error::Filebase unexpectedly qualified as a COMPLIANCE Object Lock provider'
             exit 1
           fi
@@ -260,7 +260,7 @@ jobs:
             PAPER_PORTABLE_WORM_READER_PROFILE=not-real \
             PAPER_PORTABLE_WORM_BUCKET=not-real-test \
             PAPER_PORTABLE_WORM_PHASE=preflight \
-            node pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs > /tmp/portable-worm-unpinned.log 2>&1; then
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mts > /tmp/portable-worm-unpinned.log 2>&1; then
             echo '::error::Unpinned generic S3 endpoint was accepted'
             exit 1
           fi
@@ -274,7 +274,7 @@ jobs:
             PAPER_PORTABLE_WORM_READER_PROFILE=not-real-read \
             PAPER_PORTABLE_WORM_WRITER_PROFILE=not-real-write \
             PAPER_PORTABLE_WORM_BUCKET=paper-worm-disposable-qafixture \
-            node pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs > /tmp/portable-worm-write-unsafe.log 2>&1; then
+            node pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mts > /tmp/portable-worm-write-unsafe.log 2>&1; then
             echo '::error::Missing irreversible-bucket acknowledgement admitted'
             exit 1
           fi

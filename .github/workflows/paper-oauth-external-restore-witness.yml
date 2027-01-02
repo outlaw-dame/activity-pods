@@ -16,7 +16,7 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mts'
       - 'pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs'
       - 'pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs'
       - 'pod-provider/backend/candidates/oauth-independent-pre-deny-admission.mjs'
@@ -117,7 +117,7 @@ jobs:
             echo '::error::Witness v7 may not be auto-migrated or activated by production services'
             exit 1
           fi
-          node --check pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mts && node --check /tmp/chk.mjs
           node --check pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
           node --check pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs
           node --check pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
@@ -178,7 +178,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mjs
+          node pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mts
       - name: Prove independent PG18 witness blocks restored PG and Redis
         shell: bash
         run: |

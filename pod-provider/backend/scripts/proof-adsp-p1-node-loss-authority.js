@@ -88,7 +88,7 @@ async function waitForEndpointCount(broker, expected, timeoutMs = 10000) {
 function spawnWorker(nodeID, mutationPath) {
   let stdout = '';
   let stderr = '';
-  const child = spawn(process.execPath, ['scripts/adsp-p1-authority-probe-worker.js'], {
+  const child = spawn(process.execPath, ['scripts/adsp-p1-authority-probe-worker.ts'], {
     cwd: path.resolve(__dirname, '..'),
     env: {
       ...process.env,

@@ -17,7 +17,7 @@ on:
     paths:
       - '.github/workflows/adsp-p0-tier1-baseline.yml'
       - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
-      - 'pod-provider/backend/scripts/adsp-p0-tier1-summarize.js'
+      - 'pod-provider/backend/scripts/adsp-p0-tier1-summarize.ts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/tests/adsp-p0-tier1-summarize.test.ts'
@@ -210,7 +210,7 @@ jobs:
       - name: Summarize variance and enforce evidence completeness
         run: |
           set -euo pipefail
-          node backend/scripts/adsp-p0-tier1-summarize.js \
+          node backend/scripts/adsp-p0-tier1-summarize.ts \
             measurements/adsp-p0/tier1-all.jsonl \
             measurements/adsp-p0/tier1-summary.json \
             measurements/adsp-p0/environment.json \

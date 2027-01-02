@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/moleculer.config.js'
       - 'pod-provider/backend/middlewares/adsp-action-locality.mts'
       - 'pod-provider/backend/p1-fixtures/services/locality-probe.service.js'
-      - 'pod-provider/backend/scripts/proof-adsp-p1-prefer-local.js'
+      - 'pod-provider/backend/scripts/proof-adsp-p1-prefer-local.ts'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
       - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
       - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
@@ -65,7 +65,7 @@ jobs:
         working-directory: pod-provider/backend
         env:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379
-        run: node scripts/proof-adsp-p1-prefer-local.js
+        run: node scripts/proof-adsp-p1-prefer-local.ts
 
   production-pod-cell-locality:
     runs-on: ubuntu-latest

@@ -5,7 +5,7 @@ const {
   deltaPercent,
   MAX_N1000_CPU_DRIFT_PERCENT,
   MAX_N1000_ELAPSED_DRIFT_PERCENT
-} = require('../scripts/apdm-phase11-overhead-compare');
+} = require('../scripts/apdm-phase11-overhead-compare.ts');
 
 interface CaseOptions {
   elapsed?: number;

@@ -17,7 +17,7 @@ on:
       - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/config/**'
       - 'pod-provider/backend/scripts/proof-ldp-write-permissions.js'
-      - 'pod-provider/backend/scripts/proof-ldp-store-terms.js'
+      - 'pod-provider/backend/scripts/proof-ldp-store-terms.ts'
       - 'pod-provider/backend/scripts/proof-assertion-key-binding.mts'
       - 'pod-provider/backend/lib/activitypub-assertion-key-binding.mts'
       - 'pod-provider/backend/lib/activitypub-stored-create-proof.mts'
@@ -39,7 +39,7 @@ on:
       - 'pod-provider/backend/scripts/proof-stored-create-signing.mts'
       - 'pod-provider/backend/config/context-multikey-v1.json'
       - 'pod-provider/backend/utils/media-jsonld-terms.mts'
-      - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
+      - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.ts'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
       - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.js'
@@ -155,7 +155,7 @@ jobs:
         run: node scripts/proof-ldp-write-permissions.js
 
       - name: Posts, exact root Create, scoped keys, owner receipt and inactive managed birth proof
-        run: node scripts/proof-ldp-store-terms.js
+        run: node scripts/proof-ldp-store-terms.ts
 
       # The full cross-repository worker boundary uses the public exact
       # reviewed sidecar source on a single genuine store lane; the provider
@@ -211,7 +211,7 @@ jobs:
         run: node scripts/proof-managed-provider-materialization.mts
 
       - name: Queries the application SPARQL sandbox sends
-        run: node scripts/proof-app-sparql-store-queries.js
+        run: node scripts/proof-app-sparql-store-queries.ts
 
       - name: Collective and identity compare-and-swap writes
         env:
@@ -254,7 +254,7 @@ jobs:
         run: node scripts/proof-sai-resource-atomicity.js verify
 
       - name: Verify withdrawn owner and managed birth receipts after store replacement
-        run: node scripts/proof-ldp-store-terms.js verify-root-admission
+        run: node scripts/proof-ldp-store-terms.ts verify-root-admission
 
       - name: Replace managed delivery Valkey retaining only the AOF volume
         run: |

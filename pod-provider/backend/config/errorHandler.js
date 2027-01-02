@@ -27,7 +27,7 @@ const isProd = process.env.NODE_ENV === 'production';
  * @param {Error} err
  * @param {{ service?: object, nodeID?: string }} info
  */
-function errorHandler(err, info) {
+function logError(err, info) {
   const correlationId = crypto.randomUUID();
 
   const logPayload = {
@@ -44,6 +44,22 @@ function errorHandler(err, info) {
 
   // eslint-disable-next-line no-console
   console.error('[broker] uncaught error', JSON.stringify(logPayload));
+}
+
+// An error thrown deep inside nested action calls comes here once for every call it passes through on the way out.
+// It is logged the first time only, by the service that threw it. Held weakly, so nothing is kept alive.
+const logged = new WeakSet();
+
+/**
+ * @param {Error} err
+ * @param {{ service?: object, nodeID?: string }} info
+ */
+function errorHandler(err, info) {
+  const trackable = err !== null && typeof err === 'object';
+  if (!trackable || !logged.has(err)) {
+    if (trackable) logged.add(err);
+    logError(err, info);
+  }
 
   // When called from inside an action handler (info.ctx present), re-throw so the
   // error propagates through the call chain to moleculer-web's error handler.

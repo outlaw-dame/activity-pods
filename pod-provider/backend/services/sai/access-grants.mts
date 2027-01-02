@@ -1,6 +1,7 @@
 import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin } from '@semapps/ldp';
+import { inPodOf } from '../utils/sai-pod-dataset.mts';
 import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
 import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 
@@ -16,7 +17,7 @@ interface AccessGrantsParams {
 interface AccessGrantsContext extends SaiMutationContext {
   params: AccessGrantsParams;
 }
-type LocalAction = <T = unknown>(params: Record<string, unknown>, opts: { parentCtx: AccessGrantsContext }) => Promise<T>;
+type LocalAction = <T = unknown>(params: Record<string, unknown>, opts: { parentCtx: AccessGrantsContext; meta?: { dataset?: string } }) => Promise<T>;
 /** The parts of the service the actions and the hooks use. */
 interface AccessGrantsServiceThis {
   actions: ScopedLookupService['actions'] & {
@@ -64,7 +65,7 @@ export const AccessGrantsService = {
           },
           webId: 'system'
         },
-        { parentCtx: ctx }
+        inPodOf(podOwner, ctx)
       );
 
       return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', storageRoot);

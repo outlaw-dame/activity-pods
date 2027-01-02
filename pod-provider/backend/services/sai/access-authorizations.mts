@@ -1,6 +1,7 @@
 import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { inPodOf } from '../utils/sai-pod-dataset.mts';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { accessAuthorizationRecord } from '../utils/sai-native-records.mts';
 import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
@@ -41,7 +42,7 @@ interface DeleteResult {
 }
 /** The Group consent fence that a Group-capability mutation holds from its before-hook to its after-hook. */
 type HeldGroupMutation = Record<string, unknown> & { principal: unknown; app: unknown; token: string };
-type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { parentCtx: AccessAuthorizationsContext }) =>
+type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { parentCtx: AccessAuthorizationsContext; meta?: { dataset?: string } }) =>
   Promise<T>;
 /** The parts of the service the actions and the hooks use. */
 interface AccessAuthorizationsServiceThis {
@@ -400,7 +401,7 @@ export const AccessAuthorizationsService = {
           },
           webId: 'system'
         },
-        { parentCtx: ctx }
+        inPodOf(podOwner, ctx)
       );
 
       return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', storageRoot);

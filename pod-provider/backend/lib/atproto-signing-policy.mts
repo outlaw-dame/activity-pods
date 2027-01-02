@@ -431,6 +431,11 @@ export type PlcUpdateTransition =
       endpoint: string;
       signingKey: string;
       rotationKey?: string;
+      /**
+       * The whole list as the new host recommends it, where it is more than its key in the place of ours: Bluesky's own
+       * servers name two, and standard tools replace the list, a key the user added included.
+       */
+      rotationKeys?: string[];
       handle?: string;
       /** The new host's KEM key; null drops ours. Left out, a KEM key of ours is dropped too. */
       kemKey?: string | null;
@@ -685,6 +690,18 @@ export function buildPlcUpdateOperation({
           notAuthorized('The new host rotation key must be a new key', 400);
         }
         base.rotationKeys[ourIndex] = rotationKey;
+      } else if (transition.rotationKeys !== undefined) {
+        const keys = Array.isArray(transition.rotationKeys)
+          ? transition.rotationKeys.map(key => requireRotationKey(key, 'Each rotation key of the move'))
+          : [];
+        if (new Set(keys).size !== keys.length || keys.includes(provider.commitKey)) {
+          notAuthorized("The move's rotation keys must be distinct and none of them this host's signing key", 400);
+        }
+        // Someone must hold the identity at the new host: a list of old keys alone would be a removed key, not a move.
+        if (!keys.some(key => !cur.rotationKeys.includes(key))) {
+          notAuthorized("The move's rotation keys must name a key of the new host", 400);
+        }
+        base.rotationKeys = keys;
       }
       // A move usually comes with the new host's handle (its getRecommendedDidCredentials).
       if (transition.handle !== undefined) setHandle(base, transition.handle);
@@ -931,8 +948,8 @@ function requestedMethods(value: unknown): Record<string, string> | undefined {
  *  - only rotationKeys change: a key added at index 0 above ours (add-recovery-key), appended directly after ours
  *    (append-user-key), or one key of the user's replaced in place (replace-recovery-key);
  *  - only alsoKnownAs changes: a new handle (update-handle);
- *  - services change: a PDS move with its signing key, and optionally the new host's rotation key in place of ours
- *    and the new host's handle (move-pds).
+ *  - services change: a PDS move with its signing key, and optionally the new host's rotation key in place of ours, or
+ *    the whole list it recommends, and the new host's handle (move-pds).
  * Anything else (a removed key, a new verification method without a move, a tombstone) is refused. Every one of
  * these is the user's own request, made with a full-access session and the emailed token, which counts as the
  * re-authentication the transitions need.
@@ -969,13 +986,20 @@ export function plcTransitionForRequest({
   let transition: PlcUpdateTransition | null = null;
   if (servicesChanged) {
     const added = target.rotationKeys.filter(key => !cur.rotationKeys.includes(key));
+    // The usual case: the new host's one key in the place of ours, every other key where it was.
+    const inOurPlace =
+      added.length === 1 &&
+      sameJson(
+        target.rotationKeys,
+        cur.rotationKeys.map(key => (key === provider.rotationKey ? added[0]! : key))
+      );
     const targetKem = target.verificationMethods[KEM_VERIFICATION_METHOD];
     const currentKem = cur.verificationMethods[KEM_VERIFICATION_METHOD];
     transition = {
       kind: 'move-pds',
       endpoint: target.services.atproto_pds?.endpoint ?? '',
       signingKey: target.verificationMethods.atproto ?? '',
-      ...(rotationChanged && added.length === 1 ? { rotationKey: added[0] } : {}),
+      ...(!rotationChanged ? {} : inOurPlace ? { rotationKey: added[0] } : { rotationKeys: target.rotationKeys }),
       ...(handleChanged ? { handle: handleOf(target.alsoKnownAs) ?? '' } : {}),
       ...(targetKem !== undefined && targetKem !== currentKem
         ? { kemKey: targetKem }
@@ -1107,6 +1131,15 @@ export const FEED_INTERACTIONS_LXM = 'app.bsky.feed.sendInteractions';
  */
 export const CREATE_REPORT_LXM = 'com.atproto.moderation.createReport';
 
+/**
+ * com.atproto.server.createAccount: the account's owner moves to another server, which takes the account in only with
+ * this proof. The new server can be anyone's, so this method is signed for any bare DID. It changes nothing about the
+ * identity: that takes the code mailed to the owner. People paste such a token by hand in some tools, so it may live as
+ * long as they ask, up to an hour (the reference PDS's limit).
+ */
+export const CREATE_ACCOUNT_LXM = 'com.atproto.server.createAccount';
+export const CREATE_ACCOUNT_MAX_TTL_SECONDS = 60 * 60;
+
 export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
   if (raw === undefined || raw.trim() === '') return [...SERVICE_AUTH_DEFAULT_AUDIENCES];
@@ -1132,7 +1165,8 @@ export function buildServiceAuthSigningInput({
   lxm,
   nowSeconds,
   jti,
-  audiences
+  audiences,
+  requestedExp
 }: {
   iss: string;
   aud: unknown;
@@ -1140,6 +1174,8 @@ export function buildServiceAuthSigningInput({
   nowSeconds: number;
   jti: string;
   audiences: readonly string[];
+  /** When the caller wants the token to end; only for com.atproto.server.createAccount. */
+  requestedExp?: number;
 }): { signingInput: string; exp: number } {
   const spaceNotify = lxm === SPACE_NOTIFY_LXM;
   if (spaceNotify) {
@@ -1153,6 +1189,10 @@ export function buildServiceAuthSigningInput({
   } else if (lxm === CREATE_REPORT_LXM) {
     if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud)) {
       fail('A report token is signed only for the DID of a moderation service', 'SERVICE_NOT_ALLOWED', 403);
+    }
+  } else if (lxm === CREATE_ACCOUNT_LXM) {
+    if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud)) {
+      fail('A token to move an account is signed only for the DID of a server', 'SERVICE_NOT_ALLOWED', 403);
     }
   } else if (lxm === FEED_SKELETON_LXM || (lxm === FEED_INTERACTIONS_LXM && !audiences.includes(aud as string))) {
     if (typeof aud !== 'string' || !SERVICE_AUTH_AUD_RE.test(aud) || aud === SERVICE_AUTH_CHAT_AUDIENCE) {
@@ -1168,7 +1208,18 @@ export function buildServiceAuthSigningInput({
   }
   if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
-  const exp = nowSeconds + SERVICE_AUTH_TTL_SECONDS;
+  let exp = nowSeconds + SERVICE_AUTH_TTL_SECONDS;
+  if (requestedExp !== undefined) {
+    if (
+      lxm !== CREATE_ACCOUNT_LXM ||
+      !Number.isSafeInteger(requestedExp) ||
+      requestedExp <= nowSeconds ||
+      requestedExp > nowSeconds + CREATE_ACCOUNT_MAX_TTL_SECONDS
+    ) {
+      fail('This token cannot end at the requested time', 'INVALID_INPUT', 400);
+    }
+    exp = requestedExp;
+  }
   const header = { typ: 'JWT', alg: 'ES256K' };
   const payload = { iat: nowSeconds, iss, aud, exp, lxm, jti };
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');

@@ -335,7 +335,7 @@ export default {
       own_domain_description: 'Utiliser un domaine à vous sur Bluesky et dans le fédivers',
       atproto_identity: 'Identité ATProto',
       atproto_identity_description: 'Les clés de votre DID et ses modifications récentes',
-      move_account_here: 'Déménager un compte ici',
+      move_account_here: 'Déménager un compte',
       move_account_here_description: 'Amener un compte Bluesky, ou vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
       mastodon_import_description: 'Abonnements, blocages, masquages et domaines bloqués depuis les exports CSV',
@@ -594,7 +594,8 @@ export default {
       give_own_help:
         "@%{name} aura son propre e-mail et son propre mot de passe, et quittera cette liste. Les applications qui l'utilisent vous demanderont de vous reconnecter.",
       take_off: 'La retirer de la liste',
-      take_off_help: "@%{name} reste telle quelle et ne s'ouvre qu'avec son propre e-mail et son propre mot de passe. Les applications qui l'utilisent vous demanderont de vous reconnecter.",
+      take_off_help:
+        "@%{name} reste telle quelle et ne s'ouvre qu'avec son propre e-mail et son propre mot de passe. Les applications qui l'utilisent vous demanderont de vous reconnecter.",
       add: 'Ajouter une identité',
       add_help: 'Choisissez un nom. Elle aura un nouveau Pod vide sur ce serveur.',
       bring: 'Apporter un Pod que vous avez',
@@ -781,7 +782,7 @@ export default {
     },
     fediverse_move: {
       section: 'Comptes du Fédivers, comme Mastodon',
-      title: 'Déménager un compte ici',
+      title: 'Déménager un compte',
       intro:
         "Pour déménager depuis un autre compte du Fédivers (par exemple sur Mastodon), ajoutez d'abord cet ancien compte ci-dessous comme alias de celui-ci. Puis, sur votre ancien serveur, ouvrez les paramètres de migration du compte (« Déménager vers un compte différent »), indiquez ce compte et cliquez sur « Déménager les abonné·es ». Vos abonné·es suivront alors automatiquement ce compte.",
       this_account: 'Ce compte',
@@ -794,6 +795,36 @@ export default {
       alias_removed: 'Alias retiré.',
       moved_to: 'Ce compte a déménagé vers %{target}.',
       load_failed: 'Impossible de charger les paramètres de déménagement : %{error}'
+    },
+    move_out: {
+      title: 'Déménager vers un autre serveur',
+      intro:
+        "Votre identité et vos abonné·es vous appartiennent : vous pouvez les emporter. Rien n'est supprimé ici quand vous partez.",
+      lists: '1. Enregistrez vos listes',
+      lists_intro: 'Votre nouveau serveur peut importer ces fichiers. Sur Mastodon : Préférences > Import et export.',
+      list_following: 'Comptes suivis',
+      list_blocks: 'Comptes bloqués',
+      list_mutes: 'Comptes masqués',
+      list_domain_blocks: 'Domaines bloqués',
+      reading: "Lecture des adresses : %{count} jusqu'ici",
+      unnamed: "Les serveurs de ces comptes n'ont pas répondu ; ils ne sont donc pas dans le fichier :",
+      fediverse: '2. Déménagez vos abonné·es du Fédivers',
+      fediverse_intro:
+        "Créez d'abord le nouveau compte et ajoutez-y celui-ci comme ancien compte (sur Mastodon : « Déménager depuis un compte différent »). Indiquez ensuite le nouveau compte ici. Les messages restent sur ce profil, car Mastodon ne les déplace pas.",
+      new_account: 'Nouveau compte (@utilisateur@serveur ou URL du profil)',
+      move: 'Déménager les abonné·es',
+      moved: 'Vos abonné·es sont informé·es de votre nouveau compte.',
+      ask_title: 'Déménager vos abonné·es vers %{target} ?',
+      ask: "Leurs serveurs leur feront suivre le nouveau compte. C'est irréversible pour les personnes déjà déménagées, et vous ne pourrez déménager à nouveau qu'après 30 jours.",
+      cancel_intro:
+        "Ce profil renvoie vers votre nouveau compte. Vous pouvez l'annuler, mais les abonné·es déjà déménagé·es y restent.",
+      cancel: 'Ne plus renvoyer vers le nouveau compte',
+      cancelled: 'Ce profil ne renvoie plus vers un autre compte.',
+      atproto: '3. Déménagez votre compte Bluesky',
+      atproto_intro:
+        "Utilisez un outil de déménagement qui se connecte par mot de passe, comme goat. Connectez-vous-y sur %{server} en tant que %{handle} avec le mot de passe de ce Pod. Vos messages, images, abonné·es et votre identité vous suivent. Nous vous envoyons un code par e-mail, et rien ne change avant que vous ne le saisissiez dans l'outil.",
+      atproto_left:
+        'Votre compte Bluesky est désactivé ici, comme après un déménagement vers un autre serveur. Votre Pod et votre profil du Fédivers continuent comme avant.'
     },
     mastodon_import: {
       title: 'Importer depuis Mastodon',

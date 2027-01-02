@@ -12,7 +12,7 @@
  * The federation sidecar adds the original's likes and boosts to a post's own with that, and only with that: a post
  * can state any address as its earlier one, and here it was proven.
  *
- * Proof first: this account must name the old one (Settings > Move an account here), and the old one this one, as the
+ * Proof first: this account must name the old one (Settings > Move an account), and the old one this one, as the
  * account it moved to or as another of its own. Otherwise anyone could bring in someone else's posts.
  *
  * The posts are read from the old server's public outbox, a page at a time, then added here oldest first, each under

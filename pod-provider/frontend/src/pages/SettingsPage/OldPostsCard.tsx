@@ -1,4 +1,4 @@
-/** Settings > Move an account here: brings the public posts of an old fediverse account to this profile. */
+/** Settings > Move an account: brings the public posts of an old fediverse account to this profile. */
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNotify, useTranslate } from 'react-admin';
 import { Alert, Box, Button, Card, LinearProgress, Typography } from '@mui/material';

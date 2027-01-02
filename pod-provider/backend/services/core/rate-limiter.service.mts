@@ -20,10 +20,12 @@
  *   check_session 20 / session-id / minute
  *   fediverse_move_alias 20 / user / hour   (add or remove an account alias)
  *   fediverse_move        5 / user / hour   (move this account to another one)
+ *   mastodon_export     300 / user / hour   (one page of up to 100 accounts per request)
  *   mastodon_import     120 / user / hour   (one CSV chunk of up to 100 rows per request)
  *   atproto_plc_token     5 / user / hour   (mail a code to sign a did:plc operation)
  *   atproto_plc_sign     10 / user / hour   (sign a did:plc operation with that code)
  *   atproto_plc_submit   10 / user / hour   (submit a signed did:plc operation)
+ *   atproto_account_state 20 / user / hour  (turn the ATProto account off or on)
  *   atproto_identity_status 120 / user / hour (read the did:plc state from the PLC directory)
  *   passkey_signin_credential 20 / passkey / 15 minutes
  *   passkey_signin_address  60 / IP  / minute
@@ -94,12 +96,14 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // User-triggered remote lookups (WebFinger + actor fetch) and federated Updates.
   fediverse_move_alias: { windowSec: 3_600, max: 20 }, // 20 alias changes / user / hour
   fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour
+  mastodon_export: { windowSec: 3_600, max: 300 }, // 300 pages of 100 accounts / user / hour
   mastodon_import: { windowSec: 3_600, max: 120 }, // 120 CSV chunks / user / hour
   // com.atproto.identity PLC methods: a mailed code, a signature with the provider key, a submission to the
   // directory (public and permanent in its log). The sign limit also bounds guesses of the code.
   atproto_plc_token: { windowSec: 3_600, max: 5 }, // 5 codes mailed / user / hour
   atproto_plc_sign: { windowSec: 3_600, max: 10 }, // 10 signing requests / user / hour
   atproto_plc_submit: { windowSec: 3_600, max: 10 }, // 10 submissions / user / hour
+  atproto_account_state: { windowSec: 3_600, max: 20 }, // 20 times off or on / user / hour
   // Each one reads the DID's audit log from the PLC directory, which rate-limits this provider as a whole.
   atproto_identity_status: { windowSec: 3_600, max: 120 }, // 120 identity status reads / user / hour
   // Handles on a domain of one's own (services/core/atproto-handle.service.mts). The page looks again by itself.

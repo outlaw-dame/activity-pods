@@ -73,6 +73,7 @@ import { buildDeliveryPlanV1, resolveRemoteDeliveryTarget } from '../utils/activ
 import type { PlannerContext } from '../utils/activitypub-delivery-planner.mts';
 import { alertDid, alertUri } from '../utils/alerts-store.mts';
 import { resolveActingAccount, type ActingAccountContext } from '../utils/app-acting-account.mts';
+import { sendFile } from '../utils/file-parts.mts';
 import type { PoolLike } from '../utils/notifications-store.mts';
 import { OutsideStories, type ShownStory } from '../utils/outside-stories.mts';
 import { OutsideStoriesStore } from '../utils/outside-stories-store.mts';
@@ -209,15 +210,6 @@ function outsideItemOf({ mediaUrl, did, author, uri, mediaType, ...story }: Show
     address: uri,
     view: { ...story, uri, author: address ?? author, media: { url: mediaUrl, type: mediaType } }
   };
-}
-
-/** The bytes a Range header asks for: from and to, both included; null for the whole file, false for none there. */
-export function rangeOf(header: unknown, size: number): [number, number] | null | false {
-  const match = typeof header === 'string' ? /^bytes=(\d*)-(\d*)$/u.exec(header.trim()) : null;
-  if (!match || (!match[1] && !match[2])) return null;
-  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
-  const end = match[1] && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
-  return start <= end && start < size ? [start, end] : false;
 }
 
 const StoriesService = {
@@ -636,28 +628,15 @@ const StoriesService = {
         const { size } = await fs.promises.stat(filePath).catch(() => {
           throw notFound();
         });
-        const range = rangeOf(ctx.meta.storyRange, size);
-        const headers: Record<string, string> = {
-          ...ctx.meta.$responseHeaders,
-          'Accept-Ranges': 'bytes',
-          'Cache-Control': 'private, max-age=3600',
-          'Content-Disposition': 'inline'
-        };
         // Never the type an upload claimed for itself: a page served from here would run as the Pod's own.
         const videoType = /^video\/[\w.+-]+$/u.test(mimeType) ? mimeType : 'application/octet-stream';
         ctx.meta.$responseType = story.type === 'image' ? 'image/jpeg' : videoType;
-        if (range === false) {
-          ctx.meta.$statusCode = 416;
-          ctx.meta.$responseHeaders = { ...headers, 'Content-Range': `bytes */${size}` };
-          return '';
-        }
-        const [start, end] = range ?? [0, size - 1];
-        if (range) {
-          ctx.meta.$statusCode = 206;
-          headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
-        }
-        ctx.meta.$responseHeaders = { ...headers, 'Content-Length': String(end - start + 1) };
-        return fs.createReadStream(filePath, { start, end });
+        ctx.meta.$responseHeaders = {
+          ...ctx.meta.$responseHeaders,
+          'Cache-Control': 'private, max-age=3600',
+          'Content-Disposition': 'inline'
+        };
+        return sendFile(ctx.meta, filePath, size, ctx.meta.storyRange);
       }
     },
 

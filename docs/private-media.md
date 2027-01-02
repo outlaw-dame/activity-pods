@@ -16,6 +16,7 @@ IPFS CID). This change makes media follow the post.
 | GET of a file's bytes, not public                                                                    | `Cache-Control: public, max-age=31536000` | `Cache-Control: private, max-age<=3600`, `Vary: Accept, Authorization, Signature`                                                                       |
 | GET of a file held in the private tier                                                               | n/a                                       | `302` to a signed CDN link valid for `POD_MEDIA_SIGNED_URL_TTL_SECONDS` (600 s), after the pod's access check                                           |
 | GET of a public file's original bytes (not processed, or no verifiable processed copy)               | `Cache-Control: public, max-age=31536000` | `Cache-Control: public, max-age=300` (`POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS`), `Vary` on the caller's credentials                                    |
+| Part of a file the pod serves itself (`Range`)                                                       | all of it, read whole into memory         | `206` with that part, streamed from disk; Safari on iPhone and Mac plays nothing without it                                                             |
 
 ### Which delivery URL the pod trusts
 

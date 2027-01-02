@@ -327,7 +327,7 @@ export default {
       own_domain_description: 'Use a domain you own in Bluesky and on the fediverse',
       atproto_identity: 'ATProto identity',
       atproto_identity_description: 'The keys of your DID and the recent changes to it',
-      move_account_here: 'Move an account here',
+      move_account_here: 'Move an account',
       move_account_here_description: 'Bring over a Bluesky account, or your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
       mastodon_import_description: 'Follows, blocks, mutes and blocked domains from CSV exports',
@@ -574,7 +574,8 @@ export default {
       give_own_help:
         '@%{name} gets its own email and password, and leaves this list. Apps that use it ask you to sign in again.',
       take_off: 'Take it off the list',
-      take_off_help: '@%{name} stays as it is, and opens only with its own email and password. Apps that use it ask you to sign in again.',
+      take_off_help:
+        '@%{name} stays as it is, and opens only with its own email and password. Apps that use it ask you to sign in again.',
       add: 'Add an identity',
       add_help: 'Pick a name. It gets a new, empty Pod on this server.',
       bring: 'Bring in a Pod you have',
@@ -756,7 +757,7 @@ export default {
     },
     fediverse_move: {
       section: 'Fediverse accounts, such as Mastodon',
-      title: 'Move an account here',
+      title: 'Move an account',
       intro:
         'To move from another Fediverse account (for example on Mastodon), first add that old account below as an alias of this one. Then, on your old server, open the account migration settings ("Move to a different account"), enter this account and press "Move followers". Your followers will then follow this account automatically.',
       this_account: 'This account',
@@ -769,6 +770,35 @@ export default {
       alias_removed: 'Alias removed.',
       moved_to: 'This account has moved to %{target}.',
       load_failed: 'Unable to load the account move settings: %{error}'
+    },
+    move_out: {
+      title: 'Move to another server',
+      intro: 'Your identity and your followers are yours to take along. Nothing is deleted here when you leave.',
+      lists: '1. Save your lists',
+      lists_intro: 'Your new server can import these files. On Mastodon: Preferences > Import and export.',
+      list_following: 'Accounts you follow',
+      list_blocks: 'Blocked accounts',
+      list_mutes: 'Muted accounts',
+      list_domain_blocks: 'Blocked domains',
+      reading: 'Reading the addresses: %{count} so far',
+      unnamed: 'The servers of these accounts did not answer, so they are not in the file:',
+      fediverse: '2. Move your fediverse followers',
+      fediverse_intro:
+        'First make the new account and add this one there as its old account (on Mastodon: "Moving from a different account"). Then enter the new account here. Posts stay on this profile, since Mastodon does not move them.',
+      new_account: 'New account (@user@server or profile URL)',
+      move: 'Move followers',
+      moved: 'Your followers are being told about your new account.',
+      ask_title: 'Move your followers to %{target}?',
+      ask: 'Their servers will make them follow the new account. This cannot be taken back for those who have moved, and you can move again only after 30 days.',
+      cancel_intro:
+        'This profile points to your new account. You can take that back, but followers who already moved stay there.',
+      cancel: 'Stop pointing to the new account',
+      cancelled: 'This profile no longer points to another account.',
+      atproto: '3. Move your Bluesky account',
+      atproto_intro:
+        'Use a moving tool that signs in with a password, such as goat. Sign in there at %{server} as %{handle} with the password of this Pod. Your posts, pictures, followers and identity go along. We mail you a code, and nothing changes before you enter it in the tool.',
+      atproto_left:
+        'Your Bluesky account is turned off here, as it is after a move to another server. Your Pod and your fediverse profile go on as before.'
     },
     mastodon_import: {
       title: 'Import from Mastodon',

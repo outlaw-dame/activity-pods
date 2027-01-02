@@ -65,6 +65,26 @@ describe('signing.signAtprotoServiceAuth', () => {
     else process.env.ATPROTO_SERVICE_AUTH_AUDIENCES = savedAudiences;
   });
 
+  test('signs a token to move the account to any server, for at most an hour', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const move = { aud: 'did:web:new-host.example', lxm: 'com.atproto.server.createAccount' };
+    const payloadOf = (token: string) => JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString());
+    const short = payloadOf((await sign(move)).token);
+    expect(short).toMatchObject({ iss: DID, ...move });
+    expect(short.exp - short.iat).toBe(60);
+    expect(payloadOf((await sign({ ...move, exp: now + 1800 })).token).exp).toBe(now + 1800);
+
+    const keyReads: string[] = [];
+    await expect(sign({ ...move, exp: now + 3700 }, activeBinding, keyReads)).rejects.toMatchObject({ code: 400 });
+    await expect(sign({ ...move, exp: now - 1 }, activeBinding, keyReads)).rejects.toMatchObject({ code: 400 });
+    // No other token lives longer than a minute.
+    await expect(sign({ exp: now + 1800 }, activeBinding, keyReads)).rejects.toMatchObject({ code: 400 });
+    for (const aud of ['https://new-host.example', 'did:web:new-host.example#atproto_pds', 'did:web:a/b']) {
+      await expect(sign({ ...move, aud }, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+    }
+    expect(keyReads).toEqual([]);
+  });
+
   test('signs a 60-second ES256K token that verifies with the account key', async () => {
     const before = Math.floor(Date.now() / 1000);
     const { token, exp } = await sign({});
@@ -128,25 +148,29 @@ describe('signing.signAtprotoServiceAuth', () => {
     expect(keyReads).toEqual([]);
   });
 
-  test.each([
-    'app.bsky.feed.getFeedSkeleton',
-    'app.bsky.feed.sendInteractions'
-  ])('signs %s for any feed server, and nothing else for it', async lxm => {
-    for (const aud of ['did:web:feeds.example.com', 'did:plc:zyxwvutsrqponmlkjihgfedc']) {
-      const { token } = await sign({ aud, lxm });
-      expect(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())).toMatchObject({ iss: DID, aud, lxm });
+  test.each(['app.bsky.feed.getFeedSkeleton', 'app.bsky.feed.sendInteractions'])(
+    'signs %s for any feed server, and nothing else for it',
+    async lxm => {
+      for (const aud of ['did:web:feeds.example.com', 'did:plc:zyxwvutsrqponmlkjihgfedc']) {
+        const { token } = await sign({ aud, lxm });
+        expect(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())).toMatchObject({
+          iss: DID,
+          aud,
+          lxm
+        });
+      }
+      const keyReads: string[] = [];
+      for (const params of [
+        { aud: 'did:web:feeds.example.com', lxm: 'app.bsky.feed.getTimeline' },
+        { aud: 'did:web:api.bsky.chat', lxm },
+        { aud: 'did:web:feeds.example.com#bsky_fg', lxm },
+        { aud: 'https://feeds.example.com', lxm }
+      ]) {
+        await expect(sign(params, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
+      }
+      expect(keyReads).toEqual([]);
     }
-    const keyReads: string[] = [];
-    for (const params of [
-      { aud: 'did:web:feeds.example.com', lxm: 'app.bsky.feed.getTimeline' },
-      { aud: 'did:web:api.bsky.chat', lxm },
-      { aud: 'did:web:feeds.example.com#bsky_fg', lxm },
-      { aud: 'https://feeds.example.com', lxm }
-    ]) {
-      await expect(sign(params, activeBinding, keyReads)).rejects.toMatchObject({ code: 403 });
-    }
-    expect(keyReads).toEqual([]);
-  });
+  );
 
   test('signs com.atproto.space.notifyRepoUpdate for a space host, and nothing else for it', async () => {
     const aud = 'did:plc:zyxwvutsrqponmlkjihgfedc#atproto_pds';

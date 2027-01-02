@@ -127,6 +127,15 @@ export const EmailVerificationApiService = {
       });
     },
 
+    /** Internal (no route): the address this account's owner proved, or null. */
+    provenAddress: {
+      visibility: 'public',
+      async handler(this: EmailVerificationThis, ctx: { params: { webId: string }; call: EmailVerificationContext['call'] }) {
+        const account = await this.findAccount(ctx as EmailVerificationContext, ctx.params.webId);
+        return typeof account?.emailVerified === 'string' ? account.emailVerified : null;
+      }
+    },
+
     async confirm(this: EmailVerificationThis, ctx: EmailVerificationContext) {
       const webId = await this.ownerWebId(ctx);
       return confirmVerificationCode(webId, ctx.params?.code, {

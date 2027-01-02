@@ -328,7 +328,7 @@ export default {
       own_domain_description: '自分のドメインをBlueskyやFediverseで使う',
       atproto_identity: 'ATProtoアイデンティティ',
       atproto_identity_description: 'DIDの鍵と最近の変更',
-      move_account_here: 'ここにアカウントを引っ越す',
+      move_account_here: 'アカウントを引っ越す',
       move_account_here_description: 'Blueskyのアカウント、または別のFediverseアカウントのフォロワーを移します',
       mastodon_import: 'Mastodonから読み込む',
       mastodon_import_description:
@@ -576,7 +576,8 @@ export default {
       give_own_help:
         '@%{name}に専用のメールアドレスとパスワードを付け、このリストから外します。使っているアプリでは、もう一度ログインが必要です。',
       take_off: 'リストから外す',
-      take_off_help: '@%{name}はそのまま残り、自身のメールアドレスとパスワードだけで開きます。使っているアプリでは、もう一度ログインが必要です。',
+      take_off_help:
+        '@%{name}はそのまま残り、自身のメールアドレスとパスワードだけで開きます。使っているアプリでは、もう一度ログインが必要です。',
       add: 'アイデンティティを追加',
       add_help: '名前を選んでください。このサーバーに新しい空のPodができます。',
       bring: '持っているPodを加える',
@@ -759,7 +760,7 @@ export default {
     },
     fediverse_move: {
       section: 'Fediverseのアカウント（Mastodonなど）',
-      title: 'ここにアカウントを引っ越す',
+      title: 'アカウントを引っ越す',
       intro:
         '別のFediverseアカウント（Mastodonなど）から引っ越すには、まず下で古いアカウントをこのアカウントのエイリアスとして追加します。次に、古いサーバーでアカウントの引っ越し設定（「別のアカウントに引っ越す」）を開き、このアカウントを入力して「フォロワーを引き継ぐ」を押します。フォロワーは自動的にこのアカウントをフォローします。',
       this_account: 'このアカウント',
@@ -772,6 +773,36 @@ export default {
       alias_removed: 'エイリアスを削除しました。',
       moved_to: 'このアカウントは%{target}に引っ越しました。',
       load_failed: 'アカウントの引っ越し設定を読み込めませんでした: %{error}'
+    },
+    move_out: {
+      title: '別のサーバーへ引っ越す',
+      intro: 'あなたのIDとフォロワーはあなたのものなので、一緒に移せます。引っ越しても、ここからは何も削除されません。',
+      lists: '1. リストを保存する',
+      lists_intro:
+        'これらのファイルは新しいサーバーに読み込めます。Mastodonでは「ユーザー設定 > データのインポートとエクスポート」です。',
+      list_following: 'フォロー中のアカウント',
+      list_blocks: 'ブロックしたアカウント',
+      list_mutes: 'ミュートしたアカウント',
+      list_domain_blocks: 'ブロックしたドメイン',
+      reading: 'アドレスを読み込んでいます: 現在%{count}件',
+      unnamed: '次のアカウントはサーバーから応答がなかったため、ファイルに含まれていません:',
+      fediverse: '2. Fediverseのフォロワーを移す',
+      fediverse_intro:
+        'まず新しいアカウントを作り、そこでこのアカウントを古いアカウントとして追加します（Mastodonでは「別のアカウントから引っ越す」）。次に、新しいアカウントをここに入力します。Mastodonは投稿を移さないため、投稿はこのプロフィールに残ります。',
+      new_account: '新しいアカウント（@user@serverまたはプロフィールのURL）',
+      move: 'フォロワーを引き継ぐ',
+      moved: '新しいアカウントをフォロワーに知らせています。',
+      ask_title: 'フォロワーを%{target}に移しますか？',
+      ask: 'フォロワーのサーバーが、新しいアカウントをフォローするように切り替えます。すでに移ったフォロワーは元に戻せません。次に引っ越せるのは30日後です。',
+      cancel_intro:
+        'このプロフィールは新しいアカウントを案内しています。案内はやめられますが、すでに移ったフォロワーはそのままです。',
+      cancel: '新しいアカウントの案内をやめる',
+      cancelled: 'このプロフィールは別のアカウントを案内しなくなりました。',
+      atproto: '3. Blueskyのアカウントを移す',
+      atproto_intro:
+        'goatなど、パスワードでサインインする引っ越しツールを使います。ツールで%{server}に%{handle}として、このPodのパスワードでサインインしてください。投稿、画像、フォロワー、IDが一緒に移ります。コードをメールで送ります。ツールに入力するまで何も変わりません。',
+      atproto_left:
+        'あなたのBlueskyアカウントは、別のサーバーへ引っ越した後のように、ここではオフになっています。Podとfediverseのプロフィールはこれまでどおり使えます。'
     },
     mastodon_import: {
       title: 'Mastodonから読み込む',

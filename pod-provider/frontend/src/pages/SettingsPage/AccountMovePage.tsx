@@ -17,6 +17,7 @@ import {
 import DeleteIcon from '@mui/icons-material/Delete';
 import Header from '../../common/Header';
 import AtprotoMoveCard from './AtprotoMoveCard';
+import MoveOutCard from './MoveOutCard';
 import OldPostsCard from './OldPostsCard';
 import { dashboardApi } from './dashboardApi';
 
@@ -171,6 +172,7 @@ const AccountMovePage = () => {
         </Card>
       </Box>
       {status && <OldPostsCard accounts={status.aliases} />}
+      {status && <MoveOutCard movedTo={status.movedTo} onChange={load} />}
     </>
   );
 };

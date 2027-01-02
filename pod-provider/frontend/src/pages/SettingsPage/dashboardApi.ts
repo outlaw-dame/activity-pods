@@ -165,6 +165,18 @@ export const dashboardApi = {
       body: JSON.stringify({ alias })
     }),
 
+  moveAccountTo: (target: string) =>
+    apiReq('/api/fediverse-move/move', {
+      method: 'POST',
+      body: JSON.stringify({ target })
+    }),
+
+  cancelAccountMove: () => apiReq('/api/fediverse-move/move/cancel', { method: 'POST', body: '{}' }),
+
+  // The lists someone takes along to another server (backend: services/mastodon-export.service.mts).
+  getMastodonExportPage: (type: string, after: string | null) =>
+    apiReq(`/api/mastodon-export/${type}${after ? `?after=${encodeURIComponent(after)}` : ''}`),
+
   // did:plc identity status and notices, read only (backend: services/atproto-plc-identity.service.mts).
   getAtprotoIdentityStatus: () => apiReq('/api/atproto-identity/status'),
 

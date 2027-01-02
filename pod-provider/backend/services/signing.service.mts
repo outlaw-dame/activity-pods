@@ -983,7 +983,9 @@ export const SigningService = {
         canonicalAccountId: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 },
         aud: { type: 'string', min: 1, max: 300 },
-        lxm: { type: 'string', min: 1, max: 200 }
+        lxm: { type: 'string', min: 1, max: 200 },
+        // Only for com.atproto.server.createAccount (a move to another server).
+        exp: { type: 'number', integer: true, positive: true, optional: true }
       },
 
       /**
@@ -993,11 +995,11 @@ export const SigningService = {
        */
       async handler(
         this: SigningThis,
-        ctx: SigningContext<{ canonicalAccountId: string; did: string; aud: string; lxm: string }>
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; aud: string; lxm: string; exp?: number }>
       ) {
         this._auth(ctx);
 
-        const { canonicalAccountId, did, aud, lxm } = ctx.params;
+        const { canonicalAccountId, did, aud, lxm, exp: requestedExp } = ctx.params;
         const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
         if (!binding.atprotoDid || did !== binding.atprotoDid) {
           throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
@@ -1017,7 +1019,8 @@ export const SigningService = {
           lxm,
           nowSeconds: Math.floor(Date.now() / 1000),
           jti: crypto.randomBytes(16).toString('hex'),
-          audiences: serviceAuthAudiences()
+          audiences: serviceAuthAudiences(),
+          requestedExp
         });
 
         let keyPair: AtprotoKeyPair | null | undefined;

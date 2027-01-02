@@ -142,7 +142,8 @@ export const InternalIdentityProjectionService = {
     normalizeStatus(status: string | undefined) {
       if (status === 'active') return 'active';
       if (status === 'suspended') return 'disabled';
-      if (status === 'deactivated') return 'disabled';
+      // Turned off by its owner, as an account that moved to another server is. Not a takedown.
+      if (status === 'deactivated') return 'deactivated';
       return 'pending';
     }
   }

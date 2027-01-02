@@ -333,7 +333,7 @@ export default {
       own_domain_description: 'Use um domínio seu no Bluesky e no fediverso',
       atproto_identity: 'Identidade ATProto',
       atproto_identity_description: 'As chaves do seu DID e as mudanças recentes nele',
-      move_account_here: 'Mover uma conta para cá',
+      move_account_here: 'Mover uma conta',
       move_account_here_description: 'Traga uma conta do Bluesky ou seus seguidores de outra conta do Fediverso',
       mastodon_import: 'Importar do Mastodon',
       mastodon_import_description:
@@ -586,7 +586,8 @@ export default {
       give_own_help:
         '@%{name} terá e-mail e senha próprios e sairá desta lista. Os aplicativos que a usam vão pedir login de novo.',
       take_off: 'Tirar da lista',
-      take_off_help: '@%{name} fica como está e só abre com o próprio e-mail e senha. Os aplicativos que a usam vão pedir login de novo.',
+      take_off_help:
+        '@%{name} fica como está e só abre com o próprio e-mail e senha. Os aplicativos que a usam vão pedir login de novo.',
       add: 'Adicionar uma identidade',
       add_help: 'Escolha um nome. Ela terá um Pod novo e vazio neste servidor.',
       bring: 'Trazer um Pod que você já tem',
@@ -771,7 +772,7 @@ export default {
     },
     fediverse_move: {
       section: 'Contas do Fediverso, como Mastodon',
-      title: 'Mover uma conta para cá',
+      title: 'Mover uma conta',
       intro:
         'Para mover outra conta do Fediverso (por exemplo, no Mastodon), primeiro adicione a conta antiga abaixo como alias desta. Depois, no servidor antigo, abra as configurações de migração ("Mudar para outra conta"), digite esta conta e toque em "Mover seguidores". Seus seguidores passarão a seguir esta conta automaticamente.',
       this_account: 'Esta conta',
@@ -784,6 +785,35 @@ export default {
       alias_removed: 'Alias removido.',
       moved_to: 'Esta conta foi movida para %{target}.',
       load_failed: 'Não foi possível carregar as configurações de mudança de conta: %{error}'
+    },
+    move_out: {
+      title: 'Mudar para outro servidor',
+      intro: 'Sua identidade e seus seguidores são seus e podem ir com você. Nada é apagado aqui quando você sai.',
+      lists: '1. Salve suas listas',
+      lists_intro: 'Seu novo servidor pode importar estes arquivos. No Mastodon: Preferências > Importar e exportar.',
+      list_following: 'Contas que você segue',
+      list_blocks: 'Contas bloqueadas',
+      list_mutes: 'Contas silenciadas',
+      list_domain_blocks: 'Domínios bloqueados',
+      reading: 'Lendo os endereços: %{count} até agora',
+      unnamed: 'Os servidores destas contas não responderam, por isso elas não estão no arquivo:',
+      fediverse: '2. Mova seus seguidores do Fediverso',
+      fediverse_intro:
+        'Primeiro crie a conta nova e adicione esta lá como sua conta antiga (no Mastodon: "Mudar-se de outra conta"). Depois digite a conta nova aqui. As publicações ficam neste perfil, pois o Mastodon não as move.',
+      new_account: 'Conta nova (@user@server ou URL do perfil)',
+      move: 'Mover seguidores',
+      moved: 'Seus seguidores estão sendo avisados da sua conta nova.',
+      ask_title: 'Mover seus seguidores para %{target}?',
+      ask: 'Os servidores deles farão com que sigam a conta nova. Isso não pode ser desfeito para quem já mudou, e você só poderá mudar de novo depois de 30 dias.',
+      cancel_intro:
+        'Este perfil aponta para sua conta nova. Você pode desfazer isso, mas os seguidores que já mudaram ficam lá.',
+      cancel: 'Parar de apontar para a conta nova',
+      cancelled: 'Este perfil não aponta mais para outra conta.',
+      atproto: '3. Mova sua conta do Bluesky',
+      atproto_intro:
+        'Use uma ferramenta de mudança que entre com senha, como o goat. Entre nela em %{server} como %{handle} com a senha deste Pod. Suas publicações, imagens, seguidores e identidade vão junto. Enviamos um código por e-mail, e nada muda antes de você digitá-lo na ferramenta.',
+      atproto_left:
+        'Sua conta do Bluesky está desativada aqui, como fica depois de uma mudança para outro servidor. Seu Pod e seu perfil no Fediverso continuam como antes.'
     },
     mastodon_import: {
       title: 'Importar do Mastodon',

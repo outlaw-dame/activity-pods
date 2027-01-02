@@ -69,7 +69,7 @@ import { callRepo, hasRepoService } from '../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 import { plcSubmissionEnabled, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
-import { mailboxOf } from '../utils/login-of-identity.mts';
+import { loginOf, mailboxOf } from '../utils/login-of-identity.mts';
 import { mailLanguage, pickTranslation } from '../utils/mail-language.mts';
 import { identityChangeTexts, identityCodeMail } from '../utils/mail-texts.mts';
 import type { MailTexts } from '../utils/mail-texts.mts';
@@ -85,6 +85,8 @@ const { Errors: WebErrors } = moleculerWeb as unknown as {
 const DID_PLC = /^did:plc:[a-z2-7]{24}$/;
 
 const DEFAULT_REDIS_URL = process.env.SEMAPPS_REDIS_CACHE_URL || process.env.REDIS_URL || 'redis://localhost:6379';
+/** An account its owner turned off on ATProto: it moved to another server, or takes a pause. */
+const TURNED_OFF_STATUS = 'deactivated';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RECOVERY_WINDOW_MS = 72 * 60 * 60 * 1000;
 const MAX_NOTICES = 100;
@@ -166,7 +168,7 @@ interface IdentityServiceThis {
   getHostedBinding(
     ctx: Pick<IdentityContext, 'call'>,
     canonicalAccountId: string,
-    options?: { movingIn?: boolean }
+    options?: { movingIn?: boolean; turnedOff?: boolean }
   ): Promise<Binding & { atprotoDid: string }>;
   providerKeys(ctx: Pick<IdentityContext, 'call'>, canonicalAccountId: string): Promise<PlcProviderKeys>;
   readState(did: string): Promise<PlcLogState>;
@@ -185,8 +187,15 @@ interface IdentityServiceThis {
     ctx: Pick<IdentityContext, 'call'>,
     canonicalAccountId: string,
     did: string,
-    options: { hostedPlc: boolean; movingIn?: boolean }
+    options: { hostedPlc: boolean; movingIn?: boolean; turnedOff?: boolean }
   ): Promise<Binding & { atprotoDid: string }>;
+  endpointNamedHere(
+    ctx: Pick<IdentityContext, 'call'>,
+    canonicalAccountId: string,
+    binding: Binding & { atprotoDid: string }
+  ): Promise<string | null>;
+  repoCall<T>(action: string, params: { did: string } & Record<string, unknown>): Promise<T | null>;
+  turnOff(ctx: Pick<IdentityContext, 'call'>, binding: Binding & { atprotoDid: string }): Promise<void>;
   consumeOperationToken(canonicalAccountId: string, did: string, token: unknown): Promise<void>;
   tokenKey(canonicalAccountId: string): string;
   requireRedis(): Redis;
@@ -355,7 +364,11 @@ export const AtprotoPlcIdentityService = {
           'POST /plc/sign': 'atproto-plc-identity.signPlcOperation',
           'POST /plc/submit': 'atproto-plc-identity.submitPlcOperation',
           'POST /plc/recommended': 'atproto-plc-identity.getRecommendedDidCredentials',
-          'POST /plc/update-handle': 'atproto-handle.updateForSidecar'
+          'POST /plc/update-handle': 'atproto-handle.updateForSidecar',
+          // com.atproto.server.checkAccountStatus, getSession, activateAccount and deactivateAccount.
+          'POST /plc/account-status': 'atproto-plc-identity.accountStatus',
+          'POST /plc/activate': 'atproto-plc-identity.activateAccount',
+          'POST /plc/deactivate': 'atproto-plc-identity.deactivateAccount'
         }
       },
       toBottom: false
@@ -385,6 +398,14 @@ export const AtprotoPlcIdentityService = {
         } catch (error) {
           if ((error as { type?: string }).type === 'ATPROTO_NO_PLC_IDENTITY') {
             return { available: false, reason: 'no-plc-identity', submissionEnabled: plcSubmissionEnabled() };
+          }
+          if ((error as { type?: string }).type === 'ATPROTO_IDENTITY_INACTIVE') {
+            const off = (error as { data?: { status?: string } }).data?.status === TURNED_OFF_STATUS;
+            return {
+              available: false,
+              reason: off ? 'turned-off' : 'not-active',
+              submissionEnabled: plcSubmissionEnabled()
+            };
           }
           throw error;
         }
@@ -670,19 +691,110 @@ export const AtprotoPlcIdentityService = {
           hostedPlc: true,
           movingIn: true
         });
-        const [{ operation }, provider] = await Promise.all([
-          this.readState(did),
-          this.providerKeys(ctx, canonicalAccountId)
-        ]);
-        const endpoint = normalizeOriginUrl(binding.atprotoPdsUrl);
-        if (
-          !endpoint ||
-          operation.services.atproto_pds?.endpoint !== endpoint ||
-          operation.verificationMethods.atproto !== provider.commitKey
-        ) {
+        const endpoint = await this.endpointNamedHere(ctx, canonicalAccountId, binding);
+        if (!endpoint) {
           throw new MoleculerError('The identity does not point to this server yet', 409, 'ATPROTO_IDENTITY_NOT_MOVED');
         }
         return { did, endpoint };
+      }
+    },
+
+    /** What the sidecar's checkAccountStatus and getSession need from here (internal). Works for an account that is off. */
+    accountStatus: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: false });
+        const account = await ctx.call<{ email?: string } | null>('auth.account.findByWebId', {
+          webId: canonicalAccountId
+        });
+        const [{ to }, validDid, repo] = await Promise.all([
+          mailboxOf(ctx, canonicalAccountId, account),
+          did.startsWith('did:plc:')
+            ? this.endpointNamedHere(ctx, canonicalAccountId, binding).then(Boolean, () => false)
+            : Promise.resolve(binding.status === 'active'),
+          this.repoCall<Record<string, unknown>>('getImportState', { did })
+        ]);
+        // The address may be that of the sign-in this Pod opens with (utils/login-of-identity.mts).
+        const owner =
+          to && !account?.email ? await loginOf(ctx, canonicalAccountId).catch(() => null) : canonicalAccountId;
+        const proven = to
+          ? await ctx
+              .call('email-verification-api.provenAddress', { webId: owner ?? canonicalAccountId })
+              .catch(() => null)
+          : null;
+        return {
+          ...(to ? { email: to, emailConfirmed: proven === to } : {}),
+          validDid,
+          repoCommit: repo?.repoCommit ?? null,
+          repoRev: repo?.repoRev ?? null,
+          repoBlocks: repo?.repoBlocks ?? 0,
+          indexedRecords: repo?.indexedRecords ?? 0,
+          expectedBlobs: repo?.expectedBlobs ?? 0
+        };
+      }
+    },
+
+    /**
+     * com.atproto.server.deactivateAccount (internal, for the sidecar): the last step of a move to another server, or a
+     * pause. From here on nothing of the account is published on ATProto. Its Pod and its fediverse profile stay as
+     * they are. Nothing is deleted. Safe to repeat.
+     */
+    deactivateAccount: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        await enforceUserRateLimit(ctx, 'atproto_account_state', canonicalAccountId, this.logger);
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: false });
+        await this.turnOff(ctx, binding);
+        return { did, active: false };
+      }
+    },
+
+    /**
+     * com.atproto.server.activateAccount (internal, for the sidecar): an account that was turned off comes back, as long
+     * as its DID names this server and its key here. Safe to repeat.
+     */
+    activateAccount: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        await enforceUserRateLimit(ctx, 'atproto_account_state', canonicalAccountId, this.logger);
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, {
+          hostedPlc: true,
+          turnedOff: true
+        });
+        if (!(await this.endpointNamedHere(ctx, canonicalAccountId, binding))) {
+          throw new MoleculerError(
+            'The identity of this account names another server: the account is active there',
+            400,
+            'InvalidRequest'
+          );
+        }
+        const head = await this.repoCall<{ cid?: string; rev?: string }>('activateRepo', {
+          did,
+          ...(binding.atprotoHandle ? { handle: binding.atprotoHandle } : {})
+        });
+        // One write: the account is active only together with the repository head it was activated at.
+        await ctx.call('identitybindings.upsert', {
+          canonicalAccountId,
+          webId: canonicalAccountId,
+          status: 'active',
+          ...(head?.cid && head.rev ? { repoInitialized: true, repoRootCid: head.cid, repoRev: head.rev } : {})
+        });
+        return { did, active: true };
       }
     },
 
@@ -825,7 +937,7 @@ export const AtprotoPlcIdentityService = {
       this: IdentityServiceThis,
       ctx: Pick<IdentityContext, 'call'>,
       canonicalAccountId: string,
-      { movingIn = false }: { movingIn?: boolean } = {}
+      { movingIn = false, turnedOff = false }: { movingIn?: boolean; turnedOff?: boolean } = {}
     ) {
       const binding = await ctx.call<Binding | null>('identitybindings.getByCanonicalAccountId', {
         canonicalAccountId
@@ -839,10 +951,72 @@ export const AtprotoPlcIdentityService = {
       ) {
         throw new MoleculerError('This account has no did:plc hosted here', 404, 'ATPROTO_NO_PLC_IDENTITY');
       }
-      if (binding.status && binding.status !== 'active' && !(movingIn && binding.status === MOVING_IN_STATUS)) {
-        throw new MoleculerError('This identity is not active', 409, 'ATPROTO_IDENTITY_INACTIVE');
+      const allowed =
+        !binding.status ||
+        binding.status === 'active' ||
+        (movingIn && binding.status === MOVING_IN_STATUS) ||
+        (turnedOff && binding.status === TURNED_OFF_STATUS);
+      if (!allowed) {
+        throw new MoleculerError('This identity is not active', 409, 'ATPROTO_IDENTITY_INACTIVE', {
+          status: binding.status
+        });
       }
       return binding as Binding & { atprotoDid: string };
+    },
+
+    /** This server's address when the DID's checked state names it together with the account's key here; else null. */
+    async endpointNamedHere(
+      this: IdentityServiceThis,
+      ctx: Pick<IdentityContext, 'call'>,
+      canonicalAccountId: string,
+      binding: Binding & { atprotoDid: string }
+    ) {
+      const [{ operation }, provider] = await Promise.all([
+        this.readState(binding.atprotoDid),
+        this.providerKeys(ctx, canonicalAccountId)
+      ]);
+      const endpoint = normalizeOriginUrl(binding.atprotoPdsUrl);
+      return endpoint &&
+        operation.services.atproto_pds?.endpoint === endpoint &&
+        operation.verificationMethods.atproto === provider.commitKey
+        ? endpoint
+        : null;
+    },
+
+    /** A call to the account's repository shard; null where the account has no repository or this server keeps none. */
+    async repoCall<T>(this: IdentityServiceThis, action: string, params: { did: string } & Record<string, unknown>) {
+      const broker = this.broker as unknown as RouterBroker;
+      if (!broker.registry || !hasRepoService(broker)) return null;
+      try {
+        return await callRepo<T>(broker, this.broker as never, action, params);
+      } catch (error) {
+        if ((error as { type?: string }).type === 'RepoNotFound') return null;
+        throw error;
+      }
+    },
+
+    async turnOff(
+      this: IdentityServiceThis,
+      ctx: Pick<IdentityContext, 'call'>,
+      binding: Binding & { atprotoDid: string }
+    ) {
+      const { atprotoDid: did, canonicalAccountId } = binding;
+      if (binding.status && binding.status !== 'active' && binding.status !== TURNED_OFF_STATUS) {
+        throw new MoleculerError('This account is not active here', 400, 'InvalidRequest');
+      }
+      // First nothing is written any more, then the repository says that the account is off.
+      if (binding.status !== TURNED_OFF_STATUS) {
+        await ctx.call('identitybindings.upsert', {
+          canonicalAccountId,
+          webId: canonicalAccountId,
+          status: TURNED_OFF_STATUS
+        });
+      }
+      const repo = await this.repoCall<{ active?: boolean }>('getRepoStatus', { did });
+      if (repo?.active) {
+        await this.repoCall('setAccountStatus', { did, active: false, status: TURNED_OFF_STATUS });
+      }
+      this.logger.info(`[atproto-plc-identity] ${did} is turned off here`);
     },
 
     async providerKeys(this: IdentityServiceThis, ctx: Pick<IdentityContext, 'call'>, canonicalAccountId: string) {
@@ -951,7 +1125,11 @@ export const AtprotoPlcIdentityService = {
       ctx: Pick<IdentityContext, 'call'>,
       canonicalAccountId: string,
       did: string,
-      { hostedPlc, movingIn = false }: { hostedPlc: boolean; movingIn?: boolean }
+      {
+        hostedPlc,
+        movingIn = false,
+        turnedOff = false
+      }: { hostedPlc: boolean; movingIn?: boolean; turnedOff?: boolean }
     ) {
       if (hostedPlc && !DID_PLC.test(did)) {
         throw new MoleculerError('This account has no did:plc hosted here', 400, 'InvalidRequest');
@@ -959,7 +1137,7 @@ export const AtprotoPlcIdentityService = {
       let binding: Binding & { atprotoDid: string };
       if (hostedPlc) {
         try {
-          binding = await this.getHostedBinding(ctx, canonicalAccountId, { movingIn });
+          binding = await this.getHostedBinding(ctx, canonicalAccountId, { movingIn, turnedOff });
         } catch (error) {
           const type = (error as { type?: string }).type;
           if (type === 'ATPROTO_NO_PLC_IDENTITY' || type === 'ATPROTO_IDENTITY_INACTIVE') {
@@ -1252,7 +1430,7 @@ export const AtprotoPlcIdentityService = {
     },
 
     async runDriftCheck(this: IdentityServiceThis) {
-      const summary = { checked: 0, drifted: 0, errors: 0, skipped: 0, ran: 0 };
+      const summary = { checked: 0, drifted: 0, errors: 0, skipped: 0, left: 0, ran: 0 };
       if (!this.redis) return summary;
       const lock = await this.redis.set(
         `${this.settings.keyPrefix}drift-lock`,
@@ -1301,6 +1479,21 @@ export const AtprotoPlcIdentityService = {
             );
             continue;
           }
+          // Both its address and its key are another server's: the account lives there now, and the tool it was moved
+          // with did not turn it off here. Two servers must not publish for one identity.
+          const codes = new Set(drift.map(item => item.code));
+          if (codes.has('pds-endpoint-mismatch') && codes.has('commit-key-mismatch')) {
+            try {
+              await this.turnOff(this.broker, binding as Binding & { atprotoDid: string });
+              await this.redis.del(this.driftKey(did));
+              summary.left += 1;
+              continue;
+            } catch (error) {
+              this.logger.warn(
+                `[atproto-plc-identity] ${did} moved away but could not be turned off: ${(error as Error).message}`
+              );
+            }
+          }
           if (drift.length === 0) {
             await this.redis.del(this.driftKey(did));
             continue;
@@ -1317,7 +1510,7 @@ export const AtprotoPlcIdentityService = {
         since = page.nextCursor;
       } while (since && summary.checked + summary.skipped < this.settings.driftCheckMaxDids);
       this.logger.info(
-        `[atproto-plc-identity] drift check: ${summary.checked} checked, ${summary.drifted} drifted, ${summary.errors} unreadable`
+        `[atproto-plc-identity] drift check: ${summary.checked} checked, ${summary.drifted} drifted, ${summary.left} moved away, ${summary.errors} unreadable`
       );
       return summary;
     }

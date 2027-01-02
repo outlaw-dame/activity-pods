@@ -814,6 +814,140 @@ describe('signPlcOperation signs only allowlisted changes, even with a valid cod
   });
 });
 
+describe('leaving for another server', () => {
+  const recommendedBy = async (rotationKeys: string[]) => ({
+    alsoKnownAs: ['at://alice.new-host.example'],
+    rotationKeys,
+    services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://new-host.example' } },
+    verificationMethods: { atproto: (await Secp256k1Keypair.create()).did() }
+  });
+  const newKey = async () => (await Secp256k1Keypair.create()).did();
+  const leave = async (provider: Provider, did: string, rotationKeys: string[]) => {
+    const recommended = await recommendedBy(rotationKeys);
+    const { operation } = await provider.asSidecar('signPlcOperation', {
+      ...recommended,
+      token: await provider.requestToken()
+    });
+    expect((await postOp(did, operation)).status).toBe(200);
+    return { recommended, operation };
+  };
+
+  test('a server that recommends two rotation keys, as those of Bluesky do, gets exactly its list', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const keys = [await newKey(), await newKey()];
+    const { operation, recommended } = await leave(provider, did, keys);
+    expect(operation).toMatchObject(recommended);
+    expect((await audit(did))[1]!.operation.rotationKeys).toEqual(keys);
+  });
+
+  test('a standard tool replaces the list, a key the user added included', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    await provider.goatAddRotationKey((await P256Keypair.create()).did(), { first: true });
+    const keys = [await newKey()];
+    await leave(provider, did, keys);
+    expect((await audit(did)).at(-1)!.operation.rotationKeys).toEqual(keys);
+  });
+
+  test.each([
+    ['no new key', async (p: Provider) => [p.rotationDidKey()]],
+    [
+      'the same key twice',
+      async () => {
+        const key = await newKey();
+        return [key, key];
+      }
+    ],
+    ['the signing key of this server', async (p: Provider) => [await newKey(), p.commitDidKey()]]
+  ])('refuses a list with %s', async (label, make) => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    if (label === 'no new key') await provider.goatAddRotationKey((await P256Keypair.create()).did(), { first: true });
+    const before = (await audit(did)).length;
+    const recommended = await recommendedBy(await make(provider));
+    await expect(
+      provider.asSidecar('signPlcOperation', { ...recommended, token: await provider.requestToken() })
+    ).rejects.toMatchObject({ code: 400 });
+    expect(await audit(did)).toHaveLength(before);
+  });
+
+  /** The repository shard, as far as turning an account off and on reaches it. */
+  function withRepo(provider: Provider) {
+    const repo = { active: true, calls: [] as string[] };
+    (provider.identity as unknown as Record<string, unknown>).repoCall = async (action: string) => {
+      repo.calls.push(action);
+      if (action === 'getRepoStatus') return { active: repo.active };
+      if (action === 'setAccountStatus') repo.active = false;
+      if (action === 'activateRepo') {
+        repo.active = true;
+        return { cid: 'bafyhead', rev: '3krev' };
+      }
+      if (action === 'getImportState')
+        return { repoCommit: 'bafyhead', repoRev: '3krev', repoBlocks: 4, indexedRecords: 3 };
+      return null;
+    };
+    return repo;
+  }
+
+  test('turned off and on again while the identity still names this server', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const repo = withRepo(provider);
+    expect(await provider.asSidecar('accountStatus')).toMatchObject({
+      email: EMAIL,
+      emailConfirmed: false,
+      validDid: true,
+      repoCommit: 'bafyhead',
+      indexedRecords: 3
+    });
+    await provider.asSidecar('deactivateAccount');
+    await provider.asSidecar('deactivateAccount');
+    expect(provider.binding.status).toBe('deactivated');
+    // Said once, however often it is asked.
+    expect(repo.calls.filter(action => action === 'setAccountStatus')).toHaveLength(1);
+    expect(await provider.asUser('getStatus')).toMatchObject({ available: false, reason: 'turned-off' });
+    await provider.asSidecar('activateAccount');
+    expect(provider.binding).toMatchObject({ status: 'active', repoRootCid: 'bafyhead', repoRev: '3krev' });
+    expect(await provider.asUser('getStatus')).toMatchObject({ available: true, did });
+  });
+
+  test('once it lives at another server, it cannot be turned on here', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const repo = withRepo(provider);
+    await leave(provider, did, [await newKey()]);
+    await provider.asSidecar('deactivateAccount');
+    await expect(provider.asSidecar('activateAccount')).rejects.toMatchObject({ code: 400, type: 'InvalidRequest' });
+    expect(provider.binding.status).toBe('deactivated');
+    expect(repo.active).toBe(false);
+    expect(await provider.asSidecar('accountStatus')).toMatchObject({ validDid: false });
+  });
+
+  test('a tool that forgot to turn it off: the daily check does', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const repo = withRepo(provider);
+    await leave(provider, did, [await newKey()]);
+    const summary = await modules.Identity.methods.runDriftCheck.call(provider.identity);
+    expect(summary).toMatchObject({ checked: 1, left: 1, drifted: 0 });
+    expect(provider.binding.status).toBe('deactivated');
+    expect(repo.active).toBe(false);
+  });
+
+  test('a taken-down or arriving account is neither turned off nor on', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    withRepo(provider);
+    for (const status of ['suspended', 'moving-in']) {
+      provider.binding.status = status;
+      await expect(provider.asSidecar('deactivateAccount')).rejects.toMatchObject({ code: 400 });
+      await expect(provider.asSidecar('activateAccount')).rejects.toMatchObject({ code: 400 });
+      expect(provider.binding.status).toBe(status);
+    }
+  });
+});
+
 describe('submitPlcOperation', () => {
   test("checks the operation as the reference PDS does, and the DID's log", async () => {
     const provider = makeProvider();

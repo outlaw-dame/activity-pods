@@ -3,13 +3,13 @@
 /* eslint-disable no-console */
 const fetch = require('node-fetch');
 
-function env(name, fallback) {
+function env(name: string, fallback?: string): string {
   const value = process.env[name] || fallback;
   if (!value) throw new Error(`Missing env ${name}`);
   return value;
 }
 
-function redact(value) {
+function redact(value: unknown) {
   return JSON.parse(
     JSON.stringify(value || {})
       .replace(/"sourceAccessToken"\s*:\s*"[^"]+"/g, '"sourceAccessToken":"[redacted]"')
@@ -18,7 +18,7 @@ function redact(value) {
   );
 }
 
-async function asJson(response) {
+async function asJson(response: { text(): Promise<string> }) {
   const text = await response.text();
   try {
     return text ? JSON.parse(text) : {};

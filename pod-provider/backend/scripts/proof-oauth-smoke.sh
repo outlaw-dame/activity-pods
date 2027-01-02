@@ -24,9 +24,9 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "[proof-oauth-smoke] Running managed login proof"
-node "$SCRIPT_DIR/proof-oauth-managed-login.js"
+node "$SCRIPT_DIR/proof-oauth-managed-login.ts"
 
 echo "[proof-oauth-smoke] Running backend-sidecar bridge proof"
-node "$SCRIPT_DIR/proof-oauth-backend-sidecar-bridge.js"
+node "$SCRIPT_DIR/proof-oauth-backend-sidecar-bridge.ts"
 
 echo "[proof-oauth-smoke] PASS"

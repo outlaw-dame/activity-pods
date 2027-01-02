@@ -10,7 +10,7 @@ function randomVerifier() {
   return crypto.randomBytes(32).toString('base64url');
 }
 
-function challengeFromVerifier(verifier) {
+function challengeFromVerifier(verifier: string) {
   return crypto.createHash('sha256').update(verifier).digest('base64url');
 }
 
@@ -62,7 +62,7 @@ async function main() {
   console.log(JSON.stringify(parJson, null, 2));
 }
 
-main().catch((error) => {
+main().catch(error => {
   console.error('[proof-oauth-par] FAIL', error.message);
   process.exit(1);
 });

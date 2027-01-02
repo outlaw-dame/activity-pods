@@ -26,7 +26,12 @@ const fetch = require('node-fetch');
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_BACKEND_BASE = 'http://localhost:3000';
 
-function env(name, fallback) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+function env(name: string, fallback?: string): string {
   const value = process.env[name] ?? fallback;
   if (value === undefined || value === null || value === '') {
     throw new Error(`Missing required env: ${name}`);
@@ -34,12 +39,12 @@ function env(name, fallback) {
   return value;
 }
 
-function optionalEnv(name) {
+function optionalEnv(name: string): string | null {
   const value = process.env[name];
   return value === undefined || value === null || value === '' ? null : value;
 }
 
-async function parseBody(res) {
+async function parseBody(res: TextBody) {
   const text = await res.text().catch(() => '');
   try {
     return text ? JSON.parse(text) : {};
@@ -48,7 +53,14 @@ async function parseBody(res) {
   }
 }
 
-async function requestJson(url, options = {}) {
+// The node-fetch options these requests set.
+interface RequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+async function requestJson(url: string, options: RequestOptions = {}) {
   const res = await fetch(url, {
     timeout: Number(process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS),
     ...options,
@@ -61,7 +73,7 @@ async function requestJson(url, options = {}) {
   return { res, body: await parseBody(res) };
 }
 
-async function loginForDashboardToken(baseUrl) {
+async function loginForDashboardToken(baseUrl: string): Promise<string> {
   const directToken = optionalEnv('DASHBOARD_PROOF_PROVIDER_TOKEN');
   if (directToken) return directToken;
 
@@ -85,7 +97,7 @@ async function loginForDashboardToken(baseUrl) {
   return String(body.token);
 }
 
-async function seedProviderInboxEvent(baseUrl) {
+async function seedProviderInboxEvent(baseUrl: string) {
   if (process.env.DASHBOARD_PROOF_SKIP_SEED === 'true') return null;
 
   const token = optionalEnv('ACTIVITYPODS_TOKEN') || optionalEnv('INTERNAL_API_TOKEN') || optionalEnv('SIDECAR_TOKEN');
@@ -122,7 +134,7 @@ async function seedProviderInboxEvent(baseUrl) {
   return { activityId, body };
 }
 
-async function getDashboardInboxEvents(baseUrl, token) {
+async function getDashboardInboxEvents(baseUrl: string, token: string) {
   const { res, body } = await requestJson(`${baseUrl}/api/dashboard/provider/moderation/inbox-events?limit=25`, {
     method: 'GET',
     headers: { authorization: `Bearer ${token}` }
@@ -139,7 +151,7 @@ async function getDashboardInboxEvents(baseUrl, token) {
   return body;
 }
 
-async function assertAnonymousRejected(baseUrl) {
+async function assertAnonymousRejected(baseUrl: string): Promise<void> {
   const { res } = await requestJson(`${baseUrl}/api/dashboard/provider/moderation/inbox-events?limit=1`, {
     method: 'GET'
   });
@@ -157,7 +169,7 @@ async function assertAnonymousRejected(baseUrl) {
   const seeded = await seedProviderInboxEvent(baseUrl);
   const dashboard = await getDashboardInboxEvents(baseUrl, token);
 
-  if (seeded && !dashboard.events.some(event => event.activityId === seeded.activityId)) {
+  if (seeded && !dashboard.events.some((event: { activityId?: unknown }) => event.activityId === seeded.activityId)) {
     throw new Error(`seeded provider inbox event was not visible in dashboard response: ${seeded.activityId}`);
   }
 

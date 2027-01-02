@@ -1,7 +1,6 @@
 'use strict';
 
-const { requireInternalToken } = require('./lib/internal-token');
-
+const { requireInternalToken } = require('./lib/internal-token.ts');
 
 const fetch = require('node-fetch');
 
@@ -9,7 +8,12 @@ const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 
-function env(name, fallback) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+function env(name: string, fallback?: string): string {
   const value = process.env[name] || fallback;
   if (!value) {
     throw new Error(`Missing env ${name}`);
@@ -17,13 +21,13 @@ function env(name, fallback) {
   return value;
 }
 
-function assert(condition, message) {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(message);
   }
 }
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
@@ -32,17 +36,17 @@ function uniqueUsername() {
   return `u${Date.now()}${rand}`;
 }
 
-function isRetryableStatus(status) {
+function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function computeBackoffMs(attempt) {
+function computeBackoffMs(attempt: number): number {
   const base = 250 * Math.pow(2, attempt - 1);
   const jitter = Math.floor(Math.random() * 200);
   return Math.min(base + jitter, 2_500);
 }
 
-async function asJson(res) {
+async function asJson(res: TextBody) {
   const text = await res.text();
   try {
     return JSON.parse(text);
@@ -51,7 +55,7 @@ async function asJson(res) {
   }
 }
 
-async function requestProjectionWithRetry(base, token, canonicalAccountId) {
+async function requestProjectionWithRetry(base: string, token: string, canonicalAccountId: string) {
   const maxAttempts = Number(process.env.PROOF_MAX_ATTEMPTS || DEFAULT_MAX_ATTEMPTS);
   const timeoutMs = Number(process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
 
@@ -80,7 +84,7 @@ async function requestProjectionWithRetry(base, token, canonicalAccountId) {
   throw new Error('projection lookup failed after retries');
 }
 
-async function requestActor(actorUri) {
+async function requestActor(actorUri: string) {
   const response = await fetch(actorUri, {
     headers: { Accept: 'application/activity+json, application/ld+json, application/json' },
     timeout: Number(process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS)
@@ -90,7 +94,7 @@ async function requestActor(actorUri) {
   return body;
 }
 
-function expectedAtprotoHandle(username) {
+function expectedAtprotoHandle(username: string) {
   const explicit = String(process.env.SIGNUP_ATPROTO_HANDLE || '')
     .trim()
     .toLowerCase();

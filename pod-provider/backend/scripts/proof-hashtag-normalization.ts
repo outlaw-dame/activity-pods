@@ -1,7 +1,11 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { normalizeHashtag, extractHashtagsFromText, normalizeActivityPubObjectHashtags } = require('../utils/hashtags.mts');
+const {
+  normalizeHashtag,
+  extractHashtagsFromText,
+  normalizeActivityPubObjectHashtags
+} = require('../utils/hashtags.mts');
 
 const conformancePath = path.resolve(
   __dirname,
@@ -30,6 +34,12 @@ for (const testCase of conformance.normalizeAllowMissingHash) {
   );
 }
 
+interface HashtagTag {
+  type?: string;
+  name?: string;
+  href?: string;
+}
+
 const normalized = normalizeActivityPubObjectHashtags({
   type: 'Note',
   content: 'Hello #World and #fediverse and ＃ぼっち・ざ・ろっく',
@@ -38,19 +48,19 @@ const normalized = normalizeActivityPubObjectHashtags({
 
 assert.ok(Array.isArray(normalized.tag), 'normalized.tag should be an array');
 assert.ok(
-  normalized.tag.some(t => t.type === 'Mention'),
+  normalized.tag.some((t: HashtagTag) => t.type === 'Mention'),
   'should preserve mention tags'
 );
 assert.ok(
-  normalized.tag.some(t => t.type === 'Hashtag' && t.name === '#world'),
+  normalized.tag.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#world'),
   'should include #world hashtag'
 );
 assert.ok(
-  normalized.tag.some(t => t.type === 'Hashtag' && t.name === '#fediverse'),
+  normalized.tag.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#fediverse'),
   'should include #fediverse hashtag'
 );
 assert.ok(
-  normalized.tag.some(t => t.type === 'Hashtag' && t.name === '#ぼっち・ざ・ろっく'),
+  normalized.tag.some((t: HashtagTag) => t.type === 'Hashtag' && t.name === '#ぼっち・ざ・ろっく'),
   'should include #ぼっち・ざ・ろっく hashtag'
 );
 

@@ -37,11 +37,11 @@ assert.ok(Array.isArray(extracted) && extracted.length >= 2, 'should extract med
 
 const attachmentArray = Array.isArray(normalized.attachment) ? normalized.attachment : [normalized.attachment];
 assert.ok(
-  attachmentArray.some(att => att.href === 'https://example.com/media/hero.jpg'),
+  attachmentArray.some((att: { href?: string }) => att.href === 'https://example.com/media/hero.jpg'),
   'attachment should include image from content'
 );
 assert.ok(
-  attachmentArray.some(att => att.href === 'https://example.com/media/clip.mp4'),
+  attachmentArray.some((att: { href?: string }) => att.href === 'https://example.com/media/clip.mp4'),
   'attachment should include video from content'
 );
 
@@ -107,7 +107,9 @@ const hashtagNormalized = normalizeActivityPubObjectHashtags({
   content: 'hello #InterOp'
 });
 const hashtagTag = Array.isArray(hashtagNormalized.tag)
-  ? hashtagNormalized.tag.find(tag => tag.type === 'Hashtag' && tag.name === '#interop')
+  ? hashtagNormalized.tag.find(
+      (tag: { type?: string; name?: string }) => tag.type === 'Hashtag' && tag.name === '#interop'
+    )
   : null;
 
 assert.ok(hashtagTag, 'hashtag normalization should emit hashtag tag');

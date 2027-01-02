@@ -6,7 +6,7 @@ const {
   createEvidenceLatch,
   REMOTE_DELIVERY_PLANNED_EVENT,
   validateRemoteActorUri
-} = require('../scripts/adsp-p0-remote-origin-fixture');
+} = require('../scripts/adsp-p0-remote-origin-fixture.ts');
 const { computeDeliveryPlanIntentId } = require('../utils/activitypub-delivery-plan.mts');
 import type { LocalDeliveryTarget, RemoteDeliveryTarget } from '../utils/activitypub-delivery-plan.mts';
 

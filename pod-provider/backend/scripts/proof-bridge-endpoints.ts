@@ -7,7 +7,7 @@
  *   - Contract-correct (field validation, idempotency, response shape)
  *
  * Usage:
- *   ACTIVITYPODS_TOKEN=<token> node proof-bridge-endpoints.js
+ *   ACTIVITYPODS_TOKEN=<token> node proof-bridge-endpoints.ts
  *
  * Optional env overrides:
  *   BACKEND_BASE_URL    default http://localhost:3000
@@ -17,8 +17,7 @@
 
 'use strict';
 
-const { requireInternalToken } = require('./lib/internal-token');
-
+const { requireInternalToken } = require('./lib/internal-token.ts');
 
 const fetch = require('node-fetch');
 
@@ -29,7 +28,12 @@ const fetch = require('node-fetch');
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 
-function env(name, fallback) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+function env(name: string, fallback?: string): string {
   const value = process.env[name] ?? fallback;
   if (value === undefined || value === null || value === '') {
     throw new Error(`Missing required env: ${name}`);
@@ -37,22 +41,22 @@ function env(name, fallback) {
   return value;
 }
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 /** Exponential backoff with jitter. Returns milliseconds. */
-function computeBackoffMs(attempt) {
+function computeBackoffMs(attempt: number): number {
   const base = 250 * Math.pow(2, attempt - 1);
   const jitter = Math.floor(Math.random() * 200);
   return Math.min(base + jitter, 4_000);
 }
 
-function isRetryableStatus(status) {
+function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-async function parseBody(res) {
+async function parseBody(res: TextBody) {
   const text = await res.text().catch(() => '');
   try {
     return JSON.parse(text);
@@ -65,7 +69,7 @@ async function parseBody(res) {
 // HTTP helpers
 // ---------------------------------------------------------------------------
 
-async function httpPost(url, token, body, retryOn5xx = true) {
+async function httpPost(url: string, token: string | null, body: unknown, retryOn5xx = true) {
   const maxAttempts = Number(process.env.PROOF_MAX_ATTEMPTS || DEFAULT_MAX_ATTEMPTS);
   const timeoutMs = Number(process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
   let lastError = null;
@@ -109,18 +113,18 @@ async function httpPost(url, token, body, retryOn5xx = true) {
 let passed = 0;
 let failed = 0;
 
-function pass(name) {
+function pass(name: string): void {
   console.log(`  ✓ ${name}`);
   passed++;
 }
 
-function fail(name, detail) {
+function fail(name: string, detail?: string): void {
   console.error(`  ✗ ${name}`);
   if (detail) console.error(`    → ${detail}`);
   failed++;
 }
 
-function assert(condition, name, detail) {
+function assert(condition: unknown, name: string, detail?: string): void {
   if (condition) {
     pass(name);
   } else {
@@ -132,7 +136,7 @@ function assert(condition, name, detail) {
 // Test suites
 // ---------------------------------------------------------------------------
 
-async function testResolveOutbound(base, token) {
+async function testResolveOutbound(base: string, token: string): Promise<void> {
   console.log('\n── POST /api/internal/activitypub-bridge/resolve-outbound ──');
   const url = `${base}/api/internal/activitypub-bridge/resolve-outbound`;
 
@@ -212,7 +216,7 @@ async function testResolveOutbound(base, token) {
   }
 }
 
-async function testCanonicalNotification(base, token) {
+async function testCanonicalNotification(base: string, token: string): Promise<void> {
   console.log('\n── POST /api/internal/bridge/canonical-notification ──');
   const url = `${base}/api/internal/bridge/canonical-notification`;
 
@@ -264,6 +268,7 @@ async function testCanonicalNotification(base, token) {
 
   // 6. Missing actor → 400
   {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the actor is left out of the payload
     const { actor: _actor, ...withoutActor } = basePayload;
     const r = await httpPost(url, token, withoutActor);
     assert(r.status === 400, 'missing actor → 400', `got ${r.status}: ${JSON.stringify(r.body)}`);
@@ -356,7 +361,7 @@ async function testCanonicalNotification(base, token) {
   }
 }
 
-async function testResolveMedia(base, token) {
+async function testResolveMedia(base: string, token: string): Promise<void> {
   console.log('\n── POST /api/internal/activitypub-bridge/resolve-media ──');
   const url = `${base}/api/internal/activitypub-bridge/resolve-media`;
 
@@ -402,7 +407,7 @@ async function testResolveMedia(base, token) {
   }
 }
 
-async function testResolveProfileMedia(base, token) {
+async function testResolveProfileMedia(base: string, token: string): Promise<void> {
   console.log('\n── POST /api/internal/activitypub-bridge/resolve-profile-media ──');
   const url = `${base}/api/internal/activitypub-bridge/resolve-profile-media`;
 
@@ -465,7 +470,7 @@ async function testResolveProfileMedia(base, token) {
     await testResolveMedia(base, token);
     await testResolveProfileMedia(base, token);
   } catch (err) {
-    console.error('\nFATAL:', err.message);
+    console.error('\nFATAL:', (err as Error).message);
     process.exit(1);
   }
 

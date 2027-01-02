@@ -15,7 +15,7 @@
  *    not change the encoded bytes (canonical ordering invariance).
  *
  * Run: ACTIVITYPODS_TOKEN=<the backend's internal token> \
- *      node scripts/proof-atproto-plc-builder.js
+ *      node scripts/proof-atproto-plc-builder.ts
  *
  * Exit code 0 = pass.
  */
@@ -28,7 +28,10 @@ const crypto = require('crypto');
 // drift between this expected behavior and the service implementation.
 // Both encoders MUST produce identical bytes for any valid input.
 
-function encodeTL(major, len) {
+// The values a PLC operation holds.
+type CborValue = null | string | CborValue[] | { [key: string]: CborValue };
+
+function encodeTL(major: number, len: number): Buffer {
   const head = major << 5;
   if (len < 24) return Buffer.from([head | len]);
   if (len < 256) return Buffer.from([head | 24, len]);
@@ -44,18 +47,18 @@ function encodeTL(major, len) {
   return out;
 }
 
-function encText(s) {
+function encText(s: string): Buffer {
   const b = Buffer.from(s, 'utf8');
   return Buffer.concat([encodeTL(3, b.length), b]);
 }
 
-function encArr(a) {
+function encArr(a: CborValue[]): Buffer {
   const parts = [encodeTL(4, a.length)];
   for (const v of a) parts.push(encAny(v));
   return Buffer.concat(parts);
 }
 
-function encMap(o) {
+function encMap(o: Record<string, CborValue>): Buffer {
   const items = Object.entries(o).map(([k, v]) => ({ kBuf: Buffer.from(k, 'utf8'), v }));
   items.sort((a, b) => a.kBuf.length - b.kBuf.length || Buffer.compare(a.kBuf, b.kBuf));
   const parts = [encodeTL(5, items.length)];
@@ -65,7 +68,7 @@ function encMap(o) {
   return Buffer.concat(parts);
 }
 
-function encAny(v) {
+function encAny(v: CborValue): Buffer {
   if (v === null) return Buffer.from([0xf6]);
   if (typeof v === 'string') return encText(v);
   if (Array.isArray(v)) return encArr(v);
@@ -74,12 +77,13 @@ function encAny(v) {
 }
 
 const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
-function base32Lower(buf) {
+function base32Lower(buf: Buffer): string {
   let bits = 0;
   let val = 0;
   let out = '';
+  // eslint-disable-next-line @typescript-eslint/prefer-for-of -- left as written when the proof moved to TypeScript
   for (let i = 0; i < buf.length; i++) {
-    val = (val << 8) | buf[i];
+    val = (val << 8) | buf[i]!;
     bits += 8;
     while (bits >= 5) {
       bits -= 5;
@@ -92,14 +96,20 @@ function base32Lower(buf) {
 
 // Cross-check against service implementation.
 const path = require('path');
-let serviceModule;
+// The part of the service schema this proof calls.
+interface PlcBuilderService {
+  name?: string;
+  actions: { encodeCanonicalCbor: { handler(ctx: { params: { value: CborValue } }): unknown } };
+}
+
+let serviceModule: PlcBuilderService | undefined;
 try {
   // A TypeScript service: require() gives its module namespace; the schema is the named export.
   ({ AtprotoPlcBuilderService: serviceModule } = require(
     path.join(__dirname, '..', 'services', 'core', 'atproto-plc-builder.service.mts')
   ));
 } catch (e) {
-  console.error(`Could not load service module: ${e.message}`);
+  console.error(`Could not load service module: ${(e as Error).message}`);
   process.exit(2);
 }
 if (!serviceModule || serviceModule.name !== 'atproto-plc-builder') {
@@ -108,7 +118,7 @@ if (!serviceModule || serviceModule.name !== 'atproto-plc-builder') {
 }
 
 // Test fixtures.
-const fixtures = [
+const fixtures: { name: string; value: CborValue }[] = [
   {
     name: 'unsigned PLC op',
     value: {
@@ -156,7 +166,7 @@ const fixtures = [
 
 let failures = 0;
 
-function assert(cond, msg) {
+function assert(cond: unknown, msg: string): void {
   if (cond) {
     console.log(`  PASS ${msg}`);
   } else {
@@ -178,20 +188,20 @@ async function main() {
   console.log('# Service encoder cross-check');
   for (const f of fixtures) {
     const expected = encAny(f.value).toString('base64');
-    const actual = await serviceModule.actions.encodeCanonicalCbor.handler({ params: { value: f.value } });
+    const actual = await serviceModule!.actions.encodeCanonicalCbor.handler({ params: { value: f.value } });
     assert(actual === expected, `[${f.name}] service encoder matches fixture`);
   }
 
   // 3. Insertion-order invariance: canonical encoding ignores object
   //    insertion order.
   console.log('# Insertion-order invariance');
-  const a = encAny(fixtures[1].value).toString('hex');
-  const b = encAny(fixtures[2].value).toString('hex');
+  const a = encAny(fixtures[1]!.value).toString('hex');
+  const b = encAny(fixtures[2]!.value).toString('hex');
   assert(a === b, 'reordered keys yield identical CBOR');
 
   // 4. DID derivation invariants.
   console.log('# DID derivation');
-  const cbor = encAny(fixtures[1].value);
+  const cbor = encAny(fixtures[1]!.value);
   const hash = crypto.createHash('sha256').update(cbor).digest();
   const id = base32Lower(hash).slice(0, 24);
   const did = `did:plc:${id}`;
@@ -205,9 +215,9 @@ async function main() {
   // then 'aa' (length 2), then 'aaa' (length 3).
   // Skip the map header (1 byte for n=4).
   let pos = 1;
-  const keys = [];
+  const keys: string[] = [];
   for (let i = 0; i < 4; i++) {
-    const head = buf[pos];
+    const head = buf[pos]!;
     const len = head & 0x1f;
     pos += 1;
     keys.push(buf.slice(pos, pos + len).toString('utf8'));

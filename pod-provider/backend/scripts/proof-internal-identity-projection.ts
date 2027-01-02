@@ -10,8 +10,7 @@
 
 'use strict';
 
-const { requireInternalToken } = require('./lib/internal-token');
-
+const { requireInternalToken } = require('./lib/internal-token.ts');
 
 const fetch = require('node-fetch');
 
@@ -19,11 +18,16 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 
-function assert(condition, message) {
+// The part of a fetch Response these helpers read.
+interface TextBody {
+  text(): Promise<string>;
+}
+
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`);
 }
 
-function env(name, fallback) {
+function env(name: string, fallback?: string): string {
   const value = process.env[name] ?? fallback;
   if (value === undefined || value === null || value === '') {
     throw new Error(`Missing required env: ${name}`);
@@ -31,21 +35,21 @@ function env(name, fallback) {
   return value;
 }
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isRetryableStatus(status) {
+function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function computeBackoffMs(attempt) {
+function computeBackoffMs(attempt: number): number {
   const base = 250 * Math.pow(2, attempt - 1);
   const jitter = Math.floor(Math.random() * 200);
   return Math.min(base + jitter, 2_500);
 }
 
-async function asJson(res) {
+async function asJson(res: TextBody) {
   const text = await res.text();
   try {
     return JSON.parse(text);
@@ -54,7 +58,7 @@ async function asJson(res) {
   }
 }
 
-async function request(url, token) {
+async function request(url: string, token: string) {
   const maxAttempts = Number(process.env.PROOF_MAX_ATTEMPTS || DEFAULT_MAX_ATTEMPTS);
   const timeoutMs = Number(process.env.PROOF_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
   let lastError = null;
@@ -81,11 +85,9 @@ async function request(url, token) {
   throw lastError || new Error('Request failed');
 }
 
-async function createAccountWithRetries(base, password) {
+async function createAccountWithRetries(base: string, password: string) {
   const maxAttempts = Number(process.env.PROOF_ACCOUNT_CREATE_ATTEMPTS || 5);
-  const timeoutMs = Number(
-    process.env.PROOF_ACCOUNT_CREATE_TIMEOUT_MS || DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS
-  );
+  const timeoutMs = Number(process.env.PROOF_ACCOUNT_CREATE_TIMEOUT_MS || DEFAULT_ACCOUNT_CREATE_TIMEOUT_MS);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const username = `u${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
@@ -173,23 +175,11 @@ async function createAccountWithRetries(base, password) {
 
   const { atprotoDid: did, atprotoHandle: handle } = projection;
 
-  const byDid = await request(
-    `${base}/api/internal/identity/by-did?did=${encodeURIComponent(did)}`,
-    token
-  );
-  assert(
-    byDid.status === 200,
-    `by-did returned ${byDid.status}: ${JSON.stringify(byDid.body)}`
-  );
+  const byDid = await request(`${base}/api/internal/identity/by-did?did=${encodeURIComponent(did)}`, token);
+  assert(byDid.status === 200, `by-did returned ${byDid.status}: ${JSON.stringify(byDid.body)}`);
 
-  const byHandle = await request(
-    `${base}/api/internal/identity/by-handle?handle=${encodeURIComponent(handle)}`,
-    token
-  );
-  assert(
-    byHandle.status === 200,
-    `by-handle returned ${byHandle.status}: ${JSON.stringify(byHandle.body)}`
-  );
+  const byHandle = await request(`${base}/api/internal/identity/by-handle?handle=${encodeURIComponent(handle)}`, token);
+  assert(byHandle.status === 200, `by-handle returned ${byHandle.status}: ${JSON.stringify(byHandle.body)}`);
 
   const badAuthRes = await fetch(
     `${base}/api/internal/identity/by-canonical-account-id?canonicalAccountId=${encodeURIComponent(canonicalAccountId)}`,
@@ -225,12 +215,6 @@ async function createAccountWithRetries(base, password) {
     )
   );
 })().catch(err => {
-  console.error(
-    JSON.stringify(
-      { ok: false, error: err instanceof Error ? err.message : String(err) },
-      null,
-      2
-    )
-  );
+  console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }, null, 2));
   process.exit(1);
 });

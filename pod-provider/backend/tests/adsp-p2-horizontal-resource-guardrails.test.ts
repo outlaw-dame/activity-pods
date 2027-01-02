@@ -4,7 +4,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { buildResourceGuardrails, compareResourceStep } = require('../scripts/adsp-p2-horizontal-resource-guardrails');
+const {
+  buildResourceGuardrails,
+  compareResourceStep
+} = require('../scripts/adsp-p2-horizontal-resource-guardrails.ts');
 
 interface CaseOptions {
   samples?: number;
@@ -188,7 +191,7 @@ describe('ADSP P2 normalized resource guardrails', () => {
       const input = path.join(root, 'resource-summary.json');
       const output = path.join(root, 'guardrails.json');
       fs.writeFileSync(input, JSON.stringify(resourceSummary({ 2: { rejected: 1 } })));
-      const script = path.resolve(__dirname, '../scripts/adsp-p2-horizontal-resource-guardrails.js');
+      const script = path.resolve(__dirname, '../scripts/adsp-p2-horizontal-resource-guardrails.ts');
       const evidence = spawnSync(process.execPath, [script, input, output], {
         env: { ...process.env, ADSP_P2_EVIDENCE_MODE: 'true' },
         encoding: 'utf8'

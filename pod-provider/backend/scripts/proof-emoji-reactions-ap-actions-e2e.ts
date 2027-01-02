@@ -1,6 +1,21 @@
-const assert = require('assert');
+const assert: typeof import('node:assert') = require('assert');
 const { ServiceBroker } = require('moleculer');
 const { HashtagNormalizationMiddleware } = require('../middlewares/hashtag-normalization.mts');
+
+interface ReactionTag {
+  type?: string;
+  name?: string;
+}
+
+// The activity each stand-in collection received.
+interface CapturedActivity {
+  id?: string;
+  type?: string;
+  content?: string;
+  tag?: ReactionTag[];
+  '@context'?: unknown;
+  object?: { content?: string; tag?: ReactionTag[] };
+}
 
 async function run() {
   const broker = new ServiceBroker({
@@ -8,16 +23,17 @@ async function run() {
     middlewares: [HashtagNormalizationMiddleware()]
   });
 
-  let outboxCaptured = null;
-  let inboxCaptured = null;
-  let undoCaptured = null;
-  let invalidCaptured = null;
+  // Set by the handlers below; `as` keeps TypeScript from treating them as always null.
+  let outboxCaptured = null as CapturedActivity | null;
+  let inboxCaptured = null as CapturedActivity | null;
+  let undoCaptured = null as CapturedActivity | null;
+  let invalidCaptured = null as CapturedActivity | null;
 
   broker.createService({
     name: 'activitypub.outbox',
     actions: {
       post: {
-        async handler(ctx) {
+        async handler(ctx: { params: CapturedActivity }) {
           if (ctx.params.type === 'Undo') {
             undoCaptured = ctx.params;
           } else if (ctx.params.id === 'urn:invalid-shortcode') {
@@ -35,7 +51,7 @@ async function run() {
     name: 'activitypub.inbox',
     actions: {
       post: {
-        async handler(ctx) {
+        async handler(ctx: { params: CapturedActivity }) {
           inboxCaptured = ctx.params;
           return ctx.params;
         }
@@ -70,8 +86,8 @@ async function run() {
     assert.strictEqual(outboxCaptured.content, ':blobwtfnotlikethis:');
     assert.ok(Array.isArray(outboxCaptured.tag), 'EmojiReact tag should remain an array');
     assert.strictEqual(outboxCaptured.tag.length, 1, 'EmojiReact should keep one matching Emoji tag');
-    assert.strictEqual(outboxCaptured.tag[0].type, 'Emoji');
-    assert.strictEqual(outboxCaptured.tag[0].name, ':blobwtfnotlikethis:');
+    assert.strictEqual(outboxCaptured.tag[0]!.type, 'Emoji');
+    assert.strictEqual(outboxCaptured.tag[0]!.name, ':blobwtfnotlikethis:');
     assert.ok(Array.isArray(outboxCaptured['@context']), 'EmojiReact should include object @context array');
     assert.strictEqual(
       outboxCaptured['@context'][0],
@@ -80,7 +96,8 @@ async function run() {
     );
     assert.ok(
       outboxCaptured['@context'].some(
-        entry => entry && typeof entry === 'object' && entry.EmojiReact === 'litepub:EmojiReact'
+        (entry: { EmojiReact?: unknown } | null) =>
+          entry && typeof entry === 'object' && entry.EmojiReact === 'litepub:EmojiReact'
       ),
       'EmojiReact context mapping should be injected when missing'
     );
@@ -112,7 +129,7 @@ async function run() {
     assert.ok(undoCaptured, 'Undo activity should be captured');
     assert.ok(undoCaptured.object, 'Undo should keep object payload');
     assert.strictEqual(undoCaptured.object.content, ':party_parrot:');
-    assert.strictEqual(undoCaptured.object.tag[0].name, ':party_parrot:');
+    assert.strictEqual(undoCaptured.object.tag![0]!.name, ':party_parrot:');
 
     await broker.call('activitypub.outbox.post', {
       collectionUri: 'http://localhost:3000/alice/outbox',

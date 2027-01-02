@@ -3,7 +3,15 @@
 const crypto = require('crypto');
 const { ServiceBroker } = require('moleculer');
 const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure');
-const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan.mts');
+// validateDeliveryPlanV1 checks every field of the plan, so a plan it accepts is a DeliveryPlanV1.
+const {
+  validateDeliveryPlanV1
+}: {
+  validateDeliveryPlanV1: (input: unknown) => input is DeliveryPlanV1;
+} = require('../utils/activitypub-delivery-plan.mts');
+
+type DeliveryPlanV1 = import('../utils/activitypub-delivery-plan.mts').DeliveryPlanV1;
+type Broker = import('moleculer').ServiceBroker;
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:3000';
 const DEFAULT_TRANSPORTER_URL = 'redis://127.0.0.1:6379/12';
@@ -11,13 +19,34 @@ const DEFAULT_READY_TIMEOUT_MS = 120_000;
 const MAX_PROOF_SUMMARY_BYTES = 64 * 1024;
 const REMOTE_DELIVERY_PLANNED_EVENT = 'activitypub.outbox.remote-delivery.handoff-queued';
 
-function normalizeEntityId(value) {
+// The parts of an Activity and of the handoff-queued event that these checks read.
+interface ActivityLike {
+  id?: unknown;
+  '@id'?: unknown;
+  type?: unknown;
+  actor?: unknown;
+  object?: unknown;
+  summary?: unknown;
+}
+
+interface HandoffEvent {
+  activity?: ActivityLike;
+  deliveryPlan?: unknown;
+  deliveryMode?: unknown;
+  durableHandoffQueued?: unknown;
+  suppressedNativeRemotePostCount?: unknown;
+  remoteRecipients?: unknown;
+}
+
+function normalizeEntityId(value: unknown): unknown {
   if (typeof value === 'string' && value.length > 0) return value;
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value.id || value['@id'] || null;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return (value as ActivityLike).id || (value as ActivityLike)['@id'] || null;
+  }
   return null;
 }
 
-function validateRemoteActorUri(value) {
+function validateRemoteActorUri(value: unknown): string {
   if (typeof value !== 'string' || value.trim() !== value || value.length === 0) {
     throw new Error('remote actor URI must be a non-empty, whitespace-free HTTP(S) URL');
   }
@@ -28,13 +57,13 @@ function validateRemoteActorUri(value) {
   return parsed.toString();
 }
 
-function positiveInteger(value, fallback, label) {
+function positiveInteger(value: unknown, fallback: number, label: string): number {
   const parsed = Number(value === undefined ? fallback : value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
   return parsed;
 }
 
-function boundedNonNegativeInteger(value, fallback, maximum, label) {
+function boundedNonNegativeInteger(value: unknown, fallback: number, maximum: number, label: string): number {
   const parsed = Number(value === undefined ? fallback : value);
   if (!Number.isInteger(parsed) || parsed < 0 || parsed > maximum) {
     throw new Error(`${label} must be an integer between 0 and ${maximum}`);
@@ -42,13 +71,13 @@ function boundedNonNegativeInteger(value, fallback, maximum, label) {
   return parsed;
 }
 
-function createProofSummary(bytes) {
+function createProofSummary(bytes: number): string | undefined {
   if (bytes === 0) return undefined;
   const seed = 'activitypods-sidecar-compression-proof|';
   return seed.repeat(Math.ceil(bytes / seed.length)).slice(0, bytes);
 }
 
-function createRunnerBroker(transporterUrl, runId) {
+function createRunnerBroker(transporterUrl: string, runId: string): Broker {
   return new ServiceBroker({
     nodeID: `ap-federation-follow-${normalizeRunId(runId)}-${process.pid}`,
     logger: false,
@@ -58,11 +87,16 @@ function createRunnerBroker(transporterUrl, runId) {
   });
 }
 
-function createExternalHandoffLatch(broker, senderRef, remoteActorUri, timeoutMs) {
-  let resolvePromise;
-  let rejectPromise;
-  let timer;
-  const promise = new Promise((resolve, reject) => {
+function createExternalHandoffLatch(
+  broker: Broker,
+  senderRef: { value: string | null },
+  remoteActorUri: string,
+  timeoutMs: number
+) {
+  let resolvePromise: (value: HandoffEvent) => void;
+  let rejectPromise: (error: unknown) => void;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<HandoffEvent>((resolve, reject) => {
     resolvePromise = resolve;
     rejectPromise = reject;
   });
@@ -71,14 +105,14 @@ function createExternalHandoffLatch(broker, senderRef, remoteActorUri, timeoutMs
     name: `ap-federation-follow-evidence-${crypto.randomBytes(6).toString('hex')}`,
     events: {
       [REMOTE_DELIVERY_PLANNED_EVENT]: {
-        handler(ctx) {
+        handler(ctx: { params?: HandoffEvent } | undefined) {
           const activity = ctx?.params?.activity;
           if (!senderRef.value || normalizeEntityId(activity?.actor) !== senderRef.value || activity?.type !== 'Follow')
             return;
           const objectId = normalizeEntityId(activity?.object);
           if (objectId !== remoteActorUri) return;
           if (timer) clearTimeout(timer);
-          resolvePromise(ctx.params);
+          resolvePromise(ctx!.params!);
         }
       }
     }
@@ -98,7 +132,17 @@ function createExternalHandoffLatch(broker, senderRef, remoteActorUri, timeoutMs
   };
 }
 
-function extractExternalDeliveryTarget({ handoff, postResult, senderWebId, remoteActorUri }) {
+function extractExternalDeliveryTarget({
+  handoff,
+  postResult,
+  senderWebId,
+  remoteActorUri
+}: {
+  handoff: HandoffEvent | null | undefined;
+  postResult: ActivityLike;
+  senderWebId: unknown;
+  remoteActorUri: string;
+}) {
   const deliveryPlan = handoff?.deliveryPlan;
   if (!validateDeliveryPlanV1(deliveryPlan)) {
     throw new Error('external mode did not emit a valid authoritative ap.delivery-plan.v1');
@@ -123,7 +167,7 @@ function extractExternalDeliveryTarget({ handoff, postResult, senderWebId, remot
   if (!Array.isArray(deliveryPlan.remoteRecipients) || deliveryPlan.remoteRecipients.length !== 1) {
     throw new Error('external federation proof requires exactly one authoritative remote recipient');
   }
-  const target = deliveryPlan.remoteRecipients[0];
+  const target = deliveryPlan.remoteRecipients[0]!;
   if (target.actorUri !== remoteActorUri) {
     throw new Error('external Delivery Plan recipient does not match the requested remote actor');
   }
@@ -144,7 +188,7 @@ function extractExternalDeliveryTarget({ handoff, postResult, senderWebId, remot
   };
 }
 
-async function run({ remoteActorUri, mode, runId }) {
+async function run({ remoteActorUri, mode, runId }: { remoteActorUri: unknown; mode: string; runId: string }) {
   const normalizedRemoteActorUri = validateRemoteActorUri(remoteActorUri);
   if (!['native', 'external'].includes(mode)) throw new Error(`unsupported mode ${mode}`);
 
@@ -181,7 +225,7 @@ async function run({ remoteActorUri, mode, runId }) {
 
     if (mode === 'external') latch.arm();
 
-    const postPromise = broker.call(
+    const postPromise = broker.call<ActivityLike | null, Record<string, unknown>>(
       'activitypub.outbox.post',
       {
         collectionUri: sender.outbox,
@@ -250,9 +294,9 @@ async function run({ remoteActorUri, mode, runId }) {
 
 async function main(argv = process.argv.slice(2)) {
   if (argv.length !== 2) {
-    throw new Error('Usage: node scripts/activitypub-federation-follow-proof.js <native|external> <remoteActorUri>');
+    throw new Error('Usage: node scripts/activitypub-federation-follow-proof.ts <native|external> <remoteActorUri>');
   }
-  const [mode, remoteActorUri] = argv;
+  const [mode, remoteActorUri] = argv as [string, string];
   const runId = process.env.AP_FEDERATION_RUN_ID || `${Date.now()}-${mode}`;
   const result = await run({ mode, remoteActorUri, runId });
   process.stdout.write(`${JSON.stringify(result)}\n`);

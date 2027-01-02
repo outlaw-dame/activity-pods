@@ -25,7 +25,7 @@
  *   here implements the subset of DAG-CBOR strictly required for this
  *   shape, with hard rejections of anything outside it. Output is
  *   verified against the spec invariants in
- *   `scripts/proof-atproto-plc-builder.js`.
+ *   `scripts/proof-atproto-plc-builder.ts`.
  *
  * Spec references:
  *   - https://github.com/did-method-plc/did-method-plc

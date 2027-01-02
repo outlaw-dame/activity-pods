@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { buildResourceGuardrails } = require('./adsp-p2-horizontal-resource-guardrails');
+const { buildResourceGuardrails } = require('./adsp-p2-horizontal-resource-guardrails.ts');
 
 const CASE_PATTERN = /^(1|2|4)r-(10|100|200|1000)n-s([1-9][0-9]*)$/u;
 

@@ -12,6 +12,7 @@
  * POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS=300 cache lifetime of a public file's original bytes served by the pod
  * POD_MEDIA_PROMOTE_WAIT_MS=3000          longest a public post waits for its media to be promoted
  * POD_MEDIA_GIF_HOLD_MS=20000            longest a post waits for its GIFs' pipeline result (0: no wait)
+ * POD_MEDIA_REVIEW_HOLD_MS=5000          longest a new public post waits for its pictures to be looked at (0: no wait)
  */
 
 const DAY = 24 * 60 * 60;
@@ -28,6 +29,7 @@ export interface MediaPrivacySettings {
   promoteWaitMs: number;
   gifHoldMs: number;
   gifHoldPollMs: number;
+  reviewHoldMs: number;
 }
 
 const parsePositiveInt = (value: string | undefined, fallback: number): number => {
@@ -46,5 +48,6 @@ export const readMediaPrivacySettings = (env: NodeJS.ProcessEnv = process.env): 
   publicOriginalMaxCacheSeconds: Math.min(3600, parsePositiveInt(env.POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS, 300)),
   promoteWaitMs: parsePositiveInt(env.POD_MEDIA_PROMOTE_WAIT_MS, 3000),
   gifHoldMs: Math.min(120_000, parsePositiveInt(env.POD_MEDIA_GIF_HOLD_MS, 20_000)),
-  gifHoldPollMs: 250
+  gifHoldPollMs: 250,
+  reviewHoldMs: Math.min(60_000, parsePositiveInt(env.POD_MEDIA_REVIEW_HOLD_MS, 5000))
 });

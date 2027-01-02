@@ -147,9 +147,15 @@ export function hymtAnswer(answer: unknown): string | null {
   return choice?.finish_reason === 'stop' && typeof text === 'string' && text.trim() ? text.trim() : null;
 }
 
+/**
+ * Letters outside ASCII belong to an address after one of its separators (/猫, 例え.テスト). Right after an ASCII letter they
+ * are the next word of a language written without spaces.
+ */
+const ADDRESS = /https?:\/\/(?:[\x21-\x7e]|(?<=[/=_.\-]|[^\x00-\x7f])[\p{L}\p{N}\p{M}])+/giu;
+
 /** The web addresses in a text, without the punctuation of the sentence around them. */
 const addressesIn = (text: string): Set<string> =>
-  new Set((text.match(/https?:\/\/[\x21-\x7e]+/giu) ?? []).map(address => address.replace(/[.,;:!?)\]}'"]+$/u, '')));
+  new Set((text.match(ADDRESS) ?? []).map(address => address.replace(/[.,;:!?)\]}'"]+$/u, '')));
 
 /** Whether a translation has the addresses of its text and no others: a changed one would lead somewhere else. */
 export function keepsAddresses(text: string, translated: string): boolean {

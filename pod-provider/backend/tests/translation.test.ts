@@ -342,6 +342,9 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
 
   test('an address may stand in other punctuation', () => {
     expect(keepsAddresses('siehe https://a.example/x.', '(https://a.example/x)を見て!')).toBe(true);
+    expect(keepsAddresses('Go https://例え.テスト', 'Go https://別.テスト')).toBe(false);
+    expect(keepsAddresses('Go https://a.example/猫', 'Go https://a.example/犬')).toBe(false);
+    expect(keepsAddresses('Go https://a.example/猫!', '「https://a.example/猫」')).toBe(true);
     expect(keepsAddresses('https://a.example/xを見て', 'see https://a.example/x, https://a.example/x')).toBe(true);
   });
 

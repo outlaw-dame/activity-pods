@@ -22,6 +22,13 @@
  *        Returns local actors that currently follow the given remote actor.
  *        Used by the receiver side to compute its local partial digest.
  *
+ *   GET  /followed-actors
+ *          ?after={encoded}
+ *        → { origin: string, actors: string[], next: string|null }
+ *        Returns the remote actors that anyone here follows, without who follows them, a page at a time:
+ *        `next` is the `after` of the page that follows. 503 until the follow index has read every Pod.
+ *        Used by apps to keep followed people's posts longer.
+ *
  *   POST /unfollow
  *        Body: { localActorIdentifier: string; remoteActorUri: string }
  *        → 200 OK  { success: true }
@@ -90,6 +97,7 @@ interface InternalFollowersSyncApiParams {
   actorIdentifier?: unknown;
   domain?: unknown;
   remoteActorUri?: unknown;
+  after?: unknown;
   localActorIdentifier?: unknown;
 }
 /** The parts of a Moleculer Context the route hook, the actions and the methods use. */
@@ -216,6 +224,7 @@ export const InternalFollowersSyncApiService = {
         aliases: {
           'GET /partial-collection': 'internal-followers-sync-api.getPartialCollection',
           'GET /local-followers-of-remote': 'internal-followers-sync-api.getLocalFollowersOfRemote',
+          'GET /followed-actors': 'internal-followers-sync-api.getFollowedActors',
           'POST /unfollow': 'internal-followers-sync-api.unfollow',
           'GET /blocked-collection': 'internal-followers-sync-api.getBlockedCollection',
           'GET /blocked-followers-collection': 'internal-followers-sync-api.getBlockedFollowersCollection',
@@ -229,7 +238,7 @@ export const InternalFollowersSyncApiService = {
 
     this.logger.info(
       '[FollowersSyncApi] Internal routes registered under /api/internal/followers-sync: ' +
-        'partial-collection, local-followers-of-remote, unfollow, blocked-collection, blocked-followers-collection, blocks-collection, muted-collection, muted-followers-collection'
+        'partial-collection, local-followers-of-remote, followed-actors, unfollow, blocked-collection, blocked-followers-collection, blocks-collection, muted-collection, muted-followers-collection'
     );
   },
 
@@ -299,6 +308,32 @@ export const InternalFollowersSyncApiService = {
 
         ctx.meta.$statusCode = 200;
         return { followers: partialFollowers };
+      }
+    },
+
+    // =========================================================================
+    // GET /followed-actors?after={encoded}
+    // =========================================================================
+
+    getFollowedActors: {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
+        const after = String(ctx.params?.after ?? ctx.meta.queryString?.after ?? '').trim();
+        try {
+          const page = await ctx.call<ApObject>('local-follow-index.followedActors', after ? { after } : {});
+          ctx.meta.$statusCode = 200;
+          return page;
+        } catch (err) {
+          const code = (err as { code?: unknown }).code;
+          if (code === 400 || code === 422) {
+            ctx.meta.$statusCode = 400;
+            return { error: 'invalid_request', message: 'after must be an http(s) address' };
+          }
+          this.logger.warn('[FollowersSyncApi] getFollowedActors: follow index could not answer', {
+            error: (err as Error).message
+          });
+          ctx.meta.$statusCode = 503;
+          return { error: 'unavailable', message: 'The follow index cannot answer yet' };
+        }
       }
     },
 

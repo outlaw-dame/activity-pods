@@ -919,6 +919,8 @@ export default {
       fill_all_fields: 'Preencha todos os campos',
       login_unreachable: 'Não foi possível entrar agora. Verifique sua conexão e tente de novo.',
       login_invalid: 'Nome de usuário, e-mail ou senha inválidos.',
+      login_not_finished:
+        'Você entrou, mas não foi possível voltar ao aplicativo. Volte ao aplicativo e comece a entrar de novo.',
       enter_password_to_continue: 'Digite sua senha para continuar.',
       continue_as: 'Continuar como %{username}',
       or_other_account: 'ou use outra conta',

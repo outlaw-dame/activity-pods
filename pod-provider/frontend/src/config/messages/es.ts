@@ -925,6 +925,8 @@ export default {
       fill_all_fields: 'Rellena todos los campos',
       login_unreachable: 'No se puede iniciar sesión ahora mismo. Revisa tu conexión e inténtalo de nuevo.',
       login_invalid: 'El usuario, el correo o la contraseña no son correctos.',
+      login_not_finished:
+        'Has iniciado sesión, pero no hemos podido devolverte a la aplicación. Vuelve a la aplicación e inicia sesión de nuevo.',
       enter_password_to_continue: 'Escribe tu contraseña para continuar.',
       continue_as: 'Continuar como %{username}',
       or_other_account: 'o usa otra cuenta',

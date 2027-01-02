@@ -32,6 +32,12 @@ import { readPodSession } from '../utils/podSession';
 import { listIdentities, mainToken, sessionFor, startSession } from '../utils/identities';
 import type { Identity } from '../utils/identities';
 import { PodDisabledError, saysPodDisabled } from '../utils/podDisabled';
+import {
+  LoginNotFinishedError,
+  LoginUnavailableError,
+  loginFailureMessage,
+  saysWrongCredentials
+} from '../utils/loginFailure';
 import { moveInOpen, suggestedUsername } from '../utils/moveIn';
 import type { MovingAccount } from '../utils/moveIn';
 
@@ -67,7 +73,8 @@ async function finishInteraction(interactionId: string, token: string): Promise<
     body: JSON.stringify({ interactionId }),
     signal: AbortSignal.timeout(10000)
   });
-  if (!response.ok) throw new Error('Provider login could not be completed');
+  // Refused, for example, when another tab of this browser has started a newer sign-in since.
+  if (!response.ok) throw new LoginNotFinishedError();
   const { returnTo } = await response.json();
   const backend = new URL(CONFIG.BACKEND_URL);
   const resume = new URL(returnTo);
@@ -732,7 +739,9 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
           signal: AbortSignal.timeout(10000)
         });
         if (!response.ok) {
-          if (saysPodDisabled(await response.json().catch(() => null))) throw new PodDisabledError();
+          const answer = await response.json().catch(() => null);
+          if (saysPodDisabled(answer)) throw new PodDisabledError();
+          if (!saysWrongCredentials(response.status, answer)) throw new LoginUnavailableError();
           throw new Error('Provider login failed');
         }
         const { token } = await response.json();
@@ -750,12 +759,7 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
         navigate(redirectTargetResolved.url, { replace: true });
       }
     } catch (err) {
-      // fetch throws a TypeError when it gets no answer: then nothing is known about the password.
-      if (saysPodDisabled(err)) setPasswordError(translate('app.notification.pod_disabled'));
-      else
-        setPasswordError(
-          err instanceof TypeError ? translate('app.login.login_unreachable') : translate('app.login.login_invalid')
-        );
+      setPasswordError(translate(loginFailureMessage(err)));
     } finally {
       setLoading(false);
     }
@@ -814,7 +818,12 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget, appHost }: LogInFor
       const redirectTargetResolved = resolvePostLoginTarget(redirectTarget || '/network');
       window.location.href = redirectTargetResolved.url;
     } catch (err) {
-      notify((err as Error).message || translate('app.passkey.sign_in_failed'), { type: 'error' });
+      notify(
+        err instanceof LoginNotFinishedError
+          ? 'app.login.login_not_finished'
+          : (err as Error).message || translate('app.passkey.sign_in_failed'),
+        { type: 'error' }
+      );
     } finally {
       setPasskeyLoading(false);
     }

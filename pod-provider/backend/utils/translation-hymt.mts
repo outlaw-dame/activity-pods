@@ -99,7 +99,7 @@ export const HYMT_LANGUAGES = Object.entries(LANGUAGES).map(([code, name]) => ({
 }));
 
 /** A small model loses its way in a long text, and one that is cut is done by several requests at once. */
-const PART_CHARACTERS = 1_000;
+const PART_CHARACTERS = 400;
 
 /** The text in parts of at most PART_CHARACTERS, cut after a line, else a sentence, else a word. Joined they are the text. */
 export function partsOf(text: string): string[] {

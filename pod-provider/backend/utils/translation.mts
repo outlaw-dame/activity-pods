@@ -298,9 +298,9 @@ const RETRIED = new Set([429, 500, 503, 529]);
 const HYMT_SHARE = 0.65;
 /** Texts sent to Hy-MT3 at the same time: as many as its server works on. */
 const HYMT_AT_ONCE = 2;
-/** Characters under way at Hy-MT3, for everyone and for one account; it does some 90 a second, so more would be late. */
-const HYMT_CHARACTERS = 1_600;
-const HYMT_CHARACTERS_PER_ACCOUNT = 1_000;
+/** Characters under way at Hy-MT3, for everyone and for one account; it does 60 to 90 a second, so more would be late. */
+const HYMT_CHARACTERS = 1_200;
+const HYMT_CHARACTERS_PER_ACCOUNT = 800;
 /** After this many requests in a row that got nothing from Hy-MT3, it is left alone for a while. */
 const HYMT_STRIKES = 3;
 const HYMT_REST_MS = 60_000;

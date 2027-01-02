@@ -399,7 +399,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
       await new Promise(resolve => setTimeout(resolve, 20));
       return says(part);
     });
-    const text = 'wort '.repeat(100);
+    const text = 'wort '.repeat(70);
     const [mine, theirs] = await Promise.all([
       translate([text, text, text], { account: ALICE }),
       translate([text], { account: 'https://pod.example/bob' })
@@ -425,19 +425,19 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
 
   test('more than it can do in time goes to LibreTranslate, and it takes texts again afterwards', async () => {
     const { translate, stoodIn } = both(part => says(part));
-    const [long, short] = await translate(['wort '.repeat(201), 'kurz']);
+    const [long, short] = await translate(['wort '.repeat(161), 'kurz']);
     expect([long.by, short.by]).toEqual(['libretranslate', undefined]);
     expect(stoodIn).toEqual([[1, 'too much at once']]);
-    for (let times = 0; times < 4; times += 1) expect((await translate(['wort '.repeat(190)]))[0].by).toBeUndefined();
+    for (let times = 0; times < 4; times += 1) expect((await translate(['wort '.repeat(150)]))[0].by).toBeUndefined();
   });
 
   test('a long text is cut between lines, sentences or words, and comes back whole', async () => {
-    const texts = ['Ein Satz. '.repeat(150), `${'x'.repeat(990)}\n\nzwei drei vier`, '猫。'.repeat(700), '😀a'.repeat(500)];
+    const texts = ['Ein Satz. '.repeat(150), `${'x'.repeat(390)}\n\nzwei drei vier`, '猫。'.repeat(700), '😀a'.repeat(500)];
     for (const text of texts) {
       const parts = partsOf(text);
       expect(parts.length).toBeGreaterThan(1);
       expect(parts.join('')).toBe(text);
-      for (const part of parts) expect([part.length <= 1000, /^[\uDC00-\uDFFF]/u.test(part)]).toEqual([true, false]);
+      for (const part of parts) expect([part.length <= 400, /^[\uDC00-\uDFFF]/u.test(part)]).toEqual([true, false]);
     }
     expect(partsOf(texts[0]!)[0]).toMatch(/Satz\.$/u);
     expect(partsOf('kurz')).toEqual(['kurz']);

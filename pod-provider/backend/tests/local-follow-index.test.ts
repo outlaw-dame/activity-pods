@@ -189,4 +189,51 @@ describe('local-follow-index', () => {
       jest.useRealTimers();
     }
   });
+
+  describe('followedActors', () => {
+    const ask = (service: ServiceInstance, rows: string[], params: { after?: string; limit?: number } = {}) => {
+      const queries: string[] = [];
+      const call = async (action: string, params: { query: string }) => {
+        if (action === 'triplestore.query') queries.push(params.query);
+        return rows.map(value => ({ remote: { value } }));
+      };
+      const answer = LocalFollowIndexService.actions.followedActors.handler.call(service, {
+        params: { limit: 2, ...params },
+        call
+      });
+      return { answer, queries };
+    };
+
+    test('gives a page of followed actors and where the next begins', async () => {
+      const { service } = makeService();
+      service.ready = true;
+      const first = ask(service, ['https://a.example/1', DAVE]);
+      await expect(first.answer).resolves.toEqual({
+        origin: ORIGIN,
+        actors: ['https://a.example/1', DAVE],
+        next: DAVE
+      });
+      expect(first.queries[0]).not.toContain('FILTER');
+      const last = ask(service, ['https://z.example/1'], { after: DAVE });
+      await expect(last.answer).resolves.toEqual({ origin: ORIGIN, actors: ['https://z.example/1'], next: null });
+      expect(last.queries[0]).toContain(`FILTER(STR(?remote) > "${DAVE}")`);
+    });
+
+    test('an address cannot end the string it is put in', async () => {
+      const { service } = makeService();
+      service.ready = true;
+      const { answer, queries } = ask(service, [], { after: 'https://x.example/") } DELETE' });
+      await answer;
+      expect(queries[0]).toContain('> "https://x.example/\\") } DELETE")');
+      await expect(ask(service, [], { after: 'urn:x' }).answer).rejects.toMatchObject({ code: 400 });
+    });
+
+    test('does not answer while any Pod is unread, as a missing actor would look unfollowed', async () => {
+      const { service } = makeService();
+      await expect(ask(service, []).answer).rejects.toMatchObject({ code: 503 });
+      service.ready = true;
+      service.pending = [`${ORIGIN}/alice`];
+      await expect(ask(service, []).answer).rejects.toMatchObject({ code: 503 });
+    });
+  });
 });

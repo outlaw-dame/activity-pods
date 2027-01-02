@@ -27,6 +27,7 @@ const BUILT_MARKER = 'urn:apods:local-follow-index';
 const BUILT_PREDICATE = 'http://activitypods.org/ns/core#builtVersion';
 const BUILT_VERSION = '1';
 const REBUILD_CONCURRENCY = 4;
+const FOLLOWED_PAGE_MAX = 5_000;
 const RETRY_FIRST_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60_000;
 
@@ -148,6 +149,46 @@ const LocalFollowIndexService = {
           webId: 'system'
         });
         return (rows || []).map(row => row.actor?.value).filter((actor): actor is string => this.isLocal(actor));
+      }
+    },
+
+    /**
+     * The remote actors anyone here follows, in order of address, a page at a time: `after` is the last one of
+     * the page before. Who follows them is left out. Only answers once every Pod has been read, so that an actor
+     * missing from the list is one nobody here follows.
+     */
+    followedActors: {
+      params: {
+        after: { type: 'string', optional: true, max: 4096 },
+        limit: { type: 'number', integer: true, min: 1, max: FOLLOWED_PAGE_MAX, default: FOLLOWED_PAGE_MAX }
+      },
+      async handler(this: LocalFollowIndexThis, ctx: { params: { after?: string; limit: number }; call: Call }) {
+        if (!this.ready || this.pending?.length) {
+          throw new MoleculerError('The local follow index is still being built', 503, 'FOLLOW_INDEX_NOT_READY');
+        }
+        const { after, limit } = ctx.params;
+        if (after !== undefined && !isHttpUri(after)) throw new MoleculerError('Invalid after', 400, 'INVALID_AFTER');
+        const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
+          // The address goes in as a JSON string, whose escapes SPARQL strings share.
+          query: `
+            SELECT DISTINCT ?remote
+            WHERE {
+              ?remote <${PREDICATE}> ?actor .
+              ${after === undefined ? '' : `FILTER(STR(?remote) > ${JSON.stringify(after)})`}
+            }
+            ORDER BY STR(?remote)
+            LIMIT ${limit}
+          `,
+          accept: MIME_TYPES.JSON,
+          dataset: 'settings',
+          webId: 'system'
+        });
+        const actors = (rows || []).map(row => row.remote?.value).filter(isHttpUri);
+        return {
+          origin: this.settings.origin,
+          actors,
+          next: (rows || []).length === limit ? (actors.at(-1) ?? null) : null
+        };
       }
     },
 

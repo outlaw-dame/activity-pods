@@ -349,6 +349,9 @@ module.exports = {
   heartbeatInterval: fabric.heartbeatInterval,
   heartbeatTimeout: fabric.heartbeatTimeout,
   registry: fabric.registry,
+  // How often a starting service looks whether those it depends on are up. They start in about eight steps, one after
+  // another, and Moleculer looks once a second by default: most of a start was spent between two looks.
+  dependencyInterval: 50,
   metadata: { [CACHE_METADATA_KEY]: actionCacheKind },
   middlewares,
   errorHandler,

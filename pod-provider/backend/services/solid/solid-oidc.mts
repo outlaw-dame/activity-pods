@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import Redis from 'ioredis';
-import { delay } from '@semapps/ldp';
+import { waitForOtherServices } from '../../utils/wait-for-other-services.mts';
 import moleculerWeb from 'moleculer-web';
 import fetch from 'node-fetch';
 import type { Interaction } from 'oidc-provider';
@@ -244,7 +244,12 @@ export const SolidOidcService = {
 
       // The OIDC provider route must be added after all other routes, otherwise it gets overwritten
       // TODO find out why ! Probably due to the fact it is only a middleware (adding dummy aliases doesn't help)
-      await delay(10000);
+      // Other services add theirs as they start, so wait for those services and not for a fixed time: the Pod answers
+      // nobody until this service has started too.
+      const late = await waitForOtherServices(this.broker, 'solid-oidc');
+      if (late.length > 0) {
+        this.logger?.warn?.(`[SolidOidc] Adding the sign-in route before these services started: ${late.join(', ')}`);
+      }
 
       await this.broker.call('api.addRoute', {
         route: {

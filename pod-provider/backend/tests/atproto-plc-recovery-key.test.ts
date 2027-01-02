@@ -933,6 +933,25 @@ describe('leaving for another server', () => {
     expect(summary).toMatchObject({ checked: 1, left: 1, drifted: 0 });
     expect(provider.binding.status).toBe('deactivated');
     expect(repo.active).toBe(false);
+
+    // The repository was not reached when it was turned off: the next check says it again.
+    repo.active = true;
+    await provider.identity.redis.del('plc-identity:drift-lock');
+    await modules.Identity.methods.runDriftCheck.call(provider.identity);
+    expect(repo.active).toBe(false);
+  });
+
+  test('an app that only asks for the address costs no look at the directory or the repository', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    const repo = withRepo(provider);
+    const directory = jest.spyOn(provider.identity as never, 'readState' as never);
+    expect(await provider.asSidecar('accountStatus', { emailOnly: true })).toEqual({
+      email: EMAIL,
+      emailConfirmed: false
+    });
+    expect(directory).not.toHaveBeenCalled();
+    expect(repo.calls).toEqual([]);
   });
 
   test('a taken-down or arriving account is neither turned off nor on', async () => {

@@ -521,6 +521,10 @@ export class RepoWriter {
           if (replay) return replay;
         }
         this.assertNotImporting(did);
+        // The last word on whether an account still publishes here: whoever asks for a write may not know yet.
+        if (this.store.indexEntry(did)?.status === 'deactivated') {
+          throw repoError('The account is turned off here', 400, 'AccountDeactivated');
+        }
         const head = handle.storage.head();
         if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
         if (input.swapCommit !== undefined && input.swapCommit !== head.cid) {

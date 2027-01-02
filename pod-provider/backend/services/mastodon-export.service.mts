@@ -21,6 +21,8 @@ const { MoleculerError } = moleculer.Errors;
 const AP_PROTOCOL = 'ap';
 const PAGE_SIZE = 100;
 const CONCURRENCY = 6;
+/** Servers that do not answer must not hold up a page: after this, what is left of it goes to `unnamed`. */
+const PAGE_BUDGET_MS = 20_000;
 
 interface Actor {
   following?: unknown;
@@ -45,11 +47,31 @@ interface MastodonExportThis {
   addressOf(ctx: ExportContext, webId: string, subject: string): Promise<string | null>;
 }
 
-/** user@server as this actor's profile says it, or null where it says none that can be an address. */
+/** What `work` answers before `until`; null after that, or without starting when it has passed. */
+async function within<T>(until: number, work: () => Promise<T>): Promise<T | null> {
+  const left = until - Date.now();
+  if (left <= 0) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), left);
+  });
+  try {
+    return await Promise.race([work(), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The address a profile states for itself (FEP-2c59), for servers whose addresses name another domain than their
+ * profiles. Anyone can write anyone's address there, so it counts only once that address leads back to the profile.
+ */
+export function statedAddressOf(actor: Actor | null | undefined): string | null {
+  return typeof actor?.webfinger === 'string' ? (parseAccountHandle(actor.webfinger)?.acct ?? null) : null;
+}
+
+/** user@server by this actor's URL and name, or null where they make no address. */
 export function addressOfActor(actorUri: string, actor: Actor | null | undefined): string | null {
-  // FEP-2c59: the address itself, for servers whose addresses name another domain than their profiles.
-  const own = typeof actor?.webfinger === 'string' ? parseAccountHandle(actor.webfinger) : null;
-  if (own) return own.acct;
   if (typeof actor?.preferredUsername !== 'string') return null;
   return parseAccountHandle(`${actor.preferredUsername}@${new URL(actorUri).host}`)?.acct ?? null;
 }
@@ -83,6 +105,7 @@ export const MastodonExportService = {
         }
         await enforceUserRateLimit(ctx, 'mastodon_export', webId, this.logger as never);
         const { type, after = '' } = ctx.params;
+        const until = Date.now() + PAGE_BUDGET_MS;
 
         // One more than a page, to know whether another one follows.
         const found =
@@ -94,7 +117,7 @@ export const MastodonExportService = {
         if (type === 'domain_blocks') return { rows: subjects, unnamed: [], next };
 
         const addresses = await mapWithConcurrency(subjects, CONCURRENCY, subject =>
-          this.addressOf(ctx, webId, subject)
+          within(until, () => this.addressOf(ctx, webId, subject))
         );
         return {
           rows: addresses.filter((address): address is string => typeof address === 'string'),
@@ -117,8 +140,10 @@ export const MastodonExportService = {
       );
       const collection = idOf(actor?.following);
       if (!collection) return [];
-      // The cursor is one of the URLs this answered before; anything else starts from the beginning.
-      const from = normalizeHttpIri(after, { allowHttp: true }) ?? '';
+      // The cursor is one of the URLs this answered before.
+      if (after && !/^https?:\/\/[^\s<>"\\{}|^`]+$/.test(after)) {
+        throw new MoleculerError('Unknown place in the list', 400, 'INVALID_CURSOR');
+      }
       const rows = await ctx.call<{ item?: { value?: string } }[]>('triplestore.query', {
         query: sanitizeSparqlQuery`
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
@@ -126,7 +151,7 @@ export const MastodonExportService = {
           WHERE {
             <${collection}> as:items ?item .
             FILTER(STRSTARTS(STR(?item), "http"))
-            FILTER(STR(?item) > ${JSON.stringify(from)})
+            FILTER(STR(?item) > ${JSON.stringify(after)})
           }
           ORDER BY STR(?item)
           LIMIT ${PAGE_SIZE + 1}
@@ -164,7 +189,13 @@ export const MastodonExportService = {
           identifier: actorUri,
           signAs: webId
         });
-        return addressOfActor(actorUri, actor);
+        const plain = addressOfActor(actorUri, actor);
+        const stated = statedAddressOf(actor);
+        if (!stated || stated === plain) return plain;
+        const named = await ctx
+          .call<{ actorUri: string }>('fediverse-move.resolveActor', { identifier: stated, signAs: webId })
+          .catch(() => null);
+        return named?.actorUri === actorUri ? stated : plain;
       } catch {
         return null;
       }

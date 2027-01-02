@@ -429,7 +429,8 @@ describe('sequencer', () => {
       // A caller that answers sequencerAppend.
       caller: {
         call: async (action: string, params: Record<string, unknown>, opts?: { nodeID?: string }) => (
-          calls.push([action, opts!.nodeID]), { seqs: [7] }
+          calls.push([action, opts!.nodeID]),
+          { seqs: [7] }
         )
       } as unknown as RepoCaller,
       shardId: '0'
@@ -524,6 +525,13 @@ describe('drainer and lifecycle', () => {
       status: 'deactivated',
       rev: c2.commit.rev
     });
+    // Whoever asks may not know yet: the repository itself takes no more writes.
+    await expect(
+      ctx.writer.applyWrites({
+        did,
+        writes: [{ action: 'create', collection: POST, rkey: 'late', value: { $type: POST, text: 'late' } }]
+      } as never)
+    ).rejects.toMatchObject({ type: 'AccountDeactivated' });
     await ctx.writer.setAccountStatus({ did, active: true });
     await expect(ctx.writer.setAccountStatus({ did, active: false, status: 'deleted' })).rejects.toMatchObject({
       type: 'InvalidRequest'

@@ -195,6 +195,12 @@ interface IdentityServiceThis {
     binding: Binding & { atprotoDid: string }
   ): Promise<string | null>;
   repoCall<T>(action: string, params: { did: string } & Record<string, unknown>): Promise<T | null>;
+  didNamesThisServer(
+    ctx: Pick<IdentityContext, 'call'>,
+    canonicalAccountId: string,
+    binding: Binding & { atprotoDid: string }
+  ): Promise<boolean>;
+  changingState(did: string, change: () => Promise<void>): Promise<void>;
   turnOff(ctx: Pick<IdentityContext, 'call'>, binding: Binding & { atprotoDid: string }): Promise<void>;
   consumeOperationToken(canonicalAccountId: string, did: string, token: unknown): Promise<void>;
   tokenKey(canonicalAccountId: string): string;
@@ -703,7 +709,9 @@ export const AtprotoPlcIdentityService = {
     accountStatus: {
       params: {
         canonicalAccountId: { type: 'string', min: 1, max: 2048 },
-        did: { type: 'string', min: 1, max: 2048 }
+        did: { type: 'string', min: 1, max: 2048 },
+        // getSession: apps ask for it often, so it reads nothing but the address.
+        emailOnly: { type: 'boolean', optional: true }
       },
       async handler(this: IdentityServiceThis, ctx: IdentityContext) {
         const canonicalAccountId = ctx.params.canonicalAccountId as string;
@@ -712,13 +720,7 @@ export const AtprotoPlcIdentityService = {
         const account = await ctx.call<{ email?: string } | null>('auth.account.findByWebId', {
           webId: canonicalAccountId
         });
-        const [{ to }, validDid, repo] = await Promise.all([
-          mailboxOf(ctx, canonicalAccountId, account),
-          did.startsWith('did:plc:')
-            ? this.endpointNamedHere(ctx, canonicalAccountId, binding).then(Boolean, () => false)
-            : Promise.resolve(binding.status === 'active'),
-          this.repoCall<Record<string, unknown>>('getImportState', { did })
-        ]);
+        const { to } = await mailboxOf(ctx, canonicalAccountId, account);
         // The address may be that of the sign-in this Pod opens with (utils/login-of-identity.mts).
         const owner =
           to && !account?.email ? await loginOf(ctx, canonicalAccountId).catch(() => null) : canonicalAccountId;
@@ -727,8 +729,16 @@ export const AtprotoPlcIdentityService = {
               .call('email-verification-api.provenAddress', { webId: owner ?? canonicalAccountId })
               .catch(() => null)
           : null;
+        const address = to ? { email: to, emailConfirmed: proven === to } : {};
+        if (ctx.params.emailOnly) return address;
+        const [validDid, repo] = await Promise.all([
+          did.startsWith('did:plc:')
+            ? this.didNamesThisServer(ctx, canonicalAccountId, binding)
+            : Promise.resolve(binding.status === 'active'),
+          this.repoCall<Record<string, unknown>>('getImportState', { did })
+        ]);
         return {
-          ...(to ? { email: to, emailConfirmed: proven === to } : {}),
+          ...address,
           validDid,
           repoCommit: repo?.repoCommit ?? null,
           repoRev: repo?.repoRev ?? null,
@@ -753,8 +763,13 @@ export const AtprotoPlcIdentityService = {
         const canonicalAccountId = ctx.params.canonicalAccountId as string;
         const did = ctx.params.did as string;
         await enforceUserRateLimit(ctx, 'atproto_account_state', canonicalAccountId, this.logger);
-        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: false });
-        await this.turnOff(ctx, binding);
+        // A did:web account is not turned off: nothing here could check it before it comes back.
+        await this.changingState(did, async () =>
+          this.turnOff(
+            ctx,
+            await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: true, turnedOff: true })
+          )
+        );
         return { did, active: false };
       }
     },
@@ -772,27 +787,29 @@ export const AtprotoPlcIdentityService = {
         const canonicalAccountId = ctx.params.canonicalAccountId as string;
         const did = ctx.params.did as string;
         await enforceUserRateLimit(ctx, 'atproto_account_state', canonicalAccountId, this.logger);
-        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, {
-          hostedPlc: true,
-          turnedOff: true
-        });
-        if (!(await this.endpointNamedHere(ctx, canonicalAccountId, binding))) {
-          throw new MoleculerError(
-            'The identity of this account names another server: the account is active there',
-            400,
-            'InvalidRequest'
-          );
-        }
-        const head = await this.repoCall<{ cid?: string; rev?: string }>('activateRepo', {
-          did,
-          ...(binding.atprotoHandle ? { handle: binding.atprotoHandle } : {})
-        });
-        // One write: the account is active only together with the repository head it was activated at.
-        await ctx.call('identitybindings.upsert', {
-          canonicalAccountId,
-          webId: canonicalAccountId,
-          status: 'active',
-          ...(head?.cid && head.rev ? { repoInitialized: true, repoRootCid: head.cid, repoRev: head.rev } : {})
+        await this.changingState(did, async () => {
+          const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, {
+            hostedPlc: true,
+            turnedOff: true
+          });
+          if (!(await this.endpointNamedHere(ctx, canonicalAccountId, binding))) {
+            throw new MoleculerError(
+              'The identity of this account names another server: the account is active there',
+              400,
+              'InvalidRequest'
+            );
+          }
+          const head = await this.repoCall<{ cid?: string; rev?: string }>('activateRepo', {
+            did,
+            ...(binding.atprotoHandle ? { handle: binding.atprotoHandle } : {})
+          });
+          // One write: the account is active only together with the repository head it was activated at.
+          await ctx.call('identitybindings.upsert', {
+            canonicalAccountId,
+            webId: canonicalAccountId,
+            status: 'active',
+            ...(head?.cid && head.rev ? { repoInitialized: true, repoRootCid: head.cid, repoRev: head.rev } : {})
+          });
         });
         return { did, active: true };
       }
@@ -983,6 +1000,35 @@ export const AtprotoPlcIdentityService = {
         : null;
     },
 
+    /** checkAccountStatus's validDid. The directory is read at most once a minute per account; unreadable is no. */
+    async didNamesThisServer(
+      this: IdentityServiceThis,
+      ctx: Pick<IdentityContext, 'call'>,
+      canonicalAccountId: string,
+      binding: Binding & { atprotoDid: string }
+    ) {
+      const key = `${this.settings.keyPrefix}valid-did:${binding.atprotoDid}`;
+      const known = await this.redis?.get(key);
+      if (known) return known === 'yes';
+      const valid = await this.endpointNamedHere(ctx, canonicalAccountId, binding).then(Boolean, () => false);
+      await this.redis?.set(key, valid ? 'yes' : 'no', 'PX', 60_000);
+      return valid;
+    },
+
+    /** One change of an account's state at a time: turning it on and off at once could leave its two halves apart. */
+    async changingState(this: IdentityServiceThis, did: string, change: () => Promise<void>) {
+      if (!this.redis) return change();
+      const key = `${this.settings.keyPrefix}state-lock:${did}`;
+      if ((await this.redis.set(key, '1', 'PX', 2 * 60_000, 'NX')) !== 'OK') {
+        throw new MoleculerError('The account is being changed; try again', 409, 'ATPROTO_STATE_CHANGING');
+      }
+      try {
+        await change();
+      } finally {
+        await this.redis.del(key);
+      }
+    },
+
     /** A call to the account's repository shard; null where the account has no repository or this server keeps none. */
     async repoCall<T>(this: IdentityServiceThis, action: string, params: { did: string } & Record<string, unknown>) {
       const broker = this.broker as unknown as RouterBroker;
@@ -1016,7 +1062,9 @@ export const AtprotoPlcIdentityService = {
       if (repo?.active) {
         await this.repoCall('setAccountStatus', { did, active: false, status: TURNED_OFF_STATUS });
       }
-      this.logger.info(`[atproto-plc-identity] ${did} is turned off here`);
+      if (binding.status !== TURNED_OFF_STATUS || repo?.active) {
+        this.logger.info(`[atproto-plc-identity] ${did} is turned off here`);
+      }
     },
 
     async providerKeys(this: IdentityServiceThis, ctx: Pick<IdentityContext, 'call'>, canonicalAccountId: string) {
@@ -1450,6 +1498,14 @@ export const AtprotoPlcIdentityService = {
         for (const binding of page.items || []) {
           if (summary.checked + summary.skipped >= this.settings.driftCheckMaxDids) break;
           const did = binding.atprotoDid;
+          // Turned off, but perhaps its repository was not reached then: say it again until both agree.
+          if (did && binding.status === TURNED_OFF_STATUS && binding.atprotoSource !== 'external') {
+            await this.changingState(did, () =>
+              this.turnOff(this.broker, binding as Binding & { atprotoDid: string })
+            ).catch((error: Error) =>
+              this.logger.warn(`[atproto-plc-identity] ${did} could not be turned off fully: ${error.message}`)
+            );
+          }
           if (
             !did ||
             !did.startsWith('did:plc:') ||
@@ -1484,7 +1540,9 @@ export const AtprotoPlcIdentityService = {
           const codes = new Set(drift.map(item => item.code));
           if (codes.has('pds-endpoint-mismatch') && codes.has('commit-key-mismatch')) {
             try {
-              await this.turnOff(this.broker, binding as Binding & { atprotoDid: string });
+              await this.changingState(did, () =>
+                this.turnOff(this.broker, binding as Binding & { atprotoDid: string })
+              );
               await this.redis.del(this.driftKey(did));
               summary.left += 1;
               continue;

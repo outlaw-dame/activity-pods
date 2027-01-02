@@ -11,11 +11,13 @@ function createHarness({
   following = [],
   settings = {},
   actors = {},
+  handles = {},
   rateLimited = false
 }: {
   following?: string[];
   settings?: Record<string, Record<string, unknown>[]>;
   actors?: Record<string, Record<string, unknown>>;
+  handles?: Record<string, string>;
   rateLimited?: boolean;
 } = {}) {
   const queries: string[] = [];
@@ -39,6 +41,7 @@ function createHarness({
       case 'user-settings-api.list':
         return { data: settings[params.container] ?? [] };
       case 'fediverse-move.resolveActor': {
+        if (handles[params.identifier]) return { actorUri: handles[params.identifier], actor: {} };
         const actor = actors[params.identifier];
         if (!actor) throw new Error('unreachable');
         return { actorUri: params.identifier, actor };
@@ -76,8 +79,25 @@ describe('mastodon-export', () => {
 
   test('a cursor that is no URL reaches no query', async () => {
     const { page, queries } = createHarness();
-    await page('following', '") } DROP ALL #');
-    expect(queries[0]).toContain('STR(?item) > ""');
+    for (const after of ['") } DROP ALL #', 'https://a.example/"x', 'nowhere']) {
+      await expect(page('following', after)).rejects.toMatchObject({ code: 400 });
+    }
+    expect(queries).toEqual([]);
+  });
+
+  test('believes an address a profile states only when it leads back to the profile', async () => {
+    const ana = 'https://social.example.com/users/ana';
+    const liar = 'https://bad.example/users/liar';
+    const friend = 'https://good.example/users/friend';
+    const { page } = createHarness({
+      following: [ana, liar],
+      actors: {
+        [ana]: { preferredUsername: 'ana', webfinger: 'ana@example.com' },
+        [liar]: { preferredUsername: 'liar', webfinger: 'friend@good.example' }
+      },
+      handles: { 'ana@example.com': ana, 'friend@good.example': friend }
+    });
+    expect((await page('following')).rows.sort()).toEqual(['ana@example.com', 'liar@bad.example']);
   });
 
   test('blocked and muted accounts of the fediverse only, and blocked domains', async () => {
@@ -108,12 +128,6 @@ describe('mastodon-export', () => {
 });
 
 describe('addressOfActor', () => {
-  test('takes the address a server states over the one its URL suggests', () => {
-    const uri = 'https://social.example.com/users/ana';
-    expect(addressOfActor(uri, { preferredUsername: 'ana' })).toBe('ana@social.example.com');
-    expect(addressOfActor(uri, { preferredUsername: 'ana', webfinger: 'ana@example.com' })).toBe('ana@example.com');
-  });
-
   test('never lets a name break out of its column', () => {
     for (const preferredUsername of ['=cmd|x', 'a,b', 'a\nb', '', undefined]) {
       expect(addressOfActor('https://x.example/u/1', { preferredUsername })).toBeNull();

@@ -32,6 +32,7 @@ const native = requireWithStubs(path.join(backend, 'services/utils/atproto-sai-n
 
 const grantStubs = {
   '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
+  '../utils/sai-pod-dataset.mts': { inPodOf: (podOwner, parentCtx) => ({ parentCtx, meta: { dataset: new URL(podOwner).pathname.split('/')[1] } }) },
   '../utils/atproto-sai-native-fence.mts': native,
   '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: undefined }
 };
@@ -43,6 +44,7 @@ function loadGrantService(serviceName) {
 const authorizationStubs = {
   '../utils/sai-v23-policy.mts': require('../services/utils/sai-v23-policy.mts'),
   '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
+  '../utils/sai-pod-dataset.mts': { inPodOf: (podOwner, parentCtx) => ({ parentCtx, meta: { dataset: new URL(podOwner).pathname.split('/')[1] } }) },
   '../utils/atproto-sai-native-fence.mts': native,
   '../utils/sai-native-records.mts': require('../services/utils/sai-native-records.mts'),
   '../utils/collective-special-rights.mts': { isGroupRight: () => false },

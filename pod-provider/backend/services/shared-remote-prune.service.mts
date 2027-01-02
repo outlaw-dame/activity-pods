@@ -5,8 +5,8 @@
  * Once a day, a thread (posts sharing an as:context or as:conversation, or a post on its own) is removed from the
  * shared dataset when every post in it was last opened more than POD_SHARED_REMOTE_PRUNE_DAYS ago (90 by default) and
  * none of them was liked, boosted, reacted to, pinned, bookmarked, replied to or quoted by a local user (the marks the
- * shared-remote-store middleware writes). That is GoToSocial's and Akkoma's rule with the 90 days Akkoma and Mastodon
- * use. Nothing in a Pod changes: each Pod keeps its stub, so a pruned post is fetched again from its origin when
+ * shared-remote-store middleware writes), or answers a post of a local user. That is GoToSocial's and Akkoma's rule with
+ * the 90 days Akkoma and Mastodon use. Nothing in a Pod changes: each Pod keeps its stub, so a pruned post is fetched again from its origin when
  * someone opens it, and a post that has gone from its origin stays a link.
  *
  * Off switches: POD_SHARED_REMOTE_PRUNE=false, or POD_SHARED_REMOTE_STORE=false (no shared store, nothing to prune).
@@ -25,23 +25,28 @@ import {
   isEnabled as isSharedStoreEnabled
 } from '../middlewares/shared-remote-store.mts';
 
+// config/config.js is still CommonJS.
+const CONFIG = require('../config/config.js') as { BASE_URL?: string };
+
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const POST_TYPES = ['Note', 'Article', 'Page', 'Question', 'Image', 'Video', 'Audio', 'Event'].map(t => `<${AS}${t}>`);
 const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FIRST_RUN_MS = 15 * 60 * 1000;
 const IRI_BODY = /^https?:\/\/[^\s<>"{}|\\^`]+$/u;
-/** Posts removed per pass; the next day's pass takes the rest. */
+/** Posts removed per pass. A day's run makes passes until nothing is left to remove, up to the most below. */
 const DEFAULT_LIMIT = 2000;
+const MAX_PASSES = 25;
 
 type JsonRecord = Record<string, unknown>;
-const isRecord = (value: unknown): value is JsonRecord => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isRecord = (value: unknown): value is JsonRecord =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 type Row = Record<string, { value?: string } | undefined>;
 interface Ctx {
   params: { days?: number; limit?: number };
 }
 interface PruneServiceThis {
-  settings: { enabled: boolean; days: number };
+  settings: { enabled: boolean; days: number; baseUrl?: string };
   timers: ReturnType<typeof setTimeout>[];
   logger: { info: (...a: unknown[]) => void; warn: (...a: unknown[]) => void };
   broker: {
@@ -69,25 +74,36 @@ export const backfillQuery = (now: Date): string => `
     FILTER NOT EXISTS { GRAPH <${META_GRAPH}> { ?post <${LAST_OPENED}> ?any } }
   }`;
 
+/**
+ * What a post's thread is called: its context or conversation where that is a web address, else the post itself. Some
+ * servers give a tag: or a plain text, which can't be looked up the same way; taken as a thread's name, such posts
+ * would be picked every day and never removed, and with enough of them nothing else would be picked.
+ */
+const threadOf = (post: string, context: string, conversation: string): string => {
+  const isAddress = (v: string) => `(BOUND(${v}) && isIRI(${v}) && REGEX(STR(${v}), "^https?://"))`;
+  return `IF(${isAddress(context)}, ${context}, IF(${isAddress(conversation)}, ${conversation}, ${post}))`;
+};
+
 /** The posts of every thread whose posts were all last opened before the cutoff and none of which a local user touched. */
-export const candidatesQuery = (cutoff: Date, limit: number): string => `
+export const candidatesQuery = (cutoff: Date, limit: number, baseUrl?: string): string => `
   SELECT DISTINCT ?post ?thread WHERE {
     {
       SELECT ?thread WHERE {
         VALUES ?type { ${POST_TYPES.join(' ')} }
         GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> ?p }
         GRAPH ?g { ?p a ?type . OPTIONAL { ?p <${AS}context> ?c } OPTIONAL { ?p <${AS}conversation> ?cv } }
-        BIND(COALESCE(?c, ?cv, ?p) AS ?thread)
+        BIND(${threadOf('?p', '?c', '?cv')} AS ?thread)
+        ${baseUrl ? `OPTIONAL { GRAPH ?g { ?p <${AS}inReplyTo> ?answered } FILTER(STRSTARTS(STR(?answered), ${JSON.stringify(`${baseUrl.replace(/\/+$/, '')}/`)})) }` : ''}
         OPTIONAL { GRAPH <${META_GRAPH}> { ?p <${LAST_OPENED}> ?opened } }
         OPTIONAL { GRAPH <${META_GRAPH}> { ?p <${KEPT}> ?kept } }
       }
       GROUP BY ?thread
-      HAVING (COUNT(?kept) = 0 && SUM(IF(BOUND(?opened), 0, 1)) = 0 && MAX(?opened) < "${cutoff.toISOString()}"^^<${XSD_DATETIME}>)
+      HAVING (COUNT(?kept) = 0 && ${baseUrl ? 'COUNT(?answered) = 0 && ' : ''} SUM(IF(BOUND(?opened), 0, 1)) = 0 && MAX(?opened) < "${cutoff.toISOString()}"^^<${XSD_DATETIME}>)
     }
     VALUES ?type2 { ${POST_TYPES.join(' ')} }
     GRAPH <${META_GRAPH}> { ?g2 <${BODY_OF}> ?post }
     GRAPH ?g2 { ?post a ?type2 . OPTIONAL { ?post <${AS}context> ?c2 } OPTIONAL { ?post <${AS}conversation> ?cv2 } }
-    FILTER(COALESCE(?c2, ?cv2, ?post) = ?thread)
+    FILTER(${threadOf('?post', '?c2', '?cv2')} = ?thread)
   }
   LIMIT ${limit}`;
 
@@ -120,7 +136,8 @@ const SharedRemotePruneService = {
   name: 'shared-remote-prune',
   settings: {
     enabled: isEnabled(),
-    days: pruneDays()
+    days: pruneDays(),
+    baseUrl: CONFIG.BASE_URL
   },
 
   created(this: PruneServiceThis) {
@@ -132,10 +149,18 @@ const SharedRemotePruneService = {
       this.logger.info('[shared-remote-prune] Off');
       return;
     }
-    const run = () =>
-      this.runPrune(this.settings.days, DEFAULT_LIMIT).catch(error =>
-        this.logger.warn('[shared-remote-prune] Pass failed', (error as Error).message)
-      );
+    const run = async () => {
+      try {
+        for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+          // eslint-disable-next-line no-await-in-loop -- one pass after another
+          const { posts } = await this.runPrune(this.settings.days, DEFAULT_LIMIT);
+          // Less than a full pass: nothing is left, or what is left was opened meanwhile.
+          if (posts < DEFAULT_LIMIT) break;
+        }
+      } catch (error) {
+        this.logger.warn('[shared-remote-prune] Pass failed', (error as Error).message);
+      }
+    };
     const first = setTimeout(run, FIRST_RUN_MS);
     const daily = setInterval(run, DAY_MS);
     first.unref?.();
@@ -170,12 +195,14 @@ const SharedRemotePruneService = {
           dataset: SHARED_DATASET,
           ...(accept ? { accept } : {})
         });
-      const exists = await this.broker.call('triplestore.dataset.exist', { dataset: SHARED_DATASET }).catch(() => false);
+      const exists = await this.broker
+        .call('triplestore.dataset.exist', { dataset: SHARED_DATASET })
+        .catch(() => false);
       if (!exists) return { posts: 0 };
       const now = new Date();
       await call(backfillQuery(now));
       const cutoff = new Date(now.getTime() - days * DAY_MS);
-      const rows = await call(candidatesQuery(cutoff, limit), MIME_TYPES.JSON);
+      const rows = await call(candidatesQuery(cutoff, limit, this.settings?.baseUrl), MIME_TYPES.JSON);
       const posts: string[] = [];
       for (const row of Array.isArray(rows) ? (rows as Row[]) : []) {
         const post = row.post?.value;
@@ -197,7 +224,8 @@ const SharedRemotePruneService = {
         }
       }
       forgetPruned(defaultState, posts);
-      if (posts.length > 0) this.logger.info(`[shared-remote-prune] Removed ${posts.length} posts untouched for ${days} days`);
+      if (posts.length > 0)
+        this.logger.info(`[shared-remote-prune] Removed ${posts.length} posts untouched for ${days} days`);
       return { posts: posts.length };
     }
   }

@@ -22,12 +22,18 @@
  *        Returns local actors that currently follow the given remote actor.
  *        Used by the receiver side to compute its local partial digest.
  *
+ *   POST /deleted-post
  *   GET  /followed-actors
  *          ?after={encoded}
  *        → { origin: string, actors: string[], next: string|null }
  *        Returns the remote actors that anyone here follows, without who follows them, a page at a time:
  *        `next` is the `after` of the page that follows. 503 until the follow index has read every Pod.
  *        Used by apps to keep followed people's posts longer.
+ *
+ *   POST /deleted-post
+ *        Body: { actor: string; object: string }
+ *        → 200 OK  { ok: true }
+ *        Removes the shared copy of a post its own server deleted, when that Delete had no recipient here.
  *
  *   POST /unfollow
  *        Body: { localActorIdentifier: string; remoteActorUri: string }
@@ -72,6 +78,7 @@ import moleculerWeb from 'moleculer-web';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { defaultState, deleteSharedOnDelete } from '../middlewares/shared-remote-store.mts';
 import { isOnThisProvider, providerBaseUrl } from '../lib/local-account.mts';
 import { isActorOwnCollection } from '../utils/actor-list-collection-uri.mts';
 
@@ -226,6 +233,7 @@ export const InternalFollowersSyncApiService = {
           'GET /local-followers-of-remote': 'internal-followers-sync-api.getLocalFollowersOfRemote',
           'GET /followed-actors': 'internal-followers-sync-api.getFollowedActors',
           'POST /unfollow': 'internal-followers-sync-api.unfollow',
+          'POST /deleted-post': 'internal-followers-sync-api.deletedPost',
           'GET /blocked-collection': 'internal-followers-sync-api.getBlockedCollection',
           'GET /blocked-followers-collection': 'internal-followers-sync-api.getBlockedFollowersCollection',
           'GET /blocks-collection': 'internal-followers-sync-api.getBlocksCollection',
@@ -238,7 +246,7 @@ export const InternalFollowersSyncApiService = {
 
     this.logger.info(
       '[FollowersSyncApi] Internal routes registered under /api/internal/followers-sync: ' +
-        'partial-collection, local-followers-of-remote, followed-actors, unfollow, blocked-collection, blocked-followers-collection, blocks-collection, muted-collection, muted-followers-collection'
+        'partial-collection, local-followers-of-remote, followed-actors, unfollow, deleted-post, blocked-collection, blocked-followers-collection, blocks-collection, muted-collection, muted-followers-collection'
     );
   },
 
@@ -333,6 +341,35 @@ export const InternalFollowersSyncApiService = {
           });
           ctx.meta.$statusCode = 503;
           return { error: 'unavailable', message: 'The follow index cannot answer yet' };
+        }
+      }
+    },
+
+    // =========================================================================
+    // POST /deleted-post  { actor, object }
+    // =========================================================================
+
+    /**
+     * A Delete that reached the sidecar for nobody in particular, as from a relay: no inbox here gets it, but the shared
+     * copy of the post must go all the same. The sidecar has checked who sent it; only the author's own server counts.
+     */
+    deletedPost: {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
+        const { actor, object } = ctx.params ?? {};
+        if (![actor, object].every(uri => typeof uri === 'string' && /^https?:\/\//u.test(uri) && uri.length <= 2048)) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'actor and object must be http(s) addresses' };
+        }
+        try {
+          await deleteSharedOnDelete(ctx as never, defaultState, { type: 'Delete', actor, object }, providerBaseUrl());
+          ctx.meta.$statusCode = 200;
+          return { ok: true };
+        } catch (err) {
+          this.logger.warn('[FollowersSyncApi] deletedPost: the shared copy was not removed', {
+            error: (err as Error).message
+          });
+          ctx.meta.$statusCode = 503;
+          return { error: 'unavailable', message: 'The shared copy could not be removed' };
         }
       }
     },

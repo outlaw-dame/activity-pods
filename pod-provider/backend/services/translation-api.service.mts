@@ -321,9 +321,11 @@ export const TranslationApiService = {
       const made = (results as TranslatedText[]).filter((_result, index) => !asIs(texts[index] as string));
       const stoodIn = made.length > 0 && made.every(({ by }) => by && by === made[0]!.by) ? made[0]!.by : null;
       const service = stoodIn ?? settings.service;
-      const translations = (results as TranslatedText[]).map(({ by, passing: _passing, ...result }) =>
-        by && by !== service ? { ...result, service: serviceInfo(by) } : result
-      );
+      const translations = (results as TranslatedText[]).map(({ text, source: from, by }) => ({
+        text,
+        source: from,
+        ...(by && by !== service ? { service: serviceInfo(by) } : {})
+      }));
       return { service: serviceInfo(service), target: canonicalTag(target) ?? target, translations };
     }
   },

@@ -38,6 +38,7 @@
  *   moderation_list_read   300 / user / hour   (read a moderation list elsewhere, when not cached)
  *   translation            600 / user / hour   (translate texts; characters have their own daily limits)
  *   captions_make           40 / user / hour   (have captions made for a video or sound)
+ *   alt_text_write         120 / user / hour   (have the alt text of a picture or video written)
  *   stories_post            60 / user / hour   (post a story)
  *   report_create           30 / user / hour   (report a post or an account)
  *
@@ -127,6 +128,8 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   translation: { windowSec: 3_600, max: 600 }, // 600 translation requests / user / hour
   // Captions (services/app-captions-api.service.mts): each request runs a speech model.
   captions_make: { windowSec: 3_600, max: 40 }, // 40 files / user / hour
+  // Alt text (services/app-alt-text-api.service.mts): each request runs a model that sees pictures.
+  alt_text_write: { windowSec: 3_600, max: 120 }, // 120 pictures or videos / user / hour
   // Stories (services/stories.service.mts): each goes to two networks, and a video is converted first.
   stories_post: { windowSec: 3_600, max: 60 }, // 60 stories / user / hour
   // Reports (lib/moderation-reports.mts): each is a case for the moderators, and may go to another server.

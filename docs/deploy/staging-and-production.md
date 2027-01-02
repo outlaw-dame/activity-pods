@@ -197,6 +197,23 @@ stored HTML, SVG or XML file is answered with `Content-Security-Policy: sandbox`
 `/oauth` pages and any response with its own policy excepted), so a file someone uploads to a Pod can neither run
 script nor read the app's sign-in.
 
+### Alt text
+
+An author can have a first version of a picture's or a video's alt text written at `/api/alt-text`, and checks it. An app
+asks only when they tap for it, and sends small JPEG copies. They are passed to one model, which you choose, and are never
+stored or logged. It is off until `ALT_TEXT_SERVICE` is set:
+
+| `ALT_TEXT_SERVICE` | Also set | Where the pictures go |
+| --- | --- | --- |
+| `own` | `ALT_TEXT_URL` and `ALT_TEXT_API_KEY` (16 characters or more) | Your own server: [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-2B) 2B (Apache 2.0), from `alt-text-sidecar` in mastopod-federation-architecture. A picture takes some 10 seconds on four processors |
+| `cloudflare` | `ALT_TEXT_API_KEY`, a token for Workers AI, and `ALT_TEXT_CLOUDFLARE_ACCOUNT_ID` | Cloudflare, with Gemma 4 26B. The app tells the author that the picture leaves your servers |
+
+The model on your own server is good at English only. For any other language its words are translated by the translation
+service below, when that is one of your own (`hymt` or `libretranslate`); otherwise the author gets them in English.
+
+One is written at a time on your own server, and up to eight wait; an account may ask 120 times an hour. The log says
+`[app-alt-text-api] On, with …`, or why it is off.
+
 ### Translation
 
 People's apps can have posts translated at `/api/translation`. The backend sends the texts to one service, which you

@@ -16,6 +16,7 @@ import {
   HYMT_LANGUAGES,
   hymtAnswer,
   hymtRequest,
+  isHardForLibre,
   joinParts,
   keepsAddresses,
   partsOf,
@@ -320,6 +321,8 @@ const HYMT_REST_MS = 60_000;
 const HYMT_AWAKE_MS = 5 * 60_000;
 const HYMT_WAKING_MS = 120_000;
 const HYMT_STATE_MS = 2_000;
+/** What a text LibreTranslate is poor at may wait for it to wake, which takes about 9 seconds: 0.4 of 30 seconds is 12. */
+const HYMT_WAIT_SHARE = 0.4;
 /** LibreTranslate's languages change only when it is started again with others. */
 const LIBRE_LANGUAGES_MS = 3_600_000;
 
@@ -562,6 +565,8 @@ function createHymtClient(
   let answeredAt = 0;
   /** While it is being woken: whether it slept. */
   let waking: Promise<boolean> | null = null;
+  /** Ends when it is awake, or couldn't be woken. */
+  let woken: Promise<unknown> = Promise.resolve();
   const ask = async (body: Json, signal: AbortSignal): Promise<unknown> => {
     const answer = await askServer('/v1/chat/completions', body, signal);
     answeredAt = Date.now();
@@ -578,19 +583,27 @@ function createHymtClient(
   const wake = () => {
     if (waking || answeredAt > Date.now() - HYMT_AWAKE_MS) return;
     waking = isAsleep();
-    waking
+    woken = waking
       .then(() => ask({ ...hymtRequest('Hallo', 'en'), max_tokens: 1 }, AbortSignal.timeout(HYMT_WAKING_MS)))
       .catch(() => undefined)
       .finally(() => {
         waking = null;
       });
   };
-  /** Nobody waits while it gets ready. */
-  const sleeps = async (): Promise<boolean> => {
+  /** Whether it is of no use now. Only who is `patient` waits while it gets ready. */
+  const sleeps = async (patient: boolean): Promise<boolean> => {
     if (answeredAt > Date.now() - HYMT_AWAKE_MS) return false;
     const asleep = await (waking ?? isAsleep());
-    if (asleep) wake();
-    return asleep;
+    if (!asleep) return false;
+    wake();
+    if (!patient) return true;
+    let timer: NodeJS.Timeout | undefined;
+    const enough = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeoutMs * HYMT_WAIT_SHARE);
+    });
+    await Promise.race([woken, enough]);
+    clearTimeout(timer);
+    return answeredAt <= Date.now() - HYMT_AWAKE_MS;
   };
   let libreOffers: { languages: ServiceLanguage[]; until: number } | null = null;
   const libreLanguages = async (signal: AbortSignal): Promise<ServiceLanguage[]> => {
@@ -618,7 +631,9 @@ function createHymtClient(
   const byHymt = async (texts: string[], target: string, signal: AbortSignal): Promise<{ text: string | null; why: string }[]> => {
     if (texts.length === 0) return [];
     if (restUntil > Date.now()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is left alone after failing' }));
-    if (await sleeps()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is waking up' }));
+    if (await sleeps(texts.some(text => isHardForLibre(text, target)))) {
+      return texts.map(() => ({ text: null, why: 'Hy-MT3 is waking up' }));
+    }
     const work = texts.map(text => ({ text, parts: partsOf(text), done: partsOf(text), why: '' }));
     const jobs = work.flatMap(each => each.parts.map((part, at) => ({ each, part, at })));
     let answered = false;

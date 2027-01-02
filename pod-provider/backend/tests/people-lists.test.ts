@@ -205,10 +205,11 @@ describe('lists of people', () => {
     );
   });
 
-  test('a feed takes a list made here, and an ATProto community', () => {
+  test('a feed takes a list made here, and ATProto communities', () => {
     const include = [
       { type: 'list', value: `${ALICE}/data/people-lists/1`, name: 'Devs' },
-      { type: 'community', value: `at://${DID}/social.coves.community.profile/self` }
+      { type: 'community', value: `at://${DID}/social.coves.community.profile/self` },
+      { type: 'community', value: `at://${DID}/community.blacksky.feed.config/books` }
     ];
     expect(feeds.prepareFeed({ name: 'Games', include }, { localOrigin: 'https://pods.example.org' }).include).toEqual(
       include

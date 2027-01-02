@@ -166,9 +166,9 @@ export const entryKey = (entry: FeedEntry): string =>
 const AT_RECORD =
   /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/app\.bsky\.graph\.(list|starterpack)\/[A-Za-z0-9._:~-]{1,512}$/;
 
-/** A community of its own on ATProto (Coves): its profile record, in the community's own repo. */
+/** A community on ATProto, by a record in the community's own repo: its profile on Coves, its feed's settings on Blacksky. */
 const AT_COMMUNITY =
-  /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/social\.coves\.community\.profile\/self$/;
+  /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})\/(?:social\.coves\.community\.profile\/self|community\.blacksky\.feed\.config\/[A-Za-z0-9._:~-]{1,512})$/;
 
 /** The address of a list, starter pack or community, or null when it can't be one. */
 function sourceAddress(type: FeedSource['type'], raw: unknown, localOrigin: string | null): string | null {

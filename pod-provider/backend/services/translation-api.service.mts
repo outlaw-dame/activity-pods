@@ -327,9 +327,11 @@ export const TranslationApiService = {
       const made = (results as TranslatedText[]).filter((_result, index) => !asIs(texts[index] as string));
       const stoodIn = made.length > 0 && made.every(({ by }) => by && by === made[0]!.by) ? made[0]!.by : null;
       const service = stoodIn ?? settings.service;
-      const translations = (results as TranslatedText[]).map(({ text, source: from, by }) => ({
+      const translations = (results as TranslatedText[]).map(({ text, source: from, by, passing }) => ({
         text,
         source: from,
+        // A better one may be had soon: an app keeps this one for a short while only.
+        ...(passing ? { passing } : {}),
         ...(by && by !== service ? { service: serviceInfo(by) } : {})
       }));
       return { service: serviceInfo(service), target: canonicalTag(target) ?? target, translations };

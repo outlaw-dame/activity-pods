@@ -4,6 +4,8 @@
  * A Pod stores a profile as triples, and those of one property have no order, so links came back in any order after
  * they were saved. Each one therefore gets a number when the profile is written. Reads are sorted by it and don't
  * show it. What was saved before has no numbers and stays as the store gives it, until the next time it is saved.
+ *
+ * The files of a post are kept in order the same way (utils/post-attachment-order.mts).
  */
 type JsonRecord = Record<string, unknown>;
 
@@ -40,8 +42,11 @@ export function numberAttachments<T>(actor: T): T {
   };
 }
 
-/** The profile with its entries in order and without their numbers; the same object when there are none. */
-export function orderAttachments<T>(actor: T): T {
+/**
+ * The profile with its entries in order and without their numbers; the same object when there are none.
+ * With `keepNumbers`, for a read that is compared with the store or saved again, the numbers stay.
+ */
+export function orderAttachments<T>(actor: T, { keepNumbers = false }: { keepNumbers?: boolean } = {}): T {
   if (!isRecord(actor)) return actor;
   const { attachment } = actor;
   const items = Array.isArray(attachment) ? attachment : [attachment];
@@ -49,6 +54,6 @@ export function orderAttachments<T>(actor: T): T {
   const ordered = items
     .map((item, index) => ({ item, index, position: positionOf(item) }))
     .sort((a, b) => (a.position === b.position ? a.index - b.index : a.position - b.position))
-    .map(({ item }) => (isRecord(item) ? without(item) : item));
+    .map(({ item }) => (isRecord(item) && !keepNumbers ? without(item) : item));
   return { ...actor, attachment: Array.isArray(attachment) ? ordered : ordered[0] };
 }

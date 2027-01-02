@@ -6,14 +6,15 @@
  * shared dataset when every post in it was last opened more than POD_SHARED_REMOTE_PRUNE_DAYS ago (90 by default) and
  * none of them was liked, boosted, reacted to, pinned, bookmarked, replied to or quoted by a local user (the marks the
  * shared-remote-store middleware writes), or answers a post of a local user. That is GoToSocial's and Akkoma's rule with
- * the 90 days Akkoma and Mastodon use. Nothing in a Pod changes: each Pod keeps its stub, so a pruned post is fetched again from its origin when
- * someone opens it, and a post that has gone from its origin stays a link.
+ * the 90 days Akkoma and Mastodon use. Nothing in a Pod changes: each Pod keeps its stub, so a pruned post is fetched
+ * again from its origin when someone opens it, and a post that has gone from its origin stays a link.
  *
  * Off switches: POD_SHARED_REMOTE_PRUNE=false, or POD_SHARED_REMOTE_STORE=false (no shared store, nothing to prune).
  * The prune action runs one pass on demand: { days?, limit? }.
  */
 import { cleanCacheByUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { providerBaseUrl } from '../lib/local-account.mts';
 import {
   SHARED_DATASET,
   META_GRAPH,
@@ -24,9 +25,6 @@ import {
   forgetPruned,
   isEnabled as isSharedStoreEnabled
 } from '../middlewares/shared-remote-store.mts';
-
-// config/config.js is still CommonJS.
-const CONFIG = require('../config/config.js') as { BASE_URL?: string };
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const POST_TYPES = ['Note', 'Article', 'Page', 'Question', 'Image', 'Video', 'Audio', 'Event'].map(t => `<${AS}${t}>`);
@@ -137,7 +135,7 @@ const SharedRemotePruneService = {
   settings: {
     enabled: isEnabled(),
     days: pruneDays(),
-    baseUrl: CONFIG.BASE_URL
+    baseUrl: providerBaseUrl()
   },
 
   created(this: PruneServiceThis) {

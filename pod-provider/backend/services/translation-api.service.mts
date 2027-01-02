@@ -216,7 +216,10 @@ export const TranslationApiService = {
   },
   actions: {
     async status(this: TranslationApiThis, ctx: ApiContext) {
-      return this.statusFor(await this.requireAccount(ctx));
+      const status = await this.statusFor(await this.requireAccount(ctx));
+      // Apps ask this when someone opens them: by the time they translate, the model is there.
+      if (!status.own) this.provider?.client.wake?.();
+      return status;
     },
 
     async removeOwn(this: TranslationApiThis, ctx: ApiContext) {

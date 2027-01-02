@@ -69,6 +69,8 @@ export interface TranslationRequest {
   signal?: AbortSignal;
 }
 export interface TranslationClient {
+  /** Someone has an app open: a model that rests may get ready. It doesn't wait, and never fails. */
+  wake?(): void;
   languages(signal?: AbortSignal): Promise<ServiceLanguage[]>;
   translate(request: TranslationRequest): Promise<TranslatedText[]>;
   /**
@@ -304,6 +306,10 @@ const HYMT_CHARACTERS_PER_ACCOUNT = 800;
 /** After this many requests in a row that got nothing from Hy-MT3, it is left alone for a while. */
 const HYMT_STRIKES = 3;
 const HYMT_REST_MS = 60_000;
+/** Its server lets go of the model after half an hour without work, and then takes some 20 seconds to have it again. */
+const HYMT_AWAKE_MS = 5 * 60_000;
+const HYMT_WAKING_MS = 120_000;
+const HYMT_STATE_MS = 2_000;
 /** LibreTranslate's languages change only when it is started again with others. */
 const LIBRE_LANGUAGES_MS = 3_600_000;
 
@@ -396,8 +402,8 @@ export function createTranslationClient(
   };
 
   if (service === 'hymt') {
-    return createHymtClient(settings, { fetchImpl, retryDelayMs, onStandIn }, (body, signal) =>
-      request('/v1/chat/completions', body, signal, 0)
+    return createHymtClient(settings, { fetchImpl, retryDelayMs, onStandIn }, (path, body, signal) =>
+      request(path, body, signal, 0)
     );
   }
 
@@ -530,7 +536,7 @@ export function createTranslationClient(
 function createHymtClient(
   settings: TranslationSettings,
   { onStandIn, ...options }: ClientOptions,
-  ask: (body: Json, signal: AbortSignal) => Promise<unknown>
+  askServer: (path: string, body: Json | undefined, signal: AbortSignal) => Promise<unknown>
 ): TranslationClient {
   const { timeoutMs } = settings;
   const libre = createTranslationClient({ ...settings, ...settings.fallback!, service: 'libretranslate' }, options);
@@ -543,6 +549,37 @@ function createHymtClient(
   };
   let strikes = 0;
   let restUntil = 0;
+  let answeredAt = 0;
+  /** While it is being woken: whether it slept. */
+  let waking: Promise<boolean> | null = null;
+  const ask = async (body: Json, signal: AbortSignal): Promise<unknown> => {
+    const answer = await askServer('/v1/chat/completions', body, signal);
+    answeredAt = Date.now();
+    return answer;
+  };
+  /** Asking doesn't wake it. Without an answer it is taken to be awake, and tried. */
+  const isAsleep = async (): Promise<boolean> => {
+    const state = await askServer('/props', undefined, AbortSignal.timeout(HYMT_STATE_MS)).catch(() => null);
+    return isObject(state) && state.is_sleeping === true;
+  };
+  /** A word to translate makes the server read the model again, or stay awake. */
+  const wake = () => {
+    if (waking || answeredAt > Date.now() - HYMT_AWAKE_MS) return;
+    waking = isAsleep();
+    waking
+      .then(() => ask({ ...hymtRequest('Hallo', 'en'), max_tokens: 1 }, AbortSignal.timeout(HYMT_WAKING_MS)))
+      .catch(() => undefined)
+      .finally(() => {
+        waking = null;
+      });
+  };
+  /** Nobody waits while it gets ready. */
+  const sleeps = async (): Promise<boolean> => {
+    if (answeredAt > Date.now() - HYMT_AWAKE_MS) return false;
+    const asleep = await (waking ?? isAsleep());
+    if (asleep) wake();
+    return asleep;
+  };
   let libreOffers: { codes: string[]; until: number } | null = null;
 
   const byLibre = async (request: TranslationRequest, signal: AbortSignal): Promise<TranslatedText[]> => {
@@ -561,6 +598,7 @@ function createHymtClient(
   const byHymt = async (texts: string[], target: string, signal: AbortSignal): Promise<{ text: string | null; why: string }[]> => {
     if (texts.length === 0) return [];
     if (restUntil > Date.now()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is left alone after failing' }));
+    if (await sleeps()) return texts.map(() => ({ text: null, why: 'Hy-MT3 is waking up' }));
     const work = texts.map(text => ({ text, parts: partsOf(text), why: '' }));
     const jobs = work.flatMap(each => each.parts.map((part, at) => ({ each, part, at })));
     let answered = false;
@@ -598,6 +636,7 @@ function createHymtClient(
   };
 
   return {
+    wake,
     async languages() {
       return HYMT_LANGUAGES;
     },

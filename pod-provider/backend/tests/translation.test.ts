@@ -279,12 +279,14 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     const asked: { body: any; init: RequestInit }[] = [];
     const libre: string[] = [];
     const stoodIn: [number, string][] = [];
+    const asleep = { now: false };
     const fetchImpl = async (url: string, init: RequestInit) => {
       const body = init.body ? JSON.parse(init.body as string) : null;
       if (url === 'http://hymt.internal:8080/v1/chat/completions') {
         asked.push({ body, init });
         return model(body.messages[0].content.split('\n\n').slice(1).join('\n\n'), init.signal as AbortSignal);
       }
+      if (url === 'http://hymt.internal:8080/props') return Response.json({ is_sleeping: asleep.now });
       const path = url.replace('http://translate.internal:5000', '');
       libre.push(path);
       if (libreIsAway) throw new TypeError('fetch failed');
@@ -301,7 +303,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     });
     const translate = (texts: string[], more: object = {}) =>
       client.translate({ texts, source: null, target: 'en', format: 'text', ...more });
-    return { client, translate, asked, libre, stoodIn };
+    return { client, translate, asked, libre, stoodIn, asleep };
   };
 
   test('each text on its own, with its key, and not kept by the server', async () => {
@@ -392,6 +394,38 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
       lacking.translate(texts, { target: 'sw', source: 'de' }).catch((error: unknown) => translationError(error));
     expect(await caught(['gut', 'hallo'])).toMatchObject({ code: 422, data: { billed: true } });
     expect(await caught(['hallo'])).toMatchObject({ code: 422, data: { billed: false } });
+  });
+
+  test('while it wakes, LibreTranslate translates and nobody waits', async () => {
+    let ready: (answer: Response) => void = () => undefined;
+    const { client, translate, asked, stoodIn, asleep } = both(() => new Promise<Response>(resolve => (ready = resolve)));
+    asleep.now = true;
+    for (let times = 0; times < 2; times += 1) {
+      expect((await translate(['hallo']))[0]).toMatchObject({ text: 'libre en:hallo', passing: true });
+    }
+    expect(stoodIn).toEqual([[1, 'Hy-MT3 is waking up'], [1, 'Hy-MT3 is waking up']]);
+    // One request woke it, of one word and not of the post.
+    expect(asked.map(({ body }) => [body.max_tokens, /hallo$/u.test(body.messages[0].content)])).toEqual([[1, false]]);
+    ready(says('H', 'length'));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    client.wake();
+    expect(asked).toHaveLength(1);
+    const translating = translate(['hallo']);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    ready(says('hello'));
+    expect(await translating).toEqual([{ text: 'hello', source: 'de' }]);
+  });
+
+  test('a word that only keeps it awake sends no text to LibreTranslate', async () => {
+    const { client, translate } = both(part => says(part.toUpperCase()));
+    client.wake();
+    expect((await translate(['welt']))[0]).toEqual({ text: 'WELT', source: 'de' });
+  });
+
+  test('waking it never fails', async () => {
+    const { client } = both(() => Promise.reject(new TypeError('fetch failed')));
+    client.wake();
+    await new Promise(resolve => setTimeout(resolve, 5));
   });
 
   test('one account leaves room for the others', async () => {
@@ -513,6 +547,13 @@ describe('the API', () => {
     // Another format is another translation.
     await call('translate', { texts: ['bonjour'], target: 'en', format: 'html' });
     expect(client.translate).toHaveBeenCalledTimes(3);
+  });
+
+  test('asking for the status wakes the model', async () => {
+    const { self, call } = setUp(HYMT);
+    self.provider.client.wake = jest.fn();
+    await call('status');
+    expect(self.provider.client.wake).toHaveBeenCalledTimes(1);
   });
 
   test('a translation by the service that stood in says so, and is kept for minutes only', async () => {

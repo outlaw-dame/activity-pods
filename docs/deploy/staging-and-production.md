@@ -247,6 +247,9 @@ or Burmese counts as three, and so does any into an Indian language, Khmer or Bu
 and the languages Hy-MT3 is not used for (`utils/translation-hymt.mts` lists the 53 it is). The answer's `service` is
 the one that translated; in a mixed answer each translation by the other has a `service` of its own. A translation by
 the one that stood in is kept for ten minutes, not a day, and the log says how many texts it did and why.
+A text in a language LibreTranslate does not have (`LT_LOAD_ONLY`) gets all of `TRANSLATION_TIMEOUT_MS`, and up to 2,400
+characters when nothing else is under way. If Hy-MT3 still can't do it, it comes back as it was with `passing`, and an
+app may ask again a little later.
 On 210 public posts in seven language pairs Hy-MT3 scored 84 of 100 for meaning (COMET) and LibreTranslate 77; from
 Japanese to English 81 and 66. Its server lets go of the model after half an hour without work. An app that asks for the
 status wakes it, and LibreTranslate translates until it is ready; Chinese, Japanese, Korean, Thai and the like, which

@@ -143,6 +143,19 @@ describe('the files of a post in a real store', () => {
     expect(JSON.stringify(before)).not.toContain('position');
   });
 
+  test('a file moved by code that read the post inside the Pod is an edit too', async () => {
+    await create(note(FILES, { published: '2027-01-02T12:00:00Z' }));
+    const read = await inside();
+    expect(JSON.stringify(read)).toContain('position');
+    await put(read);
+    expect((await overHttp()).updated).toBeUndefined();
+    await put({ ...read, attachment: [...read.attachment].reverse() });
+    const moved = await overHttp();
+    expect(namesOf(moved)).toEqual(['last', 'voice', 'oval', 'square', 'stripes']);
+    expect(moved.updated).toBeDefined();
+    expect(readHistory(moved)).toHaveLength(1);
+  });
+
   test('keep their order in the Create that carries the post', async () => {
     const { '@context': context, id, ...copy } = note(FILES);
     const CREATE = `${BASE}alice/data/2`;

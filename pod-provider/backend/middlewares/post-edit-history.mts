@@ -22,7 +22,7 @@
  * Off switch: SEMAPPS_POST_EDIT_HISTORY=false stores puts as sent again.
  */
 
-import { presentPostFiles } from '../utils/post-attachment-order.mts';
+import { numberPostFiles, presentPostFiles } from '../utils/post-attachment-order.mts';
 import { isLocalUri, isPostResource, idOf } from './lazy-post-collections.mts';
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -116,9 +116,10 @@ function canonical(value: unknown): string {
 
 /** Whether what readers see differs between the stored post and the one being stored. */
 export function isVisibleEdit(stored: JsonRecord, next: JsonRecord): boolean {
-  // The numbers that keep a post's files in order are the store's own; the order itself is seen.
+  // The numbers that keep a post's files in order are the store's own; the order itself is seen. A post read in the
+  // Pod and sent back still has its old numbers, but it is stored in the order it is sent in.
   const before = presentPostFiles(stored);
-  const after = presentPostFiles(next);
+  const after = presentPostFiles(numberPostFiles(next));
   return EDITABLE_FIELDS.some(field => canonical(read(before, field)) !== canonical(read(after, field)));
 }
 

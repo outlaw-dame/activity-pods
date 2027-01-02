@@ -717,25 +717,25 @@ function createHymtClient(
 
       if (why.size > 0) onStandIn?.(why.size, [...new Set(why.values())].join(', '));
       const rest = [...why.keys(), ...others];
-      if (rest.length > 0) {
-        try {
-          // Each with the language already told, so it is not asked again and a pair it lacks is refused.
-          const groups = [...new Set(rest.map(index => sources[index] ?? null))].map(from => ({
-            from,
-            indexes: rest.filter(index => (sources[index] ?? null) === from)
-          }));
-          await Promise.all(
-            groups.map(async ({ from, indexes }) => {
-              const some = indexes.map(index => texts[index] as string);
-              const stoodIn = await byLibre({ ...request, source: from, texts: some }, deadline);
-              indexes.forEach((index, at) => {
-                results[index] = { ...(stoodIn[at] as TranslatedText), ...(why.has(index) ? { passing: true } : {}) };
-              });
-            })
-          );
-        } catch (error) {
-          throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
-        }
+      // Each with the language already told, so it is not asked again and a pair it lacks is refused.
+      const groups = [...new Set(rest.map(index => sources[index] ?? null))].map(from => ({
+        from,
+        indexes: rest.filter(index => (sources[index] ?? null) === from)
+      }));
+      const ended = await Promise.allSettled(
+        groups.map(async ({ from, indexes }) => {
+          const some = indexes.map(index => texts[index] as string);
+          const stoodIn = await byLibre({ ...request, source: from, texts: some }, deadline);
+          indexes.forEach((index, at) => {
+            results[index] = { ...(stoodIn[at] as TranslatedText), ...(why.has(index) ? { passing: true } : {}) };
+          });
+        })
+      );
+      const failed = ended.find(each => each.status === 'rejected');
+      if (failed) {
+        // What was translated before or beside it was work, and counts.
+        const some = rest.length < left.length || ended.some(each => each.status === 'fulfilled');
+        throw some ? new PartlyDoneError((failed.reason as Error)?.message, { cause: failed.reason }) : failed.reason;
       }
       return results;
     }

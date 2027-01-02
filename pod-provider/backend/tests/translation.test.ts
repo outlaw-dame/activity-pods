@@ -271,6 +271,7 @@ describe('the services', () => {
 });
 
 describe('Hy-MT3, with LibreTranslate behind it', () => {
+  const TOLD: Record<string, string> = { subax: 'so', asubuhi: 'sw' };
   type Says = (part: string, signal: AbortSignal) => Response | Promise<Response>;
   const says = (content: string, finish_reason = 'stop') =>
     Response.json({ choices: [{ finish_reason, message: { role: 'assistant', content } }] });
@@ -294,10 +295,10 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
       if (libreIs === 'away') throw new TypeError('fetch failed');
       if (libreIs === 'hangs') return never('', init.signal as AbortSignal);
       if (path === '/languages') {
-        return Response.json(offers.map(code => ({ code, name: code, targets: offers })));
+        return Response.json(offers.map(code => ({ code, name: code, targets: code === 'sw' ? ['sw'] : offers })));
       }
       if (path === '/detect') {
-        return Response.json([{ confidence: body.q === 'hmm' ? 0 : 90, language: body.q === 'subax' ? 'so' : 'de' }]);
+        return Response.json([{ confidence: body.q === 'hmm' ? 0 : 90, language: TOLD[body.q] ?? 'de' }]);
       }
       return Response.json({ translatedText: body.q.map((q: string) => `libre ${body.target}:${q}`) });
     };
@@ -457,6 +458,14 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
       const lacking = await translate(['subax'], { source, target: 'ja' }).catch((error: unknown) => error);
       expect(translationError(lacking)).toMatchObject({ code: 422, type: 'TRANSLATION_LANGUAGE_UNSUPPORTED' });
     }
+  });
+
+  test('when LibreTranslate does one language and refuses another, the one it did counts', async () => {
+    const { translate } = both(() => says(''), {}, 'there', ['en', 'so', 'sw']);
+    expect(await translate(['subax'])).toMatchObject([{ text: 'libre en:subax' }]);
+    const caught = async (texts: string[]) => translationError(await translate(texts).catch((error: unknown) => error));
+    expect(await caught(['subax', 'asubuhi'])).toMatchObject({ data: { billed: true } });
+    expect(await caught(['asubuhi'])).toMatchObject({ code: 422, data: { billed: false } });
   });
 
   test('a Japanese character counts as three', async () => {

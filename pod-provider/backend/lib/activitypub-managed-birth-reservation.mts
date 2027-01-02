@@ -760,11 +760,17 @@ export async function readDisposableManagedRootSearchSource(
       !digestString(input.expectedEpoch))return null;
     const ids=await ownerIdentity(ctx,input,baseUrl);
     if(!ids||ids.dataset!=='managedallocator')return null;
+    return await observeDisposableManagedRootSearchPolicy(ctx,ids,input.expectedEpoch,baseUrl);
+  }catch{return null;}
+}
+
+async function observeDisposableManagedRootSearchPolicy(ctx:Context,ids:ManagedBirthIdentity,expectedEpoch:string,baseUrl:string){
+  try{
     const actorUrl=new URL(ids.owner),objectUrl=new URL(ids.root);
     if(actorUrl.protocol!=='https:'||objectUrl.origin!==actorUrl.origin||
       [actorUrl,objectUrl].some(url=>url.username||url.password||url.search||url.hash))return null;
     const current=await currentPublishedScope(ctx,ids);
-    if(current?.state!=='active'||current.epoch!==input.expectedEpoch)return null;
+    if(current?.state!=='active'||current.epoch!==expectedEpoch)return null;
     const viewer:Context={meta:{webId:'anon'},call:ctx.call.bind(ctx)};
     const rootProof=await readDisposableManagedBirthRootInvariant(viewer,ids.managedHistory,baseUrl);
     if(!rootProof||rootProof.choice.mode!=='public-only'||rootProof.ids.owner!==ids.owner||
@@ -853,6 +859,79 @@ export async function readDisposableManagedRootSearchSource(
     // authenticate this boundary and separately bind actual content/event.
     return {actorUri:ids.owner,objectUri:ids.root,activityUri:ids.create,
       epoch:current.epoch,rawSha:current.rawSha,actor:pair.actor,object:pair.object};
+  }catch{return null;}
+}
+
+/**
+ * Inactive source-derived reader for the actual admitted zero-target authored
+ * Create. Selectors are comparisons, not authority: the native Pod, owner,
+ * exact raw source and marker are independently read below. No caller is
+ * impersonated as owner; no network route or service credential yet.
+ */
+export async function readDisposableManagedAdmittedSearchSource(ctx:Context,input:{
+  actorUri:string;rootUri:string;activityUri:string;intentId:string;sourceId:string;epoch:string;
+  rootRawSha:string;rawSha:string;providerPlanDigest:string;sourcePublished:string;activityDigest:string;
+},baseUrl:unknown){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+      process.env.APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE!=='confirmed'||typeof baseUrl!=='string'||
+      Object.keys(input).sort().join(',')!=='activityDigest,activityUri,actorUri,epoch,intentId,providerPlanDigest,rawSha,rootRawSha,rootUri,sourceId,sourcePublished'||
+      ![input.epoch,input.rootRawSha,input.rawSha,input.providerPlanDigest,input.activityDigest].every(digestString)||
+      !isSafeIri(input.rootUri)||!isSafeIri(input.activityUri)||!isSafeIri(input.actorUri))return null;
+    const viewer:Context={meta:{webId:'anon'},call:ctx.call.bind(ctx)};
+    const rootProof=await readDisposableManagedBirthRootInvariant(viewer,input.rootUri+'/context/managed-history',baseUrl);
+    if(!rootProof||rootProof.choice.mode!=='public-only')return null;
+    const {ids}=rootProof;
+    if(ids.owner!==input.actorUri||ids.root!==input.rootUri||ids.create!==input.activityUri||
+      ids.dataset!=='managedallocator'||rootProof.epoch!==input.epoch||rootProof.rawSha!==input.rootRawSha)return null;
+    // Independently establish the actual account behind the source-derived
+    // owner identity, not a synthetic owner context from a request.
+    const account=asRecord(await ctx.call('auth.account.findByWebId',{webId:ids.owner},opts(ids)));
+    if(!account||account.webId!==ids.owner||account.username!==ids.dataset||
+      (account.group!==undefined&&account.group!==false))return null;
+    const current=await currentPublishedScope(ctx,ids);
+    if(current?.state!=='active'||current.epoch!==input.epoch||current.rawSha!==input.rootRawSha)return null;
+    const activity=asRecord(asRecord(JSON.parse(rootProof.rawAdd))?.object);
+    const object=asRecord(activity?.object);
+    if(!activity||!object||activity.type!=='Create'||activity.actor!==ids.owner||activity.id!==ids.create||
+      object.id!==ids.root||refValue(object.attributedTo)!==ids.owner||
+      typeof activity.published!=='string'||activity.published!==input.sourcePublished)return null;
+    const seed=managedSourceSeed(materializationId(ids),ids.create,'root-create',JSON.stringify(activity),activity.published);
+    const {computeDeliveryPlanIntentId,deliveryPlanFingerprint}=await import('../utils/activitypub-delivery-plan.mts');
+    const intentId=computeDeliveryPlanIntentId({activityId:ids.create,actorUri:ids.owner,localRecipientUris:[],remoteRecipientUris:[]});
+    if(seed.id!==input.sourceId||seed.rawSha!==input.rawSha||intentId!==input.intentId||
+      deliveryPlanFingerprint(activity)!==input.activityDigest)return null;
+    const query=(q:string)=>ctx.call('triplestore.query',{query:q,dataset:ids.dataset,webId:'system',accept:'application/sparql-results+json'},opts(ids));
+    const currentGuard=`${publishedInboundWhere(ids,ids.owner+'/inbox',current.rawSha,rootProof.choice,false)}
+      FILTER(sameTerm(?epoch,${lit(current.epoch)}))
+      ${graph(`${term(materializationId(ids))} ${property('rawAdd')} ${lit(rootProof.rawAdd)} .
+        FILTER NOT EXISTS { ${term(publishedWithdrawalId(ids,current.epoch))} ?p ?o . }`)}
+      ${rootCollectionWhere(ids)} ${publicationContainersGuard(ids)} ?outbox ${term(AS+'items')} ${term(seed.activityId)} .`;
+    const marker=async()=>{
+      const rows=await query(`SELECT ?binding ?admission WHERE { ${graph(`${term(seed.id)} ${property('state')} "sidecar-accepted" ;
+        ${property('sidecarBindingDigest')} ?binding ; ${property('sidecarAdmissionId')} ?admission .`)} } LIMIT 2`);
+      if(!Array.isArray(rows)||rows.length!==1)return null;
+      const row=rows[0] as Record<string,Binding>;
+      const binding=stringBinding(row.binding),admission=stringBinding(row.admission);
+      if(!digestString(binding)||!admission||!/^[0-9]{1,20}-[0-9]{1,20}$/u.test(admission))return null;
+      const expected:Edge[]=[...pendingSourceEdges(ids,current.epoch,seed).filter(([p])=>p!==property('state')),
+        [property('intentId'),lit(intentId)],[property('planDigest'),lit(input.providerPlanDigest)],
+        [property('state'),lit('sidecar-accepted')],[property('sidecarBindingDigest'),lit(binding)],
+        [property('sidecarAdmissionId'),lit(admission)],[property('sidecarRawSha'),lit(seed.rawSha)],
+        [property('sidecarSourcePublished'),lit(seed.published)]];
+      const exactRows=await query(`SELECT ?source WHERE { ${graph(exactResource(seed.id,expected))} ${currentGuard} BIND(${term(seed.id)} AS ?source) } LIMIT 2`);
+      return Array.isArray(exactRows)&&exactRows.length===1?{binding,admission}:null;
+    };
+    const prior=await marker();
+    if(!prior)return null;
+    const policy=await observeDisposableManagedRootSearchPolicy(ctx,ids,current.epoch,baseUrl);
+    if(!policy||!isDeepStrictEqual(await marker(),prior)||!isDeepStrictEqual(await currentPublishedScope(ctx,ids),current))return null;
+    // Receipt was persisted by the incumbent CAS: it is historical identity
+    // evidence, not independent proof of an admission row still in Valkey
+    // or current search permission. No private receipt fields leave here.
+    return {sourceId:seed.id,intentId,epoch:current.epoch,rootRawSha:current.rawSha,rawSha:seed.rawSha,
+      providerPlanDigest:input.providerPlanDigest,sourcePublished:seed.published,activityDigest:input.activityDigest,
+      actorUri:ids.owner,objectUri:ids.root,activityUri:ids.create,actor:policy.actor,object:policy.object};
   }catch{return null;}
 }
 

@@ -492,7 +492,7 @@ describe('the API', () => {
       translations: [{ text: 'BONJOUR', source: 'fr' }, { text: ' ', source: 'fr' }, { text: 'SALUT', source: 'fr' }]
     });
     expect(client.translate).toHaveBeenCalledWith({
-      texts: ['bonjour', 'salut'], source: 'fr', target: 'en-US', format: 'text', askedTarget: 'en', account: ALICE
+      texts: ['bonjour', 'salut'], source: 'fr', target: 'en-US', format: 'text', askedTarget: 'en-GB', account: ALICE
     });
   });
 

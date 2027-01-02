@@ -4,7 +4,7 @@ This proof closes the Phase-1 requirement that broker node loss/rejoin must not 
 
 ## Failure window exercised
 
-`proof-adsp-p1-node-loss-authority.js` runs against the real Redis Moleculer transporter and deliberately creates the ambiguous failure window that matters for at-most-once authority semantics:
+`proof-adsp-p1-node-loss-authority.ts` runs against the real Redis Moleculer transporter and deliberately creates the ambiguous failure window that matters for at-most-once authority semantics:
 
 1. a remote `adsp.p1.authorityProbe.commitThenBlock` request is routed to one worker;
 2. that worker appends the request token to a shared mutation journal, calls `fsync`, and then deliberately withholds the response;

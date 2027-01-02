@@ -295,7 +295,7 @@ this class of resurrection, but the OAuth grant ID must be bound to PG.
   the **same PostgreSQL transaction** as a signed PDS repository write;
   row locks serialize an acknowledged OAuth/native revocation against
   already-admitted writes. A separate preflight SELECT is insufficient.
-- `pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs`
+- `pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mts`
   and `.github/workflows/paper-oauth-pg-restore-fence.yml` exercise
   disposable PostgreSQL 18 + Redis 8.2, two competing issuers, two
   revokers, least-privilege SQL roles, signed-write lock contention,

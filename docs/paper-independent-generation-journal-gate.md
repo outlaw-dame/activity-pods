@@ -179,7 +179,7 @@ history. BLOCKED stays terminal in this version.
 
 ## Evidence and references
 
-- Test: `pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mjs`
+- Test: `pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mts`
 - High-water test: `pod-provider/backend/scripts/proof-signed-generation-high-water.mjs`
 - Admission test: `pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs`
 - CI: `.github/workflows/paper-oauth-s3-compliance-archive.yml`

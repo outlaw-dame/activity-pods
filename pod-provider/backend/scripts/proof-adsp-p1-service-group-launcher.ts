@@ -11,7 +11,19 @@ const redisUrl = process.env.SEMAPPS_REDIS_TRANSPORTER_URL || 'redis://127.0.0.1
 const namespace = process.env.ADSP_P1_NAMESPACE || `adsp-p1-launcher-${process.pid}-${Date.now()}`;
 const probeNodeID = 'p1-launcher-probe';
 
-function waitForExit(child, timeoutMs = 10000) {
+type ChildProcess = import('node:child_process').ChildProcess;
+// Moleculer's typings leave out the registry's getActionEndpoints().
+type Broker = import('moleculer').ServiceBroker & {
+  registry: {
+    getActionEndpoints(action: string): { endpoints?: { isAvailable: boolean; id: string }[] } | null | undefined;
+  };
+};
+type SingleProbe = ReturnType<typeof launchSingleProbe>;
+
+function waitForExit(
+  child: ChildProcess,
+  timeoutMs = 10000
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
   }
@@ -28,22 +40,28 @@ function waitForExit(child, timeoutMs = 10000) {
   });
 }
 
-async function stopLauncher(launcher, stderr) {
+async function stopLauncher(launcher: ChildProcess, stderr: string) {
   if (launcher.exitCode !== null || launcher.signalCode !== null) return;
   const exitPromise = waitForExit(launcher);
   launcher.kill('SIGTERM');
-  const exit = await exitPromise.catch(error => ({ error: error.message }));
-  if (exit.error) {
+  const exit = await exitPromise.catch((error: Error) => ({ error: error.message }));
+  if ((exit as { error?: string }).error) {
     launcher.kill('SIGKILL');
-    throw new Error(`${exit.error}; stderr=${stderr}`);
+    throw new Error(`${(exit as { error?: string }).error}; stderr=${stderr}`);
   }
 }
 
-async function waitForLaunchedService(caller, launcher, getOutput) {
-  const serviceReady = caller.waitForServices('adsp.p1.rdfProbe', 15000).then(() => ({ kind: 'ready' }));
+async function waitForLaunchedService(
+  caller: Broker,
+  launcher: ChildProcess,
+  getOutput: () => { stdout: string; stderr: string }
+) {
+  const serviceReady = caller
+    .waitForServices('adsp.p1.rdfProbe', 15000)
+    .then((): { kind: 'ready' } => ({ kind: 'ready' }));
   const launcherExit = waitForExit(launcher, 16000)
-    .then(exit => ({ kind: 'exit', exit }))
-    .catch(() => ({ kind: 'still-running' }));
+    .then((exit): { kind: 'exit'; exit: typeof exit } => ({ kind: 'exit', exit }))
+    .catch((): { kind: 'still-running' } => ({ kind: 'still-running' }));
 
   let result;
   try {
@@ -51,7 +69,7 @@ async function waitForLaunchedService(caller, launcher, getOutput) {
   } catch (error) {
     const output = getOutput();
     throw new Error(
-      `Timed out discovering launched probe: ${error.message}\nlauncher stdout:\n${output.stdout}\nlauncher stderr:\n${output.stderr}`
+      `Timed out discovering launched probe: ${(error as Error).message}\nlauncher stdout:\n${output.stdout}\nlauncher stderr:\n${output.stderr}`
     );
   }
 
@@ -86,10 +104,10 @@ async function main() {
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  launcher.stdout.on('data', chunk => {
+  launcher.stdout.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
   });
-  launcher.stderr.on('data', chunk => {
+  launcher.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.toString();
   });
 
@@ -120,7 +138,7 @@ async function main() {
     }
 
     const forbiddenPrefixes = ['api', 'ldp', 'activitypub', 'auth', 'triplestore', 'webacl', 'webid', 'solid'];
-    const leaked = services.filter(service =>
+    const leaked = services.filter((service: string) =>
       forbiddenPrefixes.some(prefix => service === prefix || service.startsWith(`${prefix}.`))
     );
     if (leaked.length > 0) {
@@ -173,8 +191,8 @@ const SINGLE_ID_PATTERN = /^pod-provider-[0-9a-f-]{36}$/;
  * @param {string} [fileIdentity] Optional dotenv identity kind ('legacy' or 'explicit').
  * @returns {object} Child and captured diagnostics.
  */
-function launchSingleProbe(testNamespace, fileIdentity) {
-  const env = {
+function launchSingleProbe(testNamespace: string, fileIdentity?: string) {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: 'test',
     SEMAPPS_MOLECULER_MODE: 'single',
@@ -189,7 +207,7 @@ function launchSingleProbe(testNamespace, fileIdentity) {
   // boundary under test. Use an exclusive, unique, synthetic dotenv file and
   // remove it on teardown; do not overwrite any existing environment file.
   // Both explicit and legacy forms represent the prior fixed identity.
-  let dotenvPath;
+  let dotenvPath: string | undefined;
   if (fileIdentity) {
     env.NODE_ENV = `p1-fabric-${process.pid}-${Date.now()}-${fileIdentity}`;
     dotenvPath = path.join(backendDir, `.env.${env.NODE_ENV}.local`);
@@ -203,10 +221,10 @@ function launchSingleProbe(testNamespace, fileIdentity) {
   });
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', chunk => {
+  child.stdout.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
   });
-  child.stderr.on('data', chunk => {
+  child.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.toString();
   });
   return {
@@ -226,7 +244,7 @@ function launchSingleProbe(testNamespace, fileIdentity) {
  * @param {object} broker The caller broker.
  * @returns {string[]} Sorted available node IDs.
  */
-function availableSingleNodes(broker) {
+function availableSingleNodes(broker: Broker) {
   return (broker.registry.getActionEndpoints(SINGLE_ACTION)?.endpoints || [])
     .filter(endpoint => endpoint.isAvailable)
     .map(endpoint => endpoint.id)
@@ -239,7 +257,7 @@ function availableSingleNodes(broker) {
  * @param {string[]} expected Expected available nodes.
  * @param {number} [timeoutMs] Convergence deadline in milliseconds.
  */
-async function waitForSingleNodes(broker, expected, timeoutMs = 15000) {
+async function waitForSingleNodes(broker: Broker, expected: string[], timeoutMs = 15000) {
   const expectedJson = JSON.stringify([...expected].sort());
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -262,7 +280,12 @@ async function waitForSingleNodes(broker, expected, timeoutMs = 15000) {
  * @param {boolean} legacyIdentity Whether to expect the previous fixed ID.
  * @returns {Promise<string>} Actual broker process identity.
  */
-async function readSingleStartup(broker, probe, expectedNamespace, legacyIdentity) {
+async function readSingleStartup(
+  broker: Broker,
+  probe: SingleProbe,
+  expectedNamespace: string,
+  legacyIdentity: boolean
+) {
   const deadline = Date.now() + 15000;
   let startup;
   while (Date.now() < deadline) {
@@ -292,7 +315,12 @@ async function readSingleStartup(broker, probe, expectedNamespace, legacyIdentit
   }
   // The actual registered broker must be the same ID the launcher logged,
   // not a second ID generated during the child's config load.
-  const inventory = await broker.call(SINGLE_ACTION, {}, { nodeID: startup.nodeID, timeout: 5000 });
+  const inventory = await broker.call<{ servedBy: string; services: string[] }, object>(
+    SINGLE_ACTION,
+    {},
+    { nodeID: startup.nodeID, timeout: 5000 }
+  );
+
   if (inventory.servedBy !== startup.nodeID || !inventory.services.includes('adsp.p1.rdfProbe')) {
     throw new Error('Launcher and actual broker identity disagree');
   }
@@ -312,8 +340,8 @@ async function proveTransportedSingleOverlap() {
     logger: false,
     registry: { preferLocal: true, strategy: 'RoundRobin' }
   });
-  const probes = [];
-  const launch = fileIdentity => {
+  const probes: SingleProbe[] = [];
+  const launch = (fileIdentity?: string) => {
     const probe = launchSingleProbe(testNamespace, fileIdentity);
     probes.push(probe);
     return probe;

@@ -14,7 +14,7 @@ const {
   summarizeExpandedTypes,
   semanticProbePasses,
   stopBrokerWithin
-} = require('../scripts/adsp-p2-semantic-probe');
+} = require('../scripts/adsp-p2-semantic-probe.ts');
 
 describe('ADSP P2 semantic readiness probe', () => {
   test('detects the preserved ActivityStreams URI in nested context values', () => {

@@ -36,7 +36,41 @@ const TIMESTAMP_PREDICATES = new Set([
 // on hundreds of indistinguishable nodes.
 const MINTED_IRI = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
 
-function fusekiConfig() {
+/** A term of a SPARQL JSON result row. */
+interface SparqlTerm {
+  type: string;
+  value: string;
+  datatype?: string;
+  'xml:lang'?: string;
+}
+/** One row of the quad dump; ?g is unbound for the default graph. */
+interface QuadRow {
+  s: SparqlTerm;
+  p: SparqlTerm;
+  o: SparqlTerm;
+  g?: SparqlTerm;
+}
+interface FusekiConfig {
+  url: string;
+  auth: string;
+}
+/** The provisioned actors, as the measurement manifest lists them. */
+interface Manifest {
+  sender?: { username: string };
+  recipients?: { username: string }[];
+}
+/** What the digest step records for one dataset. */
+interface DatasetDigest {
+  sha256: string;
+  sha256WithoutTimestamps?: string;
+  quadCount: number;
+  freshIris: number;
+  nquads: string;
+  masked?: string[];
+}
+type Digest = Record<string, DatasetDigest>;
+
+function fusekiConfig(): FusekiConfig {
   const { url, user, password } = require('../utils/triplestore-config.mts').resolveTriplestoreSettings();
   if (!url || !user || !password)
     throw new Error(
@@ -48,21 +82,21 @@ function fusekiConfig() {
   };
 }
 
-async function listDatasets(config) {
+async function listDatasets(config: FusekiConfig) {
   const response = await fetch(`${config.url}$/datasets`, { headers: { Authorization: config.auth } });
   if (!response.ok) throw new Error(`Listing datasets failed: ${response.status}`);
-  const body = await response.json();
+  const body = (await response.json()) as { datasets: { 'ds.name': string }[] };
   return body.datasets.map(dataset => dataset['ds.name'].replace(/^\//u, ''));
 }
 
 // The datasets that belong to one Pod: its own and any suffixed companions (for example a mirror).
-function podDatasets(all, username) {
+function podDatasets(all: string[], username: string) {
   return all
     .filter(name => name === username || name.startsWith(`${username}_`) || name.startsWith(`${username}-`))
     .sort();
 }
 
-async function dumpQuads(config, dataset) {
+async function dumpQuads(config: FusekiConfig, dataset: string) {
   const query = 'SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }';
   const response = await fetch(`${config.url}${dataset}/query`, {
     method: 'POST',
@@ -75,11 +109,11 @@ async function dumpQuads(config, dataset) {
     }
   });
   if (!response.ok) throw new Error(`Dumping ${dataset} failed: ${response.status}`);
-  const body = await response.json();
+  const body = (await response.json()) as { results: { bindings: QuadRow[] } };
   return body.results.bindings;
 }
 
-function selectedPods(manifest, k) {
+function selectedPods(manifest: Manifest, k: number) {
   if (!manifest.sender || !Array.isArray(manifest.recipients)) throw new Error('Manifest needs sender and recipients');
   return [
     { role: 'sender', username: manifest.sender.username },
@@ -89,10 +123,10 @@ function selectedPods(manifest, k) {
   ];
 }
 
-async function collectIris(manifest, k) {
+async function collectIris(manifest: Manifest, k: number) {
   const config = fusekiConfig();
   const all = await listDatasets(config);
-  const iris = new Set();
+  const iris = new Set<string>();
   for (const pod of selectedPods(manifest, k)) {
     for (const dataset of podDatasets(all, pod.username)) {
       for (const row of await dumpQuads(config, dataset)) {
@@ -103,7 +137,7 @@ async function collectIris(manifest, k) {
   return [...iris].sort();
 }
 
-function toTerm(term, known, fresh) {
+function toTerm(term: SparqlTerm, known: Set<string>, fresh: Map<string, string>) {
   if (term.type === 'uri') {
     if (known.has(term.value) || !MINTED_IRI.test(term.value)) return { termType: 'NamedNode', value: term.value };
     if (!fresh.has(term.value)) fresh.set(term.value, `n${fresh.size}`);
@@ -126,8 +160,8 @@ function toTerm(term, known, fresh) {
 // A readable, label-free view of each quad: minted UUIDs become {id} and timestamps are normalized, so a
 // difference can be traced to a path (which collection, which kind of resource) without canonical labels.
 const MINTED_IRI_GLOBAL = new RegExp(MINTED_IRI.source, 'giu');
-function maskedQuadLines(rows) {
-  const term = value =>
+function maskedQuadLines(rows: QuadRow[]) {
+  const term = (value: SparqlTerm | undefined) =>
     !value
       ? ''
       : value.type === 'uri'
@@ -140,8 +174,8 @@ function maskedQuadLines(rows) {
   return rows.map(row => [term(row.s), term(row.p), term(row.o), row.g ? term(row.g) : ''].join(' ').trim()).sort();
 }
 
-async function canonicalDataset(rows, known) {
-  const fresh = new Map();
+async function canonicalDataset(rows: QuadRow[], known: Set<string>) {
+  const fresh = new Map<string, string>();
   const quads = rows.map(row => ({
     subject: toTerm(row.s, known, fresh),
     predicate: toTerm(row.p, known, fresh),
@@ -155,7 +189,7 @@ async function canonicalDataset(rows, known) {
   return { nquads, quadCount: quads.length, freshIris: fresh.size };
 }
 
-async function countQuads(config, dataset) {
+async function countQuads(config: FusekiConfig, dataset: string) {
   const response = await fetch(`${config.url}${dataset}/query`, {
     method: 'POST',
     body: 'SELECT (COUNT(*) AS ?n) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }',
@@ -167,14 +201,18 @@ async function countQuads(config, dataset) {
     }
   });
   if (!response.ok) throw new Error(`Counting ${dataset} failed: ${response.status}`);
-  const body = await response.json();
-  return Number(body.results.bindings[0].n.value);
+  const body = (await response.json()) as { results: { bindings: { n: { value: string } }[] } };
+  return Number(body.results.bindings[0]!.n.value);
 }
 
 // Work the app finishes after local delivery (later Update activities, notifications) can still be
 // writing. Wait until the selected Pods' quad counts stay the same over two checks, so a digest does
 // not depend on how far that work got.
-async function waitUntilQuiet(manifest, k, { intervalMs = 10_000, maxWaitMs = 180_000 } = {}) {
+async function waitUntilQuiet(
+  manifest: Manifest,
+  k: number,
+  { intervalMs = 10_000, maxWaitMs = 180_000 }: { intervalMs?: number; maxWaitMs?: number } = {}
+) {
   const config = fusekiConfig();
   const all = await listDatasets(config);
   const datasets = selectedPods(manifest, k).flatMap(pod => podDatasets(all, pod.username));
@@ -190,11 +228,11 @@ async function waitUntilQuiet(manifest, k, { intervalMs = 10_000, maxWaitMs = 18
   return { quiet: false, waitedMs: Date.now() - started };
 }
 
-async function digest(manifest, k, knownIris) {
+async function digest(manifest: Manifest, k: number, knownIris: string[]) {
   const config = fusekiConfig();
   const all = await listDatasets(config);
   const known = new Set(knownIris);
-  const result = {};
+  const result: Digest = {};
   for (const pod of selectedPods(manifest, k)) {
     for (const dataset of podDatasets(all, pod.username)) {
       const key = `${pod.role}${dataset.slice(pod.username.length)}`;
@@ -220,13 +258,13 @@ async function digest(manifest, k, knownIris) {
 
 // A label-free view of a quad: blank nodes (minted IRIs) become "_", so the shape counts of two
 // datasets can be compared even when one difference shifts every canonical label.
-function quadShape(line) {
+function quadShape(line: string) {
   return line.replace(/_:c14n\d+/gu, '_');
 }
 
-function shapeDiff(leftText, rightText) {
-  const count = text => {
-    const counts = new Map();
+function shapeDiff(leftText: string | undefined, rightText: string | undefined) {
+  const count = (text: string | undefined) => {
+    const counts = new Map<string, number>();
     for (const line of (text || '').split('\n')) {
       if (line) counts.set(quadShape(line), (counts.get(quadShape(line)) || 0) + 1);
     }
@@ -244,10 +282,10 @@ function shapeDiff(leftText, rightText) {
 // is reported as post metadata but does not count as a data difference.
 const TIMESTAMP_SHAPE = /^_ <http:\/\/purl\.org\/dc\/terms\/(created|modified|creator)> /u;
 
-function compare(a, b, maxLines = 40) {
+function compare(a: Digest, b: Digest, maxLines = 40) {
   const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
-  const differing = [];
-  const timestampOnly = [];
+  const differing: string[] = [];
+  const timestampOnly: string[] = [];
   const lines = [];
   for (const key of keys) {
     if (a[key] && b[key] && a[key].sha256 === b[key].sha256) continue;
@@ -265,7 +303,9 @@ function compare(a, b, maxLines = 40) {
       lines.push(`  ${entry.left} vs ${entry.right}: ${entry.shape}`);
     if (!onlyTimestamps && a[key] && b[key] && a[key].masked && b[key].masked) {
       // Which paths differ: multiset difference of the masked quads, both directions.
-      const counts = list => list.reduce((map, line) => map.set(line, (map.get(line) || 0) + 1), new Map());
+      const counts = (list: string[]) =>
+        list.reduce((map, line) => map.set(line, (map.get(line) || 0) + 1), new Map<string, number>());
+
       const left = counts(a[key].masked);
       const right = counts(b[key].masked);
       const masked = [...new Set([...left.keys(), ...right.keys()])]
@@ -308,7 +348,7 @@ async function main(argv = process.argv.slice(2)) {
     for (const line of outcome.lines) process.stdout.write(`${line}\n`);
     process.exitCode = outcome.equal ? 0 : 3;
   } else {
-    throw new Error('Usage: apdm-fanout-dataset-digest.js iris|digest|compare ...');
+    throw new Error('Usage: apdm-fanout-dataset-digest.ts iris|digest|compare ...');
   }
 }
 

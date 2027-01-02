@@ -9,8 +9,8 @@ on:
       - 'pod-provider/backend/middlewares/adsp-action-locality.mts'
       - 'pod-provider/backend/scripts/run-moleculer-fabric.js'
       - 'pod-provider/backend/scripts/proof-adsp-p1-moleculer-fabric.ts'
-      - 'pod-provider/backend/scripts/proof-adsp-p1-service-group-launcher.js'
-      - 'pod-provider/backend/scripts/proof-adsp-p1-node-loss-authority.js'
+      - 'pod-provider/backend/scripts/proof-adsp-p1-service-group-launcher.ts'
+      - 'pod-provider/backend/scripts/proof-adsp-p1-node-loss-authority.ts'
       - 'pod-provider/backend/scripts/adsp-p1-authority-probe-worker.ts'
       - 'pod-provider/backend/p1-fixtures/**'
       - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
@@ -90,10 +90,10 @@ jobs:
         working-directory: pod-provider/backend
         env:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379
-        run: node scripts/proof-adsp-p1-service-group-launcher.js
+        run: node scripts/proof-adsp-p1-service-group-launcher.ts
 
       - name: Prove node loss does not replay authoritative work
         working-directory: pod-provider/backend
         env:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379
-        run: node scripts/proof-adsp-p1-node-loss-authority.js
+        run: node scripts/proof-adsp-p1-node-loss-authority.ts

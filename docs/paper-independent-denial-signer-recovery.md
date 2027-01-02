@@ -122,7 +122,7 @@ lookup to arbitrary public clients.
 
 ## CI evidence and external primary references
 
-Test: `pod-provider/backend/scripts/proof-independent-denial-head-signer.mjs`
+Test: `pod-provider/backend/scripts/proof-independent-denial-head-signer.mts`
 Workflow: `.github/workflows/paper-oauth-s3-compliance-archive.yml`
 Production service import guards must remain active. All reports must
 retain `releaseAccepted:false`.

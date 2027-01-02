@@ -8,7 +8,7 @@ const {
   DEFAULT_DISTRIBUTED_HEARTBEAT_INTERVAL,
   DEFAULT_DISTRIBUTED_HEARTBEAT_TIMEOUT
 } = require('../config/moleculer-fabric');
-const { signalBarrier, waitForBarrier } = require('./adsp-p2-horizontal-load');
+const { signalBarrier, waitForBarrier } = require('./adsp-p2-horizontal-load.ts');
 
 const ROOT_ACTION = 'activitypub.outbox.post';
 const DEFAULT_TRANSPORTER_URL = 'redis://redis:6379/12';

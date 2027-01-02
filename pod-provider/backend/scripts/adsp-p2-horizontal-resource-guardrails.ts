@@ -9,7 +9,7 @@ const CPU_RATIO_MAX = 1.15;
 const MEMORY_RATIO_MAX = 1.2;
 const REDIS_WORK_RATIO_MAX = 1.15;
 
-// The resource summary adsp-p2-horizontal-resources.js writes, as far as these checks read it.
+// The resource summary adsp-p2-horizontal-resources.ts writes, as far as these checks read it.
 // Its numbers are checked with finiteNonNegative, so they are read as unknown.
 interface ResourceWindow {
   replicaCount?: unknown;

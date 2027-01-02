@@ -12,24 +12,63 @@ const DEFAULT_READY_TIMEOUT_MS = 120000;
 const DEFAULT_TRACE_TIMEOUT_MS = 900000;
 const ROOT_ACTION = 'activitypub.outbox.post';
 
-function sleep(ms) {
+// Moleculer's typings leave out the registry's getActionEndpoints().
+type Broker = import('moleculer').ServiceBroker & {
+  registry: { getActionEndpoints(action: string): { count?(): number } | null | undefined };
+};
+/** A Phase 8 measurement trace line, as far as the load driver reads it. */
+interface TraceRecord {
+  requestId?: string;
+  phase?: string;
+  recipientCount?: unknown;
+  errors?: unknown;
+  elapsedMs?: unknown;
+  cpuUserMs?: unknown;
+  cpuSystemMs?: unknown;
+  heapUsedEnd?: unknown;
+  heapTotalEnd?: unknown;
+  rssEnd?: unknown;
+  actionCount?: unknown;
+  fuseki?: { requestCount?: unknown };
+}
+/** The provisioned actors, as the measurement manifest lists them. */
+interface Manifest {
+  sender: { outbox: string; webId: string; username: string };
+  recipients: { webId: unknown }[];
+}
+interface WindowOptions {
+  manifest: Manifest;
+  recipientCount: number;
+  replicaCount: number;
+  requestCount: number;
+  concurrency: number;
+  traceFiles: string[];
+  transporterUrl: string;
+  namespace: string | undefined;
+  readyTimeoutMs: number;
+  traceTimeoutMs: number;
+  runLabel: string;
+  barrierDir?: string;
+}
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function positiveInteger(value, label) {
+function positiveInteger(value: unknown, label: string) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
   return parsed;
 }
 
-function percentile(values, fraction) {
+function percentile(values: number[], fraction: number) {
   if (!Array.isArray(values) || values.length === 0) return undefined;
   const sorted = [...values].sort((a, b) => a - b);
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1));
   return sorted[index];
 }
 
-function summarize(values) {
+function summarize(values: number[]) {
   return {
     count: values.length,
     p50: percentile(values, 0.5),
@@ -40,7 +79,7 @@ function summarize(values) {
   };
 }
 
-function readJsonLines(filePath) {
+function readJsonLines(filePath: string): TraceRecord[] {
   if (!fs.existsSync(filePath)) return [];
   const content = fs.readFileSync(filePath, 'utf8');
   const lines = content.split(/\r?\n/u);
@@ -53,9 +92,9 @@ function readJsonLines(filePath) {
   if (content.length > 0 && !content.endsWith('\n')) lines.pop();
 
   return lines
-    .map(line => line.trim())
+    .map((line: string) => line.trim())
     .filter(Boolean)
-    .map(line => JSON.parse(line));
+    .map((line: string) => JSON.parse(line));
 }
 
 function traceFilesFromEnv() {
@@ -66,21 +105,22 @@ function traceFilesFromEnv() {
     .map(value => path.resolve(value));
 }
 
-function executorName(traceFile) {
+function executorName(traceFile: string) {
   const base = path.basename(traceFile);
   const match = base.match(/-(r\d+)\.jsonl$/u);
   return match ? match[1] : base;
 }
 
-function expectedExecutors(replicaCount) {
+function expectedExecutors(replicaCount: number) {
   return Array.from({ length: replicaCount }, (_, index) => `r${index + 1}`);
 }
 
-function assertExecutorCoverage(executorCounts, replicaCount, requestCount) {
+function assertExecutorCoverage(executorCounts: Record<string, unknown>, replicaCount: number, requestCount: number) {
   const expected = expectedExecutors(replicaCount);
   const actual = Object.keys(executorCounts || {}).sort();
-  const total = Object.values(executorCounts || {}).reduce((sum, value) => sum + Number(value || 0), 0);
-  if (total !== requestCount) throw new Error(`Executor accounting mismatch: expected ${requestCount}, observed ${total}`);
+  const total = Object.values(executorCounts || {}).reduce<number>((sum, value) => sum + Number(value || 0), 0);
+  if (total !== requestCount)
+    throw new Error(`Executor accounting mismatch: expected ${requestCount}, observed ${total}`);
   const unexpected = actual.filter(name => !expected.includes(name));
   if (unexpected.length > 0) throw new Error(`Unexpected executor identity: ${unexpected.join(', ')}`);
   for (const executor of expected) {
@@ -90,8 +130,8 @@ function assertExecutorCoverage(executorCounts, replicaCount, requestCount) {
   }
 }
 
-function findTraceMatches(traceFiles, requestId) {
-  const matches = [];
+function findTraceMatches(traceFiles: string[], requestId: string) {
+  const matches: { traceFile: string; record: TraceRecord }[] = [];
   for (const traceFile of traceFiles) {
     for (const record of readJsonLines(traceFile)) {
       if (record?.requestId === requestId) matches.push({ traceFile, record });
@@ -100,15 +140,17 @@ function findTraceMatches(traceFiles, requestId) {
   return matches;
 }
 
-async function waitForUniqueTrace(traceFiles, requestId, recipientCount, timeoutMs) {
+async function waitForUniqueTrace(traceFiles: string[], requestId: string, recipientCount: number, timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const matches = findTraceMatches(traceFiles, requestId);
     if (matches.length > 1) {
-      throw new Error(`Request ${requestId} produced duplicate measurement traces in ${matches.map(m => m.traceFile).join(', ')}`);
+      throw new Error(
+        `Request ${requestId} produced duplicate measurement traces in ${matches.map(m => m.traceFile).join(', ')}`
+      );
     }
     if (matches.length === 1) {
-      const { traceFile, record } = matches[0];
+      const { traceFile, record } = matches[0]!;
       if (record.phase !== 'APDM-P8-A') throw new Error(`Request ${requestId} produced non-Phase-8 trace`);
       if (Number(record.recipientCount) !== recipientCount) {
         throw new Error(`Request ${requestId} trace recipient count ${record.recipientCount} != ${recipientCount}`);
@@ -123,11 +165,11 @@ async function waitForUniqueTrace(traceFiles, requestId, recipientCount, timeout
   throw new Error(`Timed out waiting for unique completed trace for ${requestId}`);
 }
 
-function endpointCount(broker, actionName) {
+function endpointCount(broker: Broker, actionName: string) {
   return broker.registry.getActionEndpoints(actionName)?.count?.() ?? 0;
 }
 
-async function waitForReplicaEndpoints(broker, expectedCount, timeoutMs) {
+async function waitForReplicaEndpoints(broker: Broker, expectedCount: number, timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (endpointCount(broker, ROOT_ACTION) === expectedCount) return;
@@ -136,15 +178,15 @@ async function waitForReplicaEndpoints(broker, expectedCount, timeoutMs) {
   throw new Error(`Expected ${expectedCount} ${ROOT_ACTION} endpoints, observed ${endpointCount(broker, ROOT_ACTION)}`);
 }
 
-function createRequestId(runLabel, index) {
+function createRequestId(runLabel: string, index: number) {
   return `adsp-p2-${runLabel}-${index}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
-function barrierPath(barrierDir, name) {
+function barrierPath(barrierDir: string, name: string) {
   return path.join(barrierDir, name);
 }
 
-function signalBarrier(barrierDir, name) {
+function signalBarrier(barrierDir: string | undefined, name: string) {
   if (!barrierDir) return;
   fs.mkdirSync(barrierDir, { recursive: true });
   const target = barrierPath(barrierDir, name);
@@ -153,7 +195,7 @@ function signalBarrier(barrierDir, name) {
   fs.renameSync(temporary, target);
 }
 
-async function waitForBarrier(barrierDir, name, timeoutMs) {
+async function waitForBarrier(barrierDir: string | undefined, name: string, timeoutMs: number) {
   if (!barrierDir) return;
   const target = barrierPath(barrierDir, name);
   const deadline = Date.now() + timeoutMs;
@@ -177,7 +219,7 @@ async function runWindow({
   traceTimeoutMs,
   runLabel,
   barrierDir
-}) {
+}: WindowOptions) {
   if (!namespace) throw new Error('ADSP P2 load driver requires SEMAPPS_MOLECULER_NAMESPACE or ADSP_P2_NAMESPACE');
   if (traceFiles.length !== replicaCount) {
     throw new Error(`Expected ${replicaCount} trace files, got ${traceFiles.length}`);
@@ -200,7 +242,8 @@ async function runWindow({
   }
 
   const recipients = manifest.recipients.slice(0, recipientCount).map(recipient => recipient.webId);
-  if (recipients.some(value => typeof value !== 'string' || !value)) throw new Error('Recipient manifest contains invalid WebIDs');
+  if (recipients.some(value => typeof value !== 'string' || !value))
+    throw new Error('Recipient manifest contains invalid WebIDs');
 
   const broker = new ServiceBroker({
     nodeID: `adsp-p2-load-${process.pid}-${Date.now()}`,
@@ -226,7 +269,7 @@ async function runWindow({
     const startedPerfMs = performance.now();
 
     // eslint-disable-next-line no-inner-declarations -- Block-scoped functions are supported by the required modern Node runtime.
-    async function worker(workerIndex) {
+    async function worker(workerIndex: number) {
       for (;;) {
         const index = cursor;
         cursor += 1;
@@ -328,7 +371,9 @@ async function main(argv = process.argv.slice(2)) {
   const concurrency = positiveInteger(argv[4], 'concurrency');
   const outputPath = path.resolve(argv[5] || '');
   if (!argv[0] || !argv[5]) {
-    throw new Error('Usage: adsp-p2-horizontal-load.js <manifest> <recipientCount> <replicas> <requests> <concurrency> <output.json>');
+    throw new Error(
+      'Usage: adsp-p2-horizontal-load.ts <manifest> <recipientCount> <replicas> <requests> <concurrency> <output.json>'
+    );
   }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -352,7 +397,9 @@ async function main(argv = process.argv.slice(2)) {
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
-  process.stdout.write(`${JSON.stringify({ ok: true, outputPath, throughputPerSecond: result.throughputPerSecond, executorCounts: result.executorCounts })}\n`);
+  process.stdout.write(
+    `${JSON.stringify({ ok: true, outputPath, throughputPerSecond: result.throughputPerSecond, executorCounts: result.executorCounts })}\n`
+  );
 }
 
 if (require.main === module) {

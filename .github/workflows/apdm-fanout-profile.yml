@@ -208,7 +208,7 @@ jobs:
               ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
               if [[ "${first_count}" == true ]]; then
                 # Data-equivalence check: record the snapshot's IRIs before anything is posted.
-                ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
+                ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.ts iris \
                   /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
                 first_count=false
               fi
@@ -223,7 +223,7 @@ jobs:
             done
             # Every variant posted the same activities to the same Pods: digest what they stored.
             sleep 15
-            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.ts digest \
               /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" \
               /app/backend/measurements/data-iris.json /app/backend/measurements/data-digest.json
             sudo cp measurements/data-digest.json "results/${variant}/data-digest.json"
@@ -297,14 +297,14 @@ jobs:
           set -euo pipefail
           args=()
           for variant in ${VARIANTS}; do args+=("${variant}=results/${variant}"); done
-          node backend/scripts/apdm-fanout-profile-report.js results/report.json results/report.md "${args[@]}"
+          node backend/scripts/apdm-fanout-profile-report.ts results/report.json results/report.md "${args[@]}"
           # Data equivalence: every variant must leave the same triples as the first one.
           first_variant="${DATA_REFERENCE:-$(awk '{print $1}' <<<"${VARIANTS}")}"
           data_mismatch=false
           for variant in ${VARIANTS}; do
             [[ "${variant}" == "${first_variant}" ]] && continue
             echo "=== DATA EQUIVALENCE ${first_variant} vs ${variant} ==="
-            if ! node backend/scripts/apdm-fanout-dataset-digest.js compare \
+            if ! node backend/scripts/apdm-fanout-dataset-digest.ts compare \
               "results/${first_variant}/data-digest.json" "results/${variant}/data-digest.json"; then
               # The first variant of a run has differed even from an identical re-run of itself, so when
               # another reference is named, its difference is reported but does not fail the run.
@@ -717,6 +717,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # The data-equivalence check runs the TypeScript digest script here, which Node runs from 22.18.
+          node-version: '22.18.0'
+
       - name: Generate disposable cookie secret
         run: echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
@@ -772,14 +778,14 @@ jobs:
             ${COMPOSE} up -d --force-recreate --no-deps backend
             for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
             ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
-            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.ts iris \
               /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
             for count in ${COUNTS}; do
               ${COMPOSE} exec -T -e APDM_INBOUND_SAMPLES="${APDM_INBOUND_SAMPLES}" -e APDM_INBOUND_MODE="${APDM_INBOUND_MODE}" backend \
                 node scripts/apdm-inbound-measure.ts /app/backend/measurements/apdm-p8-actors.json "${count}" | sed "s/^/[${variant}] /"
             done
             sleep 15
-            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.ts digest \
               /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" \
               /app/backend/measurements/data-iris.json /app/backend/measurements/data-digest.json
             mkdir -p "results/${variant}"
@@ -791,6 +797,6 @@ jobs:
           status=0
           for variant in inbound-on inbound-batch; do
             echo "=== DATA EQUIVALENCE inbound-off vs ${variant} ==="
-            node backend/scripts/apdm-fanout-dataset-digest.js compare results/inbound-off/data-digest.json "results/${variant}/data-digest.json" || status=1
+            node backend/scripts/apdm-fanout-dataset-digest.ts compare results/inbound-off/data-digest.json "results/${variant}/data-digest.json" || status=1
           done
           exit "${status}"

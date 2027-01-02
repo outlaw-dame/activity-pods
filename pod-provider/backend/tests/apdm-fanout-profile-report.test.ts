@@ -1,6 +1,6 @@
 'use strict';
 
-const { analyzeVariant } = require('../scripts/apdm-fanout-profile-report');
+const { analyzeVariant } = require('../scripts/apdm-fanout-profile-report.ts');
 
 // One action costing exactly 5 calls per recipient. At N=100 only one of three samples has a profile;
 // the unprofiled samples must not count as zero calls.

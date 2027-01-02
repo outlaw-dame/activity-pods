@@ -242,6 +242,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # The compare scripts are TypeScript, which Node runs from 22.18.
+          node-version: '22.18.0'
+
       - name: Resolve evidence source
         id: evidence
         shell: bash

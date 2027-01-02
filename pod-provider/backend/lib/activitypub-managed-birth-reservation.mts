@@ -14,6 +14,7 @@ import { podDatasetOf } from '../middlewares/collection-pod-dataset.mts';
 import { isSafeIri } from '../middlewares/lazy-post-collections.mts';
 import { resolveLocalFollowersUri } from '../utils/activitypub-delivery-planner.mts';
 import { CAN_REPLY_IRI,describeReplyPolicy } from '../utils/reply-policies.mts';
+import { replyInteractionPolicyOf } from '../utils/reply-interaction-policy.mts';
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import { storedOwnerAssertionKeyWhere } from './activitypub-root-admission-receipt.mts';
 import { deriveManagedBirthIdentity, type ManagedBirthIdentity } from './activitypub-managed-birth-identity.mts';
@@ -898,7 +899,7 @@ export async function observeDisposablePublishedManagedInboundScope(ctx:Context,
     if(!actor||actor.id!==owner||actor.type!=='Person'||refValue(actor.inbox)!==input.routedInboxUri||!rootDoc||rootDoc.id!==root||
       rootDoc.type!=='Note'||refValue(rootDoc.attributedTo)!==owner||rootDoc.inReplyTo!==undefined||refValue(rootDoc.contextHistory)!==history)return null;
     const policy=describeReplyPolicy(rootDoc,author);
-    if(!policy.mayReply||policy.requiresApproval||policy.reason!=='no_policy'||policy.authorityUri!==owner)return null;
+    if(!policy.mayReply||policy.requiresApproval||policy.reason!=='no_policy'||policy.authorityUri!==owner||replyInteractionPolicyOf(rootDoc))return null;
     const scope={meta:{webId:'anon'},call:(name:string,params:Resource,options?:{meta?:Resource;timeout?:number;retries?:number})=>ctx.call(name,params,options)};
     const stored=await readDisposableManagedBirthRootInvariant(scope,history,input.baseUrl);
     if(!stored||stored.rawSha!==current.rawSha)return null;

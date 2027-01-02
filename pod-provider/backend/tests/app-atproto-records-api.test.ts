@@ -193,6 +193,32 @@ describe('create', () => {
     expect(calls[1]!.init.headers.authorization).toBe('Bearer jwt');
   });
 
+  test('puts a gate beside the account’s own post, and beside no other', async () => {
+    const calls: string[] = [];
+    global.fetch = jest.fn(async url => {
+      calls.push(String(url));
+      return new Response(JSON.stringify({ accessJwt: 'jwt', did: 'did:plc:alice', uri: 'at://x', cid: 'bafy' }), {
+        status: 200
+      });
+    });
+    const gate = (post: string) =>
+      ctxFor({
+        webId: ALICE,
+        params: {
+          collection: 'app.bsky.feed.threadgate',
+          rkey: '3lbbbbbbbbbb2',
+          record: { $type: 'app.bsky.feed.threadgate', post, allow: [] }
+        }
+      });
+    const post = 'at://did:plc:alice/app.bsky.feed.post/3lbbbbbbbbbb2';
+    await service.actions.create.handler.call(instance(), gate(post));
+    expect(calls[1]).toBe('http://sidecar.internal:8080/xrpc/com.atproto.repo.putRecord');
+    for (const other of [post.replace('alice', 'bob'), `${post}x`]) {
+      await expect(service.actions.create.handler.call(instance(), gate(other))).rejects.toThrow('own post');
+    }
+    expect(calls.filter(url => url.includes('/xrpc/'))).toHaveLength(1);
+  });
+
   test('refuses a follow of the account itself before writing', async () => {
     const calls: string[] = [];
     global.fetch = jest.fn(async url => {

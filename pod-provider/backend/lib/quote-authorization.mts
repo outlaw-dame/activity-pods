@@ -12,15 +12,6 @@
 
 import { idOf, isObject, listOf } from './actor-binding.mts';
 
-/** A stamp, as stored. */
-export interface JsonLdStamp {
-  '@context': [string, Record<string, unknown>];
-  type: 'QuoteAuthorization';
-  attributedTo: unknown;
-  interactingObject: unknown;
-  interactionTarget: unknown;
-}
-
 export const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 export const AS = 'https://www.w3.org/ns/activitystreams#';
 export const GTS = 'https://gotosocial.org/ns#';
@@ -129,23 +120,4 @@ export function automaticQuoteApprovalOf(post: unknown): unknown[] | null {
 /** True when the activity's type is QuoteRequest (compact term or full IRI). */
 export function isQuoteRequestType(type: unknown): boolean {
   return listOf(type).some(t => t === QUOTE_REQUEST_TYPE || t === 'QuoteRequest');
-}
-
-/** The stamp, as stored (its id is given by the container). */
-export function stampResource({
-  authorUri,
-  quotePostUri,
-  quotedObjectUri
-}: {
-  authorUri: unknown;
-  quotePostUri: unknown;
-  quotedObjectUri: unknown;
-}): JsonLdStamp {
-  return {
-    '@context': quoteAuthorizationContext(),
-    type: 'QuoteAuthorization',
-    attributedTo: authorUri,
-    interactingObject: quotePostUri,
-    interactionTarget: quotedObjectUri
-  };
 }

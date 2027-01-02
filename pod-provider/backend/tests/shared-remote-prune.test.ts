@@ -15,7 +15,6 @@ describe('the pruning queries', () => {
     expect(query).toContain('COUNT(?kept) = 0');
     expect(query).toContain('SUM(IF(BOUND(?opened), 0, 1)) = 0');
     expect(query).toContain('2026-09-22T00:00:00.000Z');
-    expect(query).toContain('COALESCE(?c, ?cv, ?p)');
     expect(query).toContain('GRAPH ?g { ?p a ?type');
     expect(query).toContain(shared.META_GRAPH);
     expect(query).toMatch(/LIMIT 100$/);
@@ -116,6 +115,26 @@ describe('the pruning queries, run on Oxigraph', () => {
     const cutoff = new Date('2026-09-22T00:00:00Z');
     const found = [...store.query(prune.candidatesQuery(cutoff, 100))].map(b => b.get('post').value).sort();
     expect(found).toEqual(['https://a.example/1', 'https://a.example/2', 'https://a.example/6']);
+  });
+
+  test('a thread named by a tag: counts as its posts alone, and answers to our own posts stay', () => {
+    const store = new oxigraph.Store();
+    const old = '2026-01-01T00:00:00Z';
+    const cutoff = new Date('2026-09-22T00:00:00Z');
+    const context = 'tag:a.example,2026:objectType=Conversation';
+    store.update(post('https://a.example/1', { context, opened: old }));
+    store.update(post('https://a.example/2', { opened: old }));
+    store.update(
+      `INSERT DATA { GRAPH <${shared.bodyGraphOf('https://a.example/2', '')}> { <https://a.example/2> <${AS}inReplyTo> <https://pods.example/alice/data/1> } }`
+    );
+    const found = (baseUrl?: string) =>
+      [...store.query(prune.candidatesQuery(cutoff, 100, baseUrl))]
+        .map(b => [b.get('post').value, b.get('thread').value])
+        .sort();
+    expect(found('https://pods.example/')).toEqual([['https://a.example/1', 'https://a.example/1']]);
+    expect(found()).toHaveLength(2);
+    store.update(prune.pruneUpdate('https://a.example/1', 'https://a.example/1', cutoff));
+    expect(found('https://pods.example/')).toEqual([]);
   });
 });
 

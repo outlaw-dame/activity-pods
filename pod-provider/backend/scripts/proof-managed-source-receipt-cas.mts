@@ -7,8 +7,9 @@ import {readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManagedScope,withdrawDisposablePublishedManagedScope,readDisposableManagedRootSearchSource,readDisposableManagedAdmittedSearchSource} from '../lib/activitypub-managed-birth-reservation.mts';
 import {DELIVERY_HANDOFF_QUEUE,DELIVERY_HANDOFF_JOB_NAME} from '../utils/activitypub-delivery-handoff.mts';
+import {proveManagedSearchHttps} from './proof-managed-search-https.mts';
 import {deliveryPlanFingerprint} from '../utils/activitypub-delivery-plan.mts';
-import { AS_PUBLIC, SEARCHABLE_BY_IRI, TOOT_INDEXABLE_IRI, getIndexableValue, getSearchableBy, resolvePublicSearchConsent } from '../utils/search-consent.mts';
+import { AS_PUBLIC, SEARCHABLE_BY_IRI, TOOT_DISCOVERABLE_IRI, TOOT_INDEXABLE_IRI, getIndexableValue, getSearchableBy, resolvePublicSearchConsent } from '../utils/search-consent.mts';
 const require=createRequire(import.meta.url);
 const NS='urn:apods:managed-conversation:v2';
 type Json=Record<string,unknown>;
@@ -239,6 +240,29 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       assert.equal(await queue.getCompletedCount(),1);assert.equal(await queue.getWaitingCount(),0);
       await proveAdmittedBinding();
       await proveCurrentSearch();
+      await proveManagedSearchHttps(selector!,observeAdmitted,async check=>{
+        const setPolicy=async(predicate:typeof TOOT_INDEXABLE_IRI|typeof TOOT_DISCOVERABLE_IRI,value:'true'|'false'|null)=>{
+          await system('triplestore.update',{query:`DELETE { <${owner}> <${predicate}> ?old }
+            ${value===null?'':`INSERT { <${owner}> <${predicate}> ${value} }`}
+            WHERE { OPTIONAL { <${owner}> <${predicate}> ?old } }`,dataset,webId:'system'});
+        };
+        try{
+          await setPolicy(TOOT_INDEXABLE_IRI,'true'); await check('public');
+          await setPolicy(TOOT_INDEXABLE_IRI,'false'); await check('not-public');
+          await setPolicy(TOOT_INDEXABLE_IRI,'true'); await check('public');
+          // Local owner discovery preference applies even when indexable is true.
+          await setPolicy(TOOT_DISCOVERABLE_IRI,'false'); await check('not-public');
+          await setPolicy(TOOT_DISCOVERABLE_IRI,'true'); await check('public');
+          await system('webacl.resource.removeRights',{resourceUri:root,rights:{anon:{read:true}}});
+          try{await check('unavailable');}finally{
+            await system('webacl.resource.addRights',{resourceUri:root,additionalRights:{anon:{read:true}}});
+          }
+          await check('public');
+        }finally{
+          await setPolicy(TOOT_INDEXABLE_IRI,null);
+          await setPolicy(TOOT_DISCOVERABLE_IRI,null);
+        }
+      });
       await assertStored(result.receipt);
       await writeFile(file,JSON.stringify({receipt:result.receipt,sourceId:source.sourceId,planDigest:source.planDigest}),{mode:0o600});
       console.log('ok actual native same-Pod source receipt CAS after changed frozen plan/actor/epoch and sidecar lost/corrupt/duplicate/oversized ACK and in-flight root ACL denial, then lost post-CAS result and actual Bull retry, one durable job/receipt/outbox row, no outbound/event');
@@ -260,8 +284,11 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       const restoredSearch=await checkCurrent();
       assert.equal(getIndexableValue(restoredSearch.actor),null);
       assert.equal(getSearchableBy(restoredSearch.object).length,0);
-      assert.ok(await withdrawDisposablePublishedManagedScope(ctx,{...input,explicitWithdrawChoice:true},baseUrl));
-      assert.equal(await observeSearch(),null,'managed membership withdrawal is unavailable, not global search denial');
+      await proveManagedSearchHttps(selector!,observeAdmitted,async check=>{
+        assert.ok(await withdrawDisposablePublishedManagedScope(ctx,{...input,explicitWithdrawChoice:true},baseUrl));
+        assert.equal(await observeSearch(),null,'managed membership withdrawal is unavailable, not global search denial');
+        await check('unavailable');
+      });
       await assert.rejects(process(manual));assert.equal(manualProgress,1);assert.equal((await snapshot()).requests,(observed.requests??0)+1);
       await assertStored(saved.receipt);assert.equal(await queue.getCompletedCount(),1);
       console.log('ok actual independent owner-store and Valkey AOF replacement retains exact completed Bull/sidecar receipt and same-Pod historical receipt; conflicting historic receipt denied, current withdrawal refuses replay before network/progress, no requeue/outbound');

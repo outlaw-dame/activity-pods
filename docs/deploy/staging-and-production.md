@@ -241,9 +241,12 @@ derived from `ATPROTO_SYNC_SECRET_KEY`. It stays in use, for its account only, u
 `DELETE /api/translation/own`; the key itself is never answered. `TRANSLATION_OWN_KEYS=false` turns such keys off.
 
 With `hymt`, LibreTranslate tells the language of a text and stands in when Hy-MT3 fails, takes more than 65% of
-`TRANSLATION_TIMEOUT_MS`, is asleep, has too many characters under way (1,200 for everyone, 800 for one account, so a longer text goes to LibreTranslate), or changes an address. It also does `html`. The answer's
-`service` is the one that translated; in a mixed answer each translation by the other has a `service` of its own. A
-translation by the one that stood in is kept for ten minutes, not a day, and the log says how many texts it did and why.
+`TRANSLATION_TIMEOUT_MS`, is asleep, has too much under way, or changes an address. Too much is 1,200 characters for
+everyone or 900 for one account, so a longer text goes to LibreTranslate. One of Chinese, Japanese, Korean, Thai, Khmer
+or Burmese counts as three, and so does any into an Indian language, Khmer or Burmese. LibreTranslate also does `html`,
+and the languages Hy-MT3 is not used for (`utils/translation-hymt.mts` lists the 53 it is). The answer's `service` is
+the one that translated; in a mixed answer each translation by the other has a `service` of its own. A translation by
+the one that stood in is kept for ten minutes, not a day, and the log says how many texts it did and why.
 On 210 public posts in seven language pairs Hy-MT3 scored 84 of 100 for meaning (COMET) and LibreTranslate 77; from
 Japanese to English 81 and 66. Its server lets go of the model after half an hour without work. An app that asks for the
 status wakes it, and LibreTranslate translates until it is ready. It took some 1.7 s a post on 4 processors, and 1.9 GB while awake.

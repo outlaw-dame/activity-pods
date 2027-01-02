@@ -9,7 +9,7 @@ const {
   translationError,
   wordsOf
 } = require('../utils/translation.mts');
-const { keepsAddresses, partsOf } = require('../utils/translation-hymt.mts');
+const { joinParts, keepsAddresses, partsOf, workOf } = require('../utils/translation-hymt.mts');
 const {
   fetchPublic,
   openOwnTranslation,
@@ -271,6 +271,7 @@ describe('the services', () => {
 });
 
 describe('Hy-MT3, with LibreTranslate behind it', () => {
+  const TOLD: Record<string, string> = { subax: 'so', asubuhi: 'sw' };
   type Says = (part: string, signal: AbortSignal) => Response | Promise<Response>;
   const says = (content: string, finish_reason = 'stop') =>
     Response.json({ choices: [{ finish_reason, message: { role: 'assistant', content } }] });
@@ -294,9 +295,11 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
       if (libreIs === 'away') throw new TypeError('fetch failed');
       if (libreIs === 'hangs') return never('', init.signal as AbortSignal);
       if (path === '/languages') {
-        return Response.json(offers.map(code => ({ code, name: code, targets: offers })));
+        return Response.json(offers.map(code => ({ code, name: code, targets: code === 'sw' ? ['sw'] : offers })));
       }
-      if (path === '/detect') return Response.json([{ confidence: body.q === 'hmm' ? 0 : 90, language: 'de' }]);
+      if (path === '/detect') {
+        return Response.json([{ confidence: body.q === 'hmm' ? 0 : 90, language: TOLD[body.q] ?? 'de' }]);
+      }
       return Response.json({ translatedText: body.q.map((q: string) => `libre ${body.target}:${q}`) });
     };
     const client = createTranslationClient(settingsFor({ ...HYMT, ...env }), {
@@ -328,7 +331,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     const { translate, asked, libre } = both(part => says(part));
     expect(await translate(['hallo'], { target: 'de' })).toEqual([{ text: 'hallo', source: 'de' }]);
     expect(asked).toHaveLength(0);
-    await translate(['hej'], { source: 'sv' });
+    await translate(['ciao'], { source: 'it' });
     expect(asked).toHaveLength(1);
     expect(libre).toEqual(['/detect']);
   });
@@ -397,7 +400,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   test('when LibreTranslate fails too, what Hy-MT3 did still counts', async () => {
     const lacking = both(part => (part === 'gut' ? says('mzuri') : says('', 'length')));
     const caught = (texts: string[]) =>
-      lacking.translate(texts, { target: 'sw', source: 'de' }).catch((error: unknown) => translationError(error));
+      lacking.translate(texts, { target: 'th', source: 'de' }).catch((error: unknown) => translationError(error));
     expect(await caught(['gut', 'hallo'])).toMatchObject({ code: 422, data: { billed: true } });
     expect(await caught(['hallo'])).toMatchObject({ code: 422, data: { billed: false } });
   });
@@ -422,16 +425,58 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect(await translating).toEqual([{ text: 'hello', source: 'de' }]);
   });
 
-  test('parts of a text without spaces are set apart in a language with spaces', async () => {
+  test('parts of a text without spaces are set apart in a language with spaces', () => {
     const text = `${'猫が好きです。'.repeat(60)}\n終わり。`;
-    const { translate } = both(part => says(part.includes('終') ? 'The end.' : 'I like cats.'));
-    expect((await translate([text], { source: 'ja' }))[0].text).toMatch(/^I like cats\. (?:I like cats\.\n)?The end\.$/u);
-    expect((await translate([text], { source: 'ja', target: 'zh-Hans' }))[0].text).not.toContain('. ');
+    const parts: string[] = partsOf(text);
+    const made = parts.map(part => (part.includes('終') ? 'The end.' : 'I like cats.'));
+    expect(joinParts(parts, made, 'en')).toBe('I like cats. The end.');
+    expect(joinParts(parts, made, 'zh-Hans')).toBe('I like cats.The end.');
   });
 
   test('it translates also when LibreTranslate hangs', async () => {
     const { translate } = both(() => says('hello'), { TRANSLATION_TIMEOUT_MS: '400' }, 'hangs');
     expect(await translate(['hallo'])).toEqual([{ text: 'hello', source: null, passing: true }]);
+  });
+
+  test('a language Hy-MT3 is not used for is left to LibreTranslate, and not as a stand-in', async () => {
+    const offers = ['de', 'en', 'zh', 'so'];
+    const { client, translate, asked, stoodIn } = both(part => says(part.toUpperCase()), {}, 'there', offers);
+    expect(await translate(['subax', 'welt'])).toEqual([
+      { text: 'libre en:subax', source: 'so', by: 'libretranslate' },
+      { text: 'WELT', source: 'de' }
+    ]);
+    expect(await translate(['welt'], { target: 'so' })).toEqual([
+      { text: 'libre so:welt', source: 'de', by: 'libretranslate' }
+    ]);
+    expect([asked.length, stoodIn.length]).toEqual([1, 0]);
+    const languages = await client.languages();
+    expect(languages.filter(({ code }: { code: string }) => ['de', 'so', 'am'].includes(code))).toEqual([
+      { code: 'de', name: 'German', source: true, target: true },
+      { code: 'so', name: 'so', source: true, target: true, targets: ['de', 'en', 'zh-Hans', 'so'] }
+    ]);
+    for (const source of ['so', null]) {
+      const lacking = await translate(['subax'], { source, target: 'ja' }).catch((error: unknown) => error);
+      expect(translationError(lacking)).toMatchObject({ code: 422, type: 'TRANSLATION_LANGUAGE_UNSUPPORTED' });
+    }
+  });
+
+  test('a pair LibreTranslate lacks is refused before anything is sent to it', async () => {
+    const { translate, libre } = both(() => says('hello'), {}, 'there', ['en', 'so', 'sw']);
+    const caught = async (texts: string[], target = 'en') =>
+      translationError(await translate(texts, { target }).catch((error: unknown) => error));
+    const refused = { code: 422, type: 'TRANSLATION_LANGUAGE_UNSUPPORTED', data: { billed: false } };
+    expect(await caught(['subax', 'asubuhi'])).toMatchObject(refused);
+    expect(await caught(['asubuhi'], 'so')).toMatchObject(refused);
+    expect(libre).not.toContain('/translate');
+    // What Hy-MT3 did before it counts.
+    expect(await caught(['hallo', 'asubuhi'])).toMatchObject({ data: { billed: true } });
+  });
+
+  test('a Japanese character counts as three', async () => {
+    expect([workOf('abc de', 'de'), workOf('猫はa', 'en'), workOf('', 'en'), workOf('abc', 'ta')]).toEqual([6, 7, 0, 9]);
+    const { translate } = both(part => says(part));
+    const made = await translate(['猫'.repeat(301), '猫'.repeat(290)], { source: 'ja' });
+    expect(made.map((each: any) => each.by)).toEqual(['libretranslate', undefined]);
   });
 
   test('a word that only keeps it awake sends no text to LibreTranslate', async () => {
@@ -484,10 +529,10 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
 
   test('more than it can do in time goes to LibreTranslate, and it takes texts again afterwards', async () => {
     const { translate, stoodIn } = both(part => says(part));
-    const [long, short] = await translate(['wort '.repeat(161), 'kurz']);
+    const [long, short] = await translate(['wort '.repeat(181), 'kurz']);
     expect([long.by, short.by]).toEqual(['libretranslate', undefined]);
     expect(stoodIn).toEqual([[1, 'too much at once']]);
-    for (let times = 0; times < 4; times += 1) expect((await translate(['wort '.repeat(150)]))[0].by).toBeUndefined();
+    for (let times = 0; times < 4; times += 1) expect((await translate(['wort '.repeat(170)]))[0].by).toBeUndefined();
   });
 
   test('a long text is cut between lines, sentences or words, and comes back whole', async () => {

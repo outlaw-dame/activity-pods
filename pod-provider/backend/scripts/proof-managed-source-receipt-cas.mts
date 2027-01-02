@@ -45,7 +45,26 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
   const assertStored=async(r:Receipt)=>{const row=await readRows();assert.equal(row.state.value,'sidecar-accepted');assert.deepEqual([row.binding.value,row.admission.value,row.raw.value,row.published.value],[r.bindingDigest,r.messageId,r.rawSha,r.sourcePublished]);};
   const observeSearch=()=>readDisposableManagedRootSearchSource(ctx,input,baseUrl);
   const checkCurrent=async()=>{
-    const row=await observeSearch();assert.ok(row,'exact native same-Pod public source pair');
+    const row=await observeSearch();
+    if(!row){
+      // Synthetic fixture-only structure, not the raw policy value, subject
+      // URI, profile or content. Helps distinguish storage terms from the
+      // independent ACL/source/identity guard on a failed qualification.
+      try{
+        const rows=await system('triplestore.query',{query:`SELECT DISTINCT ?subject ?predicate ?value WHERE {
+          VALUES ?subject { <${owner}> <${root}> }
+          VALUES ?predicate { <${SEARCHABLE_BY_IRI}> <${TOOT_INDEXABLE_IRI}> <http://joinmastodon.org/ns#discoverable> }
+          ?subject ?predicate ?value .
+        } LIMIT 133`,dataset,webId:'system',accept:'application/sparql-results+json'});
+        console.warn('managed search source proof RDF structure',Array.isArray(rows)?rows.map(r=>{
+          const v=r.value,datatype=typeof v?.datatype==='string'?v.datatype:v?.datatype?.value;
+          return {subject:r.subject?.value===owner?'actor':r.subject?.value===root?'object':'unexpected',
+            predicate:r.predicate?.value===SEARCHABLE_BY_IRI?'searchableBy':r.predicate?.value===TOOT_INDEXABLE_IRI?'indexable':'other',
+            termType:v?.termType??v?.type??'unknown',datatype:datatype==='http://www.w3.org/2001/XMLSchema#boolean'?'boolean':datatype?'other':'none'};
+        }):'unrecognized row shape');
+      }catch{console.warn('managed search source proof RDF structure unavailable');}
+    }
+    assert.ok(row,'exact native same-Pod public source pair');
     assert.deepEqual([row.actorUri,row.objectUri,row.activityUri,row.epoch,row.rawSha],[owner,root,create,current.epoch,current.rawSha]);
     assert.equal(row.actor.id,owner);assert.equal(row.object.id,root);
     for(const doc of [row.actor,row.object])for(const key of Object.keys(doc))
@@ -69,7 +88,7 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       assert.equal(resolvePublicSearchConsent(yes.object,{attributedToActor:yes.actor}).isPublic,true);
       // Warm the earlier native resource read without relying on its cache.
       await broker.call('ldp.resource.get',{resourceUri:owner,webId:'anon',accept:'application/ld+json'},{meta:{dataset,webId:'anon',$cache:true}});
-      await change(owner,TOOT_INDEXABLE_IRI,'false');
+      await change(owner,TOOT_INDEXABLE_IRI,'"0"^^<http://www.w3.org/2001/XMLSchema#boolean>');
       const no=await checkCurrent();
       assert.equal(getIndexableValue(no.actor),false);
       assert.equal(resolvePublicSearchConsent(no.object,{attributedToActor:no.actor}).isPublic,false);
@@ -82,7 +101,13 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       const narrower=await checkCurrent();
       assert.deepEqual(getSearchableBy(narrower.object),[owner]);
       assert.equal(resolvePublicSearchConsent(narrower.object,{attributedToActor:narrower.actor}).isPublic,false);
-      // Competing current policy values are unresolved, never sticky denial.
+      // Untyped string and competing current policy values are unresolved,
+      // never sticky denial. Standard typed lexical forms are accepted.
+      await change(owner,TOOT_INDEXABLE_IRI,'"true"');
+      assert.equal(await observeSearch(),null);
+      await change(owner,TOOT_INDEXABLE_IRI,'"1"^^<http://www.w3.org/2001/XMLSchema#boolean>');
+      assert.equal(getIndexableValue((await checkCurrent()).actor),true);
+      await change(owner,TOOT_INDEXABLE_IRI,'false');
       await system('triplestore.update',{query:`INSERT DATA { <${owner}> <${TOOT_INDEXABLE_IRI}> true }`,dataset,webId:'system'});
       assert.equal(await observeSearch(),null);
       await change(owner,TOOT_INDEXABLE_IRI,'true');

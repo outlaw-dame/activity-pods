@@ -55,6 +55,7 @@ import { enforceUserRateLimit, hashIdentifier } from '../utils/user-rate-limit.m
 const { MoleculerError } = moleculer.Errors;
 
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 /** For a translation a better one may soon take the place of, as one by the service that stood in. */
 const PASSING_MS = 10 * 60_000;
 /** Kept translations: at most this many characters (source and translation), the least recently used leave first. */
@@ -420,7 +421,8 @@ export const TranslationApiService = {
       if (engine.offered && engine.offered.until > Date.now()) return engine.offered.languages;
       try {
         const languages = await engine.client.languages();
-        engine.offered = { languages, until: Date.now() + DAY_MS };
+        // With a service behind the chosen one, its languages are missing while it is away.
+        engine.offered = { languages, until: Date.now() + (engine.settings.fallback ? HOUR_MS : DAY_MS) };
         return languages;
       } catch (error) {
         // Languages are only ever added: a list from yesterday is better than no translation.

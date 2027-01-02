@@ -58,6 +58,7 @@ import { describeUsage } from '../../lib/provider-usage.mts';
 import { createCdnUsage } from '../../utils/cdn-owners.mts';
 import { originOf } from '../../utils/media-delivery-binding.mts';
 import { readFederationTraffic } from '../../utils/usage-sources.mts';
+import { readableOwnFile } from '../../utils/own-file.mts';
 import { readTraffic } from '../../utils/pod-traffic.mts';
 import { moderationSummaryMail } from '../../utils/mail-texts.mts';
 import { podNameOf, readStorage } from '../../utils/pod-storage.mts';
@@ -149,6 +150,7 @@ interface UserSettingsParams {
   data?: JsonObject;
   query?: JsonObject;
   id?: string;
+  kind?: string;
   moduleId?: string;
   traceId?: string;
   jobId?: string;
@@ -808,7 +810,17 @@ const WRITE_FEEDS = 'write:feeds';
 const MAY_READ_FEEDS = [READ_FEEDS, 'read:moderation'];
 const MAY_WRITE_FEEDS = [WRITE_FEEDS, 'write:moderation'];
 /** What a request to make or change one of the owner's own feeds may give (lib/custom-feeds.mts). */
-const OWN_FEED_FIELDS = ['name', 'description', 'onHome', 'include', 'exclude'];
+const OWN_FEED_FIELDS = [
+  'name',
+  'description',
+  'onHome',
+  'avatar',
+  'banner',
+  'include',
+  'exclude',
+  'together',
+  'order'
+];
 
 /** An action of this service, called through this.actions (a new context with these parameters). */
 type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
@@ -1391,6 +1403,7 @@ export const UserSettingsApiService = {
           'GET /feeds/mine': 'user-settings-api.listOwnFeeds',
           'POST /feeds/mine': 'user-settings-api.createOwnFeed',
           'GET /feeds/mine/:id': 'user-settings-api.getOwnFeed',
+          'GET /feeds/mine/:id/pictures/:kind': 'user-settings-api.getOwnFeedPicture',
           'PATCH /feeds/mine/:id': 'user-settings-api.updateOwnFeed',
           'DELETE /feeds/mine/:id': 'user-settings-api.removeOwnFeed',
           'GET /app-consents': 'user-settings-api.listAppConsents',
@@ -4309,6 +4322,10 @@ export const UserSettingsApiService = {
       return this.callOwnFeeds(ctx, MAY_READ_FEEDS, 'getMine', { id: ctx.params.id });
     },
 
+    async getOwnFeedPicture(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      return this.callOwnFeeds(ctx, MAY_READ_FEEDS, 'picture', { id: ctx.params.id, kind: ctx.params.kind });
+    },
+
     async createOwnFeed(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       return this.callOwnFeeds(ctx, MAY_WRITE_FEEDS, 'createFeed', this.listRequestFields(ctx.params, OWN_FEED_FIELDS));
     },
@@ -5343,6 +5360,10 @@ export const UserSettingsApiService = {
       params: JsonObject
     ) {
       const { ownerWebId } = await this.requireDelegatedModerationAccess(ctx, permissions);
+      // Otherwise an app could see any picture of the owner's by putting it on a feed.
+      for (const picture of [params.avatar, params.banner]) {
+        if (picture) await readableOwnFile(ctx, picture, ownerWebId);
+      }
       return ctx.call(`custom-feeds.${action}`, params, { meta: { webId: ownerWebId } });
     },
 

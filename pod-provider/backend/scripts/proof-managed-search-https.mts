@@ -15,17 +15,24 @@ const Web = require('moleculer-web');
 const route = '/api/internal/activitypub-bridge';
 const path = route + '/disposable-current-search';
 const scope = 'disposable:managed-current-search';
-const lifetime = 5000;
+// Disposable native-store qualification budgets, not a production SLA.
+const lifetime = 8000;
+const nativeReadBudgetMs = 4000;
+const syntheticTimeoutMs = 100;
+const httpDeadlineMs = 6000;
 const token = () => randomBytes(32).toString('hex');
 const hex = /^[a-f0-9]{64}$/u;
 type Json = Record<string, unknown>;
-type Source = { actor: Json; object: Json };
+interface Source { actor: Json; object: Json | null }
 type Decision = 'public' | 'not-public' | 'unavailable';
 
 const record = (value: unknown): value is Json =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
-const keys = (value: Json, expected: string[]) =>
-  Object.keys(value).sort().join(',') === [...expected].sort().join(',');
+const keys = (value: Json, expected: string[]) => {
+  const actual = Object.keys(value).sort();
+  const sorted = [...expected].sort();
+  return actual.length === sorted.length && actual.every((key, i) => key === sorted[i]);
+};
 const canonical = (value: Json) => JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
 const signature = (key: Buffer, body: Json) => createHmac('sha256', key).update(canonical(body)).digest('hex');
 const equal = (actual: unknown, expected: string) =>
@@ -47,13 +54,16 @@ export async function proveManagedSearchHttps(selector: Record<string, string>, 
   let observeMode = 'native';
   let reads = 0;
   let inFlight = false;
+  let nativeTimeouts = 0;
+  let nativeErrors = 0;
+  let maxNativeReadMs = 0;
   try {
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
       '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
       '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
     const [cert, key] = await Promise.all([readFile(join(dir, 'cert.pem')), readFile(join(dir, 'key.pem'))]);
     const api = broker.createService({ mixins: [Web], settings: {
-      ip: '127.0.0.1', port: 0, https: { cert, key }, routes: [], requestTimeout: 2000
+      ip: '127.0.0.1', port: 0, https: { cert, key }, routes: [], requestTimeout: httpDeadlineMs
     } });
     broker.createService({ name: 'managed-current-search-fixture', actions: {
       observe: { async handler(ctx: { params: { body: unknown; query: Json }; meta: Json }) {
@@ -75,21 +85,32 @@ export async function proveManagedSearchHttps(selector: Record<string, string>, 
         reads += 1;
         inFlight = true;
         let decision: Decision = 'unavailable';
-        const deadline = AbortSignal.timeout(750);
-        const read = Promise.resolve().then(() => {
-          if (observeMode === 'partial') return { actor: { id: expected.actorUri }, object: null };
-          if (observeMode === 'timeout') return new Promise<null>(resolve => deadline.addEventListener('abort', () => resolve(null), { once: true }));
+        const mode = observeMode;
+        const started = performance.now();
+        const deadline = AbortSignal.timeout(mode === 'timeout' ? syntheticTimeoutMs : nativeReadBudgetMs);
+        const read = Promise.resolve().then<Source | null>(() => {
+          if (mode === 'partial') return { actor: { id: expected.actorUri }, object: null };
+          if (mode === 'timeout') return new Promise<null>(resolve => deadline.addEventListener('abort', () => resolve(null), { once: true }));
           return observe();
         }).finally(() => { inFlight = false; });
         try {
           const source = await Promise.race([read, new Promise<null>(resolve =>
             deadline.addEventListener('abort', () => resolve(null), { once: true }))]);
-          if (source?.actor?.id === expected.actorUri && source?.object?.id === expected.rootUri) {
-            const policy = resolvePublicSearchConsent(source.object, { attributedToActor: source.actor });
+          if (mode === 'timeout') await read; // Only the controlled simulation is guaranteed to settle on abort.
+          if (mode === 'native') {
+            maxNativeReadMs = Math.max(maxNativeReadMs, performance.now() - started);
+            if (deadline.aborted) nativeTimeouts += 1;
+          }
+          if (!deadline.aborted && source && source.object &&
+              source.actor.id === expected.actorUri && source.object.id === expected.rootUri) {
+            const policy = resolvePublicSearchConsent(source.object, { attributedToActor: source.actor, localActor: true });
             if (policy.isPublic) decision = 'public';
             else if (policy.explicitlySet) decision = 'not-public';
           }
-        } catch { /* Unavailable is distinct from an explicit search restriction. */ }
+        } catch {
+          if (mode === 'native') nativeErrors += 1;
+          // Unavailable is distinct from an explicit search restriction.
+        }
         const payload = { audience, scope, nonce: body.nonce, sourceDigest: expected.activityDigest,
           requestTag: ctx.meta.requestTag, expires: Math.min(body.expires, Date.now() + 1000), decision };
         return { ...payload, tag: signature(responseKey, payload) };
@@ -111,17 +132,22 @@ export async function proveManagedSearchHttps(selector: Record<string, string>, 
     const post = (body: Json, tag = signature(requestKey, body)) =>
       new Promise<{ status: number; data: Json }>((resolve, reject) => {
         const payload = JSON.stringify(body);
-        const req = request(audience, { method: 'POST', ca: cert, agent: false,
+        const req = request(audience, { method: 'POST', ca: cert, agent: false, signal: AbortSignal.timeout(httpDeadlineMs),
           headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'X-Fixture-Request-Auth': tag } }, res => {
           let received = '';
+          let receivedBytes = 0;
           res.setEncoding('utf8');
-          res.on('data', chunk => { received += chunk; if (received.length > 4096) req.destroy(Error('Response limit')); });
+          res.on('data', chunk => {
+            receivedBytes += Buffer.byteLength(chunk);
+            if (receivedBytes > 4096) { req.destroy(Error('Response limit')); return; }
+            received += chunk;
+          });
           res.on('error', reject);
           res.on('end', () => {
             try { resolve({ status: res.statusCode!, data: JSON.parse(received) }); } catch (error) { reject(error); }
           });
         });
-        req.setTimeout(2000, () => req.destroy(Error('HTTPS deadline')));
+        req.setTimeout(httpDeadlineMs, () => req.destroy(Error('HTTPS deadline')));
         req.on('error', reject);
         req.end(payload);
       });
@@ -132,6 +158,7 @@ export async function proveManagedSearchHttps(selector: Record<string, string>, 
       assert.deepEqual([payload.audience, payload.scope, payload.nonce, payload.sourceDigest, payload.requestTag],
         [audience, scope, body.nonce, expected.activityDigest, signature(requestKey, body)]);
       assert.ok(typeof payload.expires === 'number' && payload.expires > now && payload.expires <= body.expires);
+      assert.ok(payload.decision === 'public' || payload.decision === 'not-public' || payload.decision === 'unavailable');
       assert.ok(!used.has(body.nonce), 'response replay');
       used.add(body.nonce);
       return payload.decision;
@@ -141,6 +168,8 @@ export async function proveManagedSearchHttps(selector: Record<string, string>, 
       const response = await post(body);
       assert.equal(response.status, 200);
       assert.equal(verify(body, response.data), decision);
+      assert.equal(nativeTimeouts, 0, 'native source observation exceeded fixture deadline');
+      assert.equal(nativeErrors, 0, 'native source observation threw');
     };
     const original = challenge();
     const before = reads;
@@ -158,13 +187,17 @@ export async function proveManagedSearchHttps(selector: Record<string, string>, 
     assert.throws(() => verify(original, baseline.data, original.expires + 1));
     assert.throws(() => verify(original, { ...baseline.data, decision: 'public' }));
     assert.equal(verify(original, baseline.data), 'unavailable');
+    assert.equal(nativeTimeouts, 0, 'baseline native source observation exceeded fixture deadline');
+    assert.equal(nativeErrors, 0, 'baseline native source observation threw');
     assert.throws(() => verify(original, baseline.data));
     assert.equal((await post(original)).status, 403);
     observeMode = 'partial'; await check('unavailable');
     observeMode = 'timeout'; await check('unavailable');
     observeMode = 'native';
     await run(check);
-    console.log('ok fixture HTTPS authenticated current search: verified request scope, source, timeout, replay and fresh native policy');
+    assert.equal(nativeTimeouts, 0);
+    assert.equal(nativeErrors, 0);
+    console.log('ok fixture HTTPS authenticated current search: verified request scope, source, timeout, replay and fresh native policy', { maxNativeReadMs: Math.round(maxNativeReadMs), nativeReadBudgetMs });
   } finally {
     await broker.stop();
     await rm(dir, { recursive: true, force: true });

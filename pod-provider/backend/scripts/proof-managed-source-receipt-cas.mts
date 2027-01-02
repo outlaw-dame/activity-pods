@@ -9,7 +9,7 @@ import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManaged
 import {DELIVERY_HANDOFF_QUEUE,DELIVERY_HANDOFF_JOB_NAME} from '../utils/activitypub-delivery-handoff.mts';
 import {proveManagedSearchHttps} from './proof-managed-search-https.mts';
 import {deliveryPlanFingerprint} from '../utils/activitypub-delivery-plan.mts';
-import { AS_PUBLIC, SEARCHABLE_BY_IRI, TOOT_INDEXABLE_IRI, getIndexableValue, getSearchableBy, resolvePublicSearchConsent } from '../utils/search-consent.mts';
+import { AS_PUBLIC, SEARCHABLE_BY_IRI, TOOT_DISCOVERABLE_IRI, TOOT_INDEXABLE_IRI, getIndexableValue, getSearchableBy, resolvePublicSearchConsent } from '../utils/search-consent.mts';
 const require=createRequire(import.meta.url);
 const NS='urn:apods:managed-conversation:v2';
 type Json=Record<string,unknown>;
@@ -241,21 +241,27 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       await proveAdmittedBinding();
       await proveCurrentSearch();
       await proveManagedSearchHttps(selector!,observeAdmitted,async check=>{
-        const setPolicy=async(value:'true'|'false'|null)=>{
-          await system('triplestore.update',{query:`DELETE { <${owner}> <${TOOT_INDEXABLE_IRI}> ?old }
-            ${value===null?'':`INSERT { <${owner}> <${TOOT_INDEXABLE_IRI}> ${value} }`}
-            WHERE { OPTIONAL { <${owner}> <${TOOT_INDEXABLE_IRI}> ?old } }`,dataset,webId:'system'});
+        const setPolicy=async(predicate:typeof TOOT_INDEXABLE_IRI|typeof TOOT_DISCOVERABLE_IRI,value:'true'|'false'|null)=>{
+          await system('triplestore.update',{query:`DELETE { <${owner}> <${predicate}> ?old }
+            ${value===null?'':`INSERT { <${owner}> <${predicate}> ${value} }`}
+            WHERE { OPTIONAL { <${owner}> <${predicate}> ?old } }`,dataset,webId:'system'});
         };
         try{
-          await setPolicy('true'); await check('public');
-          await setPolicy('false'); await check('not-public');
-          await setPolicy('true'); await check('public');
+          await setPolicy(TOOT_INDEXABLE_IRI,'true'); await check('public');
+          await setPolicy(TOOT_INDEXABLE_IRI,'false'); await check('not-public');
+          await setPolicy(TOOT_INDEXABLE_IRI,'true'); await check('public');
+          // Local owner discovery preference applies even when indexable is true.
+          await setPolicy(TOOT_DISCOVERABLE_IRI,'false'); await check('not-public');
+          await setPolicy(TOOT_DISCOVERABLE_IRI,'true'); await check('public');
           await system('webacl.resource.removeRights',{resourceUri:root,rights:{anon:{read:true}}});
           try{await check('unavailable');}finally{
             await system('webacl.resource.addRights',{resourceUri:root,additionalRights:{anon:{read:true}}});
           }
           await check('public');
-        }finally{await setPolicy(null);}
+        }finally{
+          await setPolicy(TOOT_INDEXABLE_IRI,null);
+          await setPolicy(TOOT_DISCOVERABLE_IRI,null);
+        }
       });
       await assertStored(result.receipt);
       await writeFile(file,JSON.stringify({receipt:result.receipt,sourceId:source.sourceId,planDigest:source.planDigest}),{mode:0o600});

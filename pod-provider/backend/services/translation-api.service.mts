@@ -55,8 +55,8 @@ import { enforceUserRateLimit, hashIdentifier } from '../utils/user-rate-limit.m
 const { MoleculerError } = moleculer.Errors;
 
 const DAY_MS = 86_400_000;
-/** A translation by the service that stood in makes room for the chosen one's soon. */
-const STOOD_IN_MS = 10 * 60_000;
+/** For a translation a better one may soon take the place of, as one by the service that stood in. */
+const PASSING_MS = 10 * 60_000;
 /** Kept translations: at most this many characters (source and translation), the least recently used leave first. */
 const MAX_KEPT_CHARACTERS = 5_000_000;
 /** Accounts whose own service is kept ready in memory; the others are read again when they translate. */
@@ -298,7 +298,14 @@ export const TranslationApiService = {
             );
         let fresh: TranslatedText[];
         try {
-          fresh = await client.translate({ texts: missing, source, target, format });
+          fresh = await client.translate({
+            texts: missing,
+            source,
+            target,
+            format,
+            askedTarget: canonicalTag(ctx.params.target) ?? target,
+            account
+          });
         } catch (error) {
           if (!translationError(error).data.billed) await giveBack?.();
           return this.fail(error, engine);
@@ -314,7 +321,7 @@ export const TranslationApiService = {
       const made = (results as TranslatedText[]).filter((_result, index) => !asIs(texts[index] as string));
       const stoodIn = made.length > 0 && made.every(({ by }) => by && by === made[0]!.by) ? made[0]!.by : null;
       const service = stoodIn ?? settings.service;
-      const translations = (results as TranslatedText[]).map(({ by, ...result }) =>
+      const translations = (results as TranslatedText[]).map(({ by, passing: _passing, ...result }) =>
         by && by !== service ? { ...result, service: serviceInfo(by) } : result
       );
       return { service: serviceInfo(service), target: canonicalTag(target) ?? target, translations };
@@ -427,10 +434,13 @@ export const TranslationApiService = {
       return found.translated;
     },
     keep(this: TranslationApiThis, key: string, original: string, translated: TranslatedText) {
-      this.keptCharacters -= this.kept.get(key)?.characters ?? 0;
+      const before = this.kept.get(key);
+      // Another request had the chosen service's meanwhile.
+      if (translated.passing && before && !before.translated.passing && before.until > Date.now()) return;
+      this.keptCharacters -= before?.characters ?? 0;
       this.kept.delete(key);
       const characters = original.length + translated.text.length;
-      this.kept.set(key, { translated, characters, until: Date.now() + (translated.by ? STOOD_IN_MS : DAY_MS) });
+      this.kept.set(key, { translated, characters, until: Date.now() + (translated.passing ? PASSING_MS : DAY_MS) });
       this.keptCharacters += characters;
       for (const [oldest, { characters: freed }] of this.kept) {
         if (this.keptCharacters <= MAX_KEPT_CHARACTERS) break;

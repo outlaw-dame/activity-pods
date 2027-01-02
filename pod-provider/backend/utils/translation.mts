@@ -671,7 +671,8 @@ function createHymtClient(
           continue;
         }
         try {
-          const before = each.parts.length > 1 ? partDone(partKey(part)) : null;
+          // The same line again in one text is done once.
+          const before = each.made.get(part) ?? (each.parts.length > 1 ? partDone(partKey(part)) : null);
           const answer = before ?? hymtAnswer(await ask(hymtRequest(part, target), signal));
           answered ||= before === null;
           if (answer === null) {

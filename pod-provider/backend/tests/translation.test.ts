@@ -441,6 +441,15 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     }
   });
 
+  test('a text that says the same over and over is done once, and gets there', async () => {
+    const { translate, asked } = both(part => says(part.startsWith('둘') ? 'two' : 'one'));
+    const line = `${'하나'.repeat(60)}\n`;
+    const text = `${line.repeat(3)}${'둘'.repeat(120)}`;
+    expect(await translate([text], { source: 'ko' })).toEqual([{ text: 'one\none\none\ntwo', source: 'ko' }]);
+    // Two are on their way before the first is there.
+    expect(asked.length).toBeLessThan(4);
+  });
+
   test('when LibreTranslate fails too, what Hy-MT3 did still counts', async () => {
     const lacking = both(part => (part === 'subax' ? says('x') : says('good')));
     const caught = (texts: string[]) => lacking.translate(texts).catch((error: unknown) => translationError(error));

@@ -12,7 +12,15 @@
 import moleculer from 'moleculer';
 import { retryWithBackoff } from './backoff.mts';
 import { decodeHtmlEntities } from './text-sanitize.mts';
-import { HYMT_LANGUAGES, hymtAnswer, hymtRequest, joinParts, keepsAddresses, partsOf } from './translation-hymt.mts';
+import {
+  HYMT_LANGUAGES,
+  hymtAnswer,
+  hymtRequest,
+  joinParts,
+  keepsAddresses,
+  partsOf,
+  workOf
+} from './translation-hymt.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -302,9 +310,9 @@ const HYMT_SHARE = 0.65;
 const DETECT_SHARE = 0.15;
 /** Texts sent to Hy-MT3 at the same time: as many as its server works on. */
 const HYMT_AT_ONCE = 2;
-/** Characters under way at Hy-MT3, for everyone and for one account; it does 60 to 90 a second, so more would be late. */
+/** Work under way at Hy-MT3 (see workOf), for everyone and for one account: it does 40 to 90 a second. */
 const HYMT_CHARACTERS = 1_200;
-const HYMT_CHARACTERS_PER_ACCOUNT = 800;
+const HYMT_CHARACTERS_PER_ACCOUNT = 900;
 /** After this many requests in a row that got nothing from Hy-MT3, it is left alone for a while. */
 const HYMT_STRIKES = 3;
 const HYMT_REST_MS = 60_000;
@@ -584,18 +592,26 @@ function createHymtClient(
     if (asleep) wake();
     return asleep;
   };
-  let libreOffers: { codes: string[]; until: number } | null = null;
-
-  const byLibre = async (request: TranslationRequest, signal: AbortSignal): Promise<TranslatedText[]> => {
+  let libreOffers: { languages: ServiceLanguage[]; until: number } | null = null;
+  const libreLanguages = async (signal: AbortSignal): Promise<ServiceLanguage[]> => {
     if (!libreOffers || libreOffers.until <= Date.now()) {
-      const found = (await libre.languages(signal)).map(({ code }) => code);
-      libreOffers = { codes: found, until: Date.now() + LIBRE_LANGUAGES_MS };
+      libreOffers = { languages: await libre.languages(signal), until: Date.now() + LIBRE_LANGUAGES_MS };
     }
-    const target = matchLanguage(request.askedTarget ?? request.target, libreOffers.codes);
-    const source = request.source && matchLanguage(request.source, libreOffers.codes);
-    if (!target) throw new UnsupportedError();
-    const translated = await libre.translate({ ...request, source, target, signal });
-    return translated.map(each => ({ ...each, by: 'libretranslate' as const }));
+    return libreOffers.languages;
+  };
+
+  interface LibrePair {
+    source: string | null;
+    target: string;
+  }
+  /** The two languages by LibreTranslate's codes, or an error when it doesn't translate between them. */
+  const librePair = (languages: ServiceLanguage[], from: string | null, request: TranslationRequest): LibrePair => {
+    const offered = languages.map(({ code }) => code);
+    const target = matchLanguage(request.askedTarget ?? request.target, offered);
+    const source = from && matchLanguage(from, offered);
+    const pairs = languages.find(({ code }) => code === source)?.targets;
+    if (!target || (source !== target && pairs && !pairs.includes(target))) throw new UnsupportedError();
+    return { source, target };
   };
 
   /** Each text's translation, or why there is none. */
@@ -641,14 +657,24 @@ function createHymtClient(
 
   return {
     wake,
+    /** Hy-MT3's, and those only LibreTranslate is used for. */
     async languages() {
-      return HYMT_LANGUAGES;
+      const others = await libreLanguages(AbortSignal.timeout(Math.min(timeoutMs, 5_000))).catch(() => []);
+      const added = others.filter(({ code }) => !matchLanguage(code, codes));
+      const all = [...codes, ...added.map(({ code }) => code)];
+      // Its targets by the codes of this list: what it calls "zh" is "zh-Hans" here.
+      const named = (targets: string[]) => targets.flatMap(code => matchLanguage(code, all) ?? []);
+      return [
+        ...HYMT_LANGUAGES,
+        ...added.map(each => (each.targets ? { ...each, targets: named(each.targets) } : each))
+      ];
     },
     async translate(request) {
       const { texts, source, target, format, account = '' } = request;
       // One deadline for everything, and an earlier one for Hy-MT3: LibreTranslate needs time for what is not done by then.
       const deadline = AbortSignal.timeout(timeoutMs);
-      if (format === 'html') return byLibre(request, deadline);
+      const known = (code: string) => matchLanguage(code, codes) !== null;
+      const notForHymt = format === 'html' || !known(target);
       const signal = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
 
       // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
@@ -661,17 +687,23 @@ function createHymtClient(
       });
 
       const why = new Map<number, string>();
+      const others: number[] = [];
       const taken: number[] = [];
       let characters = 0;
       for (const index of left) {
-        const { length } = texts[index] as string;
+        const from = sources[index];
+        if (notForHymt || (from && !known(from))) {
+          others.push(index);
+          continue;
+        }
+        const work = workOf(texts[index] as string, target);
         const all = [...underWay.values()].reduce((sum, each) => sum + each, 0);
-        if (all + length > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + length > HYMT_CHARACTERS_PER_ACCOUNT) {
+        if (all + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT) {
           why.set(index, 'too much at once');
         } else {
           taken.push(index);
-          count(account, length);
-          characters += length;
+          count(account, work);
+          characters += work;
         }
       }
       try {
@@ -686,17 +718,37 @@ function createHymtClient(
         count(account, -characters);
       }
 
-      if (why.size > 0) {
-        const rest = [...why.keys()];
-        onStandIn?.(rest.length, [...new Set(why.values())].join(', '));
-        try {
-          const stoodIn = await byLibre({ ...request, texts: rest.map(index => texts[index] as string) }, deadline);
-          rest.forEach((index, at) => {
-            results[index] = { ...(stoodIn[at] as TranslatedText), passing: true };
+      if (why.size > 0) onStandIn?.(why.size, [...new Set(why.values())].join(', '));
+      const rest = [...why.keys(), ...others];
+      // Each with the language already told, so it is not asked again and a pair it lacks is refused.
+      const groups = [...new Set(rest.map(index => sources[index] ?? null))].map(from => ({
+        from,
+        indexes: rest.filter(index => (sources[index] ?? null) === from)
+      }));
+      let pairs: LibrePair[];
+      try {
+        // All of them before any is sent: a refused pair then costs nothing.
+        const languages = groups.length > 0 ? await libreLanguages(deadline) : [];
+        pairs = groups.map(({ from }) => librePair(languages, from, request));
+      } catch (error) {
+        throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
+      }
+      const ended = await Promise.allSettled(
+        groups.map(async ({ indexes }, at) => {
+          const some = indexes.map(index => texts[index] as string);
+          const stoodIn = await libre.translate({ ...request, ...pairs[at]!, texts: some, signal: deadline });
+          indexes.forEach((index, each) => {
+            const made = { ...(stoodIn[each] as TranslatedText), by: 'libretranslate' as const };
+            results[index] = { ...made, ...(why.has(index) ? { passing: true } : {}) };
           });
-        } catch (error) {
-          throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
-        }
+        })
+      );
+      const failures = ended.flatMap(each => (each.status === 'rejected' ? [each.reason as unknown] : []));
+      if (failures.length > 0) {
+        // What was translated before or beside it, or may have been, was work and counts.
+        const billed = failures.some(each => translationError(each).data.billed);
+        const some = rest.length < left.length || failures.length < ended.length || billed;
+        throw some ? new PartlyDoneError((failures[0] as Error)?.message, { cause: failures[0] }) : failures[0];
       }
       return results;
     }

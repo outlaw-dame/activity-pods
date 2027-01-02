@@ -4,89 +4,63 @@
  * mastopod-federation-architecture.
  */
 
-/** Our tag and the name the model knows the language by, from its own list. */
+/**
+ * Our tag and the name the model knows the language by: the 33 it has had longest, and 20 more that did about as well in
+ * our test (Google's WMT24++, five sentences each way). It claims others too, but those are untested, or garbled as
+ * Swahili was, so LibreTranslate does the ones it has.
+ */
 const LANGUAGES: Record<string, string> = {
-  af: 'Afrikaans',
-  am: 'Amharic',
   ar: 'Arabic',
-  az: 'Azerbaijani',
-  be: 'Belarusian',
   bg: 'Bulgarian',
   bn: 'Bengali',
   ca: 'Catalan',
-  ceb: 'Cebuano',
   cs: 'Czech',
-  cy: 'Welsh',
   da: 'Danish',
   de: 'German',
   el: 'Greek',
   en: 'English',
-  eo: 'Esperanto',
   es: 'Spanish',
   et: 'Estonian',
-  eu: 'Basque',
   fa: 'Persian',
   fi: 'Finnish',
   fil: 'Filipino',
   fr: 'French',
-  ga: 'Irish',
-  gd: 'Scottish Gaelic',
-  gl: 'Galician',
   gu: 'Gujarati',
   he: 'Hebrew',
   hi: 'Hindi',
   hr: 'Croatian',
-  ht: 'Haitian Creole',
   hu: 'Hungarian',
-  hy: 'Armenian',
   id: 'Indonesian',
   is: 'Icelandic',
   it: 'Italian',
   ja: 'Japanese',
-  jv: 'Javanese',
-  ka: 'Georgian',
   km: 'Khmer',
   kn: 'Kannada',
   ko: 'Korean',
-  ky: 'Kyrgyz',
-  lb: 'Luxembourgish',
-  lo: 'Lao',
   lt: 'Lithuanian',
   lv: 'Latvian',
-  mk: 'Macedonian',
   ml: 'Malayalam',
   mr: 'Marathi',
   ms: 'Malay',
-  mt: 'Maltese',
   my: 'Burmese',
   nb: 'Norwegian',
-  ne: 'Nepali',
   nl: 'Dutch',
-  nn: 'Norwegian Nynorsk',
   pa: 'Punjabi',
   pl: 'Polish',
   pt: 'Portuguese',
   ro: 'Romanian',
   ru: 'Russian',
-  si: 'Sinhala',
   sk: 'Slovak',
   sl: 'Slovenian',
-  so: 'Somali',
-  sq: 'Albanian',
   sr: 'Serbian',
   sv: 'Swedish',
-  sw: 'Swahili',
   ta: 'Tamil',
   te: 'Telugu',
-  tg: 'Tajik',
   th: 'Thai',
   tr: 'Turkish',
   uk: 'Ukrainian',
   ur: 'Urdu',
-  uz: 'Uzbek',
   vi: 'Vietnamese',
-  yi: 'Yiddish',
-  yue: 'Cantonese',
   'zh-Hans': 'Chinese',
   'zh-Hant': 'Traditional Chinese'
 };
@@ -97,6 +71,17 @@ export const HYMT_LANGUAGES = Object.entries(LANGUAGES).map(([code, name]) => ({
   source: true,
   target: true
 }));
+
+/** One character of these scripts is about as much work as three of the others. */
+const DENSE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
+
+/** And a translation into one of these takes two to three times as long as into German. */
+const SLOW = new Set(['bn', 'gu', 'hi', 'km', 'kn', 'ml', 'mr', 'my', 'pa', 'ta', 'te']);
+
+/** How much work a text is, in characters of English into German. */
+export const workOf = (text: string, target: string): number =>
+  SLOW.has(target) ? 3 * text.length : text.length + 2 * (text.match(DENSE)?.length ?? 0);
 
 /** A small model loses its way in a long text, and one that is cut is done by several requests at once. */
 const PART_CHARACTERS = 400;

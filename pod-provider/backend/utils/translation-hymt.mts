@@ -1,0 +1,152 @@
+/**
+ * Hy-MT3, an open translation model (Tencent, Apache 2.0), on llama.cpp's server: what it is asked, and how a long text
+ * is cut for it. The requests themselves are in translation.mts; the server is translation-sidecar in
+ * mastopod-federation-architecture.
+ */
+
+/** Our tag and the name the model knows the language by, from its own list. */
+const LANGUAGES: Record<string, string> = {
+  af: 'Afrikaans',
+  am: 'Amharic',
+  ar: 'Arabic',
+  az: 'Azerbaijani',
+  be: 'Belarusian',
+  bg: 'Bulgarian',
+  bn: 'Bengali',
+  ca: 'Catalan',
+  ceb: 'Cebuano',
+  cs: 'Czech',
+  cy: 'Welsh',
+  da: 'Danish',
+  de: 'German',
+  el: 'Greek',
+  en: 'English',
+  eo: 'Esperanto',
+  es: 'Spanish',
+  et: 'Estonian',
+  eu: 'Basque',
+  fa: 'Persian',
+  fi: 'Finnish',
+  fil: 'Filipino',
+  fr: 'French',
+  ga: 'Irish',
+  gd: 'Scottish Gaelic',
+  gl: 'Galician',
+  gu: 'Gujarati',
+  he: 'Hebrew',
+  hi: 'Hindi',
+  hr: 'Croatian',
+  ht: 'Haitian Creole',
+  hu: 'Hungarian',
+  hy: 'Armenian',
+  id: 'Indonesian',
+  is: 'Icelandic',
+  it: 'Italian',
+  ja: 'Japanese',
+  jv: 'Javanese',
+  ka: 'Georgian',
+  km: 'Khmer',
+  kn: 'Kannada',
+  ko: 'Korean',
+  ky: 'Kyrgyz',
+  lb: 'Luxembourgish',
+  lo: 'Lao',
+  lt: 'Lithuanian',
+  lv: 'Latvian',
+  mk: 'Macedonian',
+  ml: 'Malayalam',
+  mr: 'Marathi',
+  ms: 'Malay',
+  mt: 'Maltese',
+  my: 'Burmese',
+  nb: 'Norwegian',
+  ne: 'Nepali',
+  nl: 'Dutch',
+  nn: 'Norwegian Nynorsk',
+  pa: 'Punjabi',
+  pl: 'Polish',
+  pt: 'Portuguese',
+  ro: 'Romanian',
+  ru: 'Russian',
+  si: 'Sinhala',
+  sk: 'Slovak',
+  sl: 'Slovenian',
+  so: 'Somali',
+  sq: 'Albanian',
+  sr: 'Serbian',
+  sv: 'Swedish',
+  sw: 'Swahili',
+  ta: 'Tamil',
+  te: 'Telugu',
+  tg: 'Tajik',
+  th: 'Thai',
+  tr: 'Turkish',
+  uk: 'Ukrainian',
+  ur: 'Urdu',
+  uz: 'Uzbek',
+  vi: 'Vietnamese',
+  yi: 'Yiddish',
+  yue: 'Cantonese',
+  'zh-Hans': 'Chinese',
+  'zh-Hant': 'Traditional Chinese'
+};
+
+export const HYMT_LANGUAGES = Object.entries(LANGUAGES).map(([code, name]) => ({
+  code,
+  name: code === 'zh-Hans' ? 'Simplified Chinese' : name,
+  source: true,
+  target: true
+}));
+
+/** A small model loses its way in a long text, and one that is cut is done by several requests at once. */
+const PART_CHARACTERS = 1_000;
+
+/** The text in parts of at most PART_CHARACTERS, cut after a line, else a sentence, else a word. Joined they are the text. */
+export function partsOf(text: string): string[] {
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > PART_CHARACTERS) {
+    const most = rest.slice(0, PART_CHARACTERS);
+    let cut = most.lastIndexOf('\n') + 1;
+    if (!/\S/u.test(most.slice(0, cut))) {
+      cut = 0;
+      for (const end of most.matchAll(/[.!?…](?=\s)|[。！？]/gu)) cut = end.index + end[0].length;
+    }
+    if (cut === 0) cut = most.lastIndexOf(' ') + 1;
+    // No space anywhere: then between two characters, not within one.
+    if (cut === 0) cut = /[\uD800-\uDBFF]$/u.test(most) ? PART_CHARACTERS - 1 : PART_CHARACTERS;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  return rest ? [...parts, rest] : parts;
+}
+
+/**
+ * The request for one part, in the words of the model's own page. Longer prompts (style, slang, keep this and that)
+ * scored worse in our test. The prompt is not kept: it holds a post.
+ */
+export const hymtRequest = (part: string, target: string) => ({
+  messages: [
+    {
+      role: 'user',
+      content: `Translate the following text into ${LANGUAGES[target]}. Note that you should **only output the translated result without any additional explanation**:\n\n${part}`
+    }
+  ],
+  temperature: 0,
+  repeat_penalty: 1.05,
+  // Enough for any script; what runs on past this is the model repeating itself.
+  max_tokens: 200 + part.length * 2,
+  cache_prompt: false
+});
+
+/** The translation in the server's answer, or null when it has none that is whole. */
+export function hymtAnswer(answer: unknown): string | null {
+  const choice = (answer as { choices?: { finish_reason?: unknown; message?: { content?: unknown } }[] } | null)
+    ?.choices?.[0];
+  const text = choice?.message?.content;
+  return choice?.finish_reason === 'stop' && typeof text === 'string' && text.trim() ? text.trim() : null;
+}
+
+/** Whether the addresses of a text are all in its translation: one the model changed would lead somewhere else. */
+export const keepsAddresses = (text: string, translated: string): boolean =>
+  (text.match(/https?:\/\/[\x21-\x7e]+/giu) ?? []).every(address => translated.includes(address.replace(/[.,;:!?)\]}'"]+$/u, '')));

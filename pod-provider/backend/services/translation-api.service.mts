@@ -55,6 +55,8 @@ import { enforceUserRateLimit, hashIdentifier } from '../utils/user-rate-limit.m
 const { MoleculerError } = moleculer.Errors;
 
 const DAY_MS = 86_400_000;
+/** A translation by the service that stood in makes room for the chosen one's soon. */
+const STOOD_IN_MS = 10 * 60_000;
 /** Kept translations: at most this many characters (source and translation), the least recently used leave first. */
 const MAX_KEPT_CHARACTERS = 5_000_000;
 /** Accounts whose own service is kept ready in memory; the others are read again when they translate. */
@@ -151,7 +153,14 @@ export const TranslationApiService = {
     this.ownEngines = new Map();
     this.createClient = createTranslationClient;
     const { settings, problem } = readTranslationSettings();
-    this.provider = settings && { own: null, settings, client: createTranslationClient(settings), offered: null };
+    const onStandIn = (texts: number, why: string) =>
+      this.logger.warn(`[Translation] LibreTranslate stood in for ${texts} text(s): ${why}`);
+    this.provider = settings && {
+      own: null,
+      settings,
+      client: createTranslationClient(settings, { onStandIn }),
+      offered: null
+    };
     if (problem) this.logger.error(`[Translation] Off: ${problem}`);
     if (settings) this.logger.info(`[Translation] On, with ${TRANSLATION_SERVICES[settings.service].name}`);
   },
@@ -301,7 +310,14 @@ export const TranslationApiService = {
         });
       }
 
-      return { service: serviceInfo(settings.service), target: canonicalTag(target) ?? target, translations: results };
+      // Each translation says so when another service than the named one made it; when all were, that one is named.
+      const made = (results as TranslatedText[]).filter((_result, index) => !asIs(texts[index] as string));
+      const stoodIn = made.length > 0 && made.every(({ by }) => by && by === made[0]!.by) ? made[0]!.by : null;
+      const service = stoodIn ?? settings.service;
+      const translations = (results as TranslatedText[]).map(({ by, ...result }) =>
+        by && by !== service ? { ...result, service: serviceInfo(by) } : result
+      );
+      return { service: serviceInfo(service), target: canonicalTag(target) ?? target, translations };
     }
   },
   methods: {
@@ -414,7 +430,7 @@ export const TranslationApiService = {
       this.keptCharacters -= this.kept.get(key)?.characters ?? 0;
       this.kept.delete(key);
       const characters = original.length + translated.text.length;
-      this.kept.set(key, { translated, characters, until: Date.now() + DAY_MS });
+      this.kept.set(key, { translated, characters, until: Date.now() + (translated.by ? STOOD_IN_MS : DAY_MS) });
       this.keptCharacters += characters;
       for (const [oldest, { characters: freed }] of this.kept) {
         if (this.keptCharacters <= MAX_KEPT_CHARACTERS) break;

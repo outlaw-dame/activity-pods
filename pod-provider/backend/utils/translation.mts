@@ -1,6 +1,7 @@
 /**
  * Machine translation through one service that whoever runs this provider chooses (services/translation-api.service.mts):
  *
+ *  - hymt:           the Hy-MT3 model on the provider's own server, with LibreTranslate behind it (translation-hymt.mts)
  *  - libretranslate: a LibreTranslate server, usually the provider's own (free software, AGPL-3.0)
  *  - deepl:          the DeepL API
  *  - proton:         the Proton Translate API (paid from a Lumo API balance)
@@ -9,12 +10,13 @@
  * Texts are never logged: people translate posts that may not be public.
  */
 import moleculer from 'moleculer';
-import { retryWithBackoff } from './backoff.mts';
+import { CircuitBreaker, retryWithBackoff } from './backoff.mts';
 import { decodeHtmlEntities } from './text-sanitize.mts';
+import { HYMT_LANGUAGES, hymtAnswer, hymtRequest, keepsAddresses, partsOf } from './translation-hymt.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
-export type TranslationServiceId = 'libretranslate' | 'deepl' | 'proton';
+export type TranslationServiceId = 'hymt' | 'libretranslate' | 'deepl' | 'proton';
 export type TranslationFormat = 'text' | 'html';
 
 export interface TranslationSettings {
@@ -27,6 +29,8 @@ export interface TranslationSettings {
   /** Characters sent to the service in a day (UTC), for the whole provider and for one account; 0 is no limit. */
   dailyCharacters: number;
   dailyCharactersPerAccount: number;
+  /** The LibreTranslate server behind Hy-MT3; for that service alone. */
+  fallback?: { baseUrl: string; apiKey: string | null };
 }
 /** The settings, or why translation is off: `problem` is null when nobody asked for it. */
 export type TranslationSettingsResult =
@@ -37,6 +41,8 @@ export interface TranslatedText {
   text: string;
   /** The language the text was in (BCP 47), null when the service did not say. */
   source: string | null;
+  /** The service that stood in for the chosen one; left out when the chosen one did it. */
+  by?: TranslationServiceId;
 }
 export interface ServiceLanguage {
   /** The code the service itself uses. */
@@ -57,11 +63,14 @@ export interface TranslationRequest {
 export interface TranslationClient {
   languages(): Promise<ServiceLanguage[]>;
   translate(request: TranslationRequest): Promise<TranslatedText[]>;
+  /** The language of each text, null for one it can't tell; only LibreTranslate answers this on its own. */
+  detect?(texts: string[], format: TranslationFormat): Promise<(string | null)[]>;
 }
 export type TranslationFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /** What an app shows beside a translation. DeepL's terms ask that its name or logo is shown. */
 export const TRANSLATION_SERVICES: Record<TranslationServiceId, { name: string; url: string }> = {
+  hymt: { name: 'Hy-MT3', url: 'https://huggingface.co/tencent/Hy-MT3-1.8B' },
   libretranslate: { name: 'LibreTranslate', url: 'https://libretranslate.com' },
   deepl: { name: 'DeepL', url: 'https://www.deepl.com' },
   proton: { name: 'Proton Translate', url: 'https://translate.proton.me' }
@@ -88,6 +97,20 @@ function wholeNumber(raw: string | undefined, fallback: number): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
+/** The address of a server someone runs, without a trailing slash, or what is wrong with it. */
+function serverAddress(raw: string | undefined, name: string, what: string): { baseUrl: string } | { problem: string } {
+  let url: URL;
+  try {
+    url = new URL(value(raw));
+  } catch {
+    return { problem: `${name} must be the address of a ${what} server` };
+  }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
+    return { problem: `${name} must be an http(s) address without a user name or password` };
+  }
+  return { baseUrl: `${url.origin}${url.pathname}`.replace(/\/+$/u, '') };
+}
+
 const off = (problem: string | null): TranslationSettingsResult => ({ settings: null, problem });
 
 /** Reads TRANSLATION_* and the chosen service's own settings. A wrong value turns translation off and says why. */
@@ -95,7 +118,7 @@ export function readTranslationSettings(env: NodeJS.ProcessEnv = process.env): T
   const service = value(env.TRANSLATION_SERVICE).toLowerCase();
   if (!service) return off(null);
   if (!Object.hasOwn(TRANSLATION_SERVICES, service)) {
-    return off('TRANSLATION_SERVICE must be libretranslate, deepl or proton');
+    return off('TRANSLATION_SERVICE must be hymt, libretranslate, deepl or proton');
   }
 
   // A mistyped limit must not become no limit on a paid service.
@@ -112,25 +135,16 @@ export function readTranslationSettings(env: NodeJS.ProcessEnv = process.env): T
   if (!timeoutMs || timeoutMs > 300_000) return off('TRANSLATION_TIMEOUT_MS must be between 1 and 300000');
   const limits = { timeoutMs, dailyCharacters, dailyCharactersPerAccount };
 
-  if (service === 'libretranslate') {
-    let url: URL;
-    try {
-      url = new URL(value(env.LIBRETRANSLATE_URL));
-    } catch {
-      return off('LIBRETRANSLATE_URL must be the address of a LibreTranslate server');
-    }
-    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
-      return off('LIBRETRANSLATE_URL must be an http(s) address without a user name or password');
-    }
-    return {
-      settings: {
-        service,
-        baseUrl: `${url.origin}${url.pathname}`.replace(/\/+$/u, ''),
-        apiKey: value(env.LIBRETRANSLATE_API_KEY) || null,
-        ...limits
-      },
-      problem: null
-    };
+  if (service === 'libretranslate' || service === 'hymt') {
+    const libre = serverAddress(env.LIBRETRANSLATE_URL, 'LIBRETRANSLATE_URL', 'LibreTranslate');
+    if ('problem' in libre) return off(libre.problem);
+    const libreServer = { ...libre, apiKey: value(env.LIBRETRANSLATE_API_KEY) || null };
+    if (service === 'libretranslate') return { settings: { service, ...libreServer, ...limits }, problem: null };
+    const hymt = serverAddress(env.HYMT_URL, 'HYMT_URL', 'Hy-MT3');
+    if ('problem' in hymt) return off(hymt.problem);
+    const apiKey = value(env.HYMT_API_KEY);
+    if (!apiKey) return off('HYMT_API_KEY is not set');
+    return { settings: { service, ...hymt, apiKey, ...limits, fallback: libreServer }, problem: null };
   }
 
   if (service === 'deepl') {
@@ -247,12 +261,22 @@ export function translationError(error: unknown): InstanceType<typeof MoleculerE
   if (status === 429 || status === 503 || status === 529) {
     return make('The translation service is busy, please try again later', 503, 'TRANSLATION_BUSY');
   }
+  if (status === 422) {
+    return make('The translation service does not translate between these two languages', 422, 'TRANSLATION_LANGUAGE_UNSUPPORTED');
+  }
   // 200 with a body that is not a translation: the service did the work.
   return make('The translation failed', 502, 'TRANSLATION_FAILED', status < 400);
 }
 
 /** Statuses all three services ask to retry with backoff; none of them charges for a refused request. */
 const RETRIED = new Set([429, 500, 503, 529]);
+
+/** Of the time a request has, what Hy-MT3 may use: LibreTranslate needs the rest for what is not done by then. */
+const HYMT_SHARE = 0.65;
+/** Texts sent to Hy-MT3 at the same time: as many as its server works on. */
+const HYMT_AT_ONCE = 2;
+/** Characters under way at Hy-MT3, for everyone; it does some 90 a second, so what comes on top would not be done in time. */
+const HYMT_CHARACTERS = 2_000;
 
 /** /detect requests to LibreTranslate at the same time. */
 const DETECTED_AT_ONCE = 8;
@@ -281,9 +305,16 @@ export function wordsOf(text: string, format: TranslationFormat): string {
     .join(' ');
 }
 
+interface ClientOptions {
+  fetchImpl?: TranslationFetch;
+  retryDelayMs?: number;
+  /** Told when LibreTranslate translates for Hy-MT3: how many texts, and why. Never the texts. */
+  onStandIn?: (texts: number, why: string) => void;
+}
+
 export function createTranslationClient(
   settings: TranslationSettings,
-  { fetchImpl = (url, init) => fetch(url, init), retryDelayMs = 300 }: { fetchImpl?: TranslationFetch; retryDelayMs?: number } = {}
+  { fetchImpl = (url, init) => fetch(url, init), retryDelayMs = 300, onStandIn }: ClientOptions = {}
 ): TranslationClient {
   const { service, baseUrl, apiKey, timeoutMs } = settings;
   const authorization: Record<string, string> =
@@ -291,10 +322,17 @@ export function createTranslationClient(
       ? { authorization: `DeepL-Auth-Key ${apiKey}` }
       : service === 'proton'
         ? { authorization: `Bearer ${apiKey}` }
-        : {};
+        : service === 'hymt'
+          ? { authorization: `Bearer ${apiKey}` }
+          : {};
 
   /** One deadline covers every attempt. A request that got no answer is not sent again: it may already be charged. */
-  const request = async (path: string, body?: Json, signal = AbortSignal.timeout(timeoutMs)): Promise<unknown> => {
+  const request = async (
+    path: string,
+    body?: Json,
+    signal = AbortSignal.timeout(timeoutMs),
+    maxRetries = 2
+  ): Promise<unknown> => {
     return retryWithBackoff(
       async () => {
         const response = await fetchImpl(`${baseUrl}${path}`, {
@@ -320,7 +358,7 @@ export function createTranslationClient(
         }
       },
       {
-        maxRetries: 2,
+        maxRetries,
         baseDelayMs: retryDelayMs,
         maxDelayMs: retryDelayMs * 8,
         retryIf: error => !signal.aborted && error instanceof ServiceError && RETRIED.has(error.status)
@@ -328,9 +366,35 @@ export function createTranslationClient(
     );
   };
 
+  if (service === 'hymt') {
+    return createHymtClient(settings, { fetchImpl, retryDelayMs, onStandIn }, (body, signal) =>
+      request('/v1/chat/completions', body, signal, 0)
+    );
+  }
+
   if (service === 'libretranslate') {
     const key = apiKey ? { api_key: apiKey } : {};
+    // LibreTranslate tells one language for a whole request, and reads a post's markup and links as words. So each
+    // text's language is asked for on its own, by its words, and the texts of one language are sent together.
+    const detectOne = async (text: string, format: TranslationFormat, signal: AbortSignal): Promise<string | null> => {
+      const words = wordsOf(text, format);
+      if (!words) return null;
+      const answer = await request('/detect', { q: words, ...key }, signal);
+      const best: unknown = Array.isArray(answer) ? answer[0] : null;
+      if (!isObject(best) || typeof best.language !== 'string') throw badAnswer();
+      // It answers English with a confidence of 0 when it can't tell.
+      return Number(best.confidence) > 0 ? best.language : null;
+    };
+    const detectEach = async (texts: string[], format: TranslationFormat, signal: AbortSignal) => {
+      const found: (string | null)[] = [];
+      for (let start = 0; start < texts.length; start += DETECTED_AT_ONCE) {
+        const some = texts.slice(start, start + DETECTED_AT_ONCE);
+        found.push(...(await Promise.all(some.map(text => detectOne(text, format, signal)))));
+      }
+      return found;
+    };
     return {
+      detect: (texts, format) => detectEach(texts, format, AbortSignal.timeout(timeoutMs)),
       async languages() {
         const answer = await request('/languages');
         if (!Array.isArray(answer)) throw badAnswer();
@@ -346,22 +410,7 @@ export function createTranslationClient(
       },
       async translate({ texts, source, target, format }) {
         const signal = AbortSignal.timeout(timeoutMs);
-        // LibreTranslate tells one language for a whole request, and reads a post's markup and links as words. So each
-        // text's language is asked for on its own, by its words, and the texts of one language are sent together.
-        const detect = async (text: string): Promise<string | null> => {
-          const words = wordsOf(text, format);
-          if (!words) return null;
-          const answer = await request('/detect', { q: words, ...key }, signal);
-          const best: unknown = Array.isArray(answer) ? answer[0] : null;
-          if (!isObject(best) || typeof best.language !== 'string') throw badAnswer();
-          // It answers English with a confidence of 0 when it can't tell.
-          return Number(best.confidence) > 0 ? best.language : null;
-        };
-        const sources: (string | null)[] = [];
-        for (let start = 0; start < texts.length; start += DETECTED_AT_ONCE) {
-          const some = texts.slice(start, start + DETECTED_AT_ONCE);
-          sources.push(...(await Promise.all(some.map(text => source ?? detect(text)))));
-        }
+        const sources = source ? texts.map(() => source) : await detectEach(texts, format, signal);
 
         // A text in no language it can tell, or in the asked one already, stays as it is.
         const results = texts.map((text, index) => ({ text, source: canonicalTag(sources[index]) }));
@@ -432,6 +481,118 @@ export function createTranslationClient(
         related: false
       });
       return translationsFrom(isObject(answer) ? answer.translations : null, texts.length, 'source');
+    }
+  };
+}
+
+/**
+ * Hy-MT3 first. LibreTranslate tells the languages, and translates what Hy-MT3 can't: marked-up texts, which the model
+ * was not tried with, and those it fails on, has no time for, or answers with something that is not a translation.
+ */
+function createHymtClient(
+  settings: TranslationSettings,
+  { onStandIn, ...options }: ClientOptions,
+  ask: (body: Json, signal: AbortSignal) => Promise<unknown>
+): TranslationClient {
+  const { timeoutMs } = settings;
+  const libreWith = (ms: number) =>
+    createTranslationClient(
+      { ...settings, ...settings.fallback!, service: 'libretranslate', timeoutMs: Math.ceil(ms) },
+      options
+    );
+  const libre = libreWith(timeoutMs);
+  const libreAfter = libreWith(timeoutMs * (1 - HYMT_SHARE));
+  const codes = HYMT_LANGUAGES.map(({ code }) => code);
+  // Away or overrun: left alone for a minute, so that nobody waits for it in vain.
+  const breaker = new CircuitBreaker({ name: 'hymt', failureThreshold: 3, resetTimeoutMs: 60_000 });
+  let underWay = 0;
+
+  const byLibre = async (client: TranslationClient, request: TranslationRequest): Promise<TranslatedText[]> => {
+    const offered = (await client.languages()).map(({ code }) => code);
+    const target = matchLanguage(request.target, offered);
+    const source = request.source && matchLanguage(request.source, offered);
+    if (!target) throw new ServiceError(422);
+    const translated = await client.translate({ ...request, source, target });
+    return translated.map(each => ({ ...each, by: 'libretranslate' as const }));
+  };
+
+  /** Each text's translation, or why there is none. */
+  const byHymt = async (texts: string[], target: string, signal: AbortSignal): Promise<{ text: string | null; why: string }[]> => {
+    const work = texts.map(text => ({ text, parts: partsOf(text), why: '' }));
+    const jobs = work.flatMap(each => each.parts.map((part, at) => ({ each, part, at })));
+    const worker = async () => {
+      for (let job = jobs.shift(); job; job = jobs.shift()) {
+        const { each, part, at } = job;
+        if (each.why || !/\p{L}/u.test(part)) continue;
+        try {
+          const answer = hymtAnswer(await breaker.execute(() => ask(hymtRequest(part, target), signal)));
+          if (answer === null) each.why = 'no whole translation';
+          // The model answers without the spaces and lines around a part.
+          else each.parts[at] = `${/^\s*/u.exec(part)![0]}${answer}${/\s*$/u.exec(part)![0]}`;
+        } catch (error) {
+          each.why = signal.aborted ? 'out of time' : String((error as Error)?.message);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: HYMT_AT_ONCE }, worker));
+    return work.map(({ text, parts, why }) => {
+      const translated = parts.join('');
+      if (!why && !keepsAddresses(text, translated)) return { text: null, why: 'an address was changed' };
+      return { text: why ? null : translated, why };
+    });
+  };
+
+  return {
+    async languages() {
+      return HYMT_LANGUAGES;
+    },
+    async translate(request) {
+      const { texts, source, target, format } = request;
+      if (format === 'html') return byLibre(libre, request);
+
+      const signal = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
+      // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
+      const sources: (string | null | undefined)[] = source
+        ? texts.map(() => source)
+        : await libreAfter.detect!(texts, format).catch(() => texts.map(() => undefined));
+      const results: TranslatedText[] = texts.map((text, index) => ({ text, source: canonicalTag(sources[index]) }));
+      const left = texts.flatMap((_text, index) => {
+        const from = sources[index];
+        return from === null || (from && matchLanguage(from, codes) === target) ? [] : [index];
+      });
+
+      const why = new Map<number, string>();
+      const taken: number[] = [];
+      let characters = 0;
+      for (const index of left) {
+        const { length } = texts[index] as string;
+        if (underWay + length > HYMT_CHARACTERS) why.set(index, 'too much at once');
+        else {
+          taken.push(index);
+          underWay += length;
+          characters += length;
+        }
+      }
+      try {
+        const done = await byHymt(taken.map(index => texts[index] as string), target, signal);
+        taken.forEach((index, at) => {
+          const { text, why: reason } = done[at]!;
+          if (text === null) why.set(index, reason);
+          else results[index] = { text, source: results[index]!.source };
+        });
+      } finally {
+        underWay -= characters;
+      }
+
+      if (why.size > 0) {
+        const rest = [...why.keys()];
+        onStandIn?.(rest.length, [...new Set(why.values())].join(', '));
+        const stoodIn = await byLibre(libreAfter, { ...request, texts: rest.map(index => texts[index] as string) });
+        rest.forEach((index, at) => {
+          results[index] = stoodIn[at] as TranslatedText;
+        });
+      }
+      return results;
     }
   };
 }

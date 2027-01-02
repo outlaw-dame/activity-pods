@@ -52,6 +52,7 @@ const { AdspRootEntryEvidenceMiddleware } = require('./middlewares/adsp-root-ent
 const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-local-ontology-registration.mts');
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
+const { PostAttachmentOrderMiddleware } = require('./middlewares/post-attachment-order.mts');
 const { SharedRemoteStoreMiddleware } = require('./middlewares/shared-remote-store.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
@@ -278,6 +279,9 @@ middlewares.unshift(ActorBindingMiddleware());
 // object of a Create, a fetched resource) only says something about what its sender owns; what it embeds about
 // anything else is stored as a reference. Off switch: POD_INBOUND_EMBED_CHECK=false.
 middlewares.unshift(InboundEmbedCheckMiddleware({ baseUrl: CONFIG.BASE_URL }));
+// The files of a post are numbered as it is stored, and read back in that order. Inside all that changes a post before
+// it is stored, and around the shared store below, so that what it keeps is numbered too.
+middlewares.unshift(PostAttachmentOrderMiddleware());
 // Innermost of all, after the embed check has made a received post safe: a shareable remote post's body is stored once
 // for the provider and each Pod keeps a stub; reads of a stub put the body back. Off switch: POD_SHARED_REMOTE_STORE=false.
 middlewares.unshift(SharedRemoteStoreMiddleware({ baseUrl: CONFIG.BASE_URL, logger: console }));

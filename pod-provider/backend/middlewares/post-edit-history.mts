@@ -22,6 +22,7 @@
  * Off switch: SEMAPPS_POST_EDIT_HISTORY=false stores puts as sent again.
  */
 
+import { presentPostFiles } from '../utils/post-attachment-order.mts';
 import { isLocalUri, isPostResource, idOf } from './lazy-post-collections.mts';
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -115,7 +116,10 @@ function canonical(value: unknown): string {
 
 /** Whether what readers see differs between the stored post and the one being stored. */
 export function isVisibleEdit(stored: JsonRecord, next: JsonRecord): boolean {
-  return EDITABLE_FIELDS.some(field => canonical(read(stored, field)) !== canonical(read(next, field)));
+  // The numbers that keep a post's files in order are the store's own; the order itself is seen.
+  const before = presentPostFiles(stored);
+  const after = presentPostFiles(next);
+  return EDITABLE_FIELDS.some(field => canonical(read(before, field)) !== canonical(read(after, field)));
 }
 
 /** The stored post's history list, or an empty list when it has none or it can't be read. */
@@ -142,8 +146,9 @@ export function readHistory(resource: JsonRecord | null | undefined): PostVersio
 /** What readers saw of a stored post, as one history entry. */
 export function versionOf(stored: JsonRecord): PostVersion {
   const version: PostVersion = { at: asTime(read(stored, 'updated')) ?? asTime(read(stored, 'published')) };
+  const seen = presentPostFiles(stored);
   for (const field of EDITABLE_FIELDS) {
-    const value = read(stored, field);
+    const value = read(seen, field);
     if (value !== undefined) version[field] = value;
   }
   return version;

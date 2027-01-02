@@ -557,9 +557,11 @@ function createHymtClient(
     answeredAt = Date.now();
     return answer;
   };
+  // A translation may wait for this, so it is a small part of its time.
+  const stateMs = Math.min(HYMT_STATE_MS, Math.ceil(timeoutMs / 10));
   /** Asking doesn't wake it. Without an answer it is taken to be awake, and tried. */
   const isAsleep = async (): Promise<boolean> => {
-    const state = await askServer('/props', undefined, AbortSignal.timeout(HYMT_STATE_MS)).catch(() => null);
+    const state = await askServer('/props', undefined, AbortSignal.timeout(stateMs)).catch(() => null);
     return isObject(state) && state.is_sleeping === true;
   };
   /** A word to translate makes the server read the model again, or stay awake. */

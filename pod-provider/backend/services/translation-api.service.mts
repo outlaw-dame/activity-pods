@@ -285,7 +285,9 @@ export const TranslationApiService = {
       const asIs = (text: string) => !text.trim() || source === target;
       // What came from someone's own key is theirs, and a new key or service starts afresh.
       const scope = own && [own.account, own.row.sealed];
-      const keyOf = (text: string) => hashIdentifier(JSON.stringify([scope, source, target, format, text]));
+      // The service that stands in may tell apart what is one language to the chosen one (pt-BR and pt-PT).
+      const asked = settings.fallback ? canonicalTag(ctx.params.target) : null;
+      const keyOf = (text: string) => hashIdentifier(JSON.stringify([scope, source, target, asked, format, text]));
       const results = texts.map(text =>
         asIs(text) ? { text, source: canonicalTag(source) } : this.recall(keyOf(text))
       );

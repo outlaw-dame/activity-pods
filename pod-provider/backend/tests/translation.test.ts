@@ -275,7 +275,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   const says = (content: string, finish_reason = 'stop') =>
     Response.json({ choices: [{ finish_reason, message: { role: 'assistant', content } }] });
   /** Both servers: the model answers as told, LibreTranslate takes every text for German unless it is "hmm". */
-  const both = (model: Says, env: Record<string, string> = {}, libreIsAway = false, offers = ['de', 'en', 'zh']) => {
+  const both = (model: Says, env: Record<string, string> = {}, libreIsAway = false, offers = ['de', 'en', 'zh'], stateless = false) => {
     const asked: { body: any; init: RequestInit }[] = [];
     const libre: string[] = [];
     const stoodIn: [number, string][] = [];
@@ -286,7 +286,9 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
         asked.push({ body, init });
         return model(body.messages[0].content.split('\n\n').slice(1).join('\n\n'), init.signal as AbortSignal);
       }
-      if (url === 'http://hymt.internal:8080/props') return Response.json({ is_sleeping: asleep.now });
+      if (url === 'http://hymt.internal:8080/props') {
+        return stateless ? model('', init.signal as AbortSignal) : Response.json({ is_sleeping: asleep.now });
+      }
       const path = url.replace('http://translate.internal:5000', '');
       libre.push(path);
       if (libreIsAway) throw new TypeError('fetch failed');
@@ -422,6 +424,13 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect((await translate(['welt']))[0]).toEqual({ text: 'WELT', source: 'de' });
   });
 
+  test('a server that does not say whether it sleeps costs little of the time', async () => {
+    const { translate } = both((part, signal) => (part ? says('hello') : never(part, signal)), { TRANSLATION_TIMEOUT_MS: '500' }, false, undefined, true);
+    const started = Date.now();
+    expect((await translate(['hallo']))[0]).toEqual({ text: 'hello', source: 'de' });
+    expect(Date.now() - started).toBeLessThan(300);
+  });
+
   test('waking it never fails', async () => {
     const { client } = both(() => Promise.reject(new TypeError('fetch failed')));
     client.wake();
@@ -547,6 +556,12 @@ describe('the API', () => {
     // Another format is another translation.
     await call('translate', { texts: ['bonjour'], target: 'en', format: 'html' });
     expect(client.translate).toHaveBeenCalledTimes(3);
+  });
+
+  test('two kinds of one language are kept apart, as the service that stands in may offer both', async () => {
+    const { call, client } = setUp(HYMT);
+    for (const target of ['en-GB', 'en-US', 'en-GB']) await call('translate', { texts: ['bonjour'], target });
+    expect(client.translate).toHaveBeenCalledTimes(2);
   });
 
   test('asking for the status wakes the model', async () => {

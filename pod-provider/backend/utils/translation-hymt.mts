@@ -147,6 +147,13 @@ export function hymtAnswer(answer: unknown): string | null {
   return choice?.finish_reason === 'stop' && typeof text === 'string' && text.trim() ? text.trim() : null;
 }
 
-/** Whether the addresses of a text are all in its translation: one the model changed would lead somewhere else. */
-export const keepsAddresses = (text: string, translated: string): boolean =>
-  (text.match(/https?:\/\/[\x21-\x7e]+/giu) ?? []).every(address => translated.includes(address.replace(/[.,;:!?)\]}'"]+$/u, '')));
+/** The web addresses in a text, without the punctuation of the sentence around them. */
+const addressesIn = (text: string): Set<string> =>
+  new Set((text.match(/https?:\/\/[\x21-\x7e]+/giu) ?? []).map(address => address.replace(/[.,;:!?)\]}'"]+$/u, '')));
+
+/** Whether a translation has the addresses of its text and no others: a changed one would lead somewhere else. */
+export function keepsAddresses(text: string, translated: string): boolean {
+  const before = addressesIn(text);
+  const after = addressesIn(translated);
+  return before.size === after.size && [...before].every(address => after.has(address));
+}

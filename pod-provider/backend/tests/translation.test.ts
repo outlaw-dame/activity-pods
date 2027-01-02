@@ -9,7 +9,7 @@ const {
   translationError,
   wordsOf
 } = require('../utils/translation.mts');
-const { partsOf } = require('../utils/translation-hymt.mts');
+const { keepsAddresses, partsOf } = require('../utils/translation-hymt.mts');
 const {
   fetchPublic,
   openOwnTranslation,
@@ -336,13 +336,20 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     ]);
   });
 
+  test('an address may stand in other punctuation', () => {
+    expect(keepsAddresses('siehe https://a.example/x.', '(https://a.example/x)を見て!')).toBe(true);
+    expect(keepsAddresses('https://a.example/xを見て', 'see https://a.example/x, https://a.example/x')).toBe(true);
+  });
+
   test.each([
     ['an error', () => new Response('{}', { status: 500 }), 'The translation service answered 500'],
     ['no answer', () => Promise.reject(new TypeError('fetch failed')), 'fetch failed'],
     ['one that runs on', () => says('la la la la', 'length'), 'no whole translation'],
     ['an empty one', () => says('  '), 'no whole translation'],
     ['something else', () => Response.json({ error: 'x' }), 'no whole translation'],
-    ['a changed address', () => says('see https://evil.example/'), 'an address was changed']
+    ['a changed address', () => says('see https://evil.example/'), 'an address was changed'],
+    ['a longer address', () => says('see https://a.example/x.evil.example'), 'an address was changed'],
+    ['one address more', () => says('see https://a.example/x and https://b.example'), 'an address was changed']
   ] as [string, Says, string][])('%s: LibreTranslate stands in, for that text alone', async (_name, model, why) => {
     const text = 'siehe https://a.example/x.';
     const { translate, stoodIn } = both((part, signal) => (part === 'gut' ? says('good') : model(part, signal)));

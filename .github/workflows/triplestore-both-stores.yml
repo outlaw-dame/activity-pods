@@ -44,7 +44,8 @@ on:
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.ts'
       - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.ts'
       # postinstall runs these, and they change the SemApps code the proofs exercise
-      - 'pod-provider/backend/scripts/patch-semapps-*.js'
+      - 'pod-provider/backend/scripts/patch-semapps-*.ts'
+      - 'pod-provider/backend/scripts/patch-semapps-*.mts'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/yarn.lock'
       - 'pod-provider/scripts/fuseki-bootstrap.sh'

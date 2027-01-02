@@ -1,9 +1,9 @@
 'use strict';
 
 const { generateKeyPairSync, createHash, sign: cryptoSign, constants } = require('crypto');
-const patch = require('../scripts/patch-semapps-rfc9421-signatures');
-const remoteFederation = require('../scripts/patch-semapps-activitypub-remote-federation');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const patch = require('../scripts/patch-semapps-rfc9421-signatures.ts');
+const remoteFederation = require('../scripts/patch-semapps-activitypub-remote-federation.ts');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 const rsa = () =>

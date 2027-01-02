@@ -35,11 +35,3 @@ docs/astro.config.{js,mjs}
 
 # Moleculer service fixtures the ADSP P1 proofs start by the pattern p1-fixtures/services/*.service.js.
 pod-provider/backend/p1-fixtures/**
-
-# A postinstall patch of oidc-provider in the same chain as patch-oidc-provider-solid-token.js: the chain and its
-# Docker test (tests/docker-postinstall-patchers.test.ts) run only .js patch scripts, and it shares their CommonJS
-# helper (scripts/lib/semapps-dist-patch.js).
-pod-provider/backend/scripts/patch-oidc-provider-rotate-order.js
-
-# A postinstall patch of @semapps/activitypub, in the same chain and for the same reasons.
-pod-provider/backend/scripts/patch-semapps-activitypub-keep-object-audience.js

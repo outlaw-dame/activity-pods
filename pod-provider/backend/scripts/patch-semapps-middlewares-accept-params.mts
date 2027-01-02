@@ -5,20 +5,16 @@
 //
 // With this patch (default ON, kill switch APDM_ACCEPT_PARAMS=false) the parameters of the types asked for are left
 // out before negotiating, except q, which says what is preferred. meta.originalHeaders keeps the header as it was sent.
-// The Content-Type of a request is handled by patch-semapps-middlewares-content-type-params.js.
+// The Content-Type of a request is handled by patch-semapps-middlewares-content-type-params.ts.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
 const require = createRequire(import.meta.url);
 const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
-  require('./lib/semapps-dist-patch.js') as {
-    SEMAPPS_VERSION: string;
-    assertModuleSyntax: (source: string, label: string) => void;
-    countOccurrences: (source: string, part: string) => number;
-    locatePinnedFile: (name: string, file: string, options: { label: string }) => { file: string };
-    writeIfChanged: (file: string, before: string, after: string) => void;
-  };
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/middlewares';

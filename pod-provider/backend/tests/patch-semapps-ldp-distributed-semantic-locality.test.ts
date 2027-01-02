@@ -1,14 +1,14 @@
 'use strict';
 
 const fs = require('fs');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   PATCH_MARKER,
   ORIGINAL_EXPANSION,
   REPLACEMENT_EXPANSION,
   patchRegisterSource,
   applyPatch
-} = require('../scripts/patch-semapps-ldp-distributed-semantic-locality');
+} = require('../scripts/patch-semapps-ldp-distributed-semantic-locality.ts');
 
 const CONTRACT_ERROR = /ldp\.registry\.register no longer matches the pinned SemApps v1\.3\.6 contract/u;
 

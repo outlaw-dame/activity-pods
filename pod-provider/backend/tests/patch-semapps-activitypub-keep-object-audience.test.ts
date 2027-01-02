@@ -1,6 +1,6 @@
 'use strict';
 
-const keep = require('../scripts/patch-semapps-activitypub-keep-object-audience');
+const keep = require('../scripts/patch-semapps-activitypub-keep-object-audience.ts');
 const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';

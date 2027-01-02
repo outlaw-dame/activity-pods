@@ -6,15 +6,12 @@
 // This patch suppresses only that exact conflict for this endpoint URI, and only after a fresh
 // authoritative existence read proves another replica created it. Every other error stays fatal.
 // Still present in @semapps/ldp 1.3.6 (dist/mixins/special-endpoint.js).
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  replaceExactlyOnce,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, replaceExactlyOnce, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/ldp';
@@ -72,11 +69,13 @@ const CONTEXT = [
   'async started() {'
 ];
 
-function isSpecialEndpointCandidate(source) {
-  return CONTEXT.every(fragment => countOccurrences(source, fragment) === 1) && countOccurrences(source, CREATE_BEFORE) === 1;
+function isSpecialEndpointCandidate(source: string) {
+  return (
+    CONTEXT.every(fragment => countOccurrences(source, fragment) === 1) && countOccurrences(source, CREATE_BEFORE) === 1
+  );
 }
 
-function isPatchedSpecialEndpointCandidate(source) {
+function isPatchedSpecialEndpointCandidate(source: string) {
   return (
     countOccurrences(source, PATCH_MARKER) === 1 &&
     CONTEXT.every(fragment => countOccurrences(source, fragment) === 1) &&
@@ -86,11 +85,11 @@ function isPatchedSpecialEndpointCandidate(source) {
   );
 }
 
-function assertParsableJavaScript(source, filename = 'special-endpoint.js') {
+function assertParsableJavaScript(source: string, filename = 'special-endpoint.js') {
   assertModuleSyntax(source, `${LABEL} Refusing to write syntactically invalid patched ${filename}:`);
 }
 
-function patchSpecialEndpointSource(source) {
+function patchSpecialEndpointSource(source: string) {
   if (source.includes(PATCH_MARKER)) {
     if (!isPatchedSpecialEndpointCandidate(source)) {
       throw new Error(`${LABEL} Existing special-endpoint patch marker no longer matches the reviewed repair contract`);
@@ -103,7 +102,12 @@ function patchSpecialEndpointSource(source) {
       `${LABEL} SemApps special-endpoint artifact no longer matches the expected v${SEMAPPS_VERSION} contract; refusing patch`
     );
   }
-  const patchedSource = replaceExactlyOnce(source, CREATE_BEFORE, CREATE_AFTER, `${LABEL} special-endpoint create call`);
+  const patchedSource = replaceExactlyOnce(
+    source,
+    CREATE_BEFORE,
+    CREATE_AFTER,
+    `${LABEL} special-endpoint create call`
+  );
   if (!isPatchedSpecialEndpointCandidate(patchedSource)) {
     throw new Error(`${LABEL} Generated special-endpoint patch does not satisfy the reviewed repair contract`);
   }

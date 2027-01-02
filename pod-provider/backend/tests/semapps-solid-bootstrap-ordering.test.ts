@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   MARKER, WAIT_NEW, WAIT_OLD, LOOKUP_MARKER, LOOKUP_OLD, LOOKUP_NEW, patchTypeIndexes, applyPatch
-} = require('../scripts/patch-semapps-solid-bootstrap-ordering');
+} = require('../scripts/patch-semapps-solid-bootstrap-ordering.ts');
 
 describe('distributed Solid type-index bootstrap ordering', () => {
   // Same shape as @semapps/solid 1.3.6 dist/services/type-index/type-indexes.js (ESM).

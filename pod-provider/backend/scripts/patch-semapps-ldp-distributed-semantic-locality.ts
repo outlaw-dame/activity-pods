@@ -6,15 +6,12 @@
 // registry differs, so this patch expands with the local jsonld.parser service in that mode only.
 // Other modes keep the upstream ctx.call. Still present in @semapps/ldp 1.3.6
 // (dist/services/registry/actions/register.js).
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  replaceExactlyOnce,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, replaceExactlyOnce, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/ldp';
@@ -23,7 +20,8 @@ const PATCH_MARKER = 'ADSP-P2_DISTRIBUTED_LDP_SEMANTIC_LOCALITY';
 const RELATIVE_PATH = 'services/registry/actions/register.js';
 const SCHEMA_ANCHOR = 'const Schema = {';
 const MARKER_LINE = `${SCHEMA_ANCHOR}\n    // ${PATCH_MARKER}`;
-const ORIGINAL_EXPANSION = "options.acceptedTypes && (await ctx.call('jsonld.parser.expandTypes', { types: options.acceptedTypes }))";
+const ORIGINAL_EXPANSION =
+  "options.acceptedTypes && (await ctx.call('jsonld.parser.expandTypes', { types: options.acceptedTypes }))";
 const REPLACEMENT_EXPANSION = `options.acceptedTypes &&
                 (process.env.SEMAPPS_MOLECULER_MODE === 'distributed'
                     ? await (() => {
@@ -42,27 +40,29 @@ const PATCHED_FRAGMENTS = [
 const CONTEXT = ['this.registeredContainers[options.name] = options', 'options.acceptedTypes =\n            '];
 
 function contractError() {
-  return new Error(`${LABEL} ldp.registry.register no longer matches the pinned SemApps v${SEMAPPS_VERSION} contract; refusing patch`);
+  return new Error(
+    `${LABEL} ldp.registry.register no longer matches the pinned SemApps v${SEMAPPS_VERSION} contract; refusing patch`
+  );
 }
 
-function assertContext(source) {
+function assertContext(source: string) {
   if (CONTEXT.some(fragment => countOccurrences(source, fragment) !== 1)) throw contractError();
 }
 
 // Already patched: the exact rewrite is in place once and the upstream expansion is gone. The marker
 // may be missing (older runs), but if it is present it must be there exactly once.
-function isAlreadyPatched(source) {
+function isAlreadyPatched(source: string) {
   const markers = countOccurrences(source, PATCH_MARKER);
   if (markers > 1 || (markers === 1 && countOccurrences(source, MARKER_LINE) !== 1)) return false;
   return countOccurrences(source, REPLACEMENT_EXPANSION) === 1 && !source.includes(ORIGINAL_EXPANSION);
 }
 
-function addPatchMarker(source) {
+function addPatchMarker(source: string) {
   if (source.includes(PATCH_MARKER)) return source;
   return replaceExactlyOnce(source, SCHEMA_ANCHOR, MARKER_LINE, `${LABEL} register.js Schema anchor`);
 }
 
-function patchRegisterSource(source) {
+function patchRegisterSource(source: string) {
   if (isAlreadyPatched(source)) {
     assertContext(source);
     return { source, changed: false };
@@ -72,7 +72,12 @@ function patchRegisterSource(source) {
   if (countOccurrences(source, ORIGINAL_EXPANSION) !== 1 || countOccurrences(source, SCHEMA_ANCHOR) !== 1) {
     throw contractError();
   }
-  const replaced = replaceExactlyOnce(source, ORIGINAL_EXPANSION, REPLACEMENT_EXPANSION, `${LABEL} acceptedTypes expansion`);
+  const replaced = replaceExactlyOnce(
+    source,
+    ORIGINAL_EXPANSION,
+    REPLACEMENT_EXPANSION,
+    `${LABEL} acceptedTypes expansion`
+  );
   return { source: addPatchMarker(replaced), changed: true };
 }
 

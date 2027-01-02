@@ -1,13 +1,13 @@
 'use strict';
 
 const fs = require('fs');
-const { locateOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery');
+const { locateOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
 const {
   PROMOTED_PHASE9_CONCURRENCY_BLOCK,
   PHASE9_WORKER_BLOCK,
   JOB_CONCURRENCY_AFTER,
   patchPhase9OutboxSource
-} = require('../scripts/patch-semapps-activitypub-local-delivery-phase9');
+} = require('../scripts/patch-semapps-activitypub-local-delivery-phase9.ts');
 const { patchedChain } = require('./support/apdm-semapps-1.3.6');
 
 describe('APDM Phase 9 patch hardening (SemApps 1.3.6)', () => {

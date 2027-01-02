@@ -3,8 +3,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
-const contentTypePatch = require('../scripts/patch-semapps-middlewares-content-type-params');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
+const contentTypePatch = require('../scripts/patch-semapps-middlewares-content-type-params.ts');
 const patch: typeof import('../scripts/patch-semapps-middlewares-accept-params.mts') = require('../scripts/patch-semapps-middlewares-accept-params.mts');
 
 const FIXTURE = path.join(__dirname, 'fixtures/semapps-1.3.6/middlewares-index.js.txt');

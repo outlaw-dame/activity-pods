@@ -5,7 +5,7 @@
  *
  * It covers the forms Fuseki tolerated and Oxigraph refuses (an undefined `type`, which the LDP layer wrote
  * as the IRI <_:Type>) and the escaping that broke on every store (text with a backslash). See
- * scripts/patch-semapps-ldp-sparql-terms.js and utils/media-jsonld-terms.mts.
+ * scripts/patch-semapps-ldp-sparql-terms.ts and utils/media-jsonld-terms.mts.
  *
  * Usage: STORE_URL=http://localhost:3030/ STORE_PASSWORD=admin node scripts/proof-ldp-store-terms.ts
  */

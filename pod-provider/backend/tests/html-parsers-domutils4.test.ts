@@ -1,7 +1,7 @@
 'use strict';
 
 // domutils 4.1.2 is forced under every HTML parser the Pod ships (GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr), and
-// scripts/patch-domutils-v3-names.js keeps the names domutils 3 had. This checks each consumer still does its job:
+// scripts/patch-domutils-v3-names.ts keeps the names domutils 3 had. This checks each consumer still does its job:
 // post cleanup (sanitize-html), email inlining (juice), CAS (cheerio), RDFa and microdata reading, and the
 // domutils functions the advisories were about, on every htmlparser2 copy.
 const fs = require('fs');

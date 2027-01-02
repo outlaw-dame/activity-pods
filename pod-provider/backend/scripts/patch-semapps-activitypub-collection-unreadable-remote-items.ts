@@ -16,14 +16,12 @@
 // Before skipping such an item, the page now takes the copy the Pod stored when the item was delivered, and
 // lists it when that copy is addressed to the public. A copy that is not public is never listed, so a page
 // shows no more than a reader could read from the item's own server.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/activitypub';
@@ -94,7 +92,7 @@ async function apdmPublicStoredCopy(ctx, itemUri) {
 }
 async function selectAndDereferenceItems(`;
 
-function patchGet(source) {
+function patchGet(source: string) {
   if (source.includes(MARKER)) {
     if (
       source.includes(BEFORE) ||

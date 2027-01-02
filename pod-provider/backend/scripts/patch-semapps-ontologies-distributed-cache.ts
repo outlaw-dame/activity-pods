@@ -8,27 +8,31 @@
 // findNamespace / findPrefix (present since 1.1.4) only query prefix.cc and
 // declare no cache, so they cannot leak per-node registry state. They are
 // verified to stay uncached (read-only check) instead of being patched.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/ontologies';
 const EXPECTED_VERSION = SEMAPPS_VERSION;
 const PATCH_MARKER = 'ADSP-P2_DISTRIBUTED_ONTOLOGY_CACHE';
 const ORIGINAL_CACHE_DECLARATION = 'cache: true';
-const PATCHED_CACHE_DECLARATION =
-  "cache: process.env.SEMAPPS_MOLECULER_MODE === 'distributed' ? false : true";
+const PATCHED_CACHE_DECLARATION = "cache: process.env.SEMAPPS_MOLECULER_MODE === 'distributed' ? false : true";
 // Exact top-level schema property line in the 1.3.6 compiled output (4-space indent).
 const ORIGINAL_CACHE_LINE = `    ${ORIGINAL_CACHE_DECLARATION},\n`;
 const PATCHED_CACHE_LINE = `    ${PATCHED_CACHE_DECLARATION}, // ${PATCH_MARKER}\n`;
 
-const ACTION_CONTRACTS = [
+/** A compiled action file: the action's name, its path under dist/, and strings its pinned source contains. */
+interface ActionContract {
+  name: string;
+  relativePath: string;
+  signatures: string[];
+}
+
+const ACTION_CONTRACTS: ActionContract[] = [
   {
     name: 'ontologies.list',
     relativePath: 'actions/list.js',
@@ -57,7 +61,7 @@ const ACTION_CONTRACTS = [
 ];
 
 // Actions that must stay uncached; any cache declaration here needs a review.
-const UNCACHED_ACTION_CONTRACTS = [
+const UNCACHED_ACTION_CONTRACTS: ActionContract[] = [
   {
     name: 'ontologies.findNamespace',
     relativePath: 'actions/findNamespace.js',
@@ -70,11 +74,11 @@ const UNCACHED_ACTION_CONTRACTS = [
   }
 ];
 
-function matchesActionContract(source, contract) {
+function matchesActionContract(source: string, contract: ActionContract): boolean {
   return contract.signatures.every(signature => source.includes(signature));
 }
 
-function locateActionSource(contract) {
+function locateActionSource(contract: ActionContract): string {
   const { file } = locatePinnedFile(EXPECTED_PACKAGE, contract.relativePath, { label: LABEL });
   const source = fs.readFileSync(file, 'utf8');
   if (!matchesActionContract(source, contract)) {
@@ -85,7 +89,7 @@ function locateActionSource(contract) {
   return file;
 }
 
-function patchOntologyActionSource(source, contract) {
+function patchOntologyActionSource(source: string, contract: ActionContract) {
   if (!matchesActionContract(source, contract)) {
     throw new Error(`${LABEL} ${contract.name} no longer matches the pinned SemApps ontology-action contract`);
   }
@@ -109,12 +113,14 @@ function patchOntologyActionSource(source, contract) {
   return { source: source.replace(ORIGINAL_CACHE_LINE, () => PATCHED_CACHE_LINE), changed: true };
 }
 
-function verifyUncachedActionSource(source, contract) {
+function verifyUncachedActionSource(source: string, contract: ActionContract) {
   if (!matchesActionContract(source, contract)) {
     throw new Error(`${LABEL} ${contract.name} no longer matches the pinned SemApps ontology-action contract`);
   }
   if (/\bcache\s*:/u.test(source)) {
-    throw new Error(`${LABEL} ${contract.name} now declares a cache; review distributed cache isolation before patching`);
+    throw new Error(
+      `${LABEL} ${contract.name} now declares a cache; review distributed cache isolation before patching`
+    );
   }
   return { source, changed: false };
 }

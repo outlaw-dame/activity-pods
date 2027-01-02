@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { patchOutboxSource, locateOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery');
+const { patchOutboxSource, locateOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
 const {
   PHASE9_CONCURRENCY_MARKER,
   PHASE9_C4_DEFAULT_MARKER,
@@ -17,8 +17,8 @@ const {
   resolveLocalDeliveryConcurrency,
   resolveLocalDeliveryJobConcurrency,
   patchPhase9OutboxSource
-} = require('../scripts/patch-semapps-activitypub-local-delivery-phase9');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+} = require('../scripts/patch-semapps-activitypub-local-delivery-phase9.ts');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 // The part of the patched SemApps outbox service schema these tests use.
@@ -122,8 +122,8 @@ describe('APDM Phase 9 bounded local delivery concurrency (SemApps 1.3.6)', () =
 
   test('production image supplies both patchers before dependency installation', () => {
     const dockerfile = fs.readFileSync(path.resolve(__dirname, '../../docker/backend.dockerfile'), 'utf8');
-    const p7 = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.js');
-    const p9 = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js');
+    const p7 = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.ts');
+    const p9 = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery-phase9.ts');
     const install = dockerfile.indexOf('RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean');
     expect(p7).toBeGreaterThan(-1);
     expect(p9).toBeGreaterThan(p7);

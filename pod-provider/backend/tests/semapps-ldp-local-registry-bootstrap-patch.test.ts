@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   EXPECTED_VERSION,
   PATCH_MARKER,
@@ -10,7 +10,7 @@ const {
   ONTOLOGY_PENDING_PATTERN,
   patchControlledContainerSource,
   applyPatch
-} = require('../scripts/patch-semapps-ldp-local-registry-bootstrap');
+} = require('../scripts/patch-semapps-ldp-local-registry-bootstrap.ts');
 
 // Same shape as @semapps/ldp 1.3.6 dist/mixins/controlled-container.js (ESM, compiled TS).
 const FIXTURE = `import { MIME_TYPES } from '@semapps/mime-types';

@@ -439,7 +439,7 @@ try {
   };
 
   // A replacement token that can't be saved leaves the app's token working, so its retry renews. Before
-  // (scripts/patch-oidc-provider-rotate-order.js): the old token was already marked used, the retry looked like
+  // (scripts/patch-oidc-provider-rotate-order.ts): the old token was already marked used, the retry looked like
   // reuse, and the whole sign-in was revoked.
   await ageRefreshToken(after.refreshToken ?? '', 0.11);
   failNextRefreshTokenSave = true;

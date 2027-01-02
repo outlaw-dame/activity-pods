@@ -3,7 +3,7 @@
 const {
   LOCAL_READY_TIMEOUT_MS,
   ONTOLOGY_PENDING_PATTERN
-} = require('../scripts/patch-semapps-ldp-local-registry-bootstrap');
+} = require('../scripts/patch-semapps-ldp-local-registry-bootstrap.ts');
 
 describe('ADSP P2 local LDP registry bootstrap readiness', () => {
   test('keeps the retry horizon bounded to the frozen recovery ceiling', () => {

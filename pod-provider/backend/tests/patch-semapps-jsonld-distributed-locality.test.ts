@@ -1,6 +1,6 @@
 'use strict';
 
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   EXPECTED_VERSION,
   PATCH_MARKER,
@@ -9,8 +9,8 @@ const {
   patchContextGetLocal,
   patchParser,
   patchDocumentLoader
-} = require('../scripts/patch-semapps-jsonld-distributed-locality');
-const contextCache = require('../scripts/patch-semapps-jsonld-distributed-context-cache');
+} = require('../scripts/patch-semapps-jsonld-distributed-locality.ts');
+const contextCache = require('../scripts/patch-semapps-jsonld-distributed-context-cache.ts');
 
 // Same shape as @semapps/jsonld 1.3.6 dist/services/** (ESM, 4-space indent,
 // single-statement `if` bodies on the next line without braces).

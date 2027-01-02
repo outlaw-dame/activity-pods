@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { SEMAPPS_VERSION, locatePinnedFile } = require('../scripts/lib/semapps-dist-patch');
+const { SEMAPPS_VERSION, locatePinnedFile } = require('../scripts/lib/semapps-dist-patch.ts');
 
 // Phase 10 memoises triplestore.dataset.exist within one local-delivery scope. That is
 // only safe while exist is a read: it must never create, delete or change a dataset.

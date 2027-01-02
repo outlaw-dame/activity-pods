@@ -2,7 +2,7 @@
 
 // Audience rights in the activity's own write (write cut 3).
 //
-// After write cut 2 (patch-semapps-one-write-per-item.js) a new activity in a Pod takes two writes: its
+// After write cut 2 (patch-semapps-one-write-per-item.ts) a new activity in a Pod takes two writes: its
 // container link, then one update with its rights, tags and triples. Its outbox side effects then give
 // its audience read access with webacl.resource.addRights, once for the activity and, for a Create or
 // Update, once more for its object: an ASK, a SELECT and an INSERT each.
@@ -17,9 +17,13 @@
 // services/apdm-audience-rights.service.mts for the statements, and the one upstream bug it fixes (a
 // non-public object never got read access for its audience).
 //
-// Must run after patch-semapps-one-write-per-item.js: the middleware anchor is that patch's output.
-const fs = require('fs');
-const { assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } = require('./lib/semapps-dist-patch');
+// Must run after patch-semapps-one-write-per-item.ts: the middleware anchor is that patch's output.
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const MARKER = 'APDM_AUDIENCE_RIGHTS_ONE_WRITE_V1';
@@ -117,12 +121,12 @@ const MIDDLEWARE_AFTER_HOOKS_AFTER = `                /*
                 switch (action.name) {
                     case 'ldp.resource.delete':`;
 
-function patchSource(source, replacements, label) {
+function patchSource(source: string, replacements: [before: string, after: string][], label: string) {
   if (source.includes(MARKER)) {
     const drifted =
       replacements.some(([, after]) => countOccurrences(source, after) !== 1) ||
       countOccurrences(source, MARKER) !==
-        replacements.reduce((total, [, after]) => total + countOccurrences(after, MARKER), 0);
+        replacements.reduce((total: number, [, after]) => total + countOccurrences(after, MARKER), 0);
     if (drifted) throw new Error(`Pinned ${label} patch drifted`);
     assertModuleSyntax(source, `${LABEL} ${label}`);
     return { source, changed: false };
@@ -136,8 +140,9 @@ function patchSource(source, replacements, label) {
   return { source: result, changed: true };
 }
 
-const patchSetRights = source => patchSource(source, [[SET_RIGHTS_BEFORE, SET_RIGHTS_AFTER]], 'setRightsHandler');
-const patchMiddleware = source =>
+const patchSetRights = (source: string) =>
+  patchSource(source, [[SET_RIGHTS_BEFORE, SET_RIGHTS_AFTER]], 'setRightsHandler');
+const patchMiddleware = (source: string) =>
   patchSource(
     source,
     [
@@ -148,7 +153,7 @@ const patchMiddleware = source =>
   );
 
 function applyPatch() {
-  const targets = [
+  const targets: [string, (source: string) => { source: string; changed: boolean }][] = [
     [locatePinnedFile(ACTIVITYPUB, SET_RIGHTS_PATH, { label: LABEL }).file, patchSetRights],
     [locatePinnedFile(WEBACL, MIDDLEWARE_PATH, { label: LABEL }).file, patchMiddleware]
   ];
@@ -161,6 +166,7 @@ function applyPatch() {
   process.stdout.write(
     `${LABEL} ${results.some(r => r.changed) ? 'patched' : 'verified'} audience rights in one write (default ON, ${ENV}=false opts out)\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

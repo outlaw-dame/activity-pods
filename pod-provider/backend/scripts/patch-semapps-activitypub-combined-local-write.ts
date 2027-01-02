@@ -26,14 +26,12 @@
 //    apdmContainerUris (only storeAndLink sends it) cleans the resource's caches with the 1.3.6 key format
 //    (cleanCacheByUri, e27459c4), including ldp.remote.getStored (c1b7939e), and skips the ldp:contains
 //    lookup, since the resource is new and its containers are invalidated by ldp.container.attached.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const PACKAGE = '@semapps/activitypub';
 const VERSION = SEMAPPS_VERSION;
@@ -48,7 +46,8 @@ const PUBLIC_READ_MARKER = 'APDM_PUBLIC_READ_IN_COMBINED_WRITE_V1';
 const PUBLIC_READ_ENV = 'APDM_PUBLIC_READ_IN_COMBINED_WRITE';
 // Canonical JSON of an activity without its top-level capability. A merged-delivery entry is keyed by the
 // activity id, which a remote sender controls, so every user of an entry must present the same body.
-const FINGERPRINT_FN = "const apdmFingerprint = apdmValue => { const apdmNorm = v => (Array.isArray(v) ? v.map(apdmNorm) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = apdmNorm(v[k]); return o; }, {}) : v); const { capability: _apdmFpCapability, ...apdmFpRest } = apdmValue || {}; return JSON.stringify(apdmNorm(JSON.parse(JSON.stringify(apdmFpRest)))); };";
+const FINGERPRINT_FN =
+  "const apdmFingerprint = apdmValue => { const apdmNorm = v => (Array.isArray(v) ? v.map(apdmNorm) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = apdmNorm(v[k]); return o; }, {}) : v); const { capability: _apdmFpCapability, ...apdmFpRest } = apdmValue || {}; return JSON.stringify(apdmNorm(JSON.parse(JSON.stringify(apdmFpRest)))); };";
 const MERGE_ENV = 'APDM_MERGE_LOCAL_DELIVERY';
 const MERGE_REGISTRY_SYMBOL_KEY = 'semapps-atproto.apdm.merged-local-delivery';
 const LABEL = '[APDM combined write]';
@@ -183,7 +182,9 @@ const ACCOUNT_AFTER = `                // ${ACCOUNT_MARKER}: one query for the a
 // ---------------------------------------------------------------------------------------------
 // Merged delivery: direct localPost path (applied on the Phase 7/8/9 text)
 // ---------------------------------------------------------------------------------------------
-const MERGE_EDITS = [
+/** One exact replacement: before (exactly once in the file), after, and its name in errors. */
+type Edit = [before: string, after: string, label: string];
+const MERGE_EDITS: Edit[] = [
   [
     `            const successResults = new Array(recipients.length); // `,
     `            // ${MERGE_MARKER}: let the synchronizer store this activity together with the post's object.
@@ -433,14 +434,18 @@ const CACHE_INVALIDATE_RESOURCE = `                    await cleanCacheByUri(thi
                     await cleanCacheByUri(this.broker.cacher, 'ldp.remote.getStored', resourceUri);
                     // Also invalidate the cache of the containers containing the resource`;
 
-function replaceOnce(source, before, after, label) {
+function replaceOnce(source: string, before: string, after: string, label: string) {
   if (countOccurrences(source, before) !== 1) throw new Error(`${LABEL} Pinned ${label} changed; refusing patch`);
   return source.replace(before, () => after);
 }
 
-function patchCache(source) {
+function patchCache(source: string) {
   if (source.includes(CACHE_MARKER)) {
-    if (source.includes(CACHE_BEFORE) || countOccurrences(source, CACHE_AFTER) !== 1 || countOccurrences(source, CACHE_MARKER) !== 1)
+    if (
+      source.includes(CACHE_BEFORE) ||
+      countOccurrences(source, CACHE_AFTER) !== 1 ||
+      countOccurrences(source, CACHE_MARKER) !== 1
+    )
       throw new Error('Pinned LDP cache hint patch drifted');
     return { source, changed: false };
   }
@@ -450,7 +455,7 @@ function patchCache(source) {
   return { source: replaceOnce(source, CACHE_BEFORE, CACHE_AFTER, 'LDP cache remote.stored handler'), changed: true };
 }
 
-function patchSynchronizer(source) {
+function patchSynchronizer(source: string) {
   if (source.includes(MARKER)) {
     if (source.includes(SYNC_BEFORE) || countOccurrences(source, SYNC_AFTER) !== 1) {
       throw new Error('Pinned synchronizer combined local write patch drifted');
@@ -471,8 +476,8 @@ const OUTBOX_PREDECESSORS = [
 // One merged-delivery marker per MERGE_EDITS entry (2 registrations, batch skip, batch cleanup, per-recipient skip).
 const MERGE_MARKER_COUNT = 5;
 
-function patchOutbox(source) {
-  const edits = [
+function patchOutbox(source: string) {
+  const edits: Edit[] = [
     [BEFORE, AFTER, 'outbox addToLocalInbox'],
     [ACCOUNT_BEFORE, ACCOUNT_AFTER, 'outbox.post local recipient lookup'],
     ...MERGE_EDITS
@@ -504,7 +509,7 @@ function patchOutbox(source) {
 }
 
 function applyPatch() {
-  const targets = [
+  const targets: [string, string, (source: string) => { source: string; changed: boolean }][] = [
     [PACKAGE, OUTBOX_PATH, patchOutbox],
     [SYNC_PACKAGE, SYNC_PATH, patchSynchronizer],
     [LDP_PACKAGE, CACHE_PATH, patchCache]
@@ -521,6 +526,7 @@ function applyPatch() {
   process.stdout.write(
     `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} combined local write in outbox, synchronizer and LDP cache (default ON, ${ENV}=false / ${ACCOUNT_ENV}=false / ${MERGE_ENV}=false opt out)\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

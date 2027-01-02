@@ -10,14 +10,12 @@
 // With this patch (default ON, kill switch APDM_CONTENT_TYPE_PARAMS=false) the media type is negotiated without
 // its parameters, as RFC 9110 defines a media type, in parseJson and negotiateContentType. Accept headers, where
 // the q parameter matters, are untouched.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/middlewares';
@@ -39,13 +37,13 @@ const NEGOTIATE_AFTER = `            req.$ctx.meta.headers['content-type'] = neg
 const PARSE_JSON_BEFORE = `            mimeType = negotiateTypeMime(req.$ctx.meta.headers['content-type']);`;
 const PARSE_JSON_AFTER = `            mimeType = negotiateTypeMime(apdmMediaType(req.$ctx.meta.headers['content-type'])); // ${MARKER}`;
 
-const REPLACEMENTS = [
+const REPLACEMENTS: [before: string, after: string][] = [
   [HELPER_BEFORE, HELPER_AFTER],
   [NEGOTIATE_BEFORE, NEGOTIATE_AFTER],
   [PARSE_JSON_BEFORE, PARSE_JSON_AFTER]
 ];
 
-function patchIndex(source) {
+function patchIndex(source: string) {
   if (source.includes(MARKER)) {
     if (countOccurrences(source, MARKER) !== 3 || !REPLACEMENTS.every(([, after]) => source.includes(after))) {
       throw new Error(`${LABEL} @semapps/middlewares ${INDEX_PATH} has drifted from the ${MARKER} patch`);

@@ -5,8 +5,8 @@ import type { Context, Endpoint, ServiceBroker as Broker } from 'moleculer';
 const fs = require('fs');
 const path = require('path');
 const { ServiceBroker } = require('moleculer');
-const patch = require('../scripts/patch-semapps-audience-rights-one-write');
-const cut2 = require('../scripts/patch-semapps-one-write-per-item');
+const patch = require('../scripts/patch-semapps-audience-rights-one-write.ts');
+const cut2 = require('../scripts/patch-semapps-one-write-per-item.ts');
 const { ApdmAudienceRightsService, authorizationStatements } = require('../services/apdm-audience-rights.service.mts');
 
 // @semapps 1.3.6 ships compiled ESM under dist/; the runtime tests evaluate the installed sources with

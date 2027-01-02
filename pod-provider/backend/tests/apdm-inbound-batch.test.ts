@@ -10,7 +10,7 @@ const {
 
 const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
 const synchronizerFingerprint = (() => {
-  const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write');
+  const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write.ts');
   // eslint-disable-next-line no-new-func
   return new Function(`${FINGERPRINT_FN} return apdmFingerprint;`)();
 })();

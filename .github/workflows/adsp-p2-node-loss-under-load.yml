@@ -18,13 +18,13 @@ on:
       - 'pod-provider/backend/scripts/adsp-p2-preload-bull-scripts.ts'
       - 'pod-provider/backend/scripts/adsp-p2-semantic-probe.ts'
       - 'pod-provider/backend/services/adsp-p2-redis-script-preload.service.mts'
-      - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-context-cache.js'
-      - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-locality.js'
-      - 'pod-provider/backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js'
-      - 'pod-provider/backend/scripts/patch-semapps-ldp-local-registry-bootstrap.js'
-      - 'pod-provider/backend/scripts/patch-semapps-solid-bootstrap-ordering.js'
+      - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-context-cache.ts'
+      - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-locality.ts'
+      - 'pod-provider/backend/scripts/patch-semapps-ldp-distributed-semantic-locality.ts'
+      - 'pod-provider/backend/scripts/patch-semapps-ldp-local-registry-bootstrap.ts'
+      - 'pod-provider/backend/scripts/patch-semapps-solid-bootstrap-ordering.ts'
       - 'pod-provider/backend/tests/semapps-solid-bootstrap-ordering.test.ts'
-      - 'pod-provider/backend/scripts/patch-semapps-ontologies-distributed-cache.js'
+      - 'pod-provider/backend/scripts/patch-semapps-ontologies-distributed-cache.ts'
       - 'pod-provider/backend/tests/adsp-local-ontology-registration.test.ts'
       - 'pod-provider/backend/tests/adsp-root-entry-evidence.test.ts'
       - 'pod-provider/backend/tests/adsp-p2-node-loss-load.test.ts'
@@ -111,12 +111,12 @@ jobs:
           const bullPreload = require('./scripts/adsp-p2-preload-bull-scripts.ts');
           const { AdspP2RedisScriptPreloadService: bullPreloadService } = require('./services/adsp-p2-redis-script-preload.service.mts');
           const semanticProbe = require('./scripts/adsp-p2-semantic-probe.ts');
-          const contextCachePatch = require('./scripts/patch-semapps-jsonld-distributed-context-cache');
-          const jsonldLocalityPatch = require('./scripts/patch-semapps-jsonld-distributed-locality');
-          const ldpLocalityPatch = require('./scripts/patch-semapps-ldp-distributed-semantic-locality');
-          const ontologyCachePatch = require('./scripts/patch-semapps-ontologies-distributed-cache');
-          const ldpBootstrapPatch = require('./scripts/patch-semapps-ldp-local-registry-bootstrap');
-          const solidBootstrapPatch = require('./scripts/patch-semapps-solid-bootstrap-ordering');
+          const contextCachePatch = require('./scripts/patch-semapps-jsonld-distributed-context-cache.ts');
+          const jsonldLocalityPatch = require('./scripts/patch-semapps-jsonld-distributed-locality.ts');
+          const ldpLocalityPatch = require('./scripts/patch-semapps-ldp-distributed-semantic-locality.ts');
+          const ontologyCachePatch = require('./scripts/patch-semapps-ontologies-distributed-cache.ts');
+          const ldpBootstrapPatch = require('./scripts/patch-semapps-ldp-local-registry-bootstrap.ts');
+          const solidBootstrapPatch = require('./scripts/patch-semapps-solid-bootstrap-ordering.ts');
           assert.equal(localOntologyRegistration.AdspLocalOntologyRegistrationMiddleware({ enabled: false }), null);
           assert.equal(typeof localOntologyRegistration.isLocalOntologyBaselineReady, 'function');
           assert.equal(middleware({ enabled: false }), null);

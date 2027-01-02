@@ -28,14 +28,12 @@
 // QuoteRequest carries the quoting post when that post is this actor's own, public, and quotes the request's
 // object. A followers-only or direct post is never embedded, because the quoted author is outside its audience.
 // Only ActivityStreams terms and the quote link are copied, under a context that defines them.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/activitypub';
@@ -154,8 +152,8 @@ const SIDE_EFFECTS_AFTER = `                    // TODO unprocess objects
                 }
 `;
 
-function patchOutbox(source) {
-  const anchors = [
+function patchOutbox(source: string) {
+  const anchors: [before: string, after: string][] = [
     [PERSIST_BEFORE, PERSIST_AFTER],
     [SIDE_EFFECTS_BEFORE, SIDE_EFFECTS_AFTER]
   ];

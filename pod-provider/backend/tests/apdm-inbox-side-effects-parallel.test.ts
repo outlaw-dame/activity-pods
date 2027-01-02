@@ -9,10 +9,10 @@ const {
   ENV,
   OUTBOX_AFTER,
   OUTBOX_RECIPIENT_AFTER
-} = require('../scripts/patch-semapps-activitypub-inbox-side-effects');
-const { patchOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery');
-const { patchPhase9OutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery-phase9');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+} = require('../scripts/patch-semapps-activitypub-inbox-side-effects.ts');
+const { patchOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
+const { patchPhase9OutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery-phase9.ts');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   pristine,
   patchedChain,

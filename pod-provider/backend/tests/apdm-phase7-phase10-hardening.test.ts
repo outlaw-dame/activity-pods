@@ -8,7 +8,7 @@ const {
   PHASE10_SCOPE_DISPATCH,
   PHASE10_JOB_DISPATCH,
   patchOutboxSource
-} = require('../scripts/patch-semapps-activitypub-local-delivery');
+} = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
 const {
   ApdmLocalDeliveryDatasetExistMemoMiddleware: createPhase10Middleware
 } = require('../middlewares/apdm-local-delivery-dataset-exist-memo.mts');

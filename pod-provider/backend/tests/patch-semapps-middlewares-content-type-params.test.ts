@@ -4,8 +4,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { Readable } = require('stream');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
-const patch = require('../scripts/patch-semapps-middlewares-content-type-params');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
+const patch = require('../scripts/patch-semapps-middlewares-content-type-params.ts');
 
 const FIXTURE = path.join(__dirname, 'fixtures/semapps-1.3.6/middlewares-index.js.txt');
 const pristine = () => fs.readFileSync(FIXTURE, 'utf8');

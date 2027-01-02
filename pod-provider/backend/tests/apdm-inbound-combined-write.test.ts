@@ -4,8 +4,8 @@ import type { Context, ServiceBroker as MoleculerBroker } from 'moleculer';
 
 const fs = require('fs');
 const { ServiceBroker } = require('moleculer');
-const patch = require('../scripts/patch-semapps-activitypub-inbound-combined-write');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const patch = require('../scripts/patch-semapps-activitypub-inbound-combined-write.ts');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const { pristine, patchedChain, installedFile, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');

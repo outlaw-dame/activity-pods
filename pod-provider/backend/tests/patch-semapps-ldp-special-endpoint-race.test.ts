@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   PATCH_MARKER,
   PATCH_REVALIDATION_CONTRACT,
@@ -11,7 +11,7 @@ const {
   patchSpecialEndpointSource,
   CREATE_BEFORE,
   applyPatch
-} = require('../scripts/patch-semapps-ldp-special-endpoint-race');
+} = require('../scripts/patch-semapps-ldp-special-endpoint-race.ts');
 
 // Same shape as @semapps/ldp 1.3.6 dist/mixins/special-endpoint.js (ESM, compiled TS).
 const PINNED_SOURCE = `import urlJoin from 'url-join';

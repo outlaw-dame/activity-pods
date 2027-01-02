@@ -25,14 +25,12 @@
 // to the default options, whose 'system' rights give every signed-in user acl:Write on the resource.
 // In every other case (another writer, no Pod provider, the kill switch) the upstream writes run
 // unchanged.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const VERSION = SEMAPPS_VERSION;
@@ -174,7 +172,7 @@ const CREATE_RETURN_AFTER = `        // ${MARKER}: the tags went in with the one
             resourceUri,
             newData,`;
 
-function patchSource(source, replacements, label) {
+function patchSource(source: string, replacements: [before: string, after: string][], label: string) {
   if (source.includes(MARKER)) {
     // An AFTER text may contain its BEFORE text (the patch wraps it), so compare counts, not presence.
     const drifted =
@@ -183,7 +181,7 @@ function patchSource(source, replacements, label) {
           countOccurrences(source, after) !== 1 || countOccurrences(source, before) !== countOccurrences(after, before)
       ) ||
       countOccurrences(source, MARKER) !==
-        replacements.reduce((total, [, after]) => total + countOccurrences(after, MARKER), 0);
+        replacements.reduce((total: number, [, after]) => total + countOccurrences(after, MARKER), 0);
     if (drifted) throw new Error(`Pinned ${label} patch drifted`);
     assertModuleSyntax(source, `${LABEL} ${label}`);
     return { source, changed: false };
@@ -197,9 +195,11 @@ function patchSource(source, replacements, label) {
   return { source: result, changed: true };
 }
 
-const patchAddRights = source => patchSource(source, [[ADD_RIGHTS_BEFORE, ADD_RIGHTS_AFTER]], 'webacl addRights');
-const patchMiddleware = source => patchSource(source, [[MIDDLEWARE_BEFORE, MIDDLEWARE_AFTER]], 'WebACL middleware');
-const patchCreate = source =>
+const patchAddRights = (source: string) =>
+  patchSource(source, [[ADD_RIGHTS_BEFORE, ADD_RIGHTS_AFTER]], 'webacl addRights');
+const patchMiddleware = (source: string) =>
+  patchSource(source, [[MIDDLEWARE_BEFORE, MIDDLEWARE_AFTER]], 'WebACL middleware');
+const patchCreate = (source: string) =>
   patchSource(
     source,
     [
@@ -210,7 +210,7 @@ const patchCreate = source =>
   );
 
 function applyPatch() {
-  const targets = [
+  const targets: [string, (source: string) => { source: string; changed: boolean }][] = [
     [locatePinnedFile(WEBACL, ADD_RIGHTS_PATH, { label: LABEL }).file, patchAddRights],
     [locatePinnedFile(WEBACL, MIDDLEWARE_PATH, { label: LABEL }).file, patchMiddleware],
     [locatePinnedFile(LDP, CREATE_PATH, { label: LABEL }).file, patchCreate]
@@ -224,6 +224,7 @@ function applyPatch() {
   process.stdout.write(
     `${LABEL} ${results.some(r => r.changed) ? 'patched' : 'verified'} one write per new item (default ON, ${ENV}=false opts out)\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

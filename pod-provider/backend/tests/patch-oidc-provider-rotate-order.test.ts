@@ -1,10 +1,10 @@
-// scripts/patch-oidc-provider-rotate-order.js: a renewal marks the replaced refresh token used only once its
+// scripts/patch-oidc-provider-rotate-order.ts: a renewal marks the replaced refresh token used only once its
 // replacement is saved. The behaviour itself is checked in the sign-in run (tests/oidc-app-approval.test.ts,
 // failedReplacement and retryAfterFailedReplacement); this checks the patch's own shape.
 const fs = require('node:fs');
 const path = require('node:path');
-const rotate = require('../scripts/patch-oidc-provider-rotate-order');
-const solid = require('../scripts/patch-oidc-provider-solid-token');
+const rotate = require('../scripts/patch-oidc-provider-rotate-order.ts');
+const solid = require('../scripts/patch-oidc-provider-solid-token.ts');
 
 const installed = path.join(
   path.dirname(require.resolve('oidc-provider/package.json', { paths: [path.resolve(__dirname, '..')] })),

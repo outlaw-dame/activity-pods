@@ -34,13 +34,13 @@ Normal development and test compose behavior is not changed.
 Provision one sender plus 1,000 local recipients while instrumentation is disabled:
 
 ```sh
-node scripts/apdm-phase8-real-measure.js provision ./measurements/apdm-p8-actors.json 1000
+node scripts/apdm-phase8-real-measure.ts provision ./measurements/apdm-p8-actors.json 1000
 ```
 
 Then, after recreating the backend with instrumentation enabled and `SEMAPPS_APDM_PHASE8_RECIPIENT_COUNT=N`, collect warmup plus canonical samples:
 
 ```sh
-node scripts/apdm-phase8-real-measure.js measure ./measurements/apdm-p8-actors.json N
+node scripts/apdm-phase8-real-measure.ts measure ./measurements/apdm-p8-actors.json N
 ```
 
 The runner independently verifies that the configured instrumentation count equals `N`, uses exactly the first `N` actors from the manifest, waits for the detached trace record, and rejects any record containing errors.
@@ -57,7 +57,7 @@ The runner independently verifies that the configured instrumentation count equa
 6. recreate only the backend for each required recipient count;
 7. run warmup plus measured samples serially;
 8. concatenate the five raw JSONL files;
-9. run `apdm-phase8-summarize.js`;
+9. run `apdm-phase8-summarize.ts`;
 10. upload the actor manifest, raw records, combined JSONL and summary as workflow artifacts.
 
 The workflow is manually dispatchable. On the dedicated Phase 8 runner branch it also runs once when measurement-validity code changes, so the measurement implementation can be proven before merge.

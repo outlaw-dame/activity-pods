@@ -29,7 +29,7 @@ jobs:
       - name: Validate scripts and install benchmark-only PostgreSQL driver
         run: |
           set -euo pipefail
-          node --check backend/scripts/proof-collective-tdb2-writer-contention.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/scripts/proof-collective-tdb2-writer-contention.ts && node --check /tmp/chk.cjs
           python -m py_compile backend/scripts/proof-collective-postgres-writer-contention.py
           python -m pip install --disable-pip-version-check 'psycopg[binary]==3.2.10'
       - name: Boot disposable Fuseki and PostgreSQL on the same runner
@@ -59,7 +59,7 @@ jobs:
           G2_POSTGRES_DSN: postgresql://postgres:bench@127.0.0.1:5544/paper_g2_bench
         run: |
           set -euo pipefail
-          node backend/scripts/proof-collective-tdb2-writer-contention.js | tee /tmp/g2-tdb2-writers.jsonl
+          node backend/scripts/proof-collective-tdb2-writer-contention.ts | tee /tmp/g2-tdb2-writers.jsonl
           python backend/scripts/proof-collective-postgres-writer-contention.py | tee /tmp/g2-postgres-writers.jsonl
       - name: Upload verified non-sensitive evidence
         if: always()

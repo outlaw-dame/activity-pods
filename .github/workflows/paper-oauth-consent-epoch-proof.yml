@@ -21,7 +21,7 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts'
       - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts'
       - 'pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cts'
-      - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
+      - 'pod-provider/backend/scripts/proof-provider-pds-oauth.ts'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
   push:
     branches: [master]
@@ -32,7 +32,7 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.ts'
       - 'pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts'
       - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts'
-      - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
+      - 'pod-provider/backend/scripts/proof-provider-pds-oauth.ts'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
   workflow_dispatch:
 
@@ -102,7 +102,7 @@ jobs:
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts && node --check /tmp/chk.cjs
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts && node --check /tmp/chk.cjs
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cts && node --check /tmp/chk.cjs
-          node --check pod-provider/backend/scripts/proof-provider-pds-oauth.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-provider-pds-oauth.ts && node --check /tmp/chk.cjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs
       - name: Install exact locked backend runtime without package scripts
         run: |
@@ -143,4 +143,4 @@ jobs:
       - name: Verify provider signed DPoP PDS and revoke-reapprove
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-provider-pds-oauth.js
+          node pod-provider/backend/scripts/proof-provider-pds-oauth.ts

@@ -28,9 +28,9 @@ on:
       - 'pod-provider/backend/tests/apdm-phase9-compare.test.ts'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js'
       - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
-      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'
+      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-summarize.ts'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker/backend.dockerfile'
 
@@ -162,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json 1000 \
+            node scripts/apdm-phase8-real-measure.ts provision /app/backend/measurements/apdm-p8-actors.json 1000 \
             2>&1 | tee measurements/apdm-p9-provision-c${{ matrix.local_concurrency }}.log
 
       - name: Measure 1 10 100 200 1000 recipient matrix
@@ -188,9 +188,9 @@ jobs:
             fi
 
             docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-              node scripts/apdm-phase8-warm-restart-ready.js
+              node scripts/apdm-phase8-warm-restart-ready.ts
             docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-              node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
+              node scripts/apdm-phase8-real-measure.ts measure /app/backend/measurements/apdm-p8-actors.json "${count}"
           done
 
       - name: Summarize isolated concurrency run
@@ -198,7 +198,7 @@ jobs:
           cat measurements/apdm-p8-1.jsonl measurements/apdm-p8-10.jsonl measurements/apdm-p8-100.jsonl \
               measurements/apdm-p8-200.jsonl measurements/apdm-p8-1000.jsonl \
               > measurements/apdm-p9-c${APDM_P9_CONCURRENCY}-all.jsonl
-          node backend/scripts/apdm-phase8-summarize.js \
+          node backend/scripts/apdm-phase8-summarize.ts \
             measurements/apdm-p9-c${APDM_P9_CONCURRENCY}-all.jsonl \
             measurements/apdm-p9-c${APDM_P9_CONCURRENCY}-summary.json
           cat measurements/apdm-p9-c${APDM_P9_CONCURRENCY}-summary.json
@@ -315,7 +315,7 @@ jobs:
             cat "${dir}/apdm-p8-1.jsonl" "${dir}/apdm-p8-10.jsonl" "${dir}/apdm-p8-100.jsonl" \
                 "${dir}/apdm-p8-200.jsonl" "${dir}/apdm-p8-1000.jsonl" \
                 > "${dir}/apdm-p9-c${concurrency}-all.jsonl"
-            node pod-provider/backend/scripts/apdm-phase8-summarize.js \
+            node pod-provider/backend/scripts/apdm-phase8-summarize.ts \
               "${dir}/apdm-p9-c${concurrency}-all.jsonl" \
               "${dir}/apdm-p9-c${concurrency}-summary.json"
           done

@@ -22,9 +22,9 @@ on:
       - 'pod-provider/backend/moleculer.config.js'
       - 'pod-provider/backend/scripts/apdm-phase10-compare.ts'
       - 'pod-provider/backend/scripts/apdm-phase10-validate-environment.ts'
-      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
+      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-summarize.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.ts'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery.js'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js'
       - 'pod-provider/backend/tests/apdm-phase7-phase10-hardening.test.ts'
@@ -167,7 +167,7 @@ jobs:
 
             APDM_P10_DATASET_EXIST_MEMO_ENABLED=false \
               docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-                node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json 1000 \
+                node scripts/apdm-phase8-real-measure.ts provision /app/backend/measurements/apdm-p8-actors.json 1000 \
                 2>&1 | tee "measurements/apdm-p10-provision-${arm}.log"
 
             for count in 1 10 100 200 1000; do
@@ -187,15 +187,15 @@ jobs:
               fi
 
               docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-                node scripts/apdm-phase8-warm-restart-ready.js
+                node scripts/apdm-phase8-warm-restart-ready.ts
               docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-                node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
+                node scripts/apdm-phase8-real-measure.ts measure /app/backend/measurements/apdm-p8-actors.json "${count}"
             done
 
             cat measurements/apdm-p8-1.jsonl measurements/apdm-p8-10.jsonl measurements/apdm-p8-100.jsonl \
                 measurements/apdm-p8-200.jsonl measurements/apdm-p8-1000.jsonl \
                 > "measurements/apdm-p10-${arm}-all.jsonl"
-            node backend/scripts/apdm-phase8-summarize.js \
+            node backend/scripts/apdm-phase8-summarize.ts \
               "measurements/apdm-p10-${arm}-all.jsonl" \
               "measurements/apdm-p10-${arm}-summary.json"
 

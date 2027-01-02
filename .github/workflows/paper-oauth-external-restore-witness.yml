@@ -13,17 +13,17 @@ on:
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v7-pre-deny-writer-fence.sql'
       - 'pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mts'
       - 'pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mts'
       - 'pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mts'
       - 'pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs'
       - 'pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs'
       - 'pod-provider/backend/candidates/oauth-independent-pre-deny-admission.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mts'
       - 'pod-provider/independent-authority/signed-generation-high-water.mjs'
-      - 'pod-provider/backend/scripts/proof-signed-generation-high-water.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs'
+      - 'pod-provider/backend/scripts/proof-signed-generation-high-water.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mts'
       - '.github/workflows/paper-oauth-s3-compliance-archive.yml'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/reference-mst-writer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/independent-witness-commit-reconciler.mjs'
@@ -109,8 +109,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node --check pod-provider/backend/scripts/proof-oauth-external-witness.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-external-witness.mts && node --check /tmp/chk.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mts && node --check /tmp/chk.mjs
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mts && node --check /tmp/chk.mjs
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v7-pre-deny-writer-fence.sql
           if grep -R -n 'paper-oauth-external-restore-witness-v7-pre-deny-writer-fence' pod-provider/backend/services; then
@@ -120,7 +120,7 @@ jobs:
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-worm-epoch-attestor.mts && node --check /tmp/chk.mjs
           node --check pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
           node --check pod-provider/backend/candidates/oauth-s3-compliance-archive.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mts && node --check /tmp/chk.mjs
           grep -q 'NONACTIVATED' pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
           node --check pod-provider/backend/candidates/oauth-external-witness-reader.js
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql
@@ -159,7 +159,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+          node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mts
       - name: Install pinned official AWS S3 SDK for real command constructors
         shell: bash
         run: |
@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           PAPER_OAUTH_S3_SDK_ENTRY="$RUNNER_TEMP/paper-s3-contract/node_modules/@aws-sdk/client-s3/dist-cjs/index.js" \
-            node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mjs
+            node pod-provider/backend/scripts/proof-oauth-s3-compliance-archive.mts
       - name: Prove independent immutable receipt readback candidate
         shell: bash
         run: |
@@ -184,7 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           ATPROTO_REFERENCE_REPO_ENTRY="$RUNNER_TEMP/witness-atproto-reference/node_modules/@atproto/repo/dist/index.js" \
-            node pod-provider/backend/scripts/proof-oauth-external-witness.mjs
+            node pod-provider/backend/scripts/proof-oauth-external-witness.mts
 
       - name: Prove pending and resolved signed-write WORM receipts block revoke ACK
         shell: bash
@@ -192,7 +192,7 @@ jobs:
           PAPER_OAUTH_WORM_INTENTS_DISPOSABLE: confirmed
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
+          node pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mts
       - name: Prove PG18 v7 prepared denial prevents new signed writes and preserves pending intent
         shell: bash
         env:

@@ -1,6 +1,6 @@
 'use strict';
 
-const { MIN_MEASURED_SAMPLES, summarize } = require('../scripts/apdm-phase8-summarize');
+const { MIN_MEASURED_SAMPLES, summarize } = require('../scripts/apdm-phase8-summarize.ts');
 
 describe('APDM Phase 8 request-key summary evidence', () => {
   test('aggregates only valid successful trace request-key counts at the canonical sample floor', () => {

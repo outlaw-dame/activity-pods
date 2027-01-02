@@ -10,7 +10,7 @@ Fedify delivery queue or permission cache is enabled.
   from merged PR #127.
 - [Matched-runner real TDB2 vs PostgreSQL 18 candidate run 42892123530](https://github.com/outlaw-dame/activity-pods/actions/runs/42892123530)
   from merged PR #128.
-- Repeatable scripts: provider backend proof-collective-tdb2-writer-contention.js
+- Repeatable scripts: provider backend proof-collective-tdb2-writer-contention.ts
   and proof-collective-postgres-writer-contention.py.
 - All samples: 24 distinct membership CAS mutations per writer, one owner
   and one stable consent ledger, separate independent Groups at 1, 4, 16

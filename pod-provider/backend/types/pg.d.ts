@@ -10,10 +10,22 @@ declare module 'pg' {
       rowCount: number | null;
     }
 
+    /** A query given as an object, as pg accepts it in place of the SQL text. */
+    interface QueryConfig {
+      text: string;
+      values?: unknown[];
+    }
+
     class Client {
       constructor(config?: Record<string, unknown>);
       connect(): Promise<void>;
-      query(sql: string, params?: unknown[]): Promise<QueryResult>;
+      query(sql: string | QueryConfig, params?: unknown[]): Promise<QueryResult>;
+      end(): Promise<void>;
+    }
+
+    class Pool {
+      constructor(config?: Record<string, unknown>);
+      query(sql: string | QueryConfig, params?: unknown[]): Promise<QueryResult>;
       end(): Promise<void>;
     }
   }

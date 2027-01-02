@@ -26,8 +26,8 @@ on:
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v4-commit-only-reconciliation.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql'
-      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
-      - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mts'
+      - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mts'
       - 'pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs'
       - 'pod-provider/backend/candidates/oauth-external-witness-reader.js'
   push:
@@ -54,7 +54,7 @@ on:
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v4-commit-only-reconciliation.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql'
-      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-external-witness.mts'
       - 'pod-provider/backend/candidates/oauth-external-witness-reader.js'
   workflow_dispatch:
 
@@ -129,8 +129,8 @@ jobs:
         run: |
           set -euo pipefail
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mts && node --check /tmp/chk.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-external-witness.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-external-witness.mts && node --check /tmp/chk.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mts && node --check /tmp/chk.mjs
           node --check pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
           node --check pod-provider/backend/candidates/oauth-external-witness-reader.js
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql
@@ -190,4 +190,4 @@ jobs:
           PAPER_OAUTH_WORM_READBACK_DISPOSABLE: confirmed
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-external-witness.mjs
+          node pod-provider/backend/scripts/proof-oauth-external-witness.mts

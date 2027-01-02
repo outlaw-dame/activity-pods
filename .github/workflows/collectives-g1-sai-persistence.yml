@@ -3,7 +3,7 @@ name: G1 Collectives — Persisted SAI Integration
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/scripts/proof-collective-sai-persistence.js'
+      - 'pod-provider/backend/scripts/proof-collective-sai-persistence.ts'
       - 'pod-provider/backend/candidates/scoped-collective-consent-fence.cjs'
       - 'pod-provider/backend/candidates/hosted-native-sai-registration.cjs'
       - 'pod-provider/backend/services/sai/access-authorizations.mts'
@@ -65,7 +65,7 @@ jobs:
           done
 
       - name: Validate SAI integration script syntax
-        run: node --check backend/scripts/proof-collective-sai-persistence.js
+        run: node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/scripts/proof-collective-sai-persistence.ts && node --check /tmp/chk.cjs
 
       - name: Start two isolated persistent Fuseki TDB2 datasets
         run: |
@@ -79,7 +79,7 @@ jobs:
           FUSEKI_URL: http://127.0.0.1:3040
           PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED: 'true'
           PROVIDER_COLLECTIVES_APPROVED_APPS: 'https://paper-proof.example/sai'
-        run: node backend/scripts/proof-collective-sai-persistence.js prepare
+        run: node backend/scripts/proof-collective-sai-persistence.ts prepare
 
       - name: Restart both persistent datasets
         run: |
@@ -92,7 +92,7 @@ jobs:
           FUSEKI_URL: http://127.0.0.1:3040
           PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED: 'true'
           PROVIDER_COLLECTIVES_APPROVED_APPS: 'https://paper-proof.example/sai'
-        run: node backend/scripts/proof-collective-sai-persistence.js verify
+        run: node backend/scripts/proof-collective-sai-persistence.ts verify
 
       - name: Show Fuseki logs on failure
         if: failure()

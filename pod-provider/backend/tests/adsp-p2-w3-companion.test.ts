@@ -15,7 +15,7 @@ const {
   validateReplicaCount,
   waitForExactRootEndpoints,
   writeCorrelationEvidence
-} = require('../scripts/adsp-p2-w3-remote-origin-fixture');
+} = require('../scripts/adsp-p2-w3-remote-origin-fixture.ts');
 const { createLoopbackBridge, validateHost } = require('../scripts/adsp-p2-w3-loopback-bridge.ts');
 
 // Listening on a TCP host and port, so address() is an AddressInfo.

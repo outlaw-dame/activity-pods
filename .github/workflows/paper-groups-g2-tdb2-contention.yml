@@ -3,7 +3,7 @@ name: Paper Groups G2 — Real TDB2 Writer Contention
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/scripts/proof-collective-tdb2-writer-contention.js'
+      - 'pod-provider/backend/scripts/proof-collective-tdb2-writer-contention.ts'
       - '.github/workflows/paper-groups-g2-tdb2-contention.yml'
       - 'docs/paper-groups-tdb2-postgres-benchmark-gate.md'
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: '22.18.0'
       - name: Check bounded disposable-only proof
-        run: node --check backend/scripts/proof-collective-tdb2-writer-contention.js
+        run: node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/scripts/proof-collective-tdb2-writer-contention.ts && node --check /tmp/chk.cjs
       - name: Real 1/4/16 writer comparison on same Fuseki dataset
         env:
           FUSEKI_URL: http://127.0.0.1:3040
@@ -39,7 +39,7 @@ jobs:
           mkdir -p data/fuseki_test
           docker compose -f docker-compose-test.yml up -d fuseki_test
           FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
-          node backend/scripts/proof-collective-tdb2-writer-contention.js \
+          node backend/scripts/proof-collective-tdb2-writer-contention.ts \
             | tee /tmp/g2-tdb2-contention.jsonl
       - name: Preserve anonymous measurable evidence
         if: always()

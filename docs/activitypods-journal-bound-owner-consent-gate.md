@@ -172,7 +172,7 @@ credential lifecycle for existing candidate owner-consent and PDS flows.
   historical example key is rejected.
 - Live disposable Redis 8.2 tests:
   \`pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.ts\`
-  and \`proof-provider-pds-oauth.js\`, run by
+  and \`proof-provider-pds-oauth.ts\`, run by
   \`.github/workflows/paper-oauth-consent-epoch-proof.yml\`.
   Include two independent connections, code double-redeem, stale JWT and
   code after reapproval, refresh CAS/replay/revocation, family capacity,

@@ -1,7 +1,7 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
 const { ServiceBroker } = require('moleculer');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const {
@@ -11,18 +11,39 @@ const {
   normalizeRunId,
   positiveInteger,
   signupWithCandidateRetries
-} = require('./apdm-phase8-real-measure');
+} = require('./apdm-phase8-real-measure.ts');
 
 const DEFAULT_TRANSPORTER_URL = 'redis://redis:6379/12';
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 
-async function provision({ manifestPath, recipientCount, namespace, transporterUrl, baseUrl, runId }) {
+type Broker = import('moleculer').ServiceBroker;
+/** A provisioned actor as apdm-phase8-real-measure returns it. */
+interface Actor {
+  username: string;
+  webId: string;
+  [collection: string]: string;
+}
+async function provision({
+  manifestPath,
+  recipientCount,
+  namespace,
+  transporterUrl,
+  baseUrl,
+  runId
+}: {
+  manifestPath: string;
+  recipientCount: number;
+  namespace: string | undefined;
+  transporterUrl: string;
+  baseUrl: string;
+  runId: string;
+}) {
   if (!namespace) throw new Error('ADSP P2 provisioning requires SEMAPPS_MOLECULER_NAMESPACE or ADSP_P2_NAMESPACE');
   const concurrency = positiveInteger(process.env.APDM_P8_PROVISION_CONCURRENCY, 4, 'provision concurrency');
   const batchSize = positiveInteger(process.env.APDM_P8_PROVISION_BATCH_SIZE, 24, 'provision batch size');
   const bootstrapConcurrency = positiveInteger(process.env.APDM_P8_BOOTSTRAP_CONCURRENCY, 8, 'bootstrap concurrency');
   const readyTimeoutMs = positiveInteger(process.env.APDM_P8_READY_TIMEOUT_MS, 120000, 'ready timeout');
-  const broker = new ServiceBroker({
+  const broker: Broker = new ServiceBroker({
     nodeID: `adsp-p2-provision-${process.pid}-${Date.now()}`,
     namespace,
     logger: false,
@@ -38,7 +59,7 @@ async function provision({ manifestPath, recipientCount, namespace, transporterU
     await broker.waitForServices(['auth', 'activitypub.outbox', 'activitypub.actor'], readyTimeoutMs);
     const normalizedRunId = normalizeRunId(runId);
     const password = process.env.APDM_P8_SIGNUP_PASSWORD || 'Phase8MeasurePass123!';
-    const sender = await signupWithCandidateRetries({
+    const sender: Actor = await signupWithCandidateRetries({
       baseUrl,
       password,
       runId: normalizedRunId,
@@ -47,9 +68,9 @@ async function provision({ manifestPath, recipientCount, namespace, transporterU
     await awaitActorBootstrap(broker, sender, 'outbox', readyTimeoutMs);
 
     const indexes = Array.from({ length: recipientCount }, (_, index) => index + 1);
-    const recipients = [];
+    const recipients: Actor[] = [];
     for (const indexBatch of chunk(indexes, batchSize)) {
-      const signedUp = await boundedMap(indexBatch, concurrency, index =>
+      const signedUp: Actor[] = await boundedMap(indexBatch, concurrency, (index: number) =>
         signupWithCandidateRetries({
           baseUrl,
           password,
@@ -59,7 +80,7 @@ async function provision({ manifestPath, recipientCount, namespace, transporterU
         })
       );
       recipients.push(
-        ...(await boundedMap(signedUp, bootstrapConcurrency, actor =>
+        ...(await boundedMap(signedUp, bootstrapConcurrency, (actor: Actor) =>
           awaitActorBootstrap(broker, actor, 'inbox', readyTimeoutMs)
         ))
       );
@@ -87,7 +108,7 @@ async function provision({ manifestPath, recipientCount, namespace, transporterU
 async function main(argv = process.argv.slice(2)) {
   const manifestPath = path.resolve(argv[0] || '');
   const recipientCount = positiveInteger(argv[1], undefined, 'recipient count');
-  if (!argv[0]) throw new Error('Usage: adsp-p2-provision.js <manifest> <maxRecipients>');
+  if (!argv[0]) throw new Error('Usage: adsp-p2-provision.ts <manifest> <maxRecipients>');
   const namespace = process.env.SEMAPPS_MOLECULER_NAMESPACE || process.env.ADSP_P2_NAMESPACE;
   const manifest = await provision({
     manifestPath,
@@ -97,11 +118,13 @@ async function main(argv = process.argv.slice(2)) {
     baseUrl: process.env.APDM_P8_BACKEND_BASE_URL || DEFAULT_BASE_URL,
     runId: process.env.APDM_P8_RUN_ID || `adsp-p2-${Date.now()}`
   });
-  process.stdout.write(`${JSON.stringify({ ok: true, manifestPath, recipients: manifest.recipients.length, sender: manifest.sender.webId })}\n`);
+  process.stdout.write(
+    `${JSON.stringify({ ok: true, manifestPath, recipients: manifest.recipients.length, sender: manifest.sender.webId })}\n`
+  );
 }
 
 if (require.main === module) {
-  main().catch(error => {
+  main().catch((error: Error) => {
     console.error(`[ADSP-P2] ${error.stack || error.message || String(error)}`);
     process.exit(1);
   });

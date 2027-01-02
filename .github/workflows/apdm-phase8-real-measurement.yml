@@ -21,9 +21,9 @@ on:
     paths:
       - '.github/workflows/apdm-phase8-real-measurement.yml'
       - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
-      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-summarize.js'
+      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-summarize.ts'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery.js'
       - 'pod-provider/backend/services/core/auth.mts'
       - 'pod-provider/backend/services/core/fep-4adb-outbound.mts'
@@ -139,7 +139,7 @@ jobs:
             -f docker-compose-test.yml \
             -f docker-compose-phase8.yml \
             exec -T backend \
-            node scripts/apdm-phase8-real-measure.js \
+            node scripts/apdm-phase8-real-measure.ts \
               provision /app/backend/measurements/apdm-p8-actors.json 1000 \
             2>&1 | tee measurements/apdm-p8-provision.log
 
@@ -180,13 +180,13 @@ jobs:
               -f docker-compose-test.yml \
               -f docker-compose-phase8.yml \
               exec -T backend \
-              node scripts/apdm-phase8-warm-restart-ready.js
+              node scripts/apdm-phase8-warm-restart-ready.ts
 
             docker compose \
               -f docker-compose-test.yml \
               -f docker-compose-phase8.yml \
               exec -T backend \
-              node scripts/apdm-phase8-real-measure.js \
+              node scripts/apdm-phase8-real-measure.ts \
                 measure /app/backend/measurements/apdm-p8-actors.json "${count}"
           done
 
@@ -200,7 +200,7 @@ jobs:
             measurements/apdm-p8-1000.jsonl \
             > measurements/apdm-p8-all.jsonl
 
-          node backend/scripts/apdm-phase8-summarize.js \
+          node backend/scripts/apdm-phase8-summarize.ts \
             measurements/apdm-p8-all.jsonl \
             measurements/apdm-p8-summary.json
 

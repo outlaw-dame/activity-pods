@@ -9,7 +9,7 @@ const {
   createMeasurementRequestId,
   postMeasuredActivity,
   waitForRecordByRequestId
-} = require('../scripts/apdm-phase8-real-measure');
+} = require('../scripts/apdm-phase8-real-measure.ts');
 
 describe('APDM Phase 8 exact request correlation', () => {
   test('measured posts supply a unique Moleculer requestID that instrumentation records', async () => {

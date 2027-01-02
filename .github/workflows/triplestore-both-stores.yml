@@ -16,7 +16,7 @@ on:
       - 'pod-provider/fuseki/jetty-mirror-proof-graceful.xml'
       - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/config/**'
-      - 'pod-provider/backend/scripts/proof-ldp-write-permissions.js'
+      - 'pod-provider/backend/scripts/proof-ldp-write-permissions.ts'
       - 'pod-provider/backend/scripts/proof-ldp-store-terms.ts'
       - 'pod-provider/backend/scripts/proof-assertion-key-binding.mts'
       - 'pod-provider/backend/lib/activitypub-assertion-key-binding.mts'
@@ -40,8 +40,8 @@ on:
       - 'pod-provider/backend/config/context-multikey-v1.json'
       - 'pod-provider/backend/utils/media-jsonld-terms.mts'
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.ts'
-      - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
-      - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
+      - 'pod-provider/backend/scripts/proof-collective-fuseki.ts'
+      - 'pod-provider/backend/scripts/proof-collective-consent-fence.ts'
       - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.ts'
       # postinstall runs these, and they change the SemApps code the proofs exercise
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
@@ -152,7 +152,7 @@ jobs:
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 
       - name: LDP write checks
-        run: node scripts/proof-ldp-write-permissions.js
+        run: node scripts/proof-ldp-write-permissions.ts
 
       - name: Posts, exact root Create, scoped keys, owner receipt and inactive managed birth proof
         run: node scripts/proof-ldp-store-terms.ts
@@ -219,8 +219,8 @@ jobs:
           FUSEKI_PASSWORD: ${{ env.STORE_PASSWORD }}
         run: |
           set -euo pipefail
-          node scripts/proof-collective-fuseki.js prepare
-          node scripts/proof-collective-consent-fence.js prepare
+          node scripts/proof-collective-fuseki.ts prepare
+          node scripts/proof-collective-consent-fence.ts prepare
 
       - name: Atomic SAI resource mutation primitive
         run: node scripts/proof-sai-resource-atomicity.ts prepare
@@ -247,8 +247,8 @@ jobs:
           FUSEKI_PASSWORD: ${{ env.STORE_PASSWORD }}
         run: |
           set -euo pipefail
-          node scripts/proof-collective-fuseki.js verify
-          node scripts/proof-collective-consent-fence.js verify
+          node scripts/proof-collective-fuseki.ts verify
+          node scripts/proof-collective-consent-fence.ts verify
 
       - name: Verify atomic SAI mutation after store replacement
         run: node scripts/proof-sai-resource-atomicity.ts verify

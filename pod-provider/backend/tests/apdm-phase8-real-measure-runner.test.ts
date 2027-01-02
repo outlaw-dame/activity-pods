@@ -13,9 +13,9 @@ const {
   provisionActors,
   readExistingManifest,
   signupWithCandidateRetries
-} = require('../scripts/apdm-phase8-real-measure');
+} = require('../scripts/apdm-phase8-real-measure.ts');
 
-const RUNNER_SOURCE = fs.readFileSync(path.join(__dirname, '../scripts/apdm-phase8-real-measure.js'), 'utf8');
+const RUNNER_SOURCE = fs.readFileSync(path.join(__dirname, '../scripts/apdm-phase8-real-measure.ts'), 'utf8');
 
 describe('APDM Phase 8 real measurement runner', () => {
   test('normalizes run IDs into bounded signup-safe prefixes', () => {

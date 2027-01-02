@@ -1,6 +1,6 @@
 'use strict';
 
-const { isSuccessfulRecord, summarize } = require('../scripts/apdm-phase8-summarize');
+const { isSuccessfulRecord, summarize } = require('../scripts/apdm-phase8-summarize.ts');
 
 // A benchmark record as the summarizer reads it; tests delete or corrupt fields.
 interface BenchmarkRecord {

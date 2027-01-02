@@ -6,9 +6,9 @@
  * It first runs the attacks with the middleware turned off (control: they must go through, showing the gap is real
  * on this store), then with it on (they must be refused while the owner and a granted application keep working).
  *
- * Usage: STORE_URL=http://localhost:3030/ STORE_PASSWORD=admin node scripts/proof-ldp-write-permissions.js
+ * Usage: STORE_URL=http://localhost:3030/ STORE_PASSWORD=admin node scripts/proof-ldp-write-permissions.ts
  */
-const path = require('path');
+const path: typeof import('path') = require('path');
 const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
 const { JsonLdService } = require('@semapps/jsonld');
@@ -28,8 +28,31 @@ const BOB = 'http://localhost:3000/users/bob';
 const APP = 'https://app.example/app';
 const AS_CONTENT = 'https://www.w3.org/ns/activitystreams#content';
 
+/**
+ * The broker calls this proof makes. Moleculer's own ServiceSchema requires a name, which these
+ * services take from their SemApps mixins.
+ */
+interface ProofBroker {
+  createService(schema: Record<string, unknown>): unknown;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  call<T>(actionName: string, params?: Record<string, unknown>, opts?: Record<string, unknown>): Promise<T>;
+}
+/** What the probe service forwards to an LDP API action. */
+interface ProbeParams {
+  action: string;
+  params: Record<string, unknown>;
+  meta: Record<string, unknown>;
+}
+/** One attack or legitimate write and the store content it left. */
+interface ScenarioResult {
+  label: string;
+  status: number;
+  after: string[];
+  expectedWhenOn: number | 'allowed';
+}
 const auth = `Basic ${Buffer.from(`${STORE_USER}:${STORE_PASSWORD}`).toString('base64')}`;
-const storeFetch = (p, init = {}) =>
+const storeFetch = (p: string, init: RequestInit & { headers?: Record<string, string> } = {}) =>
   fetch(new URL(p, STORE_URL), { ...init, headers: { Authorization: auth, ...(init.headers || {}) } });
 
 const resetDataset = async () => {
@@ -47,12 +70,13 @@ const resetDataset = async () => {
   throw new Error('Dataset not available');
 };
 
-const startBroker = async enabled => {
-  const broker = new ServiceBroker({
+const startBroker = async (enabled: boolean) => {
+  const broker: ProofBroker = new ServiceBroker({
     nodeID: `proof-${enabled ? 'on' : 'off'}`,
     middlewares: [WebAclMiddleware({ baseUrl: BASE }), LdpWritePermissionsMiddleware({ enabled })],
     logger: { type: 'Console', options: { level: 'warn' } }
   });
+  // eslint-disable-next-line @typescript-eslint/no-empty-function -- a stand-in API service whose routes are not served
   broker.createService({ name: 'api', actions: { addRoute() {}, removeRoute() {} } });
   broker.createService({
     mixins: [JsonLdService],
@@ -89,13 +113,13 @@ const startBroker = async enabled => {
   broker.createService({
     name: 'probe',
     actions: {
-      async run(ctx) {
+      async run(ctx: import('moleculer').Context<ProbeParams, { $statusCode?: number }>) {
         const { action, params, meta } = ctx.params;
         try {
           await ctx.call(action, params, { meta });
           return ctx.meta.$statusCode || 200;
         } catch (e) {
-          return e.code || 500;
+          return (e as { code?: number }).code || 500;
         }
       }
     }
@@ -104,14 +128,14 @@ const startBroker = async enabled => {
   return broker;
 };
 
-const slugOf = uri => uri.slice(BASE.length).split('/');
-const triple = (uri, value) => `<${uri}> <${AS_CONTENT}> "${value}"`;
+const slugOf = (uri: string) => uri.slice(BASE.length).split('/');
+const triple = (uri: string, value: string) => `<${uri}> <${AS_CONTENT}> "${value}"`;
 
-const scenario = async enabled => {
+const scenario = async (enabled: boolean) => {
   await resetDataset();
   const broker = await startBroker(enabled);
   try {
-    const uri = await broker.call('ldp.container.post', {
+    const uri = await broker.call<string>('ldp.container.post', {
       containerUri: `${BASE}notes`,
       resource: { '@context': 'https://www.w3.org/ns/activitystreams', type: 'Note', content: 'alice wrote this' },
       contentType: 'application/ld+json',
@@ -125,7 +149,7 @@ const scenario = async enabled => {
     });
     const content = async () =>
       (
-        await broker.call('triplestore.query', {
+        await broker.call<{ c: { value: string } }[]>('triplestore.query', {
           query: `SELECT ?c WHERE { <${uri}> <${AS_CONTENT}> ?c }`,
           webId: 'system',
           dataset: DATASET
@@ -133,25 +157,34 @@ const scenario = async enabled => {
       )
         .map(r => r.c.value)
         .sort();
-    const call = (action, webId, params = {}, meta = {}) =>
-      broker.call('probe.run', {
+    const call = (
+      action: string,
+      webId: string,
+      params: { uri?: string; extra?: Record<string, unknown> } = {},
+      meta: Record<string, unknown> = {}
+    ) =>
+      broker.call<number>('probe.run', {
         action,
         params: { slugParts: slugOf(params.uri || uri), ...params.extra },
         meta: { webId, dataset: DATASET, headers: { 'content-type': 'application/ld+json' }, ...meta }
       });
-    const patch = (webId, update) =>
+    const patch = (webId: string, update: string) =>
       call(
         'ldp.api.patch',
         webId,
         { extra: { body: update } },
         { parser: 'sparql', headers: { 'content-type': 'application/sparql-update' } }
       );
-    const put = (webId, value) =>
+    const put = (webId: string, value: string) =>
       call('ldp.api.put', webId, {
         extra: { '@context': 'https://www.w3.org/ns/activitystreams', id: uri, type: 'Note', content: value }
       });
-    const results = [];
-    const record = async (label, expectedWhenOn, fn) => {
+    const results: ScenarioResult[] = [];
+    const record = async (
+      label: string,
+      expectedWhenOn: ScenarioResult['expectedWhenOn'],
+      fn: () => Promise<number>
+    ) => {
       const status = await fn();
       results.push({ label, status, after: await content(), expectedWhenOn });
     };

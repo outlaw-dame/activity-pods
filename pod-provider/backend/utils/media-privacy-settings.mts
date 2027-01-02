@@ -5,7 +5,8 @@
  * POD_UPLOADS_PUBLIC_BY_DEFAULT=true      old behaviour: every upload is world-readable
  * MEDIA_URL_SIGNING_SECRET                shared with the sidecar; enables signed private CDN links
  * POD_MEDIA_SIGNED_URL_TTL_SECONDS=600    lifetime of a private CDN link issued after the access check
- * POD_MEDIA_CAPABILITY_SECRET             pod-only; enables expiring links in followers-only posts
+ * POD_MEDIA_CAPABILITY_SECRET             pod-only; key of the expiring links in followers-only posts
+ *                                         (unset: one made from POD_MEDIA_BINDING_SECRET)
  * POD_MEDIA_FEDERATION_LINK_TTL_SECONDS   lifetime of those links (default 30 days; 0 turns them off)
  * POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS    longest capability the pod accepts (default 90 days)
  * POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS=3600 browser cache cap for non-public files
@@ -15,7 +16,10 @@
  * POD_MEDIA_REVIEW_HOLD_MS=5000          longest a new public post waits for its pictures to be looked at (0: no wait)
  */
 
+import { createHmac } from 'crypto';
+
 const DAY = 24 * 60 * 60;
+const MIN_SECRET_LENGTH = 32;
 
 export interface MediaPrivacySettings {
   uploadsPublicByDefault: boolean;
@@ -37,11 +41,22 @@ const parsePositiveInt = (value: string | undefined, fallback: number): number =
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 };
 
+/**
+ * The key of capability links. Without one of its own it is made from the pod's binding secret, so that the media of
+ * followers-only and direct posts loads wherever that is set; neither key gives the other away.
+ */
+const readCapabilitySecret = (env: NodeJS.ProcessEnv): string => {
+  const own = env.POD_MEDIA_CAPABILITY_SECRET || '';
+  const binding = env.POD_MEDIA_BINDING_SECRET || '';
+  if (own || binding.length < MIN_SECRET_LENGTH) return own;
+  return createHmac('sha256', binding).update('apods-file-cap-key-v1').digest('base64url');
+};
+
 export const readMediaPrivacySettings = (env: NodeJS.ProcessEnv = process.env): MediaPrivacySettings => ({
   uploadsPublicByDefault: String(env.POD_UPLOADS_PUBLIC_BY_DEFAULT || '').toLowerCase() === 'true',
   mediaUrlSigningSecret: env.MEDIA_URL_SIGNING_SECRET || '',
   signedUrlTtlSeconds: Math.max(30, parsePositiveInt(env.POD_MEDIA_SIGNED_URL_TTL_SECONDS, 600)),
-  capabilitySecret: env.POD_MEDIA_CAPABILITY_SECRET || '',
+  capabilitySecret: readCapabilitySecret(env),
   federationLinkTtlSeconds: parsePositiveInt(env.POD_MEDIA_FEDERATION_LINK_TTL_SECONDS, 30 * DAY),
   capabilityMaxTtlSeconds: parsePositiveInt(env.POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS, 90 * DAY),
   privateMaxCacheSeconds: parsePositiveInt(env.POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600),

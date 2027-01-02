@@ -8,11 +8,11 @@ WORKDIR /build
 COPY backend/candidates/atproto-signed-repo-proof/package.json backend/candidates/atproto-signed-repo-proof/package-lock.json ./proof/
 RUN npm ci --prefix proof --omit=dev --ignore-scripts --no-audit --no-fund
 COPY backend/package-lock.json ./backend-lock.json
-COPY backend/scripts/paper-hosted-image-dependencies.cjs ./prepare.cjs
+COPY backend/scripts/paper-hosted-image-dependencies.cts ./prepare.cts
 # Derive the exact runtime PG dependency closure from the existing proof
 # lock. Fetch only the locked SemApps tarball, validate its SRI and extract
 # the reviewed static template instead of installing the whole provider.
-RUN node prepare.cjs
+RUN node prepare.cts
 
 FROM ${NODE_IMAGE} AS runtime
 RUN apk add --no-cache python3 \

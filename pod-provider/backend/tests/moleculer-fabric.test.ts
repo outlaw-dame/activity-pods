@@ -10,7 +10,7 @@ const {
   childExitCode,
   createFabricChildEnvironment,
   resolveFabricEnvironment
-} = require('../scripts/run-moleculer-fabric');
+} = require('../scripts/run-moleculer-fabric.ts');
 const fs = require('node:fs');
 const os = require('node:os');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
@@ -362,7 +362,7 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
   test('Docker PM2 startup cannot bypass the validated fabric launcher', () => {
     expect(dockerEcosystem.apps).toHaveLength(1);
     const backend = dockerEcosystem.apps[0];
-    expect(backend.script).toBe('./scripts/run-moleculer-fabric.js');
+    expect(backend.script).toBe('./scripts/run-moleculer-fabric.ts');
     expect(backend.interpreter).toBe('node');
     expect(String(backend.args || '')).not.toMatch(/services\//u);
     expect(String(backend.args || '')).not.toMatch(/moleculer-runner/u);

@@ -3,7 +3,7 @@ on:
   pull_request:
     paths:
       - 'pod-provider/docker/fuseki/hosted-rehearsal*'
-      - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
+      - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mts'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-local-observation-fixture.mjs'
@@ -37,4 +37,4 @@ jobs:
           printf 'Candidate upstream: %s\n' "$base"
           docker build --build-arg FUSEKI_IMAGE="$base" -f pod-provider/docker/fuseki/hosted-rehearsal.dockerfile -t paper-fuseki-hosted:ci pod-provider
       - name: Actual persistent Jena role isolation and rotation
-        run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
+        run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mts

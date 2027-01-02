@@ -97,7 +97,7 @@ sudo mount -o nodev,nosuid,noexec "$source_loop" "$source_mount"
 sudo mkdir -m 700 "$source_mount/storage"
 export PAPER_REATTACH_SOURCE_DIR="$source_mount/storage"
 export PAPER_REATTACH_SOURCE_RECEIPT="$work/source-receipt.json"
-node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
+node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mts
 [[ -f "$PAPER_REATTACH_SOURCE_RECEIPT" ]]
 [[ -f "$PAPER_ENCRYPTED_SNAPSHOT_RECEIPT" ]]
 read -r snapshot digest extra < "$PAPER_ENCRYPTED_SNAPSHOT_RECEIPT"

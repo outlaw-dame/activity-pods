@@ -90,7 +90,7 @@ async function waitForLaunchedService(
 async function main() {
   let stdout = '';
   let stderr = '';
-  const launcher = spawn(process.execPath, ['scripts/run-moleculer-fabric.js'], {
+  const launcher = spawn(process.execPath, ['scripts/run-moleculer-fabric.ts'], {
     cwd: backendDir,
     env: {
       ...process.env,
@@ -214,7 +214,7 @@ function launchSingleProbe(testNamespace: string, fileIdentity?: string) {
     const variable = fileIdentity === 'legacy' ? 'NODEID' : 'SEMAPPS_MOLECULER_NODE_ID';
     fs.writeFileSync(dotenvPath, `${variable}=pod-provider\n`, { flag: 'wx', mode: 0o600 });
   }
-  const child = spawn(process.execPath, ['scripts/run-moleculer-fabric.js'], {
+  const child = spawn(process.execPath, ['scripts/run-moleculer-fabric.ts'], {
     cwd: backendDir,
     env,
     stdio: ['ignore', 'pipe', 'pipe']

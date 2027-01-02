@@ -1,15 +1,39 @@
 'use strict';
 
-const fs = require('node:fs');
-const os = require('node:os');
-const { spawn } = require('node:child_process');
-const path = require('node:path');
-const dotenvFlow = require('dotenv-flow');
-const { createMoleculerFabricConfig } = require('../config/moleculer-fabric');
-const { assertNativeProtectedStorageReleased } = require('../services/utils/atproto-production-release-gate.mts');
-const { ensurePersistentUploads } = require('../utils/persistent-uploads.mts');
+const fs: typeof import('node:fs') = require('node:fs');
+const os: typeof import('node:os') = require('node:os');
+const { spawn }: typeof import('node:child_process') = require('node:child_process');
+const path: typeof import('node:path') = require('node:path');
+const dotenvFlow: DotenvFlow = require('dotenv-flow');
+const {
+  createMoleculerFabricConfig
+}: { createMoleculerFabricConfig(env: NodeJS.ProcessEnv): FabricSettings } = require('../config/moleculer-fabric');
+const {
+  assertNativeProtectedStorageReleased
+}: typeof import('../services/utils/atproto-production-release-gate.mts') = require('../services/utils/atproto-production-release-gate.mts');
+const {
+  ensurePersistentUploads
+}: typeof import('../utils/persistent-uploads.mts') = require('../utils/persistent-uploads.mts');
 
-function resolveMoleculerRunner() {
+type ChildProcess = import('node:child_process').ChildProcess;
+
+/** The parts of dotenv-flow (which ships no types) this launcher uses. */
+interface DotenvFlow {
+  listFiles(dirname: string, options: { node_env: string | undefined }): string[];
+  parse(files: string[]): Record<string, string>;
+}
+
+/** The settings of config/moleculer-fabric.js's createMoleculerFabricConfig that this launcher reads. */
+interface FabricSettings {
+  mode: string;
+  serviceGroup: string;
+  nodeID: string;
+  namespace: string | undefined;
+  transporter: string | undefined;
+  servicePatterns: string[];
+}
+
+function resolveMoleculerRunner(): string {
   // Moleculer 0.14 exports its public package entry but does not export the
   // internal `moleculer/bin/moleculer-runner.js` subpath under Node's package
   // exports rules. Resolve the public entry first, then locate the CLI shipped
@@ -23,12 +47,12 @@ function resolveMoleculerRunner() {
   return runner;
 }
 
-function childExitCode(code, signal) {
+function childExitCode(code: number | null, signal: NodeJS.Signals | string | null): number {
   if (signal) {
-    const signalNumber = os.constants.signals[signal];
+    const signalNumber = os.constants.signals[signal as NodeJS.Signals];
     return Number.isInteger(signalNumber) ? 128 + signalNumber : 1;
   }
-  return Number.isInteger(code) ? code : 1;
+  return Number.isInteger(code) ? (code as number) : 1;
 }
 
 // Only fabric settings are needed before the broker loads its normal config.
@@ -47,16 +71,19 @@ const FABRIC_ENV_KEYS = [
 
 /**
  * Resolve only the fabric settings with the same dotenv order as config/config.js.
- * @param {object} [env] Parent shell environment.
- * @param {string} [backendDir] Directory used by the child runner.
- * @returns {object} Independent fabric environment, with shell values taking precedence.
+ * @param env Parent shell environment.
+ * @param backendDir Directory used by the child runner.
+ * @returns Independent fabric environment, with shell values taking precedence.
  */
-function resolveFabricEnvironment(env = process.env, backendDir = path.resolve(__dirname, '..')) {
+function resolveFabricEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  backendDir: string = path.resolve(__dirname, '..')
+): NodeJS.ProcessEnv {
   const resolved = { ...env };
   // Match the existing role-isolated disposable process exception; do not
   // read its .env.test (which could contain unrelated admin credentials).
   if (env.NODE_ENV === 'test' && env.PAPER_LOCAL_POD_DATA_PASSWORD !== undefined) return resolved;
-  let parsed;
+  let parsed: Record<string, string>;
   try {
     const files = dotenvFlow.listFiles(backendDir, { node_env: env.NODE_ENV }).filter(file => fs.existsSync(file));
     parsed = dotenvFlow.parse(files);
@@ -73,12 +100,16 @@ function resolveFabricEnvironment(env = process.env, backendDir = path.resolve(_
 
 /**
  * Preserve the validated fabric identity when starting the separate broker process.
- * @param {object} fabric Resolved fabric settings.
- * @param {object} [env] Parent shell environment (not the parsed dotenv settings).
- * @param {object} [effectiveEnv] Fabric settings resolved for the parent.
- * @returns {object} Independent child environment.
+ * @param fabric Resolved fabric settings.
+ * @param env Parent shell environment (not the parsed dotenv settings).
+ * @param effectiveEnv Fabric settings resolved for the parent.
+ * @returns Independent child environment.
  */
-function createFabricChildEnvironment(fabric, env = process.env, effectiveEnv = env) {
+function createFabricChildEnvironment(
+  fabric: Pick<FabricSettings, 'transporter' | 'nodeID'>,
+  env: NodeJS.ProcessEnv = process.env,
+  effectiveEnv: NodeJS.ProcessEnv = env
+): NodeJS.ProcessEnv {
   const childEnv = { ...env };
   // The runner loads its own config in a new process. Preserve the validated
   // process identity of a transported broker so the startup metadata and
@@ -94,7 +125,7 @@ function createFabricChildEnvironment(fabric, env = process.env, effectiveEnv = 
   return childEnv;
 }
 
-function run() {
+function run(): ChildProcess {
   // Do not start any replica with experimental managed-ATProto storage/SAI
   // flags while ordinary SemApps SPARQL credentials can bypass the fence.
   assertNativeProtectedStorageReleased();
@@ -104,7 +135,7 @@ function run() {
   const effectiveEnv = resolveFabricEnvironment(process.env, backendDir);
   const fabric = createMoleculerFabricConfig(effectiveEnv);
   const runner = resolveMoleculerRunner();
-  const args = [runner];
+  const args: string[] = [runner];
 
   if (process.argv.includes('--repl')) args.push('--repl');
   if (process.argv.includes('--hot')) args.push('--hot');
@@ -127,7 +158,7 @@ function run() {
     stdio: 'inherit'
   });
 
-  for (const signal of ['SIGINT', 'SIGTERM']) {
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       if (!child.killed) child.kill(signal);
     });

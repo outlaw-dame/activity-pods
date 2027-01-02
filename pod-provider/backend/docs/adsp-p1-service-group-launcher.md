@@ -2,7 +2,7 @@
 
 Status: **evidence slice**
 
-Phase 1 requires service groups to start independently rather than loading every ActivityPods/SemApps schema into every broker process. This proof exercises the production startup entrypoint, `scripts/run-moleculer-fabric.js`, rather than only the service-pattern resolver.
+Phase 1 requires service groups to start independently rather than loading every ActivityPods/SemApps schema into every broker process. This proof exercises the production startup entrypoint, `scripts/run-moleculer-fabric.ts`, rather than only the service-pattern resolver.
 
 ## Contract
 
@@ -13,7 +13,7 @@ Phase 1 requires service groups to start independently rather than loading every
 
 ## Real launcher proof
 
-The CI proof starts `run-moleculer-fabric.js` as a child process in distributed mode with:
+The CI proof starts `run-moleculer-fabric.ts` as a child process in distributed mode with:
 
 - a unique node ID;
 - an isolated namespace;

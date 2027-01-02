@@ -4,7 +4,7 @@ Phase 2 establishes the first real horizontally distributed ActivityPods compara
 
 ## Production startup correction
 
-The backend Docker image previously started PM2 with a direct hard-coded `moleculer-runner services/*.js services/**/*.js` command even though Phase 1 moved the supported package startup path to `scripts/run-moleculer-fabric.js`.
+The backend Docker image previously started PM2 with a direct hard-coded `moleculer-runner services/*.js services/**/*.js` command even though Phase 1 moved the supported package startup path to `scripts/run-moleculer-fabric.ts`.
 
 That Docker path bypassed validated service-group selection and the launcher's fail-closed fabric contract. The PM2 configuration now starts the same validated launcher used by `yarn start`, `yarn dev`, and `yarn test`. A regression test rejects a future return to hard-coded production service globs or direct runner startup.
 

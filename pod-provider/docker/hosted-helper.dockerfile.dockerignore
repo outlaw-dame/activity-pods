@@ -2,7 +2,7 @@
 !backend/
 !backend/package-lock.json
 !backend/scripts/
-!backend/scripts/paper-hosted-image-dependencies.cjs
+!backend/scripts/paper-hosted-image-dependencies.cts
 !backend/scripts/paper-hosted-railway-launch.py
 !backend/utils/
 !backend/utils/paper-release-mode.mts

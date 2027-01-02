@@ -4,7 +4,7 @@ on:
     paths:
       - 'pod-provider/docker/hosted-helper.dockerfile'
       - 'pod-provider/docker/hosted-helper.dockerfile.dockerignore'
-      - 'pod-provider/backend/scripts/paper-hosted-image-dependencies.cjs'
+      - 'pod-provider/backend/scripts/paper-hosted-image-dependencies.cts'
       - 'pod-provider/backend/scripts/paper-hosted-image-proof.py'
       - 'pod-provider/backend/scripts/paper-hosted-helper-image-build.sh'
       - 'pod-provider/backend/scripts/paper-hosted-helper-manifest*.py'

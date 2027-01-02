@@ -10,10 +10,10 @@
     "directory": "pod-provider/backend"
   },
   "scripts": {
-    "dev": "node scripts/run-moleculer-fabric.js --repl --hot",
-    "start": "node scripts/run-moleculer-fabric.js",
+    "dev": "node scripts/run-moleculer-fabric.ts --repl --hot",
+    "start": "node scripts/run-moleculer-fabric.ts",
     "postinstall": "node scripts/patch-semapps-activitypub-local-delivery.ts && node scripts/patch-semapps-activitypub-local-delivery-phase9.ts && node scripts/patch-semapps-ldp-local-registry-bootstrap.ts && node scripts/patch-semapps-ldp-special-endpoint-race.ts && node scripts/patch-semapps-solid-bootstrap-ordering.ts && node scripts/patch-semapps-ldp-single-resource-wait.ts &&  node scripts/patch-semapps-jsonld-distributed-context-cache.ts && node scripts/patch-semapps-ontologies-distributed-cache.ts && node scripts/patch-semapps-jsonld-distributed-locality.ts && node scripts/patch-semapps-ldp-distributed-semantic-locality.ts && node scripts/patch-semapps-activitypub-inbox-side-effects.ts && node scripts/patch-semapps-sync-create-reuse-dataset.ts && node scripts/patch-semapps-activitypub-combined-local-write.ts && node scripts/patch-semapps-ldp-tag-before-created-event.ts && node scripts/patch-semapps-ldp-sparql-terms.ts && node scripts/patch-semapps-one-write-per-item.ts && node scripts/patch-semapps-audience-rights-one-write.ts && node scripts/patch-semapps-activitypub-inbound-combined-write.ts && node scripts/patch-semapps-activitypub-remote-federation.ts && node scripts/patch-semapps-rfc9421-signatures.ts && node scripts/patch-semapps-activitypub-embed-answered-follow.ts && node scripts/patch-semapps-activitypub-collection-unreadable-remote-items.ts && node scripts/patch-semapps-activitypub-keep-object-audience.ts && node scripts/patch-semapps-middlewares-content-type-params.ts && node scripts/patch-semapps-middlewares-accept-params.mts && node scripts/patch-node-fetch-user-agent.ts && node scripts/patch-semapps-solid-webhook-keep-channel.ts && node scripts/patch-domutils-v3-names.ts && node scripts/patch-oidc-provider-solid-token.ts && node scripts/patch-oidc-provider-rotate-order.ts",
-    "test": "NODE_ENV=test node scripts/run-moleculer-fabric.js --repl --hot",
+    "test": "NODE_ENV=test node scripts/run-moleculer-fabric.ts --repl --hot",
     "typecheck": "sh scripts/typecheck.sh",
     "test:unit": "cd ../.. && node tests/node_modules/.bin/jest --testEnvironment=node --roots=pod-provider/backend/tests",
     "test:atproto:multibase": "node scripts/atproto-multibase-smoke.ts",

@@ -52,7 +52,10 @@ async function startWorker(node: string, wrap = false) {
   const mount = (source: string, destination: string) => mounts.push('--volume', `${join(backend, source)}:/app/backend/${destination}:ro`);
   mount('tests/fixtures/reconciler-lifecycle-proof.fixture.mts', 'tests/fixtures/reconciler-lifecycle-proof.fixture.mts');
   mount('services/activitypub-delivery-reconciler.service.mts', 'services/activitypub-delivery-reconciler.service.mts');
-  mount('scripts/run-moleculer-fabric.js', 'scripts/run-moleculer-fabric.js');
+  mount('scripts/run-moleculer-fabric.ts', 'scripts/run-moleculer-fabric.ts');
+  // The pinned runtime's own PM2 file still names the old .js launcher, so
+  // bind the checked-out one that starts the .ts launcher.
+  mount('../docker/ecosystem.config.js', 'ecosystem.config.js');
   mount('config/moleculer-fabric.js', 'config/moleculer-fabric.js');
   const diagnosticDirectory = node === 'prior' ? join(temp, 'prior-reports') : null;
   if (diagnosticDirectory) {
@@ -79,14 +82,14 @@ async function startWorker(node: string, wrap = false) {
   const cmd = (await docker('inspect', '--format', '{{.Path}} {{json .Args}}', container)).stdout;
   assert.match(cmd, /pm2-runtime.*ecosystem.config.js/);
   const processes = (await docker('exec', container, 'ps', '-o', 'pid,ppid,args')).stdout;
-  assert.match(processes, /run-moleculer-fabric.js/);
+  assert.match(processes, /run-moleculer-fabric\.ts/);
   const brokerRows = processes.split('\n').filter(line => /node .*moleculer-runner\.js/.test(line));
   assert.equal(brokerRows.length, 1, 'could not identify actual broker process');
   const brokerPid = brokerRows[0]!.trim().split(/\s+/)[0]!;
   assert.match(brokerPid, /^[1-9]\d*$/);
   brokerPids.set(container, brokerPid);
   if (diagnosticDirectory) {
-    const launcherRows = processes.split('\n').filter(line => /node .*run-moleculer-fabric\.js/.test(line));
+    const launcherRows = processes.split('\n').filter(line => /node .*run-moleculer-fabric\.ts/.test(line));
     assert.equal(launcherRows.length, 1, 'could not identify launcher for diagnostic report');
     const pid = launcherRows[0]!.trim().split(/\s+/)[0]!;
     assert.match(pid, /^[1-9]\d*$/);

@@ -6,8 +6,8 @@ import type { Server } from 'http';
 const fs: typeof import('fs') = require('fs');
 const path: typeof import('path') = require('path');
 const { generateKeyPairSync, createSign }: typeof import('crypto') = require('crypto');
-const patch = require('../scripts/patch-semapps-activitypub-remote-federation');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const patch = require('../scripts/patch-semapps-activitypub-remote-federation.ts');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 const backend = path.resolve(__dirname, '..');
@@ -103,10 +103,10 @@ describe('SemApps remote federation patch', () => {
   test('runs in the postinstall chain after the other SemApps patches and ships in the image', () => {
     const { scripts } = JSON.parse(fs.readFileSync(path.join(backend, 'package.json'), 'utf8'));
     const chain = scripts.postinstall.split('&&').map((command: string) => command.trim());
-    const own = chain.indexOf('node scripts/patch-semapps-activitypub-remote-federation.js');
-    expect(own).toBeGreaterThan(chain.indexOf('node scripts/patch-semapps-activitypub-inbound-combined-write.js'));
+    const own = chain.indexOf('node scripts/patch-semapps-activitypub-remote-federation.ts');
+    expect(own).toBeGreaterThan(chain.indexOf('node scripts/patch-semapps-activitypub-inbound-combined-write.ts'));
     const dockerfile = fs.readFileSync(path.resolve(backend, '../docker/backend.dockerfile'), 'utf8');
-    expect(dockerfile).toContain('backend/scripts/patch-semapps-activitypub-remote-federation.js');
+    expect(dockerfile).toContain('backend/scripts/patch-semapps-activitypub-remote-federation.ts');
   });
 });
 

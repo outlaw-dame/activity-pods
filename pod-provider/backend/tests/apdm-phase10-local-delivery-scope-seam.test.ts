@@ -7,7 +7,7 @@ const {
   LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY,
   locateOutboxSource,
   patchOutboxSource
-} = require('../scripts/patch-semapps-activitypub-local-delivery');
+} = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
 const { pristine } = require('./support/apdm-semapps-1.3.6');
 
 describe('APDM Phase 10 pinned local-delivery scope seam (SemApps 1.3.6)', () => {

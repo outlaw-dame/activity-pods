@@ -15,21 +15,19 @@
 //  - when neither applies, the three upstream calls run unchanged.
 // Several inbox.post calls for the same activity (one per local recipient) share one registry entry,
 // counted, and the last one removes it. An entry registered by a local post is left alone.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const PACKAGE = '@semapps/activitypub';
 const VERSION = SEMAPPS_VERSION;
 const RELATIVE_PATH = 'services/activitypub/subservices/inbox.js';
 const MARKER = 'APDM_INBOUND_COMBINED_WRITE_V1';
-// Same canonical-body fingerprint as patch-semapps-activitypub-combined-local-write.js uses.
-const { FINGERPRINT_FN } = require('./patch-semapps-activitypub-combined-local-write');
+// Same canonical-body fingerprint as patch-semapps-activitypub-combined-local-write.ts uses.
+const { FINGERPRINT_FN } = require('./patch-semapps-activitypub-combined-local-write.ts') as { FINGERPRINT_FN: string };
 const ENV = 'APDM_INBOUND_COMBINED_WRITE';
 const LABEL = '[APDM inbound write]';
 
@@ -118,17 +116,17 @@ const STORE_AFTER = `                // ${MARKER}: already stored with its objec
                     // Save the remote activity in the local triple store
                     await ctx.call('ldp.remote.store', {`;
 
-function replaceOnce(source, before, after, label) {
+function replaceOnce(source: string, before: string, after: string, label: string) {
   if (countOccurrences(source, before) !== 1) throw new Error(`Pinned ${label} changed; refusing patch`);
   return source.replace(before, () => after);
 }
 
-function patchInbox(source) {
+function patchInbox(source: string) {
   if (source.includes(MARKER)) {
     for (const [before, after, label] of [
       [SIDE_EFFECTS_BEFORE, SIDE_EFFECTS_AFTER, 'inbox side effects'],
       [STORE_BEFORE, STORE_AFTER, 'inbox store']
-    ]) {
+    ] as [before: string, after: string, label: string][]) {
       if (
         countOccurrences(source, after) !== 1 ||
         countOccurrences(source, before) !== (after.includes(before) ? 1 : 0)

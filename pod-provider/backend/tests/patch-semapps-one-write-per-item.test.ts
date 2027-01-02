@@ -5,7 +5,7 @@ import type { Context, ServiceBroker as Broker } from 'moleculer';
 const fs = require('fs');
 const path = require('path');
 const { ServiceBroker } = require('moleculer');
-const patch = require('../scripts/patch-semapps-one-write-per-item');
+const patch = require('../scripts/patch-semapps-one-write-per-item.ts');
 
 // @semapps/ldp and @semapps/webacl 1.3.6 ship compiled ESM under dist/; jest's CommonJS loader cannot
 // require it, so the runtime test evaluates the patched (in memory) installed sources with their imports

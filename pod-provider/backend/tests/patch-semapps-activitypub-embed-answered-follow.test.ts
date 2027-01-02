@@ -2,9 +2,9 @@
 
 jest.mock('@semapps/crypto', () => ({ credentialsContext: [] }));
 
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
-const embed = require('../scripts/patch-semapps-activitypub-embed-answered-follow');
-const unreadable = require('../scripts/patch-semapps-activitypub-collection-unreadable-remote-items');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
+const embed = require('../scripts/patch-semapps-activitypub-embed-answered-follow.ts');
+const unreadable = require('../scripts/patch-semapps-activitypub-collection-unreadable-remote-items.ts');
 const {
   ALICE,
   ACTIVITY_ID,

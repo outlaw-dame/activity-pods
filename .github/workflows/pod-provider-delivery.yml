@@ -30,9 +30,10 @@ on:
       - 'pod-provider/docker/**'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/yarn.lock'
-      - 'pod-provider/backend/scripts/patch-semapps-*.js'
-      - 'pod-provider/backend/scripts/patch-oidc-provider-*.js'
-      - 'pod-provider/backend/scripts/lib/semapps-dist-patch.js'
+      # Every install patcher runs in the image build's postinstall.
+      - 'pod-provider/backend/scripts/patch-*.ts'
+      - 'pod-provider/backend/scripts/patch-*.mts'
+      - 'pod-provider/backend/scripts/lib/**'
       - 'pod-provider/backend/candidates/**'
       - 'pod-provider/frontend/package.json'
       - 'pod-provider/frontend/yarn.lock'

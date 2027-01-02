@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { ServiceBroker } = require('moleculer');
-const patch = require('../scripts/patch-semapps-ldp-tag-before-created-event');
+const patch = require('../scripts/patch-semapps-ldp-tag-before-created-event.ts');
 
 import type { Context } from 'moleculer';
 

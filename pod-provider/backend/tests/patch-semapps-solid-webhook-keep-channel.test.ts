@@ -2,8 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
-const patch = require('../scripts/patch-semapps-solid-webhook-keep-channel');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
+const patch = require('../scripts/patch-semapps-solid-webhook-keep-channel.ts');
 
 const pristine = () =>
   fs.readFileSync(

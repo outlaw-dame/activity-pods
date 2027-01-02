@@ -10,7 +10,7 @@ const {
   matchesActionContract,
   patchOntologyActionSource,
   verifyUncachedActionSource
-} = require('../scripts/patch-semapps-ontologies-distributed-cache');
+} = require('../scripts/patch-semapps-ontologies-distributed-cache.ts');
 
 // Same shape as @semapps/ontologies 1.3.6 dist/actions/*.js (ESM).
 const fixtures = {

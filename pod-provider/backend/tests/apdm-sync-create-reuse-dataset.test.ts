@@ -8,8 +8,8 @@ const {
   ENV,
   AFTER_HEAD,
   AFTER_TAIL
-} = require('../scripts/patch-semapps-sync-create-reuse-dataset');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+} = require('../scripts/patch-semapps-sync-create-reuse-dataset.ts');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 type ServiceMethod = (...args: unknown[]) => unknown;

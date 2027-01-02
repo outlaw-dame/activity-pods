@@ -16,14 +16,12 @@
 //    The patch escapes backslashes first, then the quote character the form uses.
 //
 // Default ON; APDM_LDP_SPARQL_TERMS=false restores the original behaviour.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/ldp';
@@ -92,7 +90,7 @@ const LITERAL_AFTER = `            case 'Literal':
                 }
 `;
 
-function patchMethods(source) {
+function patchMethods(source: string) {
   if (source.includes(MARKER)) {
     if (
       source.includes(PARSE_BEFORE) ||

@@ -1,14 +1,14 @@
 'use strict';
 
 // The LDP layer's SPARQL must parse on a standards-strict store (Oxigraph). See
-// scripts/patch-semapps-ldp-sparql-terms.js for what the patch changes and why.
+// scripts/patch-semapps-ldp-sparql-terms.ts for what the patch changes and why.
 const {
   MARKER,
   ENV,
   PARSE_BEFORE,
   LITERAL_BEFORE,
   patchMethods
-} = require('../scripts/patch-semapps-ldp-sparql-terms');
+} = require('../scripts/patch-semapps-ldp-sparql-terms.ts');
 
 // The two pinned regions of @semapps/ldp 1.3.6 dist/services/resource/methods.js, in a module of the same shape.
 const PINNED_SOURCE = `import { MIME_TYPES } from '@semapps/mime-types';

@@ -56,7 +56,7 @@ describe('production backend image and the postinstall patch chain', () => {
   test('every patch script under scripts/ is in the postinstall chain', () => {
     const patchScripts = fs
       .readdirSync(path.join(backend, 'scripts'))
-      .filter(name => /^patch-.*\.(?:js|mts)$/.test(name))
+      .filter(name => /^patch-.*\.(?:js|ts|mts)$/.test(name))
       .map(name => `scripts/${name}`)
       .sort();
     expect(patchScripts.length).toBeGreaterThan(0);
@@ -71,7 +71,7 @@ describe('production backend image and the postinstall patch chain', () => {
 
   test('the dependency closure includes the shared patch helper and the Solid-OIDC patcher', () => {
     expect(required).toEqual(
-      expect.arrayContaining(['scripts/lib/semapps-dist-patch.js', 'scripts/patch-oidc-provider-solid-token.js'])
+      expect.arrayContaining(['scripts/lib/semapps-dist-patch.ts', 'scripts/patch-oidc-provider-solid-token.ts'])
     );
   });
 });

@@ -5,7 +5,7 @@
 // on the accounts dataset) for every recipient, although outbox.post resolved the same accounts moments
 // earlier, and its recipient loop is strictly serial.
 //
-// Two delivery paths exist since upstream cef5afa1 (see patch-semapps-activitypub-local-delivery.js):
+// Two delivery paths exist since upstream cef5afa1 (see patch-semapps-activitypub-local-delivery.ts):
 //  - per-recipient localPost jobs (production): localPostToRecipient calls processInbox for ONE recipient.
 //    This patch passes the dataset the job carries (Phase 7) as apdmRecipientDatasets, so the job skips
 //    its account lookup. The recipient concurrency below is moot there (one recipient per job); the
@@ -20,14 +20,12 @@
 // Failure semantics are kept: processor errors are collected and reported exactly as upstream; an
 // unexpected exception stops further recipients from starting, waits for those in flight and is
 // rethrown (upstream stops at the same point because its loop is sequential).
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const PACKAGE = '@semapps/activitypub';
 const VERSION = SEMAPPS_VERSION;
@@ -220,12 +218,12 @@ const OUTBOX_RECIPIENT_AFTER = `            // ${MARKER}: hand the dataset this 
                     recipients: [recipientUri]
                 });`;
 
-function replaceOnce(source, before, after, label) {
+function replaceOnce(source: string, before: string, after: string, label: string) {
   if (countOccurrences(source, before) !== 1) throw new Error(`${LABEL} Pinned ${label} changed; refusing patch`);
   return source.replace(before, () => after);
 }
 
-function patchSideEffects(source) {
+function patchSideEffects(source: string) {
   if (source.includes(MARKER)) {
     if (
       source.includes(ACTION_BEFORE) ||
@@ -246,7 +244,7 @@ function patchSideEffects(source) {
   return { source: result, changed: true };
 }
 
-function patchOutbox(source) {
+function patchOutbox(source: string) {
   if (source.includes(MARKER)) {
     if (
       source.includes(OUTBOX_BEFORE) ||
@@ -266,15 +264,22 @@ function patchOutbox(source) {
     throw new Error('Outbox local recipient contexts (APDM-P7) missing; apply the local delivery patches first');
   }
   let result = replaceOnce(source, OUTBOX_BEFORE, OUTBOX_AFTER, 'outbox localPost processInbox call');
-  result = replaceOnce(result, OUTBOX_RECIPIENT_BEFORE, OUTBOX_RECIPIENT_AFTER, 'outbox localPostToRecipient processInbox call');
+  result = replaceOnce(
+    result,
+    OUTBOX_RECIPIENT_BEFORE,
+    OUTBOX_RECIPIENT_AFTER,
+    'outbox localPostToRecipient processInbox call'
+  );
   return { source: result, changed: true };
 }
 
 function applyPatch() {
-  const results = [
-    [SIDE_EFFECTS_PATH, patchSideEffects],
-    [OUTBOX_PATH, patchOutbox]
-  ].map(([relativePath, patch]) => {
+  const results = (
+    [
+      [SIDE_EFFECTS_PATH, patchSideEffects],
+      [OUTBOX_PATH, patchOutbox]
+    ] as [string, (source: string) => { source: string; changed: boolean }][]
+  ).map(([relativePath, patch]) => {
     const { file } = locatePinnedFile(PACKAGE, relativePath, { label: LABEL, expectedVersion: VERSION });
     const original = fs.readFileSync(file, 'utf8');
     const result = patch(original);
@@ -286,6 +291,7 @@ function applyPatch() {
   process.stdout.write(
     `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} side-effects processInbox (default ON, ${ENV}=off opts out)\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

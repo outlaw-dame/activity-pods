@@ -14,14 +14,12 @@
 // Re-anchored for @semapps/ldp 1.3.6 compiled ESM (dist/services/resource/actions/create.js and
 // dist/mixins/document-tagger.js): 1.3.6 still fires tagCreatedResource un-awaited from the
 // 'ldp.resource.created' handler, so the race is unchanged.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/ldp';
@@ -75,7 +73,7 @@ const HANDLER_AFTER = `        'ldp.resource.created': {
                     return; // ${MARKER}: already tagged by ldp.resource.create
                 this.actions.tagCreatedResource(`;
 
-function patchFile(source, before, after, label) {
+function patchFile(source: string, before: string, after: string, label: string) {
   if (source.includes(MARKER)) {
     if (source.includes(before) || countOccurrences(source, after) !== 1 || countOccurrences(source, MARKER) !== 1) {
       throw new Error(`Pinned ${label} patch drifted`);
@@ -89,11 +87,12 @@ function patchFile(source, before, after, label) {
   return { source: result, changed: true };
 }
 
-const patchCreate = source => patchFile(source, CREATE_BEFORE, CREATE_AFTER, 'ldp.resource.create');
-const patchTagger = source => patchFile(source, HANDLER_BEFORE, HANDLER_AFTER, 'DocumentTaggerMixin created handler');
+const patchCreate = (source: string) => patchFile(source, CREATE_BEFORE, CREATE_AFTER, 'ldp.resource.create');
+const patchTagger = (source: string) =>
+  patchFile(source, HANDLER_BEFORE, HANDLER_AFTER, 'DocumentTaggerMixin created handler');
 
 function applyPatch() {
-  const targets = [
+  const targets: [string, (source: string) => { source: string; changed: boolean }][] = [
     [locatePinnedFile(PACKAGE, CREATE_PATH, { label: LABEL }).file, patchCreate],
     [locatePinnedFile(PACKAGE, TAGGER_PATH, { label: LABEL }).file, patchTagger]
   ];
@@ -106,6 +105,7 @@ function applyPatch() {
   process.stdout.write(
     `${LABEL} ${results.some(r => r.changed) ? 'patched' : 'verified'} resource tagging before ldp.resource.created (default ON, ${ENV}=false opts out)\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

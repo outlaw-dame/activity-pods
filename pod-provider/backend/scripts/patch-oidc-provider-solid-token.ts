@@ -25,26 +25,38 @@
 //
 // V2 of the patch. A node_modules that an earlier version (V1) patched is reverted to upstream with V1's exact
 // output and patched again; any other shape is refused.
-// Ported from closed PR #148 (scripts/patch-oidc-provider-solid-token.js) to master's patch conventions.
-const fs = require('fs');
-const path = require('path');
-const {
-  assertModuleSyntax,
-  assertPinnedVersion,
-  countOccurrences,
-  locatePackageRoot,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+// Ported from closed PR #148 (scripts/patch-oidc-provider-solid-token.ts) to master's patch conventions.
+
+import type { PackageManifest, SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
+const { assertModuleSyntax, assertPinnedVersion, countOccurrences, locatePackageRoot, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[Solid-OIDC]';
 const PACKAGE = 'oidc-provider';
 const VERSION = '8.5.1';
 const MARKER = 'APODS_SOLID_OIDC_DPOP_BOUND_ID_TOKEN_V2';
-const LEGACY_MARKERS = ['APODS_SOLID_OIDC_DPOP_BOUND_ID_TOKEN_V1'];
+const LEGACY_MARKERS: (keyof typeof LEGACY_EDITS)[] = ['APODS_SOLID_OIDC_DPOP_BOUND_ID_TOKEN_V1'];
 const ENFORCE_ENV = 'APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED';
 const ID_TOKEN_PATH = 'lib/models/id_token.js';
 const AUTHORIZATION_CODE_PATH = 'lib/actions/grants/authorization_code.js';
 const REFRESH_TOKEN_PATH = 'lib/actions/grants/refresh_token.js';
+
+/** A file patched by this script, relative to the package root. */
+type TargetPath = typeof ID_TOKEN_PATH | typeof AUTHORIZATION_CODE_PATH | typeof REFRESH_TOKEN_PATH;
+/** One exact replacement: `before` (exactly once in the file) becomes `after`. */
+interface Edit {
+  before: string;
+  after: string;
+}
+interface PatchResult {
+  source: string;
+  changed: boolean;
+  /** The file held a legacy version's output, reverted and patched again. */
+  upgraded?: boolean;
+}
 
 const ID_TOKEN_BEFORE = `        case 'idtoken':
           alg = client.idTokenSignedResponseAlg;
@@ -52,7 +64,7 @@ const ID_TOKEN_BEFORE = `        case 'idtoken':
             audience: client.clientId,
 `;
 
-function idTokenAfter(marker) {
+function idTokenAfter(marker: string): string {
   return `        case 'idtoken':
           alg = client.idTokenSignedResponseAlg;
           signOptions = {
@@ -65,7 +77,7 @@ function idTokenAfter(marker) {
 
 // Binds the issued ID token. Its enforcement branch is only a fail-closed backstop now: the checks below,
 // placed before consumption, refuse the same requests first.
-function grantBinding(marker, scopeExpression, message) {
+function grantBinding(marker: string, scopeExpression: string, message: string): string {
   return `    // ${marker}: bind a Solid-OIDC (webid) ID token to the DPoP proof key, as Solid-OIDC requires.
     if (${scopeExpression}.has('webid')) {
       if (dPoP) {
@@ -89,7 +101,7 @@ const AUTHORIZATION_CODE_BEFORE = `    token.set('sid', code.sid);
     idToken = await token.issue({ use: 'idtoken' });
 `;
 
-const authorizationCodeAfter = marker => `    token.set('sid', code.sid);
+const authorizationCodeAfter = (marker: string): string => `    token.set('sid', code.sid);
 ${grantBinding(marker, 'code.scopes', CODE_MESSAGE)}
     idToken = await token.issue({ use: 'idtoken' });
 `;
@@ -121,7 +133,7 @@ const REFRESH_TOKEN_BEFORE = `    token.set('sid', refreshToken.sid);
     idToken = await token.issue({ use: 'idtoken' });
 `;
 
-const refreshTokenAfter = marker => `    token.set('sid', refreshToken.sid);
+const refreshTokenAfter = (marker: string): string => `    token.set('sid', refreshToken.sid);
 ${grantBinding(marker, 'scope', REFRESH_MESSAGE)}
     idToken = await token.issue({ use: 'idtoken' });
 `;
@@ -157,7 +169,7 @@ const REFRESH_TOKEN_AFTER = refreshTokenAfter(MARKER);
 
 // Each file's edits, applied in order to the upstream source. LEGACY_EDITS holds the exact output of earlier
 // patch versions, so their output can be reverted to upstream and patched again.
-const EDITS = {
+const EDITS: Record<TargetPath, Edit[]> = {
   [ID_TOKEN_PATH]: [{ before: ID_TOKEN_BEFORE, after: ID_TOKEN_AFTER }],
   [AUTHORIZATION_CODE_PATH]: [
     { before: AUTHORIZATION_CODE_CONSUME_BEFORE, after: AUTHORIZATION_CODE_CONSUME_AFTER },
@@ -168,7 +180,7 @@ const EDITS = {
     { before: REFRESH_TOKEN_BEFORE, after: REFRESH_TOKEN_AFTER }
   ]
 };
-const LEGACY_EDITS = {
+const LEGACY_EDITS: Record<'APODS_SOLID_OIDC_DPOP_BOUND_ID_TOKEN_V1', Record<TargetPath, Edit[]>> = {
   APODS_SOLID_OIDC_DPOP_BOUND_ID_TOKEN_V1: {
     [ID_TOKEN_PATH]: [{ before: ID_TOKEN_BEFORE, after: idTokenAfter('APODS_SOLID_OIDC_DPOP_BOUND_ID_TOKEN_V1') }],
     [AUTHORIZATION_CODE_PATH]: [
@@ -181,9 +193,9 @@ const LEGACY_EDITS = {
 };
 
 const ALL_MARKERS = [MARKER, ...LEGACY_MARKERS];
-const hasAnyMarker = source => ALL_MARKERS.some(marker => source.includes(marker));
+const hasAnyMarker = (source: string): boolean => ALL_MARKERS.some(marker => source.includes(marker));
 
-function applyEdits(source, edits, label) {
+function applyEdits(source: string, edits: readonly Edit[], label: string): string {
   let result = source;
   for (const { before, after } of edits) {
     const found = countOccurrences(result, before);
@@ -197,7 +209,7 @@ function applyEdits(source, edits, label) {
 
 // Reverts a patch version's exact output. Throws unless every edit's output appears exactly once and the
 // result carries no patch marker and patches back to the same bytes.
-function revertEdits(source, edits, label) {
+function revertEdits(source: string, edits: readonly Edit[], label: string): string {
   let result = source;
   for (const { before, after } of [...edits].reverse()) {
     if (countOccurrences(result, after) !== 1) {
@@ -213,7 +225,7 @@ function revertEdits(source, edits, label) {
 
 // Returns the upstream 8.5.1 source of a file in any state this script knows: upstream, patched by this
 // version, or patched by a legacy version. Anything else throws.
-function unpatchSource(relative, source, label = relative) {
+function unpatchSource(relative: TargetPath, source: string, label: string = relative): string {
   if (source.includes(MARKER)) return revertEdits(source, EDITS[relative], label);
   for (const legacy of LEGACY_MARKERS) {
     if (source.includes(legacy)) return revertEdits(source, LEGACY_EDITS[legacy][relative], label);
@@ -221,7 +233,7 @@ function unpatchSource(relative, source, label = relative) {
   return source;
 }
 
-function patchFile(relative, source, label) {
+function patchFile(relative: TargetPath, source: string, label: string): PatchResult {
   const upstream = unpatchSource(relative, source, label);
   const result = applyEdits(upstream, EDITS[relative], label);
   if (result === source) {
@@ -232,21 +244,22 @@ function patchFile(relative, source, label) {
   return { source: result, changed: true, upgraded: upstream !== source };
 }
 
-const patchIdToken = source => patchFile(ID_TOKEN_PATH, source, 'IdToken.issue audience');
-const patchAuthorizationCode = source =>
+const patchIdToken = (source: string): PatchResult => patchFile(ID_TOKEN_PATH, source, 'IdToken.issue audience');
+const patchAuthorizationCode = (source: string): PatchResult =>
   patchFile(AUTHORIZATION_CODE_PATH, source, 'authorization_code ID token binding');
-const patchRefreshToken = source => patchFile(REFRESH_TOKEN_PATH, source, 'refresh_token ID token binding');
+const patchRefreshToken = (source: string): PatchResult =>
+  patchFile(REFRESH_TOKEN_PATH, source, 'refresh_token ID token binding');
 
-function applyPatch({ root } = {}) {
+function applyPatch({ root }: { root?: string } = {}) {
   let packageRoot = root;
-  let manifest;
+  let manifest: PackageManifest;
   if (packageRoot) {
     manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
   } else {
     ({ root: packageRoot, manifest } = locatePackageRoot(PACKAGE, { resolveFrom: path.join(__dirname, '..') }));
   }
   assertPinnedVersion(PACKAGE, manifest, VERSION, LABEL);
-  const targets = [
+  const targets: [TargetPath, (source: string) => PatchResult][] = [
     [ID_TOKEN_PATH, patchIdToken],
     [AUTHORIZATION_CODE_PATH, patchAuthorizationCode],
     [REFRESH_TOKEN_PATH, patchRefreshToken]
@@ -264,6 +277,7 @@ function applyPatch({ root } = {}) {
     `${LABEL} ${action} DPoP-bound Solid-OIDC ID tokens ` +
       `(cnf.jkt + "solid" audience, ${MARKER}) in ${PACKAGE}@${VERSION}\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

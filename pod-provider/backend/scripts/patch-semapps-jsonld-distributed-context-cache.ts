@@ -5,27 +5,31 @@
 // getLocal result to another node. This turns `cache: true` into
 // `cache: <not distributed>` on both context actions.
 // Still needed in @semapps/jsonld 1.3.6: both actions still declare `cache: true`.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/jsonld';
 const EXPECTED_VERSION = SEMAPPS_VERSION;
 const PATCH_MARKER = 'ADSP-P2_DISTRIBUTED_JSONLD_CONTEXT_CACHE';
 const ORIGINAL_CACHE_DECLARATION = 'cache: true';
-const PATCHED_CACHE_DECLARATION =
-  "cache: process.env.SEMAPPS_MOLECULER_MODE === 'distributed' ? false : true";
+const PATCHED_CACHE_DECLARATION = "cache: process.env.SEMAPPS_MOLECULER_MODE === 'distributed' ? false : true";
 // Exact top-level schema property line in the 1.3.6 compiled output (4-space indent).
 const ORIGINAL_CACHE_LINE = `    ${ORIGINAL_CACHE_DECLARATION},\n`;
 const PATCHED_CACHE_LINE = `    ${PATCHED_CACHE_DECLARATION}, // ${PATCH_MARKER}\n`;
 
-const ACTION_CONTRACTS = [
+/** A compiled action file: the action's name, its path under dist/, and strings its pinned source contains. */
+interface ActionContract {
+  name: string;
+  relativePath: string;
+  signatures: string[];
+}
+
+const ACTION_CONTRACTS: ActionContract[] = [
   {
     name: 'jsonld.context.get',
     relativePath: 'services/context/actions/get.js',
@@ -43,11 +47,11 @@ const ACTION_CONTRACTS = [
   }
 ];
 
-function matchesActionContract(source, contract) {
+function matchesActionContract(source: string, contract: ActionContract): boolean {
   return contract.signatures.every(signature => source.includes(signature));
 }
 
-function patchContextActionSource(source, contract) {
+function patchContextActionSource(source: string, contract: ActionContract) {
   if (!matchesActionContract(source, contract)) {
     throw new Error(`${LABEL} ${contract.name} no longer matches the pinned SemApps context-action contract`);
   }

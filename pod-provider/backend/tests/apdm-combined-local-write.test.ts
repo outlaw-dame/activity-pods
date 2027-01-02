@@ -3,7 +3,7 @@
 jest.mock('@semapps/crypto', () => ({ credentialsContext: [] }));
 
 const { ServiceBroker } = require('moleculer');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   pristine,
   patchedChain,
@@ -14,7 +14,7 @@ const {
 import type { Context, ServiceBroker as MoleculerServiceBroker } from 'moleculer';
 
 const { ApdmLocalWriteService: LocalWriteService } = require('../services/apdm-local-write.service.mts');
-const patch = require('../scripts/patch-semapps-activitypub-combined-local-write');
+const patch = require('../scripts/patch-semapps-activitypub-combined-local-write.ts');
 
 const BASE = 'https://pod.example/';
 const ACTIVITY = {
@@ -527,7 +527,7 @@ describe('combined local write patch (SemApps 1.3.6)', () => {
 
   test('synchronizer patch is exact, idempotent and refuses drift', () => {
     const source = upToSideEffects().synchronizer;
-    const reused = require('../scripts/patch-semapps-sync-create-reuse-dataset').patchSynchronizer(source).source;
+    const reused = require('../scripts/patch-semapps-sync-create-reuse-dataset.ts').patchSynchronizer(source).source;
     expect(() => patch.patchSynchronizer(source)).toThrow(/dataset reuse patch first/u);
     const once = patch.patchSynchronizer(reused);
     expect(once.changed).toBe(true);
@@ -831,7 +831,7 @@ describe('combined local write behaviour in the patched 1.3.6 synchronizer', () 
   });
 
   const fingerprint = (() => {
-    const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write');
+    const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write.ts');
     // eslint-disable-next-line no-new-func
     return new Function(`${FINGERPRINT_FN} return apdmFingerprint;`)();
   })();

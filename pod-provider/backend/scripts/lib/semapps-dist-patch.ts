@@ -8,20 +8,25 @@
  * rewrites exact anchors and refuses to run on any other version or shape.
  */
 
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { spawnSync } = require('child_process');
+import type { SemappsDistPatch, PackageManifest, PinnedFileOptions } from './semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const os: typeof import('os') = require('os');
+const path: typeof import('path') = require('path');
+const { spawnSync }: typeof import('child_process') = require('child_process');
 
 const SEMAPPS_VERSION = '1.3.6';
 
-function locatePackageRoot(packageName, { resolveFrom } = {}) {
+function locatePackageRoot(
+  packageName: string,
+  { resolveFrom }: { resolveFrom?: string } = {}
+): { root: string; manifest: PackageManifest } {
   const resolveOptions = resolveFrom ? { paths: [resolveFrom] } : undefined;
   let current = path.dirname(require.resolve(`${packageName}/package.json`, resolveOptions));
   while (current !== path.dirname(current)) {
     const manifestPath = path.join(current, 'package.json');
     if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const manifest: PackageManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
       if (manifest.name === packageName) return { root: current, manifest };
     }
     current = path.dirname(current);
@@ -29,7 +34,12 @@ function locatePackageRoot(packageName, { resolveFrom } = {}) {
   throw new Error(`Could not locate ${packageName} package root`);
 }
 
-function assertPinnedVersion(packageName, manifest, expectedVersion = SEMAPPS_VERSION, label = '[SemApps patch]') {
+function assertPinnedVersion(
+  packageName: string,
+  manifest: PackageManifest,
+  expectedVersion: string = SEMAPPS_VERSION,
+  label = '[SemApps patch]'
+): void {
   if (manifest.version !== expectedVersion) {
     throw new Error(
       `${label} Refusing to patch ${packageName}@${manifest.version}; expected exactly ${expectedVersion}`
@@ -37,7 +47,11 @@ function assertPinnedVersion(packageName, manifest, expectedVersion = SEMAPPS_VE
   }
 }
 
-function locatePinnedFile(packageName, relativeDistPath, options = {}) {
+function locatePinnedFile(
+  packageName: string,
+  relativeDistPath: string,
+  options: PinnedFileOptions = {}
+): { root: string; manifest: PackageManifest; file: string } {
   const { expectedVersion = SEMAPPS_VERSION, label, resolveFrom } = options;
   const { root, manifest } = locatePackageRoot(packageName, { resolveFrom });
   assertPinnedVersion(packageName, manifest, expectedVersion, label);
@@ -48,12 +62,12 @@ function locatePinnedFile(packageName, relativeDistPath, options = {}) {
   return { root, manifest, file };
 }
 
-function countOccurrences(source, needle) {
+function countOccurrences(source: string, needle: string): number {
   if (!needle) throw new Error('countOccurrences needs a non-empty needle');
   return source.split(needle).length - 1;
 }
 
-function replaceExactlyOnce(source, needle, replacement, label) {
+function replaceExactlyOnce(source: string, needle: string, replacement: string, label: string): string {
   const count = countOccurrences(source, needle);
   if (count !== 1) {
     throw new Error(`${label} expected exactly 1 occurrence of the pinned anchor, found ${count}`);
@@ -65,7 +79,7 @@ function replaceExactlyOnce(source, needle, replacement, label) {
  * Syntax-check compiled ESM output. vm.Script parses scripts, not modules, so
  * it rejects every `import`. `node --check` on a .mjs copy parses as a module.
  */
-function assertModuleSyntax(source, label = '[SemApps patch]') {
+function assertModuleSyntax(source: string, label = '[SemApps patch]'): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semapps-patch-check-'));
   const file = path.join(dir, 'candidate.mjs');
   try {
@@ -82,7 +96,7 @@ function assertModuleSyntax(source, label = '[SemApps patch]') {
 
 // Write through a temporary file in the same directory and rename it into place, so a crash or a full
 // disk never leaves a truncated module behind.
-function writeIfChanged(file, original, patched) {
+function writeIfChanged(file: string, original: string, patched: string): boolean {
   if (patched === original) return false;
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.apdm-patch.tmp`);
   try {
@@ -104,4 +118,4 @@ module.exports = {
   locatePinnedFile,
   replaceExactlyOnce,
   writeIfChanged
-};
+} satisfies SemappsDistPatch;

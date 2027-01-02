@@ -1,5 +1,12 @@
 'use strict';
 
+// The patch script is CommonJS, so its exports carry no types; these are the ones this test uses.
+interface ActionContract {
+  name: string;
+  relativePath: string;
+  signatures: string[];
+}
+
 const {
   EXPECTED_VERSION,
   PATCH_MARKER,
@@ -8,7 +15,15 @@ const {
   ACTION_CONTRACTS,
   matchesActionContract,
   patchContextActionSource
-}: typeof import('../scripts/patch-semapps-jsonld-distributed-context-cache.js') = require('../scripts/patch-semapps-jsonld-distributed-context-cache');
+} = require('../scripts/patch-semapps-jsonld-distributed-context-cache.ts') as {
+  EXPECTED_VERSION: string;
+  PATCH_MARKER: string;
+  PATCHED_CACHE_DECLARATION: string;
+  PATCHED_CACHE_LINE: string;
+  ACTION_CONTRACTS: [ActionContract, ActionContract];
+  matchesActionContract: (source: string, contract: ActionContract) => boolean;
+  patchContextActionSource: (source: string, contract: ActionContract) => { source: string; changed: boolean };
+};
 
 // Same shape as @semapps/jsonld 1.3.6 dist/services/context/actions/{get,getLocal}.js (ESM).
 function fixture(contractName: string) {

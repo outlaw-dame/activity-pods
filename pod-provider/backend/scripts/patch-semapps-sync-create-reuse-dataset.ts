@@ -13,14 +13,12 @@
 // account was just resolved) and passes that dataset to ldp.remote.store. Otherwise it runs the
 // upstream checks. replicatePublicVisibility (upstream db91c60b), the update/delete handlers and every
 // other behaviour are unchanged.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const PACKAGE = '@semapps/sync';
 const VERSION = SEMAPPS_VERSION;
@@ -102,7 +100,7 @@ const CREATE_REPLICATE = `                            // @ts-expect-error TS(233
                             await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);
 `;
 
-function patchSynchronizer(source) {
+function patchSynchronizer(source: string) {
   if (source.includes(MARKER)) {
     if (
       source.includes(BEFORE) ||

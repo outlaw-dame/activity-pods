@@ -11,16 +11,14 @@
 // save then leaves the old token working, and the app's retry renews normally. Two renewals racing with the same
 // token behave as upstream: both pass the "already used" check before either marks it.
 //
-// Applied after patch-oidc-provider-solid-token.js, whose edits it does not touch.
-const fs = require('fs');
-const path = require('path');
-const {
-  assertModuleSyntax,
-  assertPinnedVersion,
-  countOccurrences,
-  locatePackageRoot,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+// Applied after patch-oidc-provider-solid-token.ts, whose edits it does not touch.
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
+const { assertModuleSyntax, assertPinnedVersion, countOccurrences, locatePackageRoot, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[oidc-provider]';
 const PACKAGE = 'oidc-provider';
@@ -54,7 +52,7 @@ const EDITS = [
   { before: SAVE_BEFORE, after: SAVE_AFTER }
 ];
 
-function applyEdits(source) {
+function applyEdits(source: string): string {
   let result = source;
   for (const { before, after } of EDITS) {
     const found = countOccurrences(result, before);
@@ -67,7 +65,7 @@ function applyEdits(source) {
 }
 
 // The source before this patch, from a file in either state. Throws on any other shape.
-function unpatchSource(source) {
+function unpatchSource(source: string): string {
   if (!source.includes(MARKER)) return source;
   let result = source;
   for (const { before, after } of [...EDITS].reverse()) {
@@ -82,7 +80,7 @@ function unpatchSource(source) {
   return result;
 }
 
-function patchRefreshToken(source) {
+function patchRefreshToken(source: string): { source: string; changed: boolean } {
   const result = applyEdits(unpatchSource(source));
   if (result === source) {
     assertModuleSyntax(source, `${LABEL} refresh token rotation`);
@@ -92,7 +90,7 @@ function patchRefreshToken(source) {
   return { source: result, changed: true };
 }
 
-function applyPatch({ root } = {}) {
+function applyPatch({ root }: { root?: string } = {}): { source: string; changed: boolean } {
   let packageRoot = root;
   if (!packageRoot) {
     const located = locatePackageRoot(PACKAGE);

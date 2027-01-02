@@ -7,15 +7,12 @@
 // startup. This patch makes the registration use the local ldp.registry service and retries only
 // those transient semantic-bootstrap errors for at most 30 s; every other error stays fatal.
 // No upstream equivalent in @semapps/ldp 1.3.6 (dist/mixins/controlled-container.js).
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  replaceExactlyOnce,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, replaceExactlyOnce, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ADSP-P2]';
 const PACKAGE = '@semapps/ldp';
@@ -26,7 +23,8 @@ const ACTION_NAME = 'ldp.registry.register';
 const PATCH_MARKER = 'ADSP-P2_LOCAL_LDP_REGISTRY_BOOTSTRAP';
 const LOCAL_READY_TIMEOUT_MS = 30000;
 const LOCAL_READY_POLL_MS = 25;
-const ONTOLOGY_PENDING_PATTERN = /(?:Could not expand (?:all types|predicate)|No registered ontology found for resourceType)/u;
+const ONTOLOGY_PENDING_PATTERN =
+  /(?:Could not expand (?:all types|predicate)|No registered ontology found for resourceType)/u;
 
 // Exact params object of the pinned 1.3.6 compiled call (8-space statement indent).
 const REGISTER_PARAMS = `{
@@ -85,15 +83,17 @@ const CONTEXT = [
   'waitForContainerCreation: {'
 ];
 
-function assertContext(source) {
+function assertContext(source: string) {
   for (const fragment of CONTEXT) {
     if (countOccurrences(source, fragment) !== 1) {
-      throw new Error(`${LABEL} SemApps ControlledContainer artifact no longer matches the expected v${SEMAPPS_VERSION} contract; refusing patch`);
+      throw new Error(
+        `${LABEL} SemApps ControlledContainer artifact no longer matches the expected v${SEMAPPS_VERSION} contract; refusing patch`
+      );
     }
   }
 }
 
-function patchControlledContainerSource(source) {
+function patchControlledContainerSource(source: string) {
   if (source.includes(PATCH_MARKER)) {
     if (
       countOccurrences(source, PATCH_MARKER) !== 1 ||
@@ -108,7 +108,9 @@ function patchControlledContainerSource(source) {
   }
   assertContext(source);
   if (countOccurrences(source, ACTION_NAME) !== 1) {
-    throw new Error(`${LABEL} Expected exactly one ${ACTION_NAME} occurrence in ControlledContainer artifact; refusing patch`);
+    throw new Error(
+      `${LABEL} Expected exactly one ${ACTION_NAME} occurrence in ControlledContainer artifact; refusing patch`
+    );
   }
   const patched = replaceExactlyOnce(
     source,

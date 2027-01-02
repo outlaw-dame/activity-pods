@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 // answered 403 to every fetch of a sender's key, signed or not, so none of its deliveries could be
 // checked. Every outbound fetch from the Pod provider now names itself the way Mastodon does, with the
 // provider's address, unless the caller set its own. ACTIVITYPODS_OUTBOUND_USER_AGENT=off turns it off;
-// any other value replaces the default. scripts/patch-node-fetch-user-agent.js has node-fetch read the
+// any other value replaces the default. scripts/patch-node-fetch-user-agent.ts has node-fetch read the
 // value published here under VALUE_KEY.
 
 // package.json is read with require(), as before.

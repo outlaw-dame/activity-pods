@@ -1,7 +1,7 @@
 'use strict';
 
 const { BEFORE, AFTER, MARKER, patchSingleResource, applyPatch } =
-  require('../scripts/patch-semapps-ldp-single-resource-wait');
+  require('../scripts/patch-semapps-ldp-single-resource-wait.ts');
 
 describe('SemApps Solid preferences readiness has a finite bound', () => {
   // Same shape as @semapps/ldp 1.3.6 dist/mixins/single-resource-container.js (ESM).

@@ -7,7 +7,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { importJWK, jwtVerify, SignJWT } = require('jose');
 const { verifySolidDpop } = require('../utils/solid-dpop-verifier.mts');
-const patch = require('../scripts/patch-oidc-provider-solid-token');
+const patch = require('../scripts/patch-oidc-provider-solid-token.ts');
 
 /** The keys and issuer of one run of the issue script, as it prints them (its other fields are read in place). */
 interface IssueRun {
@@ -113,10 +113,10 @@ describe('oidc-provider DPoP-bound Solid-OIDC ID token patch', () => {
 
   test('postinstall applies the patch after the existing patch chain', () => {
     const { scripts } = JSON.parse(fs.readFileSync(path.join(backend, 'package.json'), 'utf8'));
-    // Only the refresh token rotation order patch (patch-oidc-provider-rotate-order.js), which doesn't touch these
+    // Only the refresh token rotation order patch (patch-oidc-provider-rotate-order.ts), which doesn't touch these
     // edits, comes after it.
     expect(scripts.postinstall.trim()).toMatch(
-      /&& node scripts\/patch-oidc-provider-solid-token\.js && node scripts\/patch-oidc-provider-rotate-order\.js$/
+      /&& node scripts\/patch-oidc-provider-solid-token\.ts && node scripts\/patch-oidc-provider-rotate-order\.ts$/
     );
   });
 

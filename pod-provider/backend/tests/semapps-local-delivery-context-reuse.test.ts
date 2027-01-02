@@ -14,9 +14,9 @@ const {
   findPackageRoot,
   locateOutboxSource,
   patchOutboxSource
-} = require('../scripts/patch-semapps-activitypub-local-delivery');
+} = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
 const { assertSupportedSemappsOutboxShape } = require('../lib/activitypub-service-with-delivery-strategy.mts');
-const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch.ts');
 const {
   ALICE,
   ACTIVITY_ID,
@@ -73,7 +73,7 @@ describe('APDM Phase 7 SemApps 1.3.6 local delivery patch', () => {
 
   test('production Docker image copies the lifecycle patcher before yarn install', () => {
     const dockerfile = fs.readFileSync(path.resolve(__dirname, '../../docker/backend.dockerfile'), 'utf8');
-    const patcherCopy = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.js');
+    const patcherCopy = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.ts');
     const install = dockerfile.indexOf('RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean');
     expect(patcherCopy).toBeGreaterThan(-1);
     expect(install).toBeGreaterThan(patcherCopy);

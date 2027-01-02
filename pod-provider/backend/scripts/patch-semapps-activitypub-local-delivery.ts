@@ -23,8 +23,11 @@
 // Observer errors are swallowed; they never affect delivery.
 // Phase 10 (APDM-P10_LOCAL_DELIVERY_SCOPE_RUNNER / _JOB_SCOPE_RUNNER): when the optional global scope
 // runner is installed, the direct localPost call and each localPost job run inside it.
-const fs = require('fs');
-const path = require('path');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
 const {
   SEMAPPS_VERSION,
   assertModuleSyntax,
@@ -32,7 +35,7 @@ const {
   locatePinnedFile,
   replaceExactlyOnce: replaceExactlyOnceShared,
   writeIfChanged
-} = require('./lib/semapps-dist-patch');
+} = require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const EXPECTED_PACKAGE = '@semapps/activitypub';
 const EXPECTED_VERSION = SEMAPPS_VERSION;
@@ -120,7 +123,8 @@ const PHASE7_LOCALPOST_ADD = `                    await this.addToLocalInbox(rec
                     success.push(recipientUri);`;
 
 const P7_RECIPIENT_SIGNATURE_BEFORE = '        async localPostToRecipient(recipientUri, activityToPost) {';
-const PHASE7_RECIPIENT_SIGNATURE = '        async localPostToRecipient(recipientUri, activityToPost, apdmRecipientDataset) {';
+const PHASE7_RECIPIENT_SIGNATURE =
+  '        async localPostToRecipient(recipientUri, activityToPost, apdmRecipientDataset) {';
 const P7_RECIPIENT_ADD_BEFORE = `            await this.addToLocalInbox(recipientUri, activityToPost);
             this.broker.emit('activitypub.inbox.received', {`;
 const PHASE7_RECIPIENT_ADD = `            await this.addToLocalInbox(recipientUri, activityToPost, apdmRecipientDataset);
@@ -141,7 +145,8 @@ const PHASE7_CONTEXT_AWARE_LOOKUP = `        async addToLocalInbox(recipientUri,
 const P7_JOB_BEFORE = `                const { recipientUri, activity } = job.data;
                 // @ts-expect-error TS(2339): Property 'localPostToRecipient' does not exist on type '{ name: string; ... Remove this comment to see the full error message
                 await this.localPostToRecipient(recipientUri, activity);`;
-const PHASE7_JOB_CALL = '                await this.localPostToRecipient(recipientUri, activity, apdmRecipientDataset);';
+const PHASE7_JOB_CALL =
+  '                await this.localPostToRecipient(recipientUri, activity, apdmRecipientDataset);';
 const PHASE7_JOB = `                const { recipientUri, activity } = job.data;
                 // ${PATCH_MARKER}: only the first attempt trusts the dataset resolved by outbox.post; a retry looks it up again.
                 const apdmRecipientDataset = !job.attemptsMade && typeof job.data.apdmRecipientDataset === 'string' && job.data.apdmRecipientDataset.length > 0
@@ -274,29 +279,33 @@ const PRISTINE_ONLY = [
   P7_JOB_BEFORE
 ];
 
-function replaceExactlyOnce(source, needle, replacement, label, phase = 'P7') {
+function replaceExactlyOnce(source: string, needle: string, replacement: string, label: string, phase = 'P7') {
   return replaceExactlyOnceShared(source, needle, replacement, `[APDM-${phase}] ${label}:`);
 }
 
-function assertSingleton(source, value, label, phase = 'P7') {
+function assertSingleton(source: string, value: string, label: string, phase = 'P7'): void {
   const count = countOccurrences(source, value);
   if (count !== 1) {
     throw new Error(`[APDM-${phase}] Existing patch has unsupported ${label} count/shape (${count})`);
   }
 }
 
-function isOutboxCandidate(source) {
+function isOutboxCandidate(source: string) {
   return (
     source.includes('export default OutboxService;') &&
-    countOccurrences(source, "const account = await ctx.call('auth.account.findByWebId', { webId: recipientUri });") === 1 &&
-    countOccurrences(source, "this.createJob('localPost', recipientUri, { recipientUri, activity }, localQueueOptions);") === 1 &&
+    countOccurrences(source, "const account = await ctx.call('auth.account.findByWebId', { webId: recipientUri });") ===
+      1 &&
+    countOccurrences(
+      source,
+      "this.createJob('localPost', recipientUri, { recipientUri, activity }, localQueueOptions);"
+    ) === 1 &&
     countOccurrences(source, 'this.localPost(localRecipients, activity);') === 1 &&
     source.includes('async localPostToRecipient(recipientUri, activityToPost) {') &&
-    source.includes("activitypub.side-effects.processInbox")
+    source.includes('activitypub.side-effects.processInbox')
   );
 }
 
-function assertPhase7PatchShape(source) {
+function assertPhase7PatchShape(source: string) {
   const markerCount = countOccurrences(source, PATCH_MARKER);
   if (markerCount !== PHASE7_MARKER_COUNT) {
     throw new Error(`[APDM-P7] Existing patch has unsupported Phase 7 marker count/shape (${markerCount})`);
@@ -307,12 +316,12 @@ function assertPhase7PatchShape(source) {
     [PHASE7_JOB_DISPATCH, 'per-recipient job dataset hand-off'],
     [PHASE7_CONTEXT_PROPERTY, 'Activity-bound context property'],
     [PHASE7_CONTEXT_EXTRACTION_BODY, 'localPost context extraction/removal'],
-    [PHASE7_LOCALPOST_ADD.split('\n')[0].trim(), 'localPost context-aware inbox delivery'],
+    [PHASE7_LOCALPOST_ADD.split('\n')[0]!.trim(), 'localPost context-aware inbox delivery'],
     [PHASE7_RECIPIENT_SIGNATURE, 'localPostToRecipient dataset parameter'],
-    [PHASE7_RECIPIENT_ADD.split('\n')[0].trim(), 'localPostToRecipient context-aware inbox delivery'],
+    [PHASE7_RECIPIENT_ADD.split('\n')[0]!.trim(), 'localPostToRecipient context-aware inbox delivery'],
     [PHASE7_CONTEXT_AWARE_LOOKUP, 'context-aware account lookup'],
     [PHASE7_JOB.split('\n').slice(0, 5).join('\n'), 'first-attempt-only job dataset']
-  ]) {
+  ] as [value: string, label: string][]) {
     assertSingleton(source, value, label);
   }
   for (const pristine of PRISTINE_ONLY) {
@@ -320,25 +329,35 @@ function assertPhase7PatchShape(source) {
   }
 }
 
-function assertPhase8Shape(source) {
+function assertPhase8Shape(source: string) {
   assertSingleton(source, PHASE8_COMPLETION_MARKER, 'Phase 8 completion marker', 'P8');
   assertSingleton(source, PHASE8_RESULT_MARKER, 'Phase 8 result marker', 'P8');
   assertSingleton(source, PHASE8_RECIPIENT_MARKER, 'Phase 8 recipient marker', 'P8');
   assertSingleton(source, "phase8LocalDeliveryObserver('start', activityToPost);", 'batch start observer', 'P8');
-  assertSingleton(source, "phase8LocalDeliveryObserver('finish', activityToPost, phase8LocalDeliveryError);", 'batch finish observer', 'P8');
-  assertSingleton(source, 'phase8LocalDeliveryResultObserver(activityToPost, phase8LocalDeliveryResult);', 'batch result observer', 'P8');
+  assertSingleton(
+    source,
+    "phase8LocalDeliveryObserver('finish', activityToPost, phase8LocalDeliveryError);",
+    'batch finish observer',
+    'P8'
+  );
+  assertSingleton(
+    source,
+    'phase8LocalDeliveryResultObserver(activityToPost, phase8LocalDeliveryResult);',
+    'batch result observer',
+    'P8'
+  );
   assertSingleton(source, PHASE8_RECIPIENT_START, 'recipient start observer', 'P8');
   assertSingleton(source, PHASE8_RECIPIENT_END, 'recipient finish/result observer', 'P8');
 }
 
-function assertPhase10ScopeShape(source) {
+function assertPhase10ScopeShape(source: string) {
   assertSingleton(source, PHASE10_SCOPE_MARKER, 'Phase 10 scope marker', 'P10');
   assertSingleton(source, PHASE10_SCOPE_DISPATCH, 'reviewed localPost scope dispatch', 'P10');
   assertSingleton(source, PHASE10_JOB_SCOPE_MARKER, 'Phase 10 job scope marker', 'P10');
   assertSingleton(source, PHASE10_JOB_DISPATCH, 'reviewed localPost job scope dispatch', 'P10');
 }
 
-function patchOutboxSource(source) {
+function patchOutboxSource(source: string) {
   let patched = source;
   let changed = false;
 
@@ -346,28 +365,67 @@ function patchOutboxSource(source) {
     if (!isOutboxCandidate(patched)) {
       throw new Error(`[APDM-P7] SemApps outbox artifact no longer matches the expected ${EXPECTED_VERSION} contract`);
     }
-    patched = replaceExactlyOnce(patched, P7_DECLARATION_BEFORE, PHASE7_CONTEXT_DECLARATION, 'local recipient declaration');
-    patched = replaceExactlyOnce(patched, P7_INSERTION_BEFORE, PHASE7_CONTEXT_INSERTION, 'validated local recipient insertion');
+    patched = replaceExactlyOnce(
+      patched,
+      P7_DECLARATION_BEFORE,
+      PHASE7_CONTEXT_DECLARATION,
+      'local recipient declaration'
+    );
+    patched = replaceExactlyOnce(
+      patched,
+      P7_INSERTION_BEFORE,
+      PHASE7_CONTEXT_INSERTION,
+      'validated local recipient insertion'
+    );
     patched = replaceExactlyOnce(patched, P7_DISPATCH_BEFORE, PHASE7_DISPATCH_AFTER, 'local delivery dispatch');
-    patched = replaceExactlyOnce(patched, P7_LOCALPOST_BEFORE, PHASE7_CONTEXT_EXTRACTION, 'localPost context extraction');
+    patched = replaceExactlyOnce(
+      patched,
+      P7_LOCALPOST_BEFORE,
+      PHASE7_CONTEXT_EXTRACTION,
+      'localPost context extraction'
+    );
     patched = replaceExactlyOnce(patched, P7_LOCALPOST_ADD_BEFORE, PHASE7_LOCALPOST_ADD, 'localPost inbox delivery');
-    patched = replaceExactlyOnce(patched, P7_RECIPIENT_SIGNATURE_BEFORE, PHASE7_RECIPIENT_SIGNATURE, 'localPostToRecipient signature');
-    patched = replaceExactlyOnce(patched, P7_RECIPIENT_ADD_BEFORE, PHASE7_RECIPIENT_ADD, 'localPostToRecipient inbox delivery');
+    patched = replaceExactlyOnce(
+      patched,
+      P7_RECIPIENT_SIGNATURE_BEFORE,
+      PHASE7_RECIPIENT_SIGNATURE,
+      'localPostToRecipient signature'
+    );
+    patched = replaceExactlyOnce(
+      patched,
+      P7_RECIPIENT_ADD_BEFORE,
+      PHASE7_RECIPIENT_ADD,
+      'localPostToRecipient inbox delivery'
+    );
     patched = replaceExactlyOnce(patched, P7_ADD_BEFORE, PHASE7_CONTEXT_AWARE_LOOKUP, 'addToLocalInbox account lookup');
     patched = replaceExactlyOnce(patched, P7_JOB_BEFORE, PHASE7_JOB, 'localPost job dataset');
     changed = true;
   }
   assertPhase7PatchShape(patched);
 
-  const phase8Markers = [PHASE8_COMPLETION_MARKER, PHASE8_RESULT_MARKER, PHASE8_RECIPIENT_MARKER].map(m => patched.includes(m));
+  const phase8Markers = [PHASE8_COMPLETION_MARKER, PHASE8_RESULT_MARKER, PHASE8_RECIPIENT_MARKER].map(m =>
+    patched.includes(m)
+  );
   if (phase8Markers.some(Boolean) && !phase8Markers.every(Boolean)) {
     throw new Error('[APDM-P8] Existing Phase 8 observation seams are half applied');
   }
   if (!phase8Markers[0]) {
     patched = replaceExactlyOnce(patched, PHASE8_START_BEFORE, PHASE8_START, 'localPost start observer', 'P8');
     patched = replaceExactlyOnce(patched, PHASE8_END_BEFORE, PHASE8_END, 'localPost completion/result observer', 'P8');
-    patched = replaceExactlyOnce(patched, PHASE7_RECIPIENT_SIGNATURE, PHASE8_RECIPIENT_START, 'localPostToRecipient start observer', 'P8');
-    patched = replaceExactlyOnce(patched, PHASE8_RECIPIENT_END_BEFORE, PHASE8_RECIPIENT_END, 'localPostToRecipient completion observer', 'P8');
+    patched = replaceExactlyOnce(
+      patched,
+      PHASE7_RECIPIENT_SIGNATURE,
+      PHASE8_RECIPIENT_START,
+      'localPostToRecipient start observer',
+      'P8'
+    );
+    patched = replaceExactlyOnce(
+      patched,
+      PHASE8_RECIPIENT_END_BEFORE,
+      PHASE8_RECIPIENT_END,
+      'localPostToRecipient completion observer',
+      'P8'
+    );
     changed = true;
   }
   assertPhase8Shape(patched);
@@ -377,7 +435,13 @@ function patchOutboxSource(source) {
     throw new Error('[APDM-P10] Existing Phase 10 scope seams are half applied');
   }
   if (!phase10Markers[0]) {
-    patched = replaceExactlyOnce(patched, PHASE7_DIRECT_DISPATCH_TAIL, PHASE10_SCOPE_DISPATCH, 'localPost scope dispatch', 'P10');
+    patched = replaceExactlyOnce(
+      patched,
+      PHASE7_DIRECT_DISPATCH_TAIL,
+      PHASE10_SCOPE_DISPATCH,
+      'localPost scope dispatch',
+      'P10'
+    );
     patched = replaceExactlyOnce(patched, PHASE7_JOB_CALL, PHASE10_JOB_DISPATCH, 'localPost job scope dispatch', 'P10');
     changed = true;
   }

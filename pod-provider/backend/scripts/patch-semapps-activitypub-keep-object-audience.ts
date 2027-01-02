@@ -8,14 +8,12 @@
 //
 // With this patch (default ON, kill switch APDM_KEEP_OBJECT_AUDIENCE=false) a wrapped object keeps them too. Who is
 // delivered to and who may read are decided from the Create, as before. Objects stored earlier are not changed.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = '@semapps/activitypub';
@@ -36,7 +34,7 @@ const AFTER = `${BEFORE}                    // ${MARKER}: the Create gets a copy
                     }
 `;
 
-function patchObject(source) {
+function patchObject(source: string) {
   if (source.includes(MARKER)) {
     if (countOccurrences(source, AFTER) !== 1 || countOccurrences(source, MARKER) !== 1) {
       throw new Error('Pinned activitypub.object.wrap patch drifted');

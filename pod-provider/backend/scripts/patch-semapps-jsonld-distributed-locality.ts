@@ -6,16 +6,14 @@
 // registry. Outside distributed mode the upstream ctx.call/broker.call paths
 // are kept unchanged.
 // Still needed in @semapps/jsonld 1.3.6: all four call sites still go through
-// the broker. Runs after patch-semapps-jsonld-distributed-context-cache.js,
+// the broker. Runs after patch-semapps-jsonld-distributed-context-cache.ts,
 // which edits the `cache:` line of the same two context action files.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/jsonld';
@@ -87,13 +85,31 @@ const LOADER_LOCAL_CONTEXT_REPLACEMENT = `document: process.env.SEMAPPS_MOLECULE
                             })()
                             : await ctx.call('jsonld.context.getLocal')`;
 
+/** One rewrite: every occurrence of needle (exactly count of them) becomes replacement. */
+interface ArtifactEdit {
+  name: string;
+  needle: string;
+  replacement: string;
+  count: number;
+}
+/** A compiled file of the package and its rewrites. */
+interface Artifact {
+  name: string;
+  relativePath: string;
+  schemaNeedle: string;
+  signatures: string[];
+  edits: ArtifactEdit[];
+}
+
 const ARTIFACTS = {
   contextGet: {
     name: 'jsonld.context.get',
     relativePath: 'services/context/actions/get.js',
     schemaNeedle: 'const Schema = {',
     signatures: ['this.actions.getLocal', 'export default Schema;'],
-    edits: [{ name: 'ontologies.list', needle: ONTOLOGIES_LIST_NEEDLE, replacement: ONTOLOGIES_LIST_REPLACEMENT, count: 1 }]
+    edits: [
+      { name: 'ontologies.list', needle: ONTOLOGIES_LIST_NEEDLE, replacement: ONTOLOGIES_LIST_REPLACEMENT, count: 1 }
+    ]
   },
   contextGetLocal: {
     name: 'jsonld.context.getLocal',
@@ -137,10 +153,12 @@ const ARTIFACTS = {
   }
 };
 
-function editState(source, edit, artifactName) {
+function editState(source: string, edit: ArtifactEdit, artifactName: string): 'pristine' | 'patched' {
   const rewritten = countOccurrences(source, edit.replacement);
   const needles = countOccurrences(source, edit.needle);
-  const needlesInsideRewrite = edit.replacement.includes(edit.needle) ? countOccurrences(edit.replacement, edit.needle) : 0;
+  const needlesInsideRewrite = edit.replacement.includes(edit.needle)
+    ? countOccurrences(edit.replacement, edit.needle)
+    : 0;
   if (rewritten === 0 && needles === edit.count) return 'pristine';
   if (rewritten === edit.count && needles === edit.count * needlesInsideRewrite) return 'patched';
   throw new Error(
@@ -148,7 +166,7 @@ function editState(source, edit, artifactName) {
   );
 }
 
-function patchArtifact(source, artifact) {
+function patchArtifact(source: string, artifact: Artifact) {
   if (!artifact.signatures.every(signature => source.includes(signature))) {
     throw new Error(`${LABEL} ${artifact.name} no longer matches the pinned SemApps contract`);
   }
@@ -178,12 +196,12 @@ function patchArtifact(source, artifact) {
   return { source: patched, changed: true };
 }
 
-const patchContextGet = source => patchArtifact(source, ARTIFACTS.contextGet);
-const patchContextGetLocal = source => patchArtifact(source, ARTIFACTS.contextGetLocal);
-const patchParser = source => patchArtifact(source, ARTIFACTS.parser);
-const patchDocumentLoader = source => patchArtifact(source, ARTIFACTS.documentLoader);
+const patchContextGet = (source: string) => patchArtifact(source, ARTIFACTS.contextGet);
+const patchContextGetLocal = (source: string) => patchArtifact(source, ARTIFACTS.contextGetLocal);
+const patchParser = (source: string) => patchArtifact(source, ARTIFACTS.parser);
+const patchDocumentLoader = (source: string) => patchArtifact(source, ARTIFACTS.documentLoader);
 
-const TARGETS = [
+const TARGETS: [Artifact, (source: string) => { source: string; changed: boolean }][] = [
   [ARTIFACTS.contextGet, patchContextGet],
   [ARTIFACTS.contextGetLocal, patchContextGetLocal],
   [ARTIFACTS.parser, patchParser],

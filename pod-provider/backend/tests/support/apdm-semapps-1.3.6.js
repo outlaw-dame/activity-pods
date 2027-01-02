@@ -72,17 +72,17 @@ function pristine(name) {
 function scripts() {
   /* eslint-disable global-require */
   return {
-    localDelivery: require('../../scripts/patch-semapps-activitypub-local-delivery'),
-    phase9: require('../../scripts/patch-semapps-activitypub-local-delivery-phase9'),
-    sideEffects: require('../../scripts/patch-semapps-activitypub-inbox-side-effects'),
-    syncReuse: require('../../scripts/patch-semapps-sync-create-reuse-dataset'),
-    combined: require('../../scripts/patch-semapps-activitypub-combined-local-write'),
-    inbound: require('../../scripts/patch-semapps-activitypub-inbound-combined-write'),
-    remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation'),
-    rfc9421: require('../../scripts/patch-semapps-rfc9421-signatures'),
-    embedAnsweredFollow: require('../../scripts/patch-semapps-activitypub-embed-answered-follow'),
-    collectionUnreadable: require('../../scripts/patch-semapps-activitypub-collection-unreadable-remote-items'),
-    keepObjectAudience: require('../../scripts/patch-semapps-activitypub-keep-object-audience')
+    localDelivery: require('../../scripts/patch-semapps-activitypub-local-delivery.ts'),
+    phase9: require('../../scripts/patch-semapps-activitypub-local-delivery-phase9.ts'),
+    sideEffects: require('../../scripts/patch-semapps-activitypub-inbox-side-effects.ts'),
+    syncReuse: require('../../scripts/patch-semapps-sync-create-reuse-dataset.ts'),
+    combined: require('../../scripts/patch-semapps-activitypub-combined-local-write.ts'),
+    inbound: require('../../scripts/patch-semapps-activitypub-inbound-combined-write.ts'),
+    remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation.ts'),
+    rfc9421: require('../../scripts/patch-semapps-rfc9421-signatures.ts'),
+    embedAnsweredFollow: require('../../scripts/patch-semapps-activitypub-embed-answered-follow.ts'),
+    collectionUnreadable: require('../../scripts/patch-semapps-activitypub-collection-unreadable-remote-items.ts'),
+    keepObjectAudience: require('../../scripts/patch-semapps-activitypub-keep-object-audience.ts')
   };
   /* eslint-enable global-require */
 }

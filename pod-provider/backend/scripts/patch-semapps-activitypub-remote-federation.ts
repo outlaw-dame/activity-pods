@@ -29,14 +29,12 @@
 // remotePost inbox on behalf of the sending actor, POSTs as application/activity+json, and signs with
 // <actor>#main-key. A signing failure falls back to the unsigned fetch, and a non-JSON answer reads as
 // "no actor", as a 404 already does.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  locatePinnedFile,
-  replaceExactlyOnce,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, locatePinnedFile, replaceExactlyOnce, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ActivityPods remote federation]';
 const MARKER = 'ACTIVITYPODS_REMOTE_FEDERATION_V1';
@@ -46,7 +44,6 @@ const ACTOR_PATH = 'services/activitypub/subservices/actor.js';
 const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const SIGNATURE_PATH = 'signature/http-signatures.js';
 const KEYS_PATH = 'keys/keys.js';
-
 
 // ActivityPods: the webId of the Pod named by this call's dataset, if it is an account of this provider and the
 // URL is not on its own origin. Used to sign a fetch a remote server refused unsigned (authorized fetch).
@@ -541,7 +538,7 @@ const KEYS_KEY_FETCH_AFTER = `                        response = await fetchSign
                             return false;
                         }`;
 
-function patchSource(source, replacements, label) {
+function patchSource(source: string, replacements: [before: string, after: string][], label: string) {
   if (source.includes(MARKER)) {
     for (const [, after] of replacements) {
       if (!source.includes(after)) throw new Error(`${label} marker present without the complete patch`);
@@ -553,7 +550,7 @@ function patchSource(source, replacements, label) {
   return { source: patched, changed: true };
 }
 
-const patchActor = source =>
+const patchActor = (source: string) =>
   patchSource(
     source,
     [
@@ -563,7 +560,7 @@ const patchActor = source =>
     `${LABEL} actor.js`
   );
 
-const patchRemoteGetNetwork = source =>
+const patchRemoteGetNetwork = (source: string) =>
   patchSource(
     source,
     [
@@ -573,7 +570,7 @@ const patchRemoteGetNetwork = source =>
     `${LABEL} getNetwork.js`
   );
 
-const patchOutbox = source =>
+const patchOutbox = (source: string) =>
   patchSource(
     source,
     [
@@ -583,7 +580,7 @@ const patchOutbox = source =>
     `${LABEL} outbox.js`
   );
 
-const patchSignature = source =>
+const patchSignature = (source: string) =>
   patchSource(
     source,
     [
@@ -596,7 +593,7 @@ const patchSignature = source =>
     `${LABEL} http-signatures.js`
   );
 
-const patchKeys = source =>
+const patchKeys = (source: string) =>
   patchSource(
     source,
     [
@@ -611,13 +608,15 @@ const patchKeys = source =>
   );
 
 function applyPatch() {
-  const results = [
-    ['@semapps/activitypub', ACTOR_PATH, patchActor],
-    ['@semapps/activitypub', OUTBOX_PATH, patchOutbox],
-    ['@semapps/crypto', SIGNATURE_PATH, patchSignature],
-    ['@semapps/crypto', KEYS_PATH, patchKeys],
-    ['@semapps/ldp', REMOTE_GET_NETWORK_PATH, patchRemoteGetNetwork]
-  ].map(([pkg, relativePath, patch]) => {
+  const results = (
+    [
+      ['@semapps/activitypub', ACTOR_PATH, patchActor],
+      ['@semapps/activitypub', OUTBOX_PATH, patchOutbox],
+      ['@semapps/crypto', SIGNATURE_PATH, patchSignature],
+      ['@semapps/crypto', KEYS_PATH, patchKeys],
+      ['@semapps/ldp', REMOTE_GET_NETWORK_PATH, patchRemoteGetNetwork]
+    ] as [string, string, (source: string) => { source: string; changed: boolean }][]
+  ).map(([pkg, relativePath, patch]) => {
     const { file } = locatePinnedFile(pkg, relativePath, { label: LABEL, expectedVersion: SEMAPPS_VERSION });
     const original = fs.readFileSync(file, 'utf8');
     const result = patch(original);
@@ -629,6 +628,7 @@ function applyPatch() {
   process.stdout.write(
     `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key, signer key fetch, signed retry of refused fetches)\n`
   );
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the original text is not returned
   return results.map(({ original, ...rest }) => rest);
 }
 

@@ -9,7 +9,7 @@ const {
   MARKER,
   patchSource,
   locateCopies
-} = require('../scripts/patch-node-fetch-user-agent');
+} = require('../scripts/patch-node-fetch-user-agent.ts');
 const { installOutboundUserAgent, VALUE_KEY } = require('../utils/outbound-user-agent.mts');
 
 // Fetches the URL with node-fetch imported the way SemApps 1.3.6 imports it (an ES module beside

@@ -12,7 +12,7 @@ const {
   PHASE8_RESULT_MARKER,
   PHASE8_RECIPIENT_MARKER,
   locateOutboxSource
-} = require('../scripts/patch-semapps-activitypub-local-delivery');
+} = require('../scripts/patch-semapps-activitypub-local-delivery.ts');
 const {
   ALICE,
   ACTIVITY_ID,

@@ -6,7 +6,7 @@
  * fingerprint, so that only deliveries of the exact same body share an entry.
  *
  * It must give the same result as the FINGERPRINT_FN that
- * scripts/patch-semapps-activitypub-combined-local-write.js writes into the patched SemApps outbox, inbox and
+ * scripts/patch-semapps-activitypub-combined-local-write.ts writes into the patched SemApps outbox, inbox and
  * synchronizer (tests/apdm-activity-fingerprint.test.ts checks both): JSON round trip, object keys sorted at
  * every level, top-level `capability` left out.
  */

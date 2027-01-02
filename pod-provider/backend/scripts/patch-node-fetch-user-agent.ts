@@ -8,9 +8,12 @@
 // With this patch node-fetch sends the name utils/outbound-user-agent.mts resolves for the Pod provider
 // ("ActivityPods/<version> (+<provider origin>/)", the way Mastodon names itself) whenever the caller set none.
 // ACTIVITYPODS_OUTBOUND_USER_AGENT=off leaves node-fetch's own name in place.
-const fs = require('fs');
-const path = require('path');
-const { countOccurrences, writeIfChanged } = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
+const { countOccurrences, writeIfChanged } = require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = 'node-fetch';
@@ -24,7 +27,7 @@ const CONSUMERS = ['@semapps/activitypub', '@semapps/crypto', '@semapps/ldp', '@
 const DEFAULT_LINE = `headers.set('User-Agent', 'node-fetch/1.0 (+https://github.com/bitinn/node-fetch)');`;
 const PATCHED_LINE = `headers.set('User-Agent', globalThis[Symbol.for('${VALUE_KEY}')] || 'node-fetch/1.0 (+https://github.com/bitinn/node-fetch)'); // ${MARKER}`;
 
-function patchSource(source, label = 'node-fetch') {
+function patchSource(source: string, label = 'node-fetch'): { source: string; changed: boolean } {
   if (source.includes(MARKER)) {
     if (countOccurrences(source, MARKER) !== 1 || !source.includes(PATCHED_LINE)) {
       throw new Error(`${LABEL} ${label} has drifted from the ${MARKER} patch`);
@@ -37,10 +40,10 @@ function patchSource(source, label = 'node-fetch') {
   return { source: source.replace(DEFAULT_LINE, PATCHED_LINE), changed: true };
 }
 
-function locateCopies() {
-  const roots = new Set();
+function locateCopies(): string[] {
+  const roots = new Set<string>();
   for (const consumer of CONSUMERS) {
-    let from;
+    let from: string;
     try {
       from = path.dirname(require.resolve(`${consumer}/package.json`));
     } catch {
@@ -55,12 +58,14 @@ function locateCopies() {
   return [...roots];
 }
 
-function applyPatch() {
-  const results = [];
+function applyPatch(): { file: string; changed: boolean }[] {
+  const results: { file: string; changed: boolean }[] = [];
   for (const root of locateCopies()) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const manifest: { version?: string } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
     if (manifest.version !== VERSION) {
-      throw new Error(`${LABEL} Refusing to patch ${PACKAGE}@${manifest.version} at ${root}; expected exactly ${VERSION}`);
+      throw new Error(
+        `${LABEL} Refusing to patch ${PACKAGE}@${manifest.version} at ${root}; expected exactly ${VERSION}`
+      );
     }
     for (const relative of FILES) {
       const file = path.join(root, relative);
@@ -81,4 +86,14 @@ function applyPatch() {
 
 if (require.main === module) applyPatch();
 
-module.exports = { PACKAGE, VERSION, MARKER, VALUE_KEY, DEFAULT_LINE, PATCHED_LINE, patchSource, locateCopies, applyPatch };
+module.exports = {
+  PACKAGE,
+  VERSION,
+  MARKER,
+  VALUE_KEY,
+  DEFAULT_LINE,
+  PATCHED_LINE,
+  patchSource,
+  locateCopies,
+  applyPatch
+};

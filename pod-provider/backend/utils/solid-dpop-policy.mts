@@ -6,7 +6,7 @@
  *   binding keeps working as a bearer token: apps made with SemApps' sign-in library (@semapps/auth-provider) send no
  *   proofs and get unbound tokens.
  * - "all": every app token needs a proof (APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED=true). Apps that send no proofs are
- *   locked out, and the provider stops issuing unbound tokens (scripts/patch-oidc-provider-solid-token.js).
+ *   locked out, and the provider stops issuing unbound tokens (scripts/patch-oidc-provider-solid-token.ts).
  * - "off": no proof is required (APODS_SOLID_OIDC_DPOP_BOUND_ENFORCE=false), an escape hatch only.
  */
 export type SolidDpopMode = 'all' | 'bound' | 'off';

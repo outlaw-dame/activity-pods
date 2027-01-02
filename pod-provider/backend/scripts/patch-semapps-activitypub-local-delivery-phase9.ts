@@ -19,14 +19,17 @@
 //     (same as the 1.1.4 Phase 9 patch, max 32), with results kept in recipient order. Side effects
 //     already ran for every recipient in one processInbox job before this loop, so it holds no
 //     processInbox slot.
-const fs = require('fs');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
 const {
   assertModuleSyntax,
   countOccurrences,
   locatePinnedFile,
   replaceExactlyOnce: replaceExactlyOnceShared,
   writeIfChanged
-} = require('./lib/semapps-dist-patch');
+} = require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 const {
   EXPECTED_PACKAGE,
   EXPECTED_VERSION,
@@ -34,7 +37,15 @@ const {
   PATCH_MARKER,
   PHASE8_COMPLETION_MARKER,
   PHASE8_RESULT_MARKER
-} = require('./patch-semapps-activitypub-local-delivery');
+} = require('./patch-semapps-activitypub-local-delivery.ts') as Record<
+  | 'EXPECTED_PACKAGE'
+  | 'EXPECTED_VERSION'
+  | 'RELATIVE_PATH'
+  | 'PATCH_MARKER'
+  | 'PHASE8_COMPLETION_MARKER'
+  | 'PHASE8_RESULT_MARKER',
+  string
+>;
 
 const LABEL = '[APDM-P9]';
 const PHASE9_CONCURRENCY_MARKER = 'APDM-P9_BOUNDED_LOCAL_DELIVERY_CONCURRENCY';
@@ -46,7 +57,7 @@ const INVALID_LOCAL_DELIVERY_CONCURRENCY_FALLBACK = 1;
 const MAX_LOCAL_DELIVERY_CONCURRENCY = 32;
 const MAX_LOCAL_DELIVERY_JOB_CONCURRENCY = 4;
 
-function resolveConcurrency(value, max) {
+function resolveConcurrency(value: unknown, max: number): number {
   if (value === undefined || value === null || value === '') return DEFAULT_LOCAL_DELIVERY_CONCURRENCY;
   if (typeof value !== 'string' || !/^[1-9]\d*$/u.test(value)) return INVALID_LOCAL_DELIVERY_CONCURRENCY_FALLBACK;
   const parsed = Number(value);
@@ -55,12 +66,12 @@ function resolveConcurrency(value, max) {
 }
 
 // Direct localPost path (reference implementation of the embedded block below).
-function resolveLocalDeliveryConcurrency(value) {
+function resolveLocalDeliveryConcurrency(value: unknown): number {
   return resolveConcurrency(value, MAX_LOCAL_DELIVERY_CONCURRENCY);
 }
 
 // queues.localPost concurrency (reference implementation of the embedded expression below).
-function resolveLocalDeliveryJobConcurrency(value) {
+function resolveLocalDeliveryJobConcurrency(value: unknown): number {
   return resolveConcurrency(value, MAX_LOCAL_DELIVERY_JOB_CONCURRENCY);
 }
 
@@ -135,11 +146,11 @@ const JOB_CONCURRENCY_AFTER = `        localPost: {
                         : ${INVALID_LOCAL_DELIVERY_CONCURRENCY_FALLBACK};
             },`;
 
-function replaceExactlyOnce(source, needle, replacement, label) {
+function replaceExactlyOnce(source: string, needle: string, replacement: string, label: string) {
   return replaceExactlyOnceShared(source, needle, replacement, `${LABEL} ${label}:`);
 }
 
-function assertPhase9WorkerShape(source) {
+function assertPhase9WorkerShape(source: string) {
   for (const marker of [
     PATCH_MARKER,
     PHASE8_COMPLETION_MARKER,
@@ -177,7 +188,7 @@ function assertPhase9WorkerShape(source) {
   }
 }
 
-function patchPhase9OutboxSource(source) {
+function patchPhase9OutboxSource(source: string) {
   const markers = [PHASE9_CONCURRENCY_MARKER, PHASE9_C4_DEFAULT_MARKER, PHASE9_JOB_CONCURRENCY_MARKER].map(marker =>
     source.includes(marker)
   );
@@ -190,7 +201,12 @@ function patchPhase9OutboxSource(source) {
     if (!source.includes(marker)) throw new Error(`[APDM-P9] Required predecessor marker ${marker} is missing`);
   }
   let patched = source;
-  patched = replaceExactlyOnce(patched, RESULT_ARRAYS_BEFORE, PROMOTED_PHASE9_CONCURRENCY_BLOCK, 'local delivery result arrays');
+  patched = replaceExactlyOnce(
+    patched,
+    RESULT_ARRAYS_BEFORE,
+    PROMOTED_PHASE9_CONCURRENCY_BLOCK,
+    'local delivery result arrays'
+  );
   patched = replaceExactlyOnce(patched, LOOP_START_BEFORE, LOOP_START_AFTER, 'local recipient loop start');
   patched = replaceExactlyOnce(patched, SUCCESS_BEFORE, SUCCESS_AFTER, 'local recipient success aggregation');
   patched = replaceExactlyOnce(patched, LOOP_END_BEFORE, LOOP_END_AFTER, 'local recipient loop completion');
@@ -200,7 +216,10 @@ function patchPhase9OutboxSource(source) {
 }
 
 function applyPatch() {
-  const { file: outboxFile } = locatePinnedFile(EXPECTED_PACKAGE, RELATIVE_PATH, { label: LABEL, expectedVersion: EXPECTED_VERSION });
+  const { file: outboxFile } = locatePinnedFile(EXPECTED_PACKAGE, RELATIVE_PATH, {
+    label: LABEL,
+    expectedVersion: EXPECTED_VERSION
+  });
   const originalSource = fs.readFileSync(outboxFile, 'utf8');
   const result = patchPhase9OutboxSource(originalSource);
   assertModuleSyntax(result.source, LABEL);

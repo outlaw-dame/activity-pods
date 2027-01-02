@@ -5,7 +5,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { LINE, MARKER, patchSource, applyPatch } = require('../scripts/patch-domutils-v3-names.js');
+const { LINE, MARKER, patchSource, applyPatch } = require('../scripts/patch-domutils-v3-names.ts');
 
 const ENTRY = 'export * from "./feeds.js";\nexport * from "./traversal.js";\n//# sourceMappingURL=index.js.map\n';
 

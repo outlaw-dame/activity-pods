@@ -12,9 +12,12 @@
 // "adapter.isTag is not a function". This patch adds those six re-exports back to domutils 4's entry point,
 // taken from the domhandler that domutils 4 itself depends on. Nothing else in domutils changes, so the fixed
 // code stays exactly as published.
-const fs = require('fs');
-const path = require('path');
-const { countOccurrences, writeIfChanged } = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
+const { countOccurrences, writeIfChanged } = require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[APDM]';
 const PACKAGE = 'domutils';
@@ -27,7 +30,7 @@ const LINE = `export { ${NAMES.join(', ')} } from "domhandler"; // ${MARKER}`;
 const LAST_EXPORT = 'export * from "./traversal.js";';
 const LAST_TYPES_EXPORT = 'export * from "./traversal.js";';
 
-function patchSource(source, label) {
+function patchSource(source: string, label: string): { source: string; changed: boolean } {
   if (source.includes(MARKER)) {
     if (countOccurrences(source, MARKER) !== 1 || !source.includes(LINE)) {
       throw new Error(`${LABEL} ${label} has drifted from the ${MARKER} patch`);
@@ -43,8 +46,8 @@ function patchSource(source, label) {
 
 /** Every installed domutils, wherever a package keeps its own copy. */
 function locateCopies(root = path.join(__dirname, '..', 'node_modules')) {
-  const found = [];
-  const walk = (dir, depth) => {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number): void => {
     if (depth > 8 || !fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name === '.bin') continue;
@@ -58,12 +61,14 @@ function locateCopies(root = path.join(__dirname, '..', 'node_modules')) {
   return found;
 }
 
-function applyPatch(root) {
-  const results = [];
+function applyPatch(root?: string): { file: string; changed: boolean }[] {
+  const results: { file: string; changed: boolean }[] = [];
   for (const dir of locateCopies(root)) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const manifest: { version?: string } = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
     if (manifest.version !== VERSION) {
-      throw new Error(`${LABEL} ${PACKAGE}@${manifest.version} at ${dir}: expected only the forced ${VERSION} (check resolutions)`);
+      throw new Error(
+        `${LABEL} ${PACKAGE}@${manifest.version} at ${dir}: expected only the forced ${VERSION} (check resolutions)`
+      );
     }
     for (const relative of [ENTRY, TYPES]) {
       const file = path.join(dir, relative);

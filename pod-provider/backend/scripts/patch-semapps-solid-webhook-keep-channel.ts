@@ -5,8 +5,12 @@
 // Only 404 and 410 now mean the receiver no longer exists and the channel is deleted. Any other failure is
 // thrown, so the queue retries the job with its own backoff and the channel stays. Still the upstream behaviour
 // in @semapps/solid 1.3.6.
-const { assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } = require('./lib/semapps-dist-patch');
-const fs = require('fs');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const { assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
+const fs: typeof import('fs') = require('fs');
 
 const PACKAGE = '@semapps/solid';
 const RELATIVE_PATH = 'services/notifications/channels/webhook-channel.js';
@@ -25,7 +29,7 @@ const AFTER = `                    if (response.status === 404 || response.statu
                         throw new Error(\`Webhook \${channel.sendTo} returned a \${response.status} error (\${response.statusText}). It will be tried again.\`);
                     }`;
 
-function patchWebhookChannel(source) {
+function patchWebhookChannel(source: string) {
   if (source.includes(MARKER)) {
     if (!source.includes(AFTER) || source.includes(BEFORE) || countOccurrences(source, MARKER) !== 1) {
       throw new Error('Pinned webhook channel repair drifted');
@@ -44,7 +48,9 @@ function applyPatch() {
   const result = patchWebhookChannel(original);
   assertModuleSyntax(result.source, '[Webhook channel]');
   writeIfChanged(file, original, result.source);
-  process.stdout.write(`[Webhook channel] ${result.changed ? 'patched' : 'verified'} keep-channel on refused notifications\n`);
+  process.stdout.write(
+    `[Webhook channel] ${result.changed ? 'patched' : 'verified'} keep-channel on refused notifications\n`
+  );
   return result;
 }
 

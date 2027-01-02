@@ -1,7 +1,7 @@
 'use strict';
 
 const { activityFingerprint } = require('../utils/apdm-activity-fingerprint.mts');
-const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write');
+const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write.ts');
 
 // The fingerprint the patched SemApps outbox, inbox and synchronizer compute.
 // eslint-disable-next-line no-new-func

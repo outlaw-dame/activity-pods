@@ -21,14 +21,12 @@
 //
 // signature.verifyDigest also checks a `Content-Digest` header (RFC 9530, sha-256 or sha-512) against the
 // exact body received, as it already checks `Digest`, so the digest an RFC 9421 signature covers is the body's.
-const fs = require('fs');
-const {
-  SEMAPPS_VERSION,
-  assertModuleSyntax,
-  countOccurrences,
-  locatePinnedFile,
-  writeIfChanged
-} = require('./lib/semapps-dist-patch');
+
+import type { SemappsDistPatch } from './lib/semapps-dist-patch-types.ts';
+
+const fs: typeof import('fs') = require('fs');
+const { SEMAPPS_VERSION, assertModuleSyntax, countOccurrences, locatePinnedFile, writeIfChanged } =
+  require('./lib/semapps-dist-patch.ts') as SemappsDistPatch;
 
 const LABEL = '[ActivityPods RFC 9421 signatures]';
 const PACKAGE = '@semapps/crypto';
@@ -353,13 +351,13 @@ const PARSE_BEFORE = `                const { url, path, method, headers } = ctx
 const PARSE_AFTER = `                const { url, path, method, headers } = ctx.params;
                 rfc9421PendingRequest = { url, path }; // ${MARKER}`;
 
-const REPLACEMENTS = [
+const REPLACEMENTS: [before: string, after: string][] = [
   [HELPER_BEFORE, HELPER_AFTER],
   [DIGEST_BEFORE, DIGEST_AFTER],
   [PARSE_BEFORE, PARSE_AFTER]
 ];
 
-function patchSignature(source) {
+function patchSignature(source: string) {
   if (source.includes(MARKER)) {
     if (!REPLACEMENTS.every(([, after]) => countOccurrences(source, after) === 1)) {
       throw new Error(`${LABEL} ${PACKAGE} ${SIGNATURE_PATH} has drifted from the ${MARKER} patch`);
@@ -369,9 +367,7 @@ function patchSignature(source) {
   let patched = source;
   for (const [before, after] of REPLACEMENTS) {
     if (countOccurrences(patched, before) !== 1) {
-      throw new Error(
-        `${LABEL} ${PACKAGE} ${SIGNATURE_PATH} does not match ${SEMAPPS_VERSION}; refusing to patch`
-      );
+      throw new Error(`${LABEL} ${PACKAGE} ${SIGNATURE_PATH} does not match ${SEMAPPS_VERSION}; refusing to patch`);
     }
     patched = patched.replace(before, () => after);
   }

@@ -85,7 +85,7 @@ export PAPER_WORM_ARCHIVE_ACCOUNT_ID="<the-real-archive-owner-account-id>"
 export PAPER_WORM_BUCKET="<independent-s3-bucket>"
 export PAPER_WORM_REGION="<actual-aws-region>"
 export PAPER_WORM_CUSTODY_PHASE=preflight
-node pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs
+node pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mts
 ```
 
 The probe forces the public AWS commercial-partition regional HTTPS
@@ -117,7 +117,7 @@ export PAPER_WORM_CUSTODY_PHASE=receipt
 export PAPER_WORM_RECEIPT_KEY="paper/oauth-witness/epochs/v1/<64-lower-hex>/<19-digit-revision>"
 export PAPER_WORM_RECEIPT_VERSION="<exact-object-version-id>"
 export PAPER_WORM_RECEIPT_SHA256="<out-of-band-64-lower-hex>"
-node pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs
+node pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mts
 ```
 
 The reader checks ListObjectVersions for this exact key; extra

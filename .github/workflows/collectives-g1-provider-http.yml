@@ -3,11 +3,11 @@ name: G1 Collectives — Live Provider HTTP + SAI Consent
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/scripts/proof-collective-provider-http-server.js'
+      - 'pod-provider/backend/scripts/proof-collective-provider-http-server.ts'
       - 'pod-provider/backend/candidates/local-signup-app.js'
       - 'pod-provider/backend/scripts/check-local-signup-app.cts'
-      - 'pod-provider/backend/scripts/proof-collective-provider-http.js'
-      - 'pod-provider/backend/scripts/proof-collective-provider-oidc.js'
+      - 'pod-provider/backend/scripts/proof-collective-provider-http.ts'
+      - 'pod-provider/backend/scripts/proof-collective-provider-oidc.ts'
       - 'pod-provider/backend/scripts/proof-native-membership-http.cts'
       - 'pod-provider/backend/scripts/fixtures/sai-native-membership-probe.cjs'
       - 'pod-provider/backend/scripts/fixtures/g1-provider-origin.cts'
@@ -130,7 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           G1_E2E_CERT="$PWD/e2e-tls/leaf.crt" G1_E2E_KEY="$PWD/e2e-tls/leaf.key" \
-            nohup node backend/scripts/proof-collective-provider-http-server.js \
+            nohup node backend/scripts/proof-collective-provider-http-server.ts \
               > /tmp/g1-provider-https-proxy.log 2>&1 < /dev/null &
           echo $! > /tmp/g1-provider-https-proxy.pid
           docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
@@ -151,14 +151,14 @@ jobs:
             exit 1
           fi
           docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
-            exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            exec -T backend node scripts/apdm-phase8-warm-restart-ready.ts
 
       - name: Execute actual Pod HTTPS signup and SAI consent/revoke/unregister
         run: |
           set -euo pipefail
           docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
             exec -T -e FUSEKI_URL=http://fuseki_test:3030 backend \
-              node scripts/proof-collective-provider-http.js
+              node scripts/proof-collective-provider-http.ts
 
       - name: Verify enrollment requirements against the CA-trusted application
         env:
@@ -169,7 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f docker-compose-test.yml -f docker-compose-collectives-e2e.yml \
-            exec -T backend node scripts/proof-collective-provider-oidc.js
+            exec -T backend node scripts/proof-collective-provider-oidc.ts
 
       - name: Record independently executed fixture identity
         run: |

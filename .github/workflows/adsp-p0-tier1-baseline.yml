@@ -18,8 +18,8 @@ on:
       - '.github/workflows/adsp-p0-tier1-baseline.yml'
       - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
       - 'pod-provider/backend/scripts/adsp-p0-tier1-summarize.ts'
-      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
+      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.ts'
       - 'pod-provider/backend/tests/adsp-p0-tier1-summarize.test.ts'
       - 'pod-provider/docker-compose-phase8.yml'
       - 'pod-provider/docker/backend.dockerfile'
@@ -148,7 +148,7 @@ jobs:
           fi
 
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-            node scripts/apdm-phase8-real-measure.js provision \
+            node scripts/apdm-phase8-real-measure.ts provision \
               /app/backend/measurements/adsp-p0/actors.json 1000
 
       - name: Snapshot Redis baseline before measured matrix
@@ -179,9 +179,9 @@ jobs:
             fi
 
             docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-              node scripts/apdm-phase8-warm-restart-ready.js
+              node scripts/apdm-phase8-warm-restart-ready.ts
             docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T backend \
-              node scripts/apdm-phase8-real-measure.js measure \
+              node scripts/apdm-phase8-real-measure.ts measure \
                 /app/backend/measurements/adsp-p0/actors.json "${count}" \
                 2>&1 | tee "measurements/adsp-p0/runtime/measure-${count}.log"
 

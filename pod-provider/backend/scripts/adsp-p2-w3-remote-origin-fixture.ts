@@ -1,15 +1,11 @@
 'use strict';
 
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const crypto: typeof import('crypto') = require('crypto');
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
 const { ServiceBroker } = require('moleculer');
 const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
-const {
-  awaitActorBootstrap,
-  normalizeRunId,
-  signupWithCandidateRetries
-} = require('./apdm-phase8-real-measure');
+const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure.ts');
 const {
   AS_PUBLIC,
   buildFixtureEvidence,
@@ -27,17 +23,29 @@ const CORRELATION_SCHEMA = 'adsp.p2.w3.origin-correlation.v1';
 const ROOT_ACTION = 'activitypub.outbox.post';
 const W3_REPLICA_COUNTS = new Set([1, 2, 4]);
 
-function sleep(ms) {
+/** A broker whose registry can list the endpoints of an action (Moleculer's registry, or a test fake). */
+interface EndpointSource {
+  registry: { getActionEndpoints(actionName: string): { count?: () => number } | null | undefined };
+}
+type W3Broker = import('moleculer').ServiceBroker & EndpointSource;
+/** What the W3 correlation artifact records about the measured root request. */
+interface CorrelationEvidence {
+  requestId: unknown;
+  activityId: unknown;
+  moleculerNamespace: unknown;
+  expectedReplicas: unknown;
+}
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function positiveInteger(value, fallback, label) {
+function positiveInteger(value: unknown, fallback: unknown, label: string) {
   const parsed = Number(value === undefined ? fallback : value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
   return parsed;
 }
 
-function validateReplicaCount(value) {
+function validateReplicaCount(value: unknown) {
   if (typeof value === 'string' && !/^(?:1|2|4)$/u.test(value)) {
     throw new Error('ADSP P2 W3 expected replicas must be one of 1, 2, or 4');
   }
@@ -46,14 +54,14 @@ function validateReplicaCount(value) {
   return parsed;
 }
 
-function validateNamespace(value) {
+function validateNamespace(value: unknown) {
   if (typeof value !== 'string' || value.length === 0 || value.trim() !== value || /[\r\n\0]/u.test(value)) {
     throw new Error('ADSP P2 W3 Moleculer namespace must be a non-empty, whitespace-free string');
   }
   return value;
 }
 
-function createW3RunnerBroker(transporterUrl, runId, namespace) {
+function createW3RunnerBroker(transporterUrl: string, runId: unknown, namespace: unknown): W3Broker {
   const normalizedNamespace = validateNamespace(namespace);
   return new ServiceBroker({
     namespace: normalizedNamespace,
@@ -67,19 +75,24 @@ function createW3RunnerBroker(transporterUrl, runId, namespace) {
   });
 }
 
-function endpointCount(broker, actionName = ROOT_ACTION) {
+function endpointCount(broker: EndpointSource, actionName = ROOT_ACTION) {
   return broker.registry.getActionEndpoints(actionName)?.count?.() ?? 0;
 }
 
 async function waitForExactRootEndpoints(
-  broker,
-  expectedReplicas,
-  timeoutMs,
+  broker: EndpointSource,
+  expectedReplicas: unknown,
+  timeoutMs: unknown,
   {
     stabilityMs = DEFAULT_ENDPOINT_STABILITY_MS,
     pollMs = DEFAULT_ENDPOINT_POLL_MS,
     now = () => Date.now(),
     sleepFn = sleep
+  }: {
+    stabilityMs?: unknown;
+    pollMs?: unknown;
+    now?: () => number;
+    sleepFn?: (ms: number) => Promise<unknown>;
   } = {}
 ) {
   const expected = validateReplicaCount(expectedReplicas);
@@ -91,7 +104,7 @@ async function waitForExactRootEndpoints(
   }
 
   const deadline = now() + timeout;
-  let stableSince = null;
+  let stableSince: number | null = null;
   let observed = endpointCount(broker);
   while (now() < deadline) {
     observed = endpointCount(broker);
@@ -113,9 +126,14 @@ async function waitForExactRootEndpoints(
   );
 }
 
-function writeCorrelationEvidence(filePath, evidence) {
+function writeCorrelationEvidence(filePath: unknown, evidence: CorrelationEvidence) {
   if (!filePath) return;
-  if (typeof filePath !== 'string' || filePath.trim() !== filePath || filePath.length === 0 || /[\r\n\0]/u.test(filePath)) {
+  if (
+    typeof filePath !== 'string' ||
+    filePath.trim() !== filePath ||
+    filePath.length === 0 ||
+    /[\r\n\0]/u.test(filePath)
+  ) {
     throw new Error('ADSP P2 W3 correlation output path must be an exact non-empty path');
   }
   const record = {
@@ -150,12 +168,22 @@ async function runW3RemoteOriginFixture({
     'evidence timeout'
   ),
   runId = process.env.ADSP_P2_W3_RUN_ID || `${Date.now()}`
+}: {
+  remoteActorUri: unknown;
+  namespace?: unknown;
+  expectedReplicas?: unknown;
+  correlationOutput?: unknown;
+  baseUrl?: string;
+  transporterUrl?: string;
+  readyTimeoutMs?: number;
+  evidenceTimeoutMs?: number;
+  runId?: string;
 }) {
   const normalizedRemoteActorUri = validateRemoteActorUri(remoteActorUri);
   const normalizedNamespace = validateNamespace(namespace);
   const normalizedExpectedReplicas = validateReplicaCount(expectedReplicas);
   const broker = createW3RunnerBroker(transporterUrl, runId, normalizedNamespace);
-  const senderWebIdRef = { value: null };
+  const senderWebIdRef: { value: string | null } = { value: null };
   const marker = `ADSP P2 W3 remote-origin ${normalizeRunId(runId)} ${crypto.randomBytes(12).toString('hex')}`;
   const latch = createEvidenceLatch(broker, { senderWebIdRef, marker, timeoutMs: evidenceTimeoutMs });
 
@@ -164,7 +192,7 @@ async function runW3RemoteOriginFixture({
     await broker.waitForServices(['auth', 'activitypub.outbox', 'activitypub.actor'], readyTimeoutMs);
     await waitForExactRootEndpoints(broker, normalizedExpectedReplicas, readyTimeoutMs);
     const password = process.env.ADSP_P2_W3_SIGNUP_PASSWORD || `${crypto.randomBytes(24).toString('base64url')}A1!`;
-    const sender = await signupWithCandidateRetries({
+    const sender: { username: string; webId: string; outbox: string } = await signupWithCandidateRetries({
       baseUrl,
       password,
       runId,
@@ -221,14 +249,14 @@ async function runW3RemoteOriginFixture({
 
 async function main(argv = process.argv.slice(2)) {
   if (argv.length !== 1) {
-    throw new Error('Usage: node scripts/adsp-p2-w3-remote-origin-fixture.js <remoteActorUri>');
+    throw new Error('Usage: node scripts/adsp-p2-w3-remote-origin-fixture.ts <remoteActorUri>');
   }
   const result = await runW3RemoteOriginFixture({ remoteActorUri: argv[0] });
   process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
 }
 
 if (require.main === module) {
-  main().catch(error => {
+  main().catch((error: Error) => {
     console.error(`[ADSP-P2-W3] ${error.stack || error.message || String(error)}`);
     process.exit(1);
   });

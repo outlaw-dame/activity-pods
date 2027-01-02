@@ -8,7 +8,7 @@ const {
   markerValues,
   missingMarkers,
   waitForWarmRestartReady
-} = require('../scripts/apdm-phase8-warm-restart-ready');
+} = require('../scripts/apdm-phase8-warm-restart-ready.ts');
 
 function createBroker({
   rowsByCall = [],

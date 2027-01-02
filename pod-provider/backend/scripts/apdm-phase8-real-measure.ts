@@ -1,11 +1,43 @@
 'use strict';
 
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
-const fetch = require('node-fetch');
+const crypto: typeof import('crypto') = require('crypto');
+const fs: typeof import('fs') = require('fs');
+const path: typeof import('path') = require('path');
+const fetch: typeof import('node-fetch').default = require('node-fetch');
 const { ServiceBroker } = require('moleculer');
 
+type Broker = import('moleculer').ServiceBroker;
+
+/** A benchmark actor as the manifest stores it, with the collections its bootstrap resolved. */
+interface Actor {
+  username: string;
+  webId: string;
+  [collection: string]: string;
+}
+/** The provisioning manifest written by `provision` and read by `measure`. */
+interface Manifest {
+  version?: number;
+  phase?: string;
+  createdAt?: string;
+  runId: string;
+  sender: Actor;
+  recipients: Actor[];
+}
+/** An HTTP failure, marked ambiguous when the request may still have been applied. */
+interface RequestError extends Error {
+  status?: number;
+  body?: { type?: string; [key: string]: unknown };
+  ambiguous?: boolean;
+}
+/** One instrumentation record the backend appends to the measurement output. */
+interface MeasurementRecord {
+  phase?: string;
+  requestId?: string;
+  recipientCount?: unknown;
+  errors?: unknown;
+  [key: string]: unknown;
+}
+type SignupFn = (baseUrl: string, username: string, password: string) => Promise<Actor>;
 const REQUIRED_RECIPIENT_COUNTS = [1, 10, 100, 200, 1000];
 // Exploratory fan-out profiling may also measure 400 (the largest fixture that fits a standard
 // GitHub runner's Fuseki memory); Phase 8 evidence summaries still require exactly the set above.
@@ -23,17 +55,17 @@ const DEFAULT_SAMPLES = 3;
 const DEFAULT_WARMUPS = 1;
 const DEFAULT_USERNAME_CANDIDATE_ATTEMPTS = 12;
 
-function sleep(ms) {
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function positiveInteger(value, fallback, label) {
+function positiveInteger(value: unknown, fallback: unknown, label: string) {
   const parsed = Number(value === undefined ? fallback : value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
   return parsed;
 }
 
-function normalizeRunId(value) {
+function normalizeRunId(value: unknown) {
   const cleaned = String(value || `${Date.now()}`)
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
@@ -41,7 +73,17 @@ function normalizeRunId(value) {
   return `p8${cleaned || 'local'}`;
 }
 
-function createBenchmarkUsername({ runId, role, index = 0, attempt = 0 }) {
+function createBenchmarkUsername({
+  runId,
+  role,
+  index = 0,
+  attempt = 0
+}: {
+  runId: unknown;
+  role: string;
+  index?: number;
+  attempt?: number;
+}) {
   const roleToken = role === 'sender' ? 's' : 'r';
   const seed = `${normalizeRunId(runId)}:${roleToken}:${index}:${attempt}`;
   const digest = crypto.createHash('sha256').update(seed).digest('hex');
@@ -49,22 +91,22 @@ function createBenchmarkUsername({ runId, role, index = 0, attempt = 0 }) {
   return `p8m${roleToken}${numeric}`;
 }
 
-function createMeasurementRequestId(manifest, label) {
+function createMeasurementRequestId(manifest: { runId?: unknown } | null | undefined, label: string) {
   const runId = normalizeRunId(manifest?.runId);
   const nonce = crypto.randomBytes(8).toString('hex');
   return `apdm-p8-${runId}-${label}-${nonce}`;
 }
 
-function isUsernameNotAllowed(error) {
+function isUsernameNotAllowed(error: RequestError | null | undefined) {
   return Boolean(
     error &&
-    Number(error.status) === 422 &&
-    (error.body?.type === 'USERNAME_NOT_ALLOWED' ||
-      /USERNAME_NOT_ALLOWED|username is not available/iu.test(error.message || ''))
+      Number(error.status) === 422 &&
+      (error.body?.type === 'USERNAME_NOT_ALLOWED' ||
+        /USERNAME_NOT_ALLOWED|username is not available/iu.test(error.message || ''))
   );
 }
 
-function readJsonLines(file) {
+function readJsonLines(file: string): MeasurementRecord[] {
   if (!fs.existsSync(file)) return [];
   return fs
     .readFileSync(file, 'utf8')
@@ -74,7 +116,11 @@ function readJsonLines(file) {
     .map(line => JSON.parse(line));
 }
 
-async function boundedMap(items, concurrency, worker) {
+async function boundedMap<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
   const results = new Array(items.length);
   let cursor = 0;
 
@@ -83,7 +129,7 @@ async function boundedMap(items, concurrency, worker) {
       const index = cursor;
       cursor += 1;
       if (index >= items.length) return;
-      results[index] = await worker(items[index], index);
+      results[index] = await worker(items[index]!, index);
     }
   }
 
@@ -92,19 +138,23 @@ async function boundedMap(items, concurrency, worker) {
   return results;
 }
 
-function chunk(items, size) {
-  const chunks = [];
+function chunk<T>(items: T[], size: number) {
+  const chunks: T[][] = [];
   for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
   return chunks;
 }
 
-async function requestJsonOnce(url, options, { timeoutMs = DEFAULT_READY_TIMEOUT_MS } = {}) {
+async function requestJsonOnce(
+  url: string,
+  options: import('node-fetch').RequestInit,
+  { timeoutMs = DEFAULT_READY_TIMEOUT_MS }: { timeoutMs?: number } = {}
+) {
   let response;
   try {
     response = await fetch(url, { ...options, timeout: timeoutMs });
   } catch (error) {
-    const ambiguous = new Error(
-      `Non-replayable request failed with an ambiguous result: ${error.message || String(error)}`
+    const ambiguous: RequestError = new Error(
+      `Non-replayable request failed with an ambiguous result: ${(error as Error).message || String(error)}`
     );
     ambiguous.cause = error;
     ambiguous.ambiguous = true;
@@ -112,7 +162,7 @@ async function requestJsonOnce(url, options, { timeoutMs = DEFAULT_READY_TIMEOUT
   }
 
   const text = await response.text();
-  let body;
+  let body: { webId?: string; type?: string; [key: string]: unknown };
   try {
     body = JSON.parse(text);
   } catch (_error) {
@@ -120,7 +170,7 @@ async function requestJsonOnce(url, options, { timeoutMs = DEFAULT_READY_TIMEOUT
   }
 
   if (!response.ok) {
-    const error = new Error(`HTTP ${response.status}: ${JSON.stringify(body)}`);
+    const error: RequestError = new Error(`HTTP ${response.status}: ${JSON.stringify(body)}`);
     error.status = response.status;
     error.body = body;
     if (response.status >= 500 || response.status === 408 || response.status === 429) error.ambiguous = true;
@@ -130,7 +180,7 @@ async function requestJsonOnce(url, options, { timeoutMs = DEFAULT_READY_TIMEOUT
   return body;
 }
 
-async function signup(baseUrl, username, password) {
+async function signup(baseUrl: string, username: string, password: string): Promise<Actor> {
   const signupTimeoutMs = positiveInteger(
     process.env.APDM_P8_SIGNUP_TIMEOUT_MS,
     DEFAULT_SIGNUP_TIMEOUT_MS,
@@ -158,15 +208,23 @@ async function signupWithCandidateRetries({
   index = 0,
   maxAttempts = DEFAULT_USERNAME_CANDIDATE_ATTEMPTS,
   signupFn = signup
+}: {
+  baseUrl: string;
+  password: string;
+  runId: unknown;
+  role: string;
+  index?: number;
+  maxAttempts?: number;
+  signupFn?: SignupFn;
 }) {
-  let lastModerationError;
+  let lastModerationError: RequestError | undefined;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const username = createBenchmarkUsername({ runId, role, index, attempt });
     try {
       return await signupFn(baseUrl, username, password);
     } catch (error) {
-      if (!isUsernameNotAllowed(error)) throw error;
-      lastModerationError = error;
+      if (!isUsernameNotAllowed(error as RequestError)) throw error;
+      lastModerationError = error as RequestError;
       process.stderr.write(
         `[APDM-P8] benchmark username candidate rejected by normal moderation; regenerating role=${role} index=${index} attempt=${attempt + 1}/${maxAttempts}\n`
       );
@@ -180,7 +238,7 @@ async function signupWithCandidateRetries({
   );
 }
 
-function createRemoteBroker(transporterUrl) {
+function createRemoteBroker(transporterUrl: string): Broker {
   return new ServiceBroker({
     nodeID: `apdm-p8-runner-${process.pid}-${Date.now()}`,
     logger: false,
@@ -190,26 +248,26 @@ function createRemoteBroker(transporterUrl) {
   });
 }
 
-async function waitForCollection(broker, actor, predicate, timeoutMs) {
+async function waitForCollection(broker: Broker, actor: Actor, predicate: string, timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
-  let lastError;
+  let lastError: Error | undefined;
   while (Date.now() < deadline) {
     try {
-      const collectionUri = await broker.call(
+      const collectionUri = await broker.call<string | undefined, Record<string, unknown>>(
         'activitypub.actor.getCollectionUri',
         { actorUri: actor.webId, predicate, webId: 'system' },
         { meta: { dataset: actor.username } }
       );
       if (collectionUri) return collectionUri;
     } catch (error) {
-      lastError = error;
+      lastError = error as Error;
     }
     await sleep(250);
   }
   throw new Error(`Timed out waiting for ${predicate} of ${actor.webId}${lastError ? `: ${lastError.message}` : ''}`);
 }
 
-async function awaitActorBootstrap(broker, actor, predicate, readyTimeoutMs) {
+async function awaitActorBootstrap(broker: Broker, actor: Actor, predicate: string, readyTimeoutMs: number) {
   await broker.call(
     'auth.awaitBootstrapComplete',
     { webId: actor.webId },
@@ -219,7 +277,7 @@ async function awaitActorBootstrap(broker, actor, predicate, readyTimeoutMs) {
   return actor;
 }
 
-function readExistingManifest(manifestPath) {
+function readExistingManifest(manifestPath: string): Manifest | null {
   if (!fs.existsSync(manifestPath)) return null;
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   if (!manifest || typeof manifest.runId !== 'string' || !manifest.sender || !Array.isArray(manifest.recipients)) {
@@ -239,7 +297,18 @@ async function provisionActors({
   readyTimeoutMs,
   runId,
   append = false
-}) {
+}: {
+  manifestPath: string;
+  recipientCount: number;
+  baseUrl: string;
+  transporterUrl: string;
+  concurrency: number;
+  batchSize: number;
+  bootstrapConcurrency: number;
+  readyTimeoutMs: number;
+  runId: unknown;
+  append?: boolean;
+}): Promise<Manifest> {
   // append: grow an existing manifest to recipientCount instead of starting over, keeping its run ID,
   // sender and recipients (used to measure Fuseki memory at several Pod counts in one run).
   const existing = append ? readExistingManifest(manifestPath) : null;
@@ -297,7 +366,7 @@ async function provisionActors({
   }
 }
 
-async function waitForRecordCount(outputPath, expectedCount, timeoutMs) {
+async function waitForRecordCount(outputPath: string, expectedCount: number, timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const records = readJsonLines(outputPath);
@@ -307,7 +376,7 @@ async function waitForRecordCount(outputPath, expectedCount, timeoutMs) {
   throw new Error(`Timed out waiting for ${expectedCount} measurement record(s) in ${outputPath}`);
 }
 
-async function waitForRecordByRequestId(outputPath, requestId, timeoutMs) {
+async function waitForRecordByRequestId(outputPath: string, requestId: string, timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const record = readJsonLines(outputPath).find(candidate => candidate?.requestId === requestId);
@@ -317,7 +386,11 @@ async function waitForRecordByRequestId(outputPath, requestId, timeoutMs) {
   throw new Error(`Timed out waiting for measurement requestId=${requestId} in ${outputPath}`);
 }
 
-function assertUsableRecord(record, recipientCount, expectedRequestId) {
+function assertUsableRecord(
+  record: MeasurementRecord | null | undefined,
+  recipientCount: number,
+  expectedRequestId?: string
+) {
   if (!record || record.phase !== 'APDM-P8-A') throw new Error('Missing APDM-P8-A measurement record');
   if (expectedRequestId && record.requestId !== expectedRequestId) {
     throw new Error(`Measurement record requestId=${record.requestId} does not match ${expectedRequestId}`);
@@ -342,9 +415,9 @@ function addressingMode() {
   return mode;
 }
 
-async function syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs) {
+async function syncSenderFollowers(broker: Broker, manifest: Manifest, recipients: Actor[], readyTimeoutMs: number) {
   const followersUri = await waitForCollection(broker, manifest.sender, 'followers', readyTimeoutMs);
-  const rows = await broker.call(
+  const rows = await broker.call<{ item?: { value?: string } }[] | null, Record<string, unknown>>(
     'triplestore.query',
     {
       query: `SELECT ?item WHERE { <${followersUri}> <https://www.w3.org/ns/activitystreams#items> ?item }`,
@@ -354,7 +427,7 @@ async function syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs)
     },
     { timeout: readyTimeoutMs }
   );
-  const current = new Set((rows || []).map(row => row.item && row.item.value).filter(Boolean));
+  const current = new Set((rows || []).map(row => row.item && row.item.value).filter(Boolean) as string[]);
   const wanted = new Set(recipients.map(recipient => recipient.webId));
   let added = 0;
   let removed = 0;
@@ -382,12 +455,18 @@ async function syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs)
   return followersUri;
 }
 
-async function postMeasuredActivity(broker, manifest, recipients, label, followersUri) {
+async function postMeasuredActivity(
+  broker: Broker,
+  manifest: Manifest,
+  recipients: Actor[],
+  label: string,
+  followersUri?: string
+) {
   const requestId = createMeasurementRequestId(manifest, label);
   const addressing = followersUri
     ? { to: [AS_PUBLIC], cc: [followersUri] }
     : { to: recipients.map(recipient => recipient.webId) };
-  const result = await broker.call(
+  const result = await broker.call<{ id?: string } | null, Record<string, unknown>>(
     'activitypub.outbox.post',
     {
       collectionUri: manifest.sender.outbox,
@@ -420,6 +499,15 @@ async function measure({
   transporterUrl,
   readyTimeoutMs,
   sampleTimeoutMs
+}: {
+  manifestPath: string;
+  recipientCount: number;
+  samples: number;
+  warmups: number;
+  outputPath: string;
+  transporterUrl: string;
+  readyTimeoutMs: number;
+  sampleTimeoutMs: number;
 }) {
   if (!MEASURABLE_RECIPIENT_COUNTS.includes(recipientCount)) {
     throw new Error(`recipientCount must be one of ${MEASURABLE_RECIPIENT_COUNTS.join(', ')}`);
@@ -434,7 +522,7 @@ async function measure({
     );
   }
 
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const manifest: Manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   if (!manifest.sender || !Array.isArray(manifest.recipients) || manifest.recipients.length < recipientCount) {
     throw new Error(`Actor manifest does not contain ${recipientCount} recipients`);
   }
@@ -464,7 +552,7 @@ async function measure({
 
     fs.rmSync(outputPath, { force: true });
 
-    const expectedRequestIds = [];
+    const expectedRequestIds: string[] = [];
     for (let index = 0; index < samples; index += 1) {
       const { requestId } = await postMeasuredActivity(
         broker,
@@ -566,12 +654,12 @@ async function main(argv = process.argv.slice(2)) {
   }
 
   throw new Error(
-    'Usage: node scripts/apdm-phase8-real-measure.js provision <manifest> [maxRecipients] | measure <manifest> <recipientCount>'
+    'Usage: node scripts/apdm-phase8-real-measure.ts provision <manifest> [maxRecipients] | measure <manifest> <recipientCount>'
   );
 }
 
 if (require.main === module) {
-  main().catch(error => {
+  main().catch((error: Error) => {
     console.error(`[APDM-P8] ${error.stack || error.message || String(error)}`);
     process.exit(1);
   });

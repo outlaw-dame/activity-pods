@@ -12,7 +12,7 @@ SemApps 1.3.6 checks reads in Node (`WebAclMiddleware`) but leaves the write che
 - anyone who could read a resource could replace it with PUT or delete it;
 - anyone could POST new resources into any container.
 
-`backend/scripts/proof-ldp-write-permissions.js` shows it with the real SemApps services and the production Fuseki image
+`backend/scripts/proof-ldp-write-permissions.ts` shows it with the real SemApps services and the production Fuseki image
 (a Pod dataset created like production): with the middleware off, an anonymous PATCH, another user's PUT, PATCH, POST and
 DELETE all go through. The HTTP layer adds no check of its own: `ldp.api.*` passes the authenticated WebID (or `anon`)
 straight to those actions (read in code). Upstream SemApps fixed the same gap on its next line by checking permissions in
@@ -51,6 +51,6 @@ to Oxigraph, which has no permission layer at all.
 
 - `backend/tests/ldp-write-permissions.test.ts`: modes, owner rule (a WebID that only shares a prefix is not the owner),
   applications, PATCH body parsing, off switch.
-- `backend/scripts/proof-ldp-write-permissions.js` (`yarn proof:ldp-write-permissions`, run by the Backend workflow
+- `backend/scripts/proof-ldp-write-permissions.ts` (`yarn proof:ldp-write-permissions`, run by the Backend workflow
   against `semapps/jena-fuseki-webacl`): the control run must show the gap, the protected run must refuse every attack
   while the owner and an application with Append keep working.

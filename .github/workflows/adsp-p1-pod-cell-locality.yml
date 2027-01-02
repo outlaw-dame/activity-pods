@@ -8,8 +8,8 @@ on:
       - 'pod-provider/backend/middlewares/adsp-action-locality.mts'
       - 'pod-provider/backend/p1-fixtures/services/locality-probe.service.js'
       - 'pod-provider/backend/scripts/proof-adsp-p1-prefer-local.ts'
-      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.js'
+      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.ts'
+      - 'pod-provider/backend/scripts/apdm-phase8-warm-restart-ready.ts'
       - 'pod-provider/backend/tests/moleculer-fabric.test.ts'
       - 'pod-provider/docker-compose-test.yml'
       - 'pod-provider/docker-compose-phase8.yml'
@@ -138,9 +138,9 @@ jobs:
             exit 1
           fi
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml exec -T backend \
-            node scripts/apdm-phase8-warm-restart-ready.js
+            node scripts/apdm-phase8-warm-restart-ready.ts
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml exec -T backend \
-            node scripts/apdm-phase8-real-measure.js provision \
+            node scripts/apdm-phase8-real-measure.ts provision \
               /app/backend/measurements/adsp-p1/actors.json 10
 
       - name: Recreate clean measured Pod cell
@@ -162,9 +162,9 @@ jobs:
             exit 1
           fi
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml exec -T backend \
-            node scripts/apdm-phase8-warm-restart-ready.js
+            node scripts/apdm-phase8-warm-restart-ready.ts
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p1-locality.yml exec -T backend \
-            node scripts/apdm-phase8-real-measure.js measure \
+            node scripts/apdm-phase8-real-measure.ts measure \
               /app/backend/measurements/adsp-p1/actors.json 10 \
               2>&1 | tee measurements/adsp-p1/tier1-locality-measure.log
           test -s measurements/apdm-p8-10.jsonl

@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 const { ServiceBroker } = require('moleculer');
-const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure');
+const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure.ts');
 // validateDeliveryPlanV1 checks every field of the plan, so a plan it accepts is a DeliveryPlanV1.
 const {
   validateDeliveryPlanV1

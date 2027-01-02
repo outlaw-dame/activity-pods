@@ -136,7 +136,7 @@ jobs:
           monitor_pid=$!
           trap 'kill ${monitor_pid} 2>/dev/null || true' EXIT
           APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
-            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1
+            node scripts/apdm-phase8-real-measure.ts provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1
           ${COMPOSE} stop backend fuseki_test redis
           sudo cp -a data/fuseki_test snapshot/fuseki_test
           sudo cp -a data/redis_test snapshot/redis_test
@@ -205,7 +205,7 @@ jobs:
               ready=false
               for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && { ready=true; break; }; sleep 1; done
               [[ "${ready}" == true ]] || { echo "Backend not reachable for ${variant} N=${count}" >&2; exit 1; }
-              ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+              ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.ts
               if [[ "${first_count}" == true ]]; then
                 # Data-equivalence check: record the snapshot's IRIs before anything is posted.
                 ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.ts iris \
@@ -213,7 +213,7 @@ jobs:
                 first_count=false
               fi
               ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
-                node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
+                node scripts/apdm-phase8-real-measure.ts measure /app/backend/measurements/apdm-p8-actors.json "${count}"
               cp "measurements/apdm-p8-${count}.jsonl" "results/${variant}/"
               # Show whether the indexed action cache paused for a node it took for a legacy writer.
               echo "=== CACHE STATE ${variant} N=${count} ==="
@@ -276,9 +276,9 @@ jobs:
             rm -f "measurements/apdm-p8-${max}.jsonl"
             ${COMPOSE} up -d --force-recreate --no-deps backend
             for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
-            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.ts
             ${COMPOSE} exec -T -e NODE_OPTIONS= -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
-              node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${max}"
+              node scripts/apdm-phase8-real-measure.ts measure /app/backend/measurements/apdm-p8-actors.json "${max}"
             echo "=== CPU P8 ${variant} N=${max} (profiler off, cpu-prof on) ==="
             cat "measurements/apdm-p8-${max}.jsonl" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{for(const l of d.trim().split("\n")){const r=JSON.parse(l);console.log(JSON.stringify({elapsedMs:r.elapsedMs,cpuMs:r.cpuUserMs+r.cpuSystemMs,actions:r.actionCount,fuseki:r.fuseki.requestCount}))}})'
             ${COMPOSE} stop -t 90 backend
@@ -489,7 +489,7 @@ jobs:
             wait_backend
             start_sampler "provision-to-${n}" 60
             APDM_P8_PROVISION_APPEND=true APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T -e APDM_P8_PROVISION_APPEND=true backend \
-              node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${n}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
+              node scripts/apdm-phase8-real-measure.ts provision /app/backend/measurements/apdm-p8-actors.json "${n}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
             stop_sampler
             ${PROBE} snapshot "${n}-after-provision"
             pod_sizes
@@ -507,10 +507,10 @@ jobs:
 
             APDM_P8_ENABLED=true APDM_P8_COUNT="${n}" APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --force-recreate --no-deps backend
             wait_backend
-            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.ts
             start_sampler "${n}-fanout" 5
             ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
-              node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${n}" 2>&1 | tail -2
+              node scripts/apdm-phase8-real-measure.ts measure /app/backend/measurements/apdm-p8-actors.json "${n}" 2>&1 | tail -2
             sleep 20
             stop_sampler
             ${PROBE} snapshot "${n}-after-fanout"
@@ -748,7 +748,7 @@ jobs:
           APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
           for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
           APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
-            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
+            node scripts/apdm-phase8-real-measure.ts provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
           ${COMPOSE} stop backend fuseki_test redis
           sudo cp -a data/fuseki_test snapshot/fuseki_test
           sudo cp -a data/redis_test snapshot/redis_test
@@ -777,7 +777,7 @@ jobs:
             for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
             ${COMPOSE} up -d --force-recreate --no-deps backend
             for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
-            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.ts
             ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.ts iris \
               /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
             for count in ${COUNTS}; do

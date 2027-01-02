@@ -8,7 +8,7 @@ const {
   parseJsonLines,
   percentile,
   summarize
-} = require('../scripts/apdm-phase8-summarize');
+} = require('../scripts/apdm-phase8-summarize.ts');
 
 describe('APDM Phase 8 measurement summarizer', () => {
   test('uses the required recipient sizes and canonical sample floor', () => {

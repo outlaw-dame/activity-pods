@@ -60,14 +60,14 @@ jobs:
                       pod-provider/backend/services/utils/collective-*.js \
                       pod-provider/backend/tests/collective-*.test.ts \
                       pod-provider/backend/tests/oauth-dpop-bound-resource.test.js \
-                      pod-provider/backend/scripts/proof-provider-pds-oauth.js \
-                      pod-provider/backend/scripts/proof-collective-fuseki.js \
-                      pod-provider/backend/scripts/proof-collective-consent-fence.js \
-                      pod-provider/backend/scripts/proof-collective-sai-persistence.js \
-                      pod-provider/backend/scripts/proof-collective-provider-http-server.js \
-                      pod-provider/backend/scripts/proof-collective-provider-http.js \
-                      pod-provider/backend/scripts/proof-collective-provider-oidc.js \
-                      pod-provider/backend/scripts/recover-collective-consent-offline.js; do
+                      pod-provider/backend/scripts/proof-provider-pds-oauth.ts \
+                      pod-provider/backend/scripts/proof-collective-fuseki.ts \
+                      pod-provider/backend/scripts/proof-collective-consent-fence.ts \
+                      pod-provider/backend/scripts/proof-collective-sai-persistence.ts \
+                      pod-provider/backend/scripts/proof-collective-provider-http-server.ts \
+                      pod-provider/backend/scripts/proof-collective-provider-http.ts \
+                      pod-provider/backend/scripts/proof-collective-provider-oidc.ts \
+                      pod-provider/backend/scripts/recover-collective-consent-offline.ts; do
             [ -f "$file" ] || continue
             case "$file" in
               *.ts)
@@ -210,9 +210,9 @@ jobs:
             [ -n "$ready" ] || { echo "store on port $port never came up"; exit 1; }
           done
           echo '--- Oxigraph'
-          STORE_URL=http://127.0.0.1:3044/ STORE_PASSWORD=ldp-write-proof-local-only node scripts/proof-ldp-write-permissions.js
+          STORE_URL=http://127.0.0.1:3044/ STORE_PASSWORD=ldp-write-proof-local-only node scripts/proof-ldp-write-permissions.ts
           echo '--- Fuseki'
-          STORE_URL=http://127.0.0.1:3045/ STORE_PASSWORD=ldp-write-proof-local-only node scripts/proof-ldp-write-permissions.js
+          STORE_URL=http://127.0.0.1:3045/ STORE_PASSWORD=ldp-write-proof-local-only node scripts/proof-ldp-write-permissions.ts
 
       - name: Remove LDP write proof containers
         if: always()
@@ -287,7 +287,7 @@ jobs:
           # Required nonsecret SemApps config; never source the tracked runtime .env.
           SEMAPPS_AVAILABLE_LOCALES: en
           SEMAPPS_AUTH_RESERVED_USER_NAMES: admin,root
-        run: node scripts/proof-provider-pds-oauth.js
+        run: node scripts/proof-provider-pds-oauth.ts
 
       - name: Qualify actual Bull delayed job recovery and exponential retry on Valkey
         run: |

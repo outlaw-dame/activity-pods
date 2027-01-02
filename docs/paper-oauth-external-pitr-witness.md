@@ -113,7 +113,7 @@ is also required so an ancient backup cannot bypass deleted tombstones.
 
 ## Verified in disposable CI vs outstanding production acceptance
 
-`pod-provider/backend/scripts/proof-oauth-external-witness.mjs` and
+`pod-provider/backend/scripts/proof-oauth-external-witness.mts` and
 `.github/workflows/paper-oauth-external-restore-witness.yml` exercise
 two **physically separate PG18 containers** and Redis 8.2, distinct
 privileged-role logins, PG row rollback of canonical OAuth, native
@@ -495,7 +495,7 @@ it cannot read raw rows, seal, settle or revoke.
    **incapable** of invoking generic `aborted` settlement.
 
 The disposable proof
-`proof-oauth-worm-signed-intents.mjs` uses two actual independent PG18
+`proof-oauth-worm-signed-intents.mts` uses two actual independent PG18
 clusters, restricted role logins, and an in-process write-once Map.
 The existing two-PG18+Redis8.2 witness proof also applies **v5**
 and routes the *real signed reference-MST writer* through a separate
@@ -697,7 +697,7 @@ and `release=CLOSED` remains mandatory.
 
 ## Two-PG18 / Redis high-water proof via actual S3 API verifier — NONACTIVATED
 
-The disposable `proof-oauth-external-witness.mjs` previously used
+The disposable `proof-oauth-external-witness.mts` previously used
 an ad hoc in-memory sort for the `readImmutableHeadReceipt` callback.
 It now invokes the actual `createS3ComplianceReceiptArchive`
 `readLatestEpoch` code against a **test-only in-memory S3 command

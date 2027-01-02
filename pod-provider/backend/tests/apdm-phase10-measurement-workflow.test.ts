@@ -68,7 +68,7 @@ describe('APDM Phase 10 real measurement workflow contract', () => {
     const armBlock = source.slice(runArm, off);
     expect(armBlock).toContain('reset_arm_storage');
     expect(armBlock).toContain('up -d fuseki_test redis mailcatcher');
-    expect(armBlock).toContain('apdm-phase8-real-measure.js provision');
+    expect(armBlock).toContain('apdm-phase8-real-measure.ts provision');
     expect(armBlock).toContain('1000');
     expect(armBlock).toContain('APDM_P10_DATASET_EXIST_MEMO_ENABLED=false');
   });
@@ -78,8 +78,8 @@ describe('APDM Phase 10 real measurement workflow contract', () => {
     expect(source).toContain('for count in 1 10 100 200 1000; do');
     expect(source).toContain("APDM_P8_SAMPLES: \"${{ github.event.inputs.samples || '3' }}\"");
     expect(source).toContain("APDM_P8_WARMUPS: \"${{ github.event.inputs.warmups || '1' }}\"");
-    expect(source).toContain('node scripts/apdm-phase8-warm-restart-ready.js');
-    expect(source).toContain('node scripts/apdm-phase8-real-measure.js measure');
+    expect(source).toContain('node scripts/apdm-phase8-warm-restart-ready.ts');
+    expect(source).toContain('node scripts/apdm-phase8-real-measure.ts measure');
   });
 
   test('records matched host and exact image provenance for both arms', () => {

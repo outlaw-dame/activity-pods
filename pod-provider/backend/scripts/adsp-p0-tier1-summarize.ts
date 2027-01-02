@@ -8,7 +8,7 @@ const {
   mean,
   parseJsonLines,
   percentile
-} = require('./apdm-phase8-summarize');
+} = require('./apdm-phase8-summarize.ts');
 
 const DEFAULT_MIN_SAMPLES = 5;
 

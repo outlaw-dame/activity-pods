@@ -225,7 +225,7 @@ jobs:
           test "$ready" = true
 
           docker compose $files exec -T backend \
-            node scripts/adsp-p2-provision.js \
+            node scripts/adsp-p2-provision.ts \
               /app/backend/measurements/adsp-p2-node-loss/actors.json 10
           test -s measurements/adsp-p2-node-loss/actors.json
           docker compose $files stop -t 30 backend

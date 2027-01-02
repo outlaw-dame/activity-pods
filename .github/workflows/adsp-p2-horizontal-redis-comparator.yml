@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/scripts/adsp-p2-horizontal-load.ts'
       - 'pod-provider/backend/scripts/adsp-p2-horizontal-resources.ts'
       - 'pod-provider/backend/scripts/adsp-p2-horizontal-summarize.ts'
-      - 'pod-provider/backend/scripts/adsp-p2-provision.js'
+      - 'pod-provider/backend/scripts/adsp-p2-provision.ts'
       - 'pod-provider/backend/tests/adsp-p2-horizontal-load.test.ts'
       - 'pod-provider/backend/tests/adsp-p2-horizontal-resources.test.ts'
       - 'pod-provider/backend/tests/adsp-p2-horizontal-summarize.test.ts'
@@ -180,7 +180,7 @@ jobs:
           test "$ready" = true
 
           docker compose $files exec -T backend \
-            node scripts/adsp-p2-provision.js \
+            node scripts/adsp-p2-provision.ts \
               /app/backend/measurements/adsp-p2/actors.json "$ADSP_P2_MAX_RECIPIENTS"
 
           docker compose $files stop -t 30 backend

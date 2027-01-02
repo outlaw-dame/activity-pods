@@ -180,8 +180,8 @@ history. BLOCKED stays terminal in this version.
 ## Evidence and references
 
 - Test: `pod-provider/backend/scripts/proof-oauth-generation-worm-journal.mts`
-- High-water test: `pod-provider/backend/scripts/proof-signed-generation-high-water.mjs`
-- Admission test: `pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mjs`
+- High-water test: `pod-provider/backend/scripts/proof-signed-generation-high-water.mts`
+- Admission test: `pod-provider/backend/scripts/proof-oauth-independent-pre-deny-admission.mts`
 - CI: `.github/workflows/paper-oauth-s3-compliance-archive.yml`
 - Existing denial signer: `pod-provider/independent-authority/immutable-denial-head-signer.mjs`
 - AWS Object Lock: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html

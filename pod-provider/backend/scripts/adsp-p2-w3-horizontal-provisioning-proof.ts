@@ -1,13 +1,13 @@
 'use strict';
 
 const crypto = require('crypto');
-const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure');
+const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure.ts');
 const {
   createW3RunnerBroker,
   validateNamespace,
   validateReplicaCount,
   waitForExactRootEndpoints
-} = require('./adsp-p2-w3-remote-origin-fixture');
+} = require('./adsp-p2-w3-remote-origin-fixture.ts');
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_TRANSPORTER_URL = 'redis://127.0.0.1:6379/12';

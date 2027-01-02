@@ -155,6 +155,26 @@ export const MailNotificationsService = {
           ...this.settings.data
         }
       });
+    },
+    // A plain mail to the people who run this server (internal-operator-alert-api). Its text is never read as HTML.
+    operatorAlert: {
+      visibility: 'public',
+      async handler(
+        this: MailNotificationsServiceThis,
+        ctx: MailNotificationsContext & { params: { to: string; title: string; lines: string[] } }
+      ) {
+        const { to, title, lines } = ctx.params;
+        return await this.queueMail(ctx, title, {
+          to,
+          data: {
+            title,
+            content: lines.join('\n\n'),
+            contentWithBr: lines.map(line => Handlebars.escapeExpression(line)).join('<br /><br />'),
+            actions: [],
+            ...this.settings.data
+          }
+        });
+      }
     }
   },
   activities: {

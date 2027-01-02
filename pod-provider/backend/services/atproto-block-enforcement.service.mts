@@ -863,47 +863,57 @@ export const AtprotoBlockEnforcementService = {
       }
       const generation = this.relationCacheGeneration;
 
-      let listed = false;
-      let listedKnown = false;
-      let settled = true;
-      let remote: Relationship | null = null;
-      let failure: unknown = null;
-      try {
-        listed = await this.settingsListsDid(ctx, ownerUri, did);
-        listedKnown = true;
-      } catch (error) {
-        failure = error;
-      }
-      if (!listed) {
-        // On a list the owner blocks: a fediverse list, or a Bluesky list blocked privately, has no record the
-        // sidecar could know of (services/blocked-list-members.service.mts).
+      // The owner's own Settings and lists are read while the sidecar answers: each is needed, neither needs the other.
+      const inPod = async () => {
+        let listed = false;
+        let listedKnown = false;
+        let settled = true;
+        let failure: unknown = null;
         try {
-          const lists = await ctx.call<{ blocked: string[]; settled: boolean }>('blocked-list-members.among', {
-            ownerUri,
-            ids: [did],
-            ...(fresh ? { fresh } : {})
-          });
-          listed = lists.blocked.length > 0;
-          settled = listed || lists.settled;
-          if (!settled) failure = new Error('A blocked list has not been read yet');
+          listed = await this.settingsListsDid(ctx, ownerUri, did);
+          listedKnown = true;
         } catch (error) {
-          settled = false;
           failure = error;
         }
-      }
-      try {
-        const answer = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/relationships', {
-          canonicalAccountId: ownerUri,
-          dids: [did]
-        });
-        remote = ((answer.relationships && (answer.relationships as Record<string, Relationship>)[did]) ||
-          none) as Relationship;
-      } catch (error) {
-        // An owner with no ATProto account has no ATProto blocks but their Settings entries.
-        if (error && (error as SidecarError).status === 404 && (error as SidecarError).code === 'AccountNotFound')
-          remote = none;
-        else failure = error;
-      }
+        if (!listed) {
+          // On a list the owner blocks: a fediverse list, or a Bluesky list blocked privately, has no record the
+          // sidecar could know of (services/blocked-list-members.service.mts).
+          try {
+            const lists = await ctx.call<{ blocked: string[]; settled: boolean }>('blocked-list-members.among', {
+              ownerUri,
+              ids: [did],
+              ...(fresh ? { fresh } : {})
+            });
+            listed = lists.blocked.length > 0;
+            settled = listed || lists.settled;
+            if (!settled) failure = new Error('A blocked list has not been read yet');
+          } catch (error) {
+            settled = false;
+            failure = error;
+          }
+        }
+        return { listed, listedKnown, settled, failure };
+      };
+      const atSidecar = async (): Promise<{ remote: Relationship | null; failure: unknown }> => {
+        try {
+          const answer = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/relationships', {
+            canonicalAccountId: ownerUri,
+            dids: [did]
+          });
+          const remote = ((answer.relationships && (answer.relationships as Record<string, Relationship>)[did]) ||
+            none) as Relationship;
+          return { remote, failure: null };
+        } catch (error) {
+          // An owner with no ATProto account has no ATProto blocks but their Settings entries.
+          if (error && (error as SidecarError).status === 404 && (error as SidecarError).code === 'AccountNotFound')
+            return { remote: none, failure: null };
+          return { remote: null, failure: error };
+        }
+      };
+      const [pod, sidecar] = await Promise.all([inPod(), atSidecar()]);
+      const { listed, listedKnown, settled } = pod;
+      const { remote } = sidecar;
+      const failure = sidecar.failure ?? pod.failure;
       if (!remote && !listedKnown) throw failure;
 
       const value = {

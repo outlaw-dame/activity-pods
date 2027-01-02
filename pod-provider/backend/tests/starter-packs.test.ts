@@ -561,6 +561,8 @@ interface HarnessOptions {
   originals?: Record<string, string> | 'down';
   packNames?: Record<string, string>;
   appRights?: Record<string, string[]>;
+  relationshipsWait?: () => Promise<void>;
+  onOriginals?: () => void;
 }
 
 // An entry of the service's `activities` (ActivitiesHandlerMixin): how an activity is matched and handled.
@@ -621,7 +623,10 @@ function harness({
   originals = {},
   // How a pack must name an account, where that is not the person's own account.
   packNames = {},
-  appRights = {}
+  appRights = {},
+  // Holds the answer about ATProto blocks back; told when the sidecar is asked about bridged copies.
+  relationshipsWait,
+  onOriginals
 }: HarnessOptions = {}) {
   const membershipSent: { method?: string; auth?: string; body: any }[] = [];
   const remoteAsked: (string | null)[] = [];
@@ -674,6 +679,7 @@ function harness({
       }
       if (String(url).endsWith('/internal/starter-packs/originals')) {
         expect(init.headers.authorization).toBe('Bearer token');
+        onOriginals?.();
         if (originals === 'down') return { ok: false, status: 503, json: async () => ({}) };
         const { accounts } = JSON.parse(init.body) as { accounts: string[] };
         // The sidecar takes at most 50 at a time.
@@ -871,6 +877,7 @@ function harness({
       case 'atproto.block-enforcement.relationship':
         return relationshipOf(params.ownerUri, params.did, params.complete);
       case 'atproto.block-enforcement.relationships':
+        await relationshipsWait?.();
         return Object.fromEntries(
           params.dids.map((did: string) => [did, relationshipOf(params.ownerUri, did, params.complete)])
         );
@@ -2858,6 +2865,34 @@ describe("viewing a pack (here or elsewhere) with the viewer's blocks", () => {
     expect(await seen(BSKY2, { blocks: [[DAN, REMOTE]] })).toEqual([BOB]);
     // The sidecar not answering is not "no block".
     await expect(seen(REMOTE, { originals: 'down' })).rejects.toMatchObject({ code: 503 });
+  });
+
+  test('other accounts are looked up while blocks are checked, and nobody shows before both answered', async () => {
+    let asked = () => {};
+    const originalsAsked = new Promise<void>(resolve => {
+      asked = resolve;
+    });
+    let answer = () => {};
+    const answered = new Promise<void>(resolve => {
+      answer = resolve;
+    });
+    const h = harness({
+      atBlocks: [[DAN, BSKY2, 'blockedBy']],
+      remotePacks: { [AT_PACK]: atPack([BSKY2, BOB]) },
+      onOriginals: asked,
+      relationshipsWait: () => answered
+    });
+    let shown: string[] | null = null;
+    const opened = h.run('viewPack', DAN, { uri: AT_PACK }).then(({ data }: any) => {
+      shown = data.members.map((m: ViewMember) => m.id);
+    });
+    // Would wait for ever if the lookup only began after the block checks.
+    await originalsAsked;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(shown).toBeNull();
+    answer();
+    await opened;
+    expect(shown).toEqual([BOB]);
   });
 
   test('a curator the viewer blocks on Bluesky hides their pack', async () => {

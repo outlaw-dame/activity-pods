@@ -447,6 +447,7 @@ interface Methods {
   readRemotePack(uri: string): Promise<StarterPackView>;
   viewerHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
   directlyHidden(ctx: StarterPacksContext, viewerUri: string, ids: string[]): Promise<Set<string>>;
+  otherAccounts(ids: string[]): Promise<Map<string, string>>;
   packAddresses(
     ctx: StarterPacksContext,
     curatorUri: string,
@@ -1448,6 +1449,7 @@ export const StarterPacksService = {
           throw httpError('uri must be the address of a starter pack', 400, 'VALIDATION_ERROR', { field: 'uri' });
         }
         let view: StarterPackView;
+        const startedAt = Date.now();
         if (this.isLocal(uri)) {
           const pack = await this.readPack(ctx, uri);
           if (!pack || (!pack.discoverable && !sameIri(pack.curator, viewer))) {
@@ -1461,6 +1463,7 @@ export const StarterPacksService = {
           // A page elsewhere that names a pack here: that pack is seen at its own address, under its own rules.
           if (this.isLocal(view.uri)) throw httpError('Not found', 404, 'NOT_FOUND');
         }
+        const readAt = Date.now();
         const isCurator = sameIri(view.curator, viewer);
         const viewerDid = view.source === 'atproto' ? await this.localDidOf(ctx, viewer).catch((): null => null) : null;
         const isMember = view.members.some(member => sameIri(member.id, viewer) || member.id === viewerDid);
@@ -1468,6 +1471,13 @@ export const StarterPacksService = {
           ...(isCurator ? [] : [view.curator]),
           ...view.members.map(member => member.id)
         ]);
+        // Times and a count only: never which pack, who asked or who is hidden.
+        this.logger.info('[starter-packs] a pack was opened', {
+          source: view.source,
+          people: view.members.length,
+          readMs: readAt - startedAt,
+          checksMs: Date.now() - readAt
+        });
         if (hidden.has(view.curator)) throw httpError('Not found', 404, 'NOT_FOUND');
         view.members = view.members.filter(member => !hidden.has(member.id));
         return { data: { ...view, viewer: { isCurator, isMember } } };
@@ -2872,12 +2882,26 @@ export const StarterPacksService = {
      * the bridge itself cannot be asked, the address the pack uses still counts. Throws when a check cannot run.
      */
     async viewerHidden(this: Self, ctx: StarterPacksContext, viewerUri: string, ids: string[]) {
-      const hidden = await this.directlyHidden(ctx, viewerUri, ids);
       const { consentSidecarUrl, consentSidecarToken } = this.settings;
-      if (!consentSidecarUrl || !consentSidecarToken) return hidden;
-      const shown = [...new Set(ids)].filter(id => !hidden.has(id) && (isAtprotoMember(id) || !this.isLocal(id)));
+      if (!consentSidecarUrl || !consentSidecarToken) return this.directlyHidden(ctx, viewerUri, ids);
+      // Their other accounts are looked up while the addresses given are checked: both are needed, and both wait on
+      // other servers.
+      const [hidden, others] = await Promise.all([
+        this.directlyHidden(ctx, viewerUri, ids),
+        this.otherAccounts(ids)
+      ]);
+      const unsettled = [...others].filter(([id]) => !hidden.has(id));
+      if (unsettled.length === 0) return hidden;
+      const hiddenOthers = await this.directlyHidden(ctx, viewerUri, [...new Set(unsettled.map(([, other]) => other))]);
+      for (const [id, other] of unsettled) if (hiddenOthers.has(other)) hidden.add(id);
+      return hidden;
+    },
+
+    /** The account on the other network for each of these that has one. Throws when they cannot be looked up. */
+    async otherAccounts(this: Self, ids: string[]) {
+      const asked = [...new Set(ids)].filter(id => isAtprotoMember(id) || !this.isLocal(id));
       const batches: string[][] = [];
-      for (let i = 0; i < shown.length; i += ORIGINALS_BATCH) batches.push(shown.slice(i, i + ORIGINALS_BATCH));
+      for (let i = 0; i < asked.length; i += ORIGINALS_BATCH) batches.push(asked.slice(i, i + ORIGINALS_BATCH));
       const others = new Map<string, string>();
       try {
         for (const answer of await Promise.all(batches.map(batch => this.askOriginals(batch)))) {
@@ -2896,10 +2920,7 @@ export const StarterPacksService = {
         });
         throw httpError('Could not check this pack right now, try again later', 503, 'STARTER_PACK_BLOCK_CHECK');
       }
-      if (others.size === 0) return hidden;
-      const hiddenOthers = await this.directlyHidden(ctx, viewerUri, [...others.values()]);
-      for (const [id, other] of others) if (hiddenOthers.has(other)) hidden.add(id);
-      return hidden;
+      return others;
     },
 
     /**
@@ -2917,7 +2938,9 @@ export const StarterPacksService = {
       const checks: { id: string; actorUri: string }[] = others
         .filter(id => !isAtprotoMember(id))
         .map(id => ({ id, actorUri: id }));
-      try {
+      // One batch after another: each asks about ten accounts at a time, and a check the sidecar has no room for
+      // would count as no block.
+      const checkRelationships = async () => {
         for (let start = 0; start < dids.length; start += RELATIONSHIPS_BATCH) {
           const batch = dids.slice(start, start + RELATIONSHIPS_BATCH);
           const answers = (await ctx.call('atproto.block-enforcement.relationships', {
@@ -2932,9 +2955,10 @@ export const StarterPacksService = {
             if (answer.blocking === true || answer.blockedBy === true) hidden.add(did);
           }
         }
-        const unblocked = dids.filter(did => !hidden.has(did));
-        for (let start = 0; start < unblocked.length; start += VIEW_CHECK_CONCURRENCY) {
-          const batch = unblocked.slice(start, start + VIEW_CHECK_CONCURRENCY);
+      };
+      const findAccountsHere = async () => {
+        for (let start = 0; start < dids.length; start += VIEW_CHECK_CONCURRENCY) {
+          const batch = dids.slice(start, start + VIEW_CHECK_CONCURRENCY);
           const webIds = await Promise.all(
             batch.map(async did => {
               const binding = (await ctx.call('identitybindings.getByDid', { atprotoDid: did })) as {
@@ -2954,6 +2978,10 @@ export const StarterPacksService = {
             checks.push({ id: did, actorUri: webId });
           });
         }
+      };
+      try {
+        await Promise.all([checkRelationships(), findAccountsHere()]);
+        const unblocked = dids.filter(did => !hidden.has(did));
         const webDids = unblocked.filter(did => did.startsWith('did:web:'));
         if (webDids.length) {
           const serverDomains = await this.serverBlockedDomains();

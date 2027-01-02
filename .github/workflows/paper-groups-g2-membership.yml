@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'pod-provider/backend/utils/collective-membership-rdf.mts'
-      - 'pod-provider/backend/scripts/proof-collective-membership-fuseki.js'
+      - 'pod-provider/backend/scripts/proof-collective-membership-fuseki.ts'
       - '.github/workflows/paper-groups-g2-membership.yml'
   workflow_dispatch:
 
@@ -26,7 +26,7 @@ jobs:
       - name: Syntax-check membership templates and real Fuseki proof
         run: |
           node -e "require('./backend/utils/collective-membership-rdf.mts')"
-          node --check backend/scripts/proof-collective-membership-fuseki.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/scripts/proof-collective-membership-fuseki.ts && node --check /tmp/chk.cjs
       - name: Start disposable TDB2 settings dataset
         run: |
           set -euo pipefail
@@ -38,7 +38,7 @@ jobs:
           FUSEKI_URL: http://127.0.0.1:3040
           FUSEKI_USER: admin
           FUSEKI_PASSWORD: admin
-        run: node backend/scripts/proof-collective-membership-fuseki.js prepare
+        run: node backend/scripts/proof-collective-membership-fuseki.ts prepare
       - name: Restart real Fuseki with persistent dataset
         run: |
           docker compose -f docker-compose-test.yml restart fuseki_test
@@ -48,7 +48,7 @@ jobs:
           FUSEKI_URL: http://127.0.0.1:3040
           FUSEKI_USER: admin
           FUSEKI_PASSWORD: admin
-        run: node backend/scripts/proof-collective-membership-fuseki.js verify
+        run: node backend/scripts/proof-collective-membership-fuseki.ts verify
       - name: Diagnostics on failure
         if: failure()
         run: docker compose -f docker-compose-test.yml logs --no-color --tail=200 fuseki_test

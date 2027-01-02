@@ -8,7 +8,7 @@ const {
   meanActionCount,
   meanDatasetRegistryRequests,
   renderMarkdown
-} = require('../scripts/apdm-phase10-compare');
+} = require('../scripts/apdm-phase10-compare.ts');
 
 const COUNTS = [1, 10, 100, 200, 1000];
 

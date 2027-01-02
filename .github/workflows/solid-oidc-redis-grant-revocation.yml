@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/config/oidc-adapter.js'
       - 'pod-provider/backend/config/oidc-grant-index-policy.js'
       - 'pod-provider/backend/scripts/proof-oidc-grant-redis-live.js'
-      - 'pod-provider/backend/scripts/proof-oidc-grant-worker.js'
+      - 'pod-provider/backend/scripts/proof-oidc-grant-worker.ts'
   workflow_dispatch:
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
           node --check pod-provider/backend/config/oidc-adapter.js
           node --check pod-provider/backend/config/oidc-grant-index-policy.js
           node --check pod-provider/backend/scripts/proof-oidc-grant-redis-live.js
-          node --check pod-provider/backend/scripts/proof-oidc-grant-worker.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oidc-grant-worker.ts && node --check /tmp/chk.cjs
       - name: Install isolated open-source client libraries
         run: |
           set -euo pipefail

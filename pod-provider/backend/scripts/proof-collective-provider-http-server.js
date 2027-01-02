@@ -9,9 +9,9 @@ const https = require('node:https');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createScopedConsentFixture } = require('./fixtures/sai-scoped-consent-app.cjs');
+const { createScopedConsentFixture } = require('./fixtures/sai-scoped-consent-app.cts');
 
-const { providerOrigin } = require('./fixtures/g1-provider-origin.cjs');
+const { providerOrigin } = require('./fixtures/g1-provider-origin.cts');
 const providerHost = new URL(providerOrigin()).hostname;
 const port = Number(process.env.G1_E2E_HTTPS_PORT || 3443);
 const { createLocalSignupApp } = require('../candidates/local-signup-app');

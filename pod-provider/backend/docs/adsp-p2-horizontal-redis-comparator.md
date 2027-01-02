@@ -92,7 +92,7 @@ The workflow rejects an evidence-mode sample count below five.
 
 ## Scale interpretation
 
-`adsp-p2-horizontal-summarize.js` reports median throughput and completed p95/p99 distributions for every required arm and computes `1 → 2` and `2 → 4` ratios.
+`adsp-p2-horizontal-summarize.ts` reports median throughput and completed p95/p99 distributions for every required arm and computes `1 → 2` and `2 → 4` ratios.
 
 The locked scale rule is preserved exactly:
 

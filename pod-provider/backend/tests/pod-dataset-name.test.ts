@@ -13,7 +13,14 @@ const { checkUsername }: typeof import('../utils/username-checker.mts') = requir
 const {
   audit,
   datasetNames
-}: typeof import('../scripts/audit-pod-dataset-names') = require('../scripts/audit-pod-dataset-names');
+}: {
+  audit: (names: string[]) => {
+    total: number;
+    invalid: { name: string; problem: string }[];
+    legacySecure: string[];
+  };
+  datasetNames: (body: unknown) => string[];
+} = require('../scripts/audit-pod-dataset-names.ts');
 
 describe('Pod dataset names both Fuseki and Oxigraph accept', () => {
   test.each([

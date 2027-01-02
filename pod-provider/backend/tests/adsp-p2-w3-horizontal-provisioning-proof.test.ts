@@ -4,7 +4,7 @@ const {
   PROOF_SCHEMA,
   positiveInteger,
   runHorizontalProvisioningProof
-} = require('../scripts/adsp-p2-w3-horizontal-provisioning-proof');
+} = require('../scripts/adsp-p2-w3-horizontal-provisioning-proof.ts');
 
 describe('ADSP P2 W3 horizontal provisioning proof', () => {
   test('validates positive timing values', () => {

@@ -23,7 +23,7 @@ x-adsp-p2-w3-external-hosts: &adsp-p2-w3-external-hosts
 x-adsp-p2-w3-command: &adsp-p2-w3-command
   - /bin/sh
   - -ec
-  - 'node scripts/adsp-p2-w3-loopback-bridge.js & exec pm2-runtime ecosystem.config.js'
+  - 'node scripts/adsp-p2-w3-loopback-bridge.ts & exec pm2-runtime ecosystem.config.js'
 
 services:
   backend:

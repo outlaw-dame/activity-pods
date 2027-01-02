@@ -24,7 +24,7 @@ on:
       - agent/apdm-phase9-measurements
     paths:
       - '.github/workflows/apdm-phase9-concurrency-measurement.yml'
-      - 'pod-provider/backend/scripts/apdm-phase9-compare.js'
+      - 'pod-provider/backend/scripts/apdm-phase9-compare.ts'
       - 'pod-provider/backend/tests/apdm-phase9-compare.test.ts'
       - 'pod-provider/backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js'
       - 'pod-provider/backend/lib/apdm-phase8-tier1-instrumentation.mts'
@@ -242,6 +242,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # The compare scripts are TypeScript, which Node runs from 22.18.
+          node-version: '22.18.0'
+
       - name: Resolve evidence source
         id: evidence
         shell: bash
@@ -316,7 +322,7 @@ jobs:
 
       - name: Produce comparative evidence
         run: |
-          node pod-provider/backend/scripts/apdm-phase9-compare.js \
+          node pod-provider/backend/scripts/apdm-phase9-compare.ts \
             measurements/c1/apdm-p9-c1-summary.json \
             measurements/c2/apdm-p9-c2-summary.json \
             measurements/c4/apdm-p9-c4-summary.json \

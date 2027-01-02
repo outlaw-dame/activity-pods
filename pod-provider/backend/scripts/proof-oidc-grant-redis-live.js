@@ -123,7 +123,7 @@ async function main() {
   const sharedGrant = 'grant-mp-' + crypto.randomUUID();
   const workers = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
     const { stdout } = await execFileAsync(process.execPath, [
-      path.join(__dirname, 'proof-oidc-grant-worker.js'),
+      path.join(__dirname, 'proof-oidc-grant-worker.ts'),
       sharedGrant, String(i), '150'
     ], {
       env: {
@@ -223,7 +223,7 @@ async function main() {
   assert.equal(await redis.llen('grant:' + concurrentRevokeGrant), 384);
   const revokeWorkers = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
     const { stdout } = await execFileAsync(process.execPath, [
-      path.join(__dirname, 'proof-oidc-grant-worker.js'),
+      path.join(__dirname, 'proof-oidc-grant-worker.ts'),
       concurrentRevokeGrant, String(i), '1', 'revoke'
     ], {
       env: {

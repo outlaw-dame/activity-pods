@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const appCredentials = require('./lib/proof-app-credentials.mts');
-const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
+const base = require('./fixtures/g1-provider-origin.cts').providerOrigin();
 const endpoint = base + '/.disposable-sai-membership/';
 const ns = 'http://www.w3.org/ns/solid/interop#';
 const term = value => '<' + value + '>';
@@ -277,7 +277,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
 async function proveHostedScopedConsentHttp({scoped,ownerToken,appToken,app}) {
   const {randomUUID}=require('node:crypto');
   const fs=require('node:fs/promises');
-  const {createScopedConsentFixture}=require('./fixtures/sai-scoped-consent-app.cjs');
+  const {createScopedConsentFixture}=require('./fixtures/sai-scoped-consent-app.cts');
   const {createLocalSignupApp}=require('../candidates/local-signup-app.js');
   assert.equal(process.env.NODE_ENV,'test');
   assert.equal(process.env.APODS_SAI_SCOPED_CONSENT_HTTP_DISPOSABLE,'confirmed');

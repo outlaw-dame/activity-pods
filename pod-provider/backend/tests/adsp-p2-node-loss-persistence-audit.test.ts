@@ -7,7 +7,7 @@ const {
   buildMarkerQuery,
   collectOutcomeExpectations,
   datasetQueryUrl
-} = require('../scripts/adsp-p2-node-loss-persistence-audit');
+} = require('../scripts/adsp-p2-node-loss-persistence-audit.ts');
 
 function fakeResponse(count: number, ok = true, status = 200) {
   return {

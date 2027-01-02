@@ -19,7 +19,7 @@
     "test:atproto:multibase": "node scripts/atproto-multibase-smoke.ts",
     "test:atproto:signing": "node scripts/atproto-signing-smoke.ts",
     "measure:apdm:p8:summary": "node scripts/apdm-phase8-summarize.js",
-    "proof:unified-account": "node scripts/unified-account-live-proof.js",
+    "proof:unified-account": "node scripts/unified-account-live-proof.ts",
     "proof:unified-account:at-ready": "node scripts/proof-unified-account-at-ready.ts",
     "proof:auth-signup:at-ready": "node scripts/proof-auth-signup-atproto-ready.ts",
     "proof:atproto:plc-builder": "node scripts/proof-atproto-plc-builder.ts",

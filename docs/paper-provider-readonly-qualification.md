@@ -97,7 +97,7 @@ Production remains closed.
 ## Provider-signed instance identity
 
 The independent verifier now has a reference Node executable in
-`pod-provider/backend/scripts/qualify-gce-signed-instance.mjs`, using the
+`pod-provider/backend/scripts/qualify-gce-signed-instance.mts`, using the
 existing locked JOSE dependency. It verifies RS256 against Google's fixed
 HTTPS JWKS endpoint. No untrusted token can choose the key source. Require
 the exact issuer, service-account subject/authorized party, verified email,

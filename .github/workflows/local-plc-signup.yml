@@ -7,7 +7,7 @@ on:
       - 'pod-provider/backend/services/signing.service.mts'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
       - 'pod-provider/backend/utils/atproto-plc-*.mts'
-      - 'pod-provider/backend/scripts/proof-local-plc-signup.mjs'
+      - 'pod-provider/backend/scripts/proof-local-plc-signup.mts'
       - 'pod-provider/backend/tests/atproto-plc-submission-node.test.cjs'
       - '.github/workflows/local-plc-signup.yml'
       - '.github/actions/setup-local-plc-reference/**'
@@ -53,4 +53,4 @@ jobs:
           ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
           PAPER_LOCAL_PLC_REFERENCE: ${{ github.workspace }}/.local-plc-reference
           PAPER_LOCAL_PLC_CONFIG: ${{ runner.temp }}/local-plc.json
-        run: node pod-provider/backend/scripts/proof-local-plc-signup.mjs
+        run: node pod-provider/backend/scripts/proof-local-plc-signup.mts

@@ -5,7 +5,7 @@ const {
   preCreateJobPlanningTail,
   estimateSemanticConstructionBytes,
   runBenchmark,
-} = require('../scripts/apdm-pre-createjob-benchmark');
+} = require('../scripts/apdm-pre-createjob-benchmark.ts');
 
 describe('APDM pre-createJob benchmark contract', () => {
   const activity = Object.freeze({

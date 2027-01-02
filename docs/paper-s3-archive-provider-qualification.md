@@ -70,8 +70,8 @@ receipts with proper COMPLIANCE retention and demonstrating recovery.
 ## Read-only qualifier implementation
 
 Source: pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs
-Test: pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
-Operator: pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs
+Test: pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mts
+Operator: pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mts
 
 Known providers use fixed official HTTPS origins:
 - Backblaze B2: https://s3.<region>.backblazeb2.com/
@@ -242,7 +242,7 @@ authorization receipt archive. A separate strictly operator-invoked
 acceptance tool now lives at:
 
 - `pod-provider/backend/candidates/oauth-portable-s3-writeonce-probe.mjs`
-- `pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs`
+- `pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mts`
 - `pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs`
 
 **This is an irreversible-storage test**: ONE synthetic object version
@@ -279,7 +279,7 @@ Run only on the independent operator's trusted host, with protected
 local S3 profiles and the pinned SDK versions documented above:
 
 ```sh
-node pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mjs
+node pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mts
 ```
 
 The probe first verifies versioning and COMPLIANCE default retention
@@ -449,7 +449,7 @@ attempts by an independent principal to delete a protected version or
 shorten its retention. The additional operator-only tools are:
 
 - `pod-provider/backend/candidates/oauth-portable-s3-hostile-lock-probe.mjs`
-- `pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs`
+- `pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts`
 - `pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs`
 
 **Never run these against a production bucket or real user authorization
@@ -459,7 +459,7 @@ or the previously supported `paper-worm-disposable-<approved-random-id>`.
 No general-purpose/production bucket is permitted. The receipt must use the
 exact v1 synthetic `paper/oauth-witness/epochs/v1/<64-hex>/0000000000000000001`
 key and `VersionId` / SHA-256 from a prior successful **live**
-`probe-oauth-portable-s3-writeonce.mjs` invocation. Use the
+`probe-oauth-portable-s3-writeonce.mts` invocation. Use the
 independent operator's own trusted host with pinned HTTPS provider
 endpoint and **exact-version reader** and **adversary** S3 profiles
 from separate credentials. Do not use a Paper, Railway, federation,
@@ -485,7 +485,7 @@ export PAPER_PORTABLE_WORM_RECEIPT_VERSION=EXACT_VERSION_FROM_WRITEONCE_PROBE
 export PAPER_PORTABLE_WORM_RECEIPT_SHA256=EXACT_SHA256_FROM_WRITEONCE_PROBE
 export PAPER_PORTABLE_WORM_OPERATOR_CONFIRM=read-only-verified
 export PAPER_PORTABLE_WORM_HOSTILE_PHASE=preflight
-node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs
+node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts
 ```
 
 Substitute the exact pre-approved provider, bucket and receipt
@@ -519,7 +519,7 @@ export PAPER_PORTABLE_WORM_ADVERSARY_PROFILE=separate-custody-adversary
 # Must match PAPER_PORTABLE_WORM_PLANNED_ADVERSARY_PROFILE from preflight.
 export PAPER_PORTABLE_WORM_WRITER_PROFILE=separate-custody-writer
 export PAPER_PORTABLE_WORM_HOSTILE_ACK=hostile-locked-version:EXACT_PREFLIGHT_CHALLENGE
-node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mjs
+node pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts
 ```
 
 The script performs **exactly one** `DeleteObjectCommand` with the

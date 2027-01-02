@@ -64,7 +64,7 @@ The Phase 8 instrumentation counts Moleculer action invocations before downstrea
 
 The HTTP probe records correlated method-plus-path counts in addition to aggregate path, method, and status counts. Method extraction covers Node request overloads instead of assuming the first object argument is the options object. The hard metadata signal is therefore the exact real Fuseki request shape `GET /$/datasets/{dataset}`. A lifecycle `DELETE` to the same path cannot be mistaken for an existence probe.
 
-`backend/scripts/apdm-phase10-compare.js` consumes the two Phase 8-format summaries and fails closed when:
+`backend/scripts/apdm-phase10-compare.ts` consumes the two Phase 8-format summaries and fails closed when:
 
 - the disabled and enabled arms do not have matched sample counts;
 - either arm has fewer than three measured samples at any canonical recipient count;

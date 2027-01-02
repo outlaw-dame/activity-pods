@@ -5,7 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {run, origin, validateIdentity, readEnrollmentFile} = require('../scripts/unified-account-live-proof');
+const {run, origin, validateIdentity, readEnrollmentFile} = require('../scripts/unified-account-live-proof.ts');
 
 const username='proof-abcdefgh1234';
 const did='did:plc:abcdefghijklmnopqrstuvwx';

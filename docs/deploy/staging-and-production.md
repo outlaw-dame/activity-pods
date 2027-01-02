@@ -240,7 +240,13 @@ from the device. A key set here before that is in Postgres (`NOTIFICATIONS_PG_UR
 derived from `ATPROTO_SYNC_SECRET_KEY`. It stays in use, for its account only, until that account removes it with
 `DELETE /api/translation/own`; the key itself is never answered. `TRANSLATION_OWN_KEYS=false` turns such keys off.
 
-With `hymt`, LibreTranslate tells the language of a text and stands in when Hy-MT3 fails, takes more than 65% of
+With `hymt`, LibreTranslate answers at once where it knows both languages and does them well, and Hy-MT3's translation
+takes the place of its own afterwards, one text at a time, for whoever asks next: an app is told (`passing`) that a better
+one may be had. So people wait for Hy-MT3 only for Chinese, Japanese, Korean, Thai and the like, for languages
+LibreTranslate doesn't have, and when LibreTranslate fails. On staging Hy-MT3 took 2 to 20 s a post, LibreTranslate 0.3 to
+0.6 s.
+
+LibreTranslate also tells the language of a text and stands in when Hy-MT3 fails, takes more than 65% of
 `TRANSLATION_TIMEOUT_MS`, is asleep, has too much under way, or changes an address. Too much is 1,200 characters for
 everyone or 900 for one account, so a longer text goes to LibreTranslate. One of Chinese, Japanese, Korean, Thai, Khmer
 or Burmese counts as three, and so does any into an Indian language, Khmer or Burmese. LibreTranslate also does `html`,

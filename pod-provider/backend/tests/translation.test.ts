@@ -327,6 +327,53 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect(stoodIn).toEqual([]);
   });
 
+  test('with somewhere for the better one to go, LibreTranslate answers at once and Hy-MT3 afterwards', async () => {
+    let finish = () => {};
+    const slow = new Promise<void>(resolve => (finish = resolve));
+    const { translate, asked, stoodIn } = both(async part => {
+      await slow;
+      return says(part.toUpperCase());
+    });
+    const better = jest.fn();
+    expect(await translate(['hallo', 'welt'], { onBetter: better })).toEqual([
+      { text: 'libre en:hallo', source: 'de', by: 'libretranslate', passing: true },
+      { text: 'libre en:welt', source: 'de', by: 'libretranslate', passing: true }
+    ]);
+    expect(better).not.toHaveBeenCalled();
+    finish();
+    while (better.mock.calls.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+    expect(better.mock.calls).toEqual([
+      ['hallo', { text: 'HALLO', source: 'de' }],
+      ['welt', { text: 'WELT', source: 'de' }]
+    ]);
+    expect(asked).toHaveLength(2);
+    expect(stoodIn).toEqual([]);
+  });
+
+  test('a text LibreTranslate does poorly, or can not do now, waits for Hy-MT3', async () => {
+    const better = jest.fn();
+    const good = both(part => says(part.toUpperCase()));
+    expect(await good.translate(['hallo'], { target: 'zh-Hans', onBetter: better })).toEqual([
+      { text: 'HALLO', source: 'de' }
+    ]);
+    expect(good.libre).not.toContain('/translate');
+    const away = both(() => says('hello'), {}, 'away');
+    expect(await away.translate(['hallo'], { source: 'de', onBetter: better })).toEqual([
+      { text: 'hello', source: 'de' }
+    ]);
+    expect(better).not.toHaveBeenCalled();
+  });
+
+  test('what waits for Hy-MT3 afterwards is bounded, and a failure there is not noticed', async () => {
+    const { translate, asked } = both(() => new Response('', { status: 500 }));
+    const better = jest.fn();
+    const long = Array.from({ length: 12 }, (_each, at) => `${at} ${'wort '.repeat(78)}`.trim());
+    expect((await translate(long, { onBetter: better })).every((each: { passing?: boolean }) => each.passing)).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(new Set(asked.map(({ body }) => body.messages[0].content)).size).toBeLessThan(12);
+    expect(better).not.toHaveBeenCalled();
+  });
+
   test('a text already in the asked language stays as it is, and a given language is not asked for', async () => {
     const { translate, asked, libre } = both(part => says(part));
     expect(await translate(['hallo'], { target: 'de' })).toEqual([{ text: 'hallo', source: 'de' }]);
@@ -649,7 +696,8 @@ describe('the API', () => {
       translations: [{ text: 'BONJOUR', source: 'fr' }, { text: ' ', source: 'fr' }, { text: 'SALUT', source: 'fr' }]
     });
     expect(client.translate).toHaveBeenCalledWith({
-      texts: ['bonjour', 'salut'], source: 'fr', target: 'en-US', format: 'text', askedTarget: 'en-GB', account: ALICE
+      texts: ['bonjour', 'salut'], source: 'fr', target: 'en-US', format: 'text', askedTarget: 'en-GB', account: ALICE,
+      onBetter: expect.any(Function)
     });
   });
 
@@ -702,6 +750,17 @@ describe('the API', () => {
     expect(self.recall('k').text).toBe('good');
     self.keep('left', 'x', { text: 'x', source: 'ko', passing: true });
     expect(self.recall('left')).toBeNull();
+  });
+
+  test("the better translation that comes afterwards takes the first one's place", async () => {
+    const { client, call } = setUp(HYMT);
+    client.translate.mockImplementation((async ({ texts }: { texts: string[] }) =>
+      texts.map(() => ({ text: 'quick', source: 'fr', by: 'libretranslate', passing: true }))) as never);
+    const ask = async () => (await call('translate', { texts: ['bonjour'], target: 'en' })).translations[0];
+    expect(await ask()).toMatchObject({ text: 'quick', passing: true });
+    (client.translate.mock.calls[0]![0] as any).onBetter('bonjour', { text: 'better', source: 'fr' });
+    expect(await ask()).toEqual({ text: 'better', source: 'fr' });
+    expect(client.translate).toHaveBeenCalledTimes(1);
   });
 
   test('kept translations leave when they grow too many, the longest unused first', () => {

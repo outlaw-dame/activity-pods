@@ -76,6 +76,8 @@ export interface TranslationRequest {
   account?: string;
   /** The deadline, when the request is a part of another. */
   signal?: AbortSignal;
+  /** Called after the answer, with a better translation of a text that was answered with a `passing` one. */
+  onBetter?: (text: string, translated: TranslatedText) => void;
 }
 export interface TranslationClient {
   /** Someone has an app open: a model that rests may get ready. It doesn't wait, and never fails. */
@@ -314,6 +316,11 @@ const HYMT_AT_ONCE = 2;
 /** Work under way at Hy-MT3 (see workOf), for everyone and for one account: it does 40 to 90 a second. */
 const HYMT_CHARACTERS = 1_200;
 const HYMT_CHARACTERS_PER_ACCOUNT = 900;
+/** Of the time limit, what LibreTranslate has for texts it does at once. It needs well under a second when it is well. */
+const AT_ONCE_SHARE = 0.2;
+/** Work waiting for Hy-MT3 after LibreTranslate's answer: a minute or two of it. What is over that is done when asked again. */
+const HYMT_LATER_CHARACTERS = 4_000;
+const HYMT_LATER_PAUSE_MS = 250;
 /** After this many requests in a row that got nothing from Hy-MT3, it is left alone for a while. */
 const HYMT_STRIKES = 3;
 const HYMT_REST_MS = 60_000;
@@ -678,6 +685,39 @@ function createHymtClient(
     });
   };
 
+  const later: {
+    text: string;
+    target: string;
+    source: string | null;
+    onBetter: NonNullable<TranslationRequest['onBetter']>;
+  }[] = [];
+  let laterWork = 0;
+  let improving = false;
+  /** One text at a time, and only while nobody waits for Hy-MT3. */
+  const improve = async () => {
+    if (improving) return;
+    improving = true;
+    try {
+      for (let next = later[0]; next; next = later[0]) {
+        while (underWay.size > 0) await new Promise(resolve => setTimeout(resolve, HYMT_LATER_PAUSE_MS).unref());
+        later.shift();
+        laterWork -= workOf(next.text, next.target);
+        const [done] = await byHymt([next.text], next.target, AbortSignal.timeout(timeoutMs), false);
+        if (done?.text) next.onBetter(next.text, { text: done.text, source: canonicalTag(next.source) });
+      }
+    } finally {
+      improving = false;
+    }
+  };
+  const improveLater = (job: (typeof later)[number]) => {
+    const work = workOf(job.text, job.target);
+    if (laterWork + work > HYMT_LATER_CHARACTERS) return;
+    later.push(job);
+    laterWork += work;
+    // What goes wrong here costs nobody anything: the translation they have stays.
+    improve().catch(() => undefined);
+  };
+
   return {
     wake,
     /** Hy-MT3's, and those only LibreTranslate is used for. */
@@ -703,7 +743,7 @@ function createHymtClient(
       // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
       const sources = source ? texts.map(() => source) : await libre.detect!(texts, format, AbortSignal.timeout(Math.ceil(timeoutMs * DETECT_SHARE)));
       const results: TranslatedText[] = texts.map((text, index) => ({ text, source: canonicalTag(sources[index]) }));
-      const left = texts.flatMap((text, index) => {
+      let left = texts.flatMap((text, index) => {
         const from = sources[index];
         const asIs = from === null || !wordsOf(text, format) || (from && matchLanguage(from, codes) === target);
         return asIs ? [] : [index];
@@ -721,6 +761,40 @@ function createHymtClient(
         }
       };
 
+      // Nobody waits for Hy-MT3 where LibreTranslate does well: it needs a fraction of a second, Hy-MT3 several. Hy-MT3's
+      // takes its place afterwards, for whoever asks next. When LibreTranslate fails, Hy-MT3 does them below.
+      const { onBetter } = request;
+      const atOnce = left.filter(index => {
+        const from = sources[index];
+        return (
+          onBetter &&
+          !notForHymt &&
+          from &&
+          known(from) &&
+          libreHas &&
+          standsIn(index) &&
+          !isHardForLibre(texts[index] as string, target)
+        );
+      });
+      const answered = new Set<number>();
+      const quick = AbortSignal.timeout(Math.ceil(timeoutMs * AT_ONCE_SHARE));
+      await Promise.all(
+        [...new Set(atOnce.map(index => sources[index] as string))].map(async from => {
+          const indexes = atOnce.filter(index => sources[index] === from);
+          const some = indexes.map(index => texts[index] as string);
+          const pair = librePair(libreHas!, from, request);
+          const made = await libre.translate({ ...request, ...pair, texts: some, signal: quick }).catch(() => null);
+          made?.forEach((each, at) => {
+            const index = indexes[at] as number;
+            results[index] = { ...each, by: 'libretranslate', passing: true };
+            answered.add(index);
+            improveLater({ text: texts[index] as string, target, source: from, onBetter: onBetter! });
+          });
+        })
+      );
+      const all = left.length;
+      left = left.filter(index => !answered.has(index));
+
       const why = new Map<number, string>();
       const others: number[] = [];
       const taken: number[] = [];
@@ -732,11 +806,11 @@ function createHymtClient(
           continue;
         }
         const work = workOf(texts[index] as string, target);
-        const all = [...underWay.values()].reduce((sum, each) => sum + each, 0);
+        const busy = [...underWay.values()].reduce((sum, each) => sum + each, 0);
         // A long one that nobody else can do is taken when nothing else is under way.
-        const longAlone = all === 0 && work <= 2 * HYMT_CHARACTERS && !standsIn(index);
+        const longAlone = busy === 0 && work <= 2 * HYMT_CHARACTERS && !standsIn(index);
         const tooMuch =
-          all + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT;
+          busy + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT;
         if (tooMuch && !longAlone) {
           why.set(index, 'too much at once');
         } else {
@@ -780,7 +854,7 @@ function createHymtClient(
         const languages = groups.length > 0 ? await libreLanguages(deadline) : [];
         pairs = groups.map(({ from }) => librePair(languages, from, request));
       } catch (error) {
-        throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
+        throw rest.length < all ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
       }
       const ended = await Promise.allSettled(
         groups.map(async ({ indexes }, at) => {
@@ -796,7 +870,7 @@ function createHymtClient(
       if (failures.length > 0) {
         // What was translated before or beside it, or may have been, was work and counts.
         const billed = failures.some(each => translationError(each).data.billed);
-        const some = rest.length < left.length || failures.length < ended.length || billed;
+        const some = rest.length < all || failures.length < ended.length || billed;
         throw some ? new PartlyDoneError((failures[0] as Error)?.message, { cause: failures[0] }) : failures[0];
       }
       return results;

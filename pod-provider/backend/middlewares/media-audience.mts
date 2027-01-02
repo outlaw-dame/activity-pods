@@ -364,7 +364,8 @@ const addMediaDescriptions = (object: JsonRecord, described: Map<string, MediaFa
     const url = typeof value.url === 'string' ? value.url : typeof value.href === 'string' ? value.href : null;
     const info = url ? described.get(splitCapability(url).uri) : null;
     if (!info) return value;
-    const { digestMultibase, mediaType, type, presentation, icon, sensitive: _sensitive, ...facts } = info;
+    const { digestMultibase, mediaType, type, presentation, icon, ...facts } = info;
+    delete facts.sensitive; // said on the post
     const next: JsonRecord = { ...value };
     for (const [key, fieldValue] of Object.entries(facts)) {
       if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = fieldValue;

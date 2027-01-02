@@ -131,7 +131,7 @@ export const EmailVerificationApiService = {
     provenAddress: {
       visibility: 'public',
       async handler(this: EmailVerificationThis, ctx: { params: { webId: string }; call: EmailVerificationContext['call'] }) {
-        const account = await this.findAccount(ctx as EmailVerificationContext, ctx.params.webId);
+        const account = await this.findAccount(ctx as unknown as EmailVerificationContext, ctx.params.webId);
         return typeof account?.emailVerified === 'string' ? account.emailVerified : null;
       }
     },

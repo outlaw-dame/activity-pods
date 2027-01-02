@@ -424,6 +424,32 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect(late.stoodIn.at(-1)).toEqual([1, 'out of time', false]);
   });
 
+  test('a long text that ran out of time goes on from where it was', async () => {
+    let slow = true;
+    const { translate, asked } = both(
+      (part, signal) => (slow && part.startsWith('둘') ? never(part, signal) : says(part.startsWith('둘') ? 'two' : 'one')),
+      { TRANSLATION_TIMEOUT_MS: '200' }
+    );
+    const text = `${'하나'.repeat(60)}\n${'둘'.repeat(120)}`;
+    expect(await translate([text], { source: 'ko' })).toEqual([{ text, source: 'ko', passing: true }]);
+    expect(asked).toHaveLength(2);
+    slow = false;
+    for (const more of [1, 2]) {
+      expect(await translate([text], { source: 'ko' })).toEqual([{ text: 'one\ntwo', source: 'ko' }]);
+      // Kept for the one try that needed it.
+      expect(asked).toHaveLength(more === 1 ? 3 : 5);
+    }
+  });
+
+  test('a text that says the same over and over is done once, and gets there', async () => {
+    const { translate, asked } = both(part => says(part.startsWith('둘') ? 'two' : 'one'));
+    const line = `${'하나'.repeat(60)}\n`;
+    const text = `${line.repeat(3)}${'둘'.repeat(120)}`;
+    expect(await translate([text], { source: 'ko' })).toEqual([{ text: 'one\none\none\ntwo', source: 'ko' }]);
+    // Two are on their way before the first is there.
+    expect(asked.length).toBeLessThan(4);
+  });
+
   test('when LibreTranslate fails too, what Hy-MT3 did still counts', async () => {
     const lacking = both(part => (part === 'subax' ? says('x') : says('good')));
     const caught = (texts: string[]) => lacking.translate(texts).catch((error: unknown) => translationError(error));

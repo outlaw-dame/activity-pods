@@ -321,6 +321,9 @@ const HYMT_REST_MS = 60_000;
 const HYMT_AWAKE_MS = 5 * 60_000;
 const HYMT_WAKING_MS = 120_000;
 const HYMT_STATE_MS = 2_000;
+/** Parts that were done in a text that wasn't are kept this long, and this many, for when it is asked for again. */
+const HYMT_PARTS_MS = 10 * 60_000;
+const HYMT_PARTS = 200;
 /** What a text LibreTranslate is poor at may wait for it to wake, which takes about 9 seconds: 0.4 of 30 seconds is 12. */
 const HYMT_WAIT_SHARE = 0.4;
 /** LibreTranslate's languages change only when it is started again with others. */
@@ -560,6 +563,13 @@ function createHymtClient(
     if (now > 0) underWay.set(account, now);
     else underWay.delete(account);
   };
+  const partsDone = new Map<string, { text: string; until: number }>();
+  /** Each only once: when its text is done, that is kept by who asked. */
+  const partDone = (key: string): string | null => {
+    const found = partsDone.get(key);
+    partsDone.delete(key);
+    return found && found.until > Date.now() ? found.text : null;
+  };
   let strikes = 0;
   let restUntil = 0;
   let answeredAt = 0;
@@ -641,7 +651,14 @@ function createHymtClient(
     if (await sleeps(alone || texts.some(text => isHardForLibre(text, target)))) {
       return texts.map(() => ({ text: null, why: 'Hy-MT3 is waking up' }));
     }
-    const work = texts.map(text => ({ text, parts: partsOf(text), done: partsOf(text), why: '' }));
+    const work = texts.map(text => ({
+      text,
+      parts: partsOf(text),
+      done: partsOf(text),
+      made: new Map<string, string>(),
+      why: ''
+    }));
+    const partKey = (part: string) => `${target} ${part}`;
     const jobs = work.flatMap(each => each.parts.map((part, at) => ({ each, part, at })));
     let answered = false;
     let away = '';
@@ -654,11 +671,17 @@ function createHymtClient(
           continue;
         }
         try {
-          const answer = hymtAnswer(await ask(hymtRequest(part, target), signal));
-          answered = true;
-          if (answer === null) each.why = 'no whole translation';
+          // The same line again in one text is done once.
+          const before = each.made.get(part) ?? (each.parts.length > 1 ? partDone(partKey(part)) : null);
+          const answer = before ?? hymtAnswer(await ask(hymtRequest(part, target), signal));
+          answered ||= before === null;
+          if (answer === null) {
+            each.why = 'no whole translation';
+            continue;
+          }
+          each.made.set(part, answer);
           // The model answers without the spaces and lines around a part.
-          else each.done[at] = `${/^\s*/u.exec(part)![0]}${answer}${/\s*$/u.exec(part)![0]}`;
+          each.done[at] = `${/^\s*/u.exec(part)![0]}${answer}${/\s*$/u.exec(part)![0]}`;
         } catch (error) {
           each.why = signal.aborted ? 'out of time' : String((error as Error)?.message);
           // A refused text says nothing about the next one; no answer at all does.
@@ -667,6 +690,15 @@ function createHymtClient(
       }
     };
     await Promise.all(Array.from({ length: HYMT_AT_ONCE }, worker));
+    // Out of time, so the next try goes on from here.
+    for (const { parts, made, why } of work) {
+      if (why !== 'out of time' || parts.length === 1) continue;
+      for (const [part, text] of made) partsDone.set(partKey(part), { text, until: Date.now() + HYMT_PARTS_MS });
+    }
+    for (const [key, { until }] of partsDone) {
+      if (partsDone.size <= HYMT_PARTS && until > Date.now()) break;
+      partsDone.delete(key);
+    }
     // Counted by the request, however many texts it had: many that are late are one overrun.
     // Long ones that nobody else can do may just be slow, and leaving it alone would help nobody.
     strikes = answered || (alone && signal.aborted) ? 0 : strikes + 1;

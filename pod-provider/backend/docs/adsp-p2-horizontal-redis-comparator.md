@@ -28,7 +28,7 @@ The P2 compose overlay therefore gives each replica its own mounted trace file:
 - `trace-N-r3.jsonl`
 - `trace-N-r4.jsonl`
 
-For every offered request, `adsp-p2-horizontal-load.js`:
+For every offered request, `adsp-p2-horizontal-load.ts`:
 
 1. supplies a unique Moleculer request ID;
 2. requires `activitypub.outbox.post` to return a persisted Activity ID;
@@ -101,7 +101,7 @@ The locked scale rule is preserved exactly:
 
 The summarizer does not infer saturation from a favorable latency number.
 
-`adsp-p2-horizontal-resources.js` separately derives per-window and per-case backend/Fuseki/Redis CPU, whole-system CPU per successful outcome, backend/whole-system memory, Redis command deltas and Redis memory deltas. Those resource results are retained alongside the scale summary and must be interpreted against the frozen Phase-2 resource guardrails; favorable smoke values are never promotion evidence.
+`adsp-p2-horizontal-resources.ts` separately derives per-window and per-case backend/Fuseki/Redis CPU, whole-system CPU per successful outcome, backend/whole-system memory, Redis command deltas and Redis memory deltas. Those resource results are retained alongside the scale summary and must be interpreted against the frozen Phase-2 resource guardrails; favorable smoke values are never promotion evidence.
 
 ## Frozen settings
 

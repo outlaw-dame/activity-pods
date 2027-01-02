@@ -11,12 +11,12 @@ on:
       - 'pod-provider/backend/middlewares/adsp-root-entry-evidence.mts'
       - 'pod-provider/backend/services/outbox-emitter.service.mts'
       - 'pod-provider/backend/utils/search-consent-actor.mts'
-      - 'pod-provider/backend/scripts/adsp-p2-node-loss-load.js'
+      - 'pod-provider/backend/scripts/adsp-p2-node-loss-load.ts'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-removal-clock.ts'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-persistence-audit.ts'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-redis-audit.ts'
       - 'pod-provider/backend/scripts/adsp-p2-preload-bull-scripts.ts'
-      - 'pod-provider/backend/scripts/adsp-p2-semantic-probe.js'
+      - 'pod-provider/backend/scripts/adsp-p2-semantic-probe.ts'
       - 'pod-provider/backend/services/adsp-p2-redis-script-preload.service.mts'
       - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-context-cache.js'
       - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-locality.js'
@@ -104,13 +104,13 @@ jobs:
           const assert = require('node:assert/strict');
           const localOntologyRegistration = require('./middlewares/adsp-local-ontology-registration.mts');
           const { AdspRootEntryEvidenceMiddleware: middleware } = require('./middlewares/adsp-root-entry-evidence.mts');
-          const load = require('./scripts/adsp-p2-node-loss-load');
+          const load = require('./scripts/adsp-p2-node-loss-load.ts');
           const removalClock = require('./scripts/adsp-p2-node-loss-removal-clock.ts');
           const persistence = require('./scripts/adsp-p2-node-loss-persistence-audit.ts');
           const redis = require('./scripts/adsp-p2-node-loss-redis-audit.ts');
           const bullPreload = require('./scripts/adsp-p2-preload-bull-scripts.ts');
           const { AdspP2RedisScriptPreloadService: bullPreloadService } = require('./services/adsp-p2-redis-script-preload.service.mts');
-          const semanticProbe = require('./scripts/adsp-p2-semantic-probe');
+          const semanticProbe = require('./scripts/adsp-p2-semantic-probe.ts');
           const contextCachePatch = require('./scripts/patch-semapps-jsonld-distributed-context-cache');
           const jsonldLocalityPatch = require('./scripts/patch-semapps-jsonld-distributed-locality');
           const ldpLocalityPatch = require('./scripts/patch-semapps-ldp-distributed-semantic-locality');
@@ -329,7 +329,7 @@ jobs:
             -e ADSP_P2_CONCURRENCY=8 \
             -e ADSP_P2_RECOVERY_BOUND_MS=30000 \
             -e ADSP_P2_REPLAY_OBSERVATION_MS=8000 \
-            backend scripts/adsp-p2-node-loss-load.js \
+            backend scripts/adsp-p2-node-loss-load.ts \
               /app/backend/measurements/adsp-p2-node-loss/actors.json 10 \
               /app/backend/measurements/adsp-p2-node-loss/result.json \
               > "$log_host" 2>&1 &
@@ -416,7 +416,7 @@ jobs:
           files='-f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p2-horizontal.yml'
           docker compose $files run --rm -T --no-deps --entrypoint node \
             -e ADSP_P2_NAMESPACE="$ADSP_P2_NAMESPACE" \
-            backend scripts/adsp-p2-semantic-probe.js \
+            backend scripts/adsp-p2-semantic-probe.ts \
               /app/backend/measurements/adsp-p2-node-loss/semantic-probe.json \
               > measurements/adsp-p2-node-loss/semantic-probe.log 2>&1
           probe_status=$?

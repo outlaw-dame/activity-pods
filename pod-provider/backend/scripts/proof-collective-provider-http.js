@@ -11,7 +11,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { proveNativeMembershipHttp } = require('./proof-native-membership-http.cjs');
+const { proveNativeMembershipHttp } = require('./proof-native-membership-http.cts');
 
 const provider = require('./fixtures/g1-provider-origin.cts').providerOrigin();
 const application = 'https://app-e2e.test:3443/app';

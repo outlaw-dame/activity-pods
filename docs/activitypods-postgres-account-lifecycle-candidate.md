@@ -98,7 +98,7 @@ transaction across PostgreSQL and Jena. Other release gates remain closed.
 
 ## Disposable proof
 
-`pod-provider/backend/scripts/proof-postgres-account-lifecycle.js` asserts the database begins empty, loads the schema, checks disabled-by-default gating, concurrent same-name reservations, idempotent replays, conflicting replay detection, cross-provider IDOR, unified WebID/ActivityPub/did:plc binding, PDS/repository readiness, negative incomplete-identity cases, failed-transaction rollback, expected-generation fencing, suspend/delete transitions and no idle transaction leakage. CI uses disposable PostgreSQL 18 and isolated pinned `pg@8.16.3` without modifying the production package lockfile.
+`pod-provider/backend/scripts/proof-postgres-account-lifecycle.ts` asserts the database begins empty, loads the schema, checks disabled-by-default gating, concurrent same-name reservations, idempotent replays, conflicting replay detection, cross-provider IDOR, unified WebID/ActivityPub/did:plc binding, PDS/repository readiness, negative incomplete-identity cases, failed-transaction rollback, expected-generation fencing, suspend/delete transitions and no idle transaction leakage. CI uses disposable PostgreSQL 18 and isolated pinned `pg@8.16.3` without modifying the production package lockfile.
 
 **Success of these tests is permission to review the candidate—not permission to migrate existing users.** Next implementation after the Solid bootstrap gate is a small provider-auth adapter with real Solid-OIDC/SAI revocation integration and explicit rollback tests, not a platform-wide rewrite.
 

@@ -74,12 +74,7 @@ const ACTIVITYSTREAMS_REQUIRED_TYPES = [
   'IsContact',
   'IsMember'
 ];
-const EXPECTED_NODES = [
-  'adsp-p2-pod-cell-1',
-  'adsp-p2-pod-cell-2',
-  'adsp-p2-pod-cell-3',
-  'adsp-p2-pod-cell-4'
-];
+const EXPECTED_NODES = ['adsp-p2-pod-cell-1', 'adsp-p2-pod-cell-2', 'adsp-p2-pod-cell-3', 'adsp-p2-pod-cell-4'];
 const REQUIRED_ACTIONS = [
   'ontologies.list',
   'jsonld.context.get',
@@ -88,17 +83,37 @@ const REQUIRED_ACTIONS = [
   'jsonld.parser.expandTypes'
 ];
 
-function sleep(ms) {
+type Endpoint = { id?: string; node?: { id?: string }; nodeID?: string } | null | undefined;
+// Moleculer's typings leave out the registry's getActionEndpoints().
+type Broker = import('moleculer').ServiceBroker & {
+  registry: { getActionEndpoints(action: string): { endpoints?: Endpoint[] } | null | undefined };
+};
+type ErrorLike = { name?: string; type?: string; code?: string; message?: string } | null | undefined;
+/** The parts of a probed node's summary that decide whether it passes. */
+interface SemanticNode {
+  ontologies?: { ok?: boolean; hasActivityStreamsOntology?: boolean };
+  context?: { ok?: boolean; includesActivityStreamsContextUri?: boolean };
+  localContext?: { ok?: boolean };
+  activityStreamsCache?: { ok?: boolean; present?: boolean; containsAllRequiredTypes?: boolean };
+  expandActivityStreamsTypes?: {
+    ok?: boolean;
+    expandsAllRequiredTypes?: boolean;
+    expandsToActivityStreamsNote?: boolean;
+    expandsToActivityStreamsArticle?: boolean;
+  };
+}
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function positiveInteger(value, label) {
+function positiveInteger(value: unknown, label: string) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
   return parsed;
 }
 
-function errorRecord(error) {
+function errorRecord(error: ErrorLike) {
   return {
     name: error?.name || null,
     type: error?.type || null,
@@ -107,10 +122,10 @@ function errorRecord(error) {
   };
 }
 
-function endpointNodes(broker, actionName) {
+function endpointNodes(broker: Broker, actionName: string) {
   const endpoints = broker.registry.getActionEndpoints(actionName);
   if (!endpoints) return [];
-  const nodes = new Set();
+  const nodes = new Set<string>();
   for (const endpoint of endpoints.endpoints || []) {
     const nodeID = endpoint?.id || endpoint?.node?.id || endpoint?.nodeID;
     if (nodeID) nodes.add(nodeID);
@@ -118,7 +133,7 @@ function endpointNodes(broker, actionName) {
   return [...nodes].sort();
 }
 
-async function waitForExactActionNodes(broker, actionName, expectedNodes, timeoutMs) {
+async function waitForExactActionNodes(broker: Broker, actionName: string, expectedNodes: string[], timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
   const expected = [...expectedNodes].sort();
   while (Date.now() < deadline) {
@@ -131,14 +146,14 @@ async function waitForExactActionNodes(broker, actionName, expectedNodes, timeou
   );
 }
 
-function containsActivityStreamsUri(value) {
+function containsActivityStreamsUri(value: unknown): boolean {
   if (value === ACTIVITYSTREAMS_CONTEXT_URI) return true;
   if (Array.isArray(value)) return value.some(containsActivityStreamsUri);
   if (value && typeof value === 'object') return Object.values(value).some(containsActivityStreamsUri);
   return false;
 }
 
-function containsActivityStreamsTerm(value, term) {
+function containsActivityStreamsTerm(value: unknown, term: string): boolean {
   const expanded = `${ACTIVITYSTREAMS_NAMESPACE}${term}`;
   if (value === term || value === `as:${term}` || value === expanded) return true;
   if (Array.isArray(value)) return value.some(entry => containsActivityStreamsTerm(entry, term));
@@ -149,7 +164,7 @@ function containsActivityStreamsTerm(value, term) {
   return false;
 }
 
-function containsNoteTerm(value) {
+function containsNoteTerm(value: unknown) {
   return containsActivityStreamsTerm(value, 'Note');
 }
 
@@ -157,9 +172,12 @@ function expectedExpandedTypes(types = ACTIVITYSTREAMS_REQUIRED_TYPES) {
   return types.map(type => `${ACTIVITYSTREAMS_NAMESPACE}${type}`);
 }
 
-function summarizeOntologies(ontologies) {
+function summarizeOntologies(ontologies: unknown) {
   const list = Array.isArray(ontologies) ? ontologies : [];
-  const prefixes = list.map(item => item?.prefix).filter(Boolean).sort();
+  const prefixes = list
+    .map(item => item?.prefix)
+    .filter(Boolean)
+    .sort();
   const activityStreams = list.find(item => item?.prefix === 'as') || null;
   return {
     count: list.length,
@@ -176,7 +194,7 @@ function summarizeOntologies(ontologies) {
   };
 }
 
-function summarizeContext(context) {
+function summarizeContext(context: unknown) {
   return {
     present: context !== undefined && context !== null,
     includesActivityStreamsContextUri: containsActivityStreamsUri(context),
@@ -185,17 +203,20 @@ function summarizeContext(context) {
   };
 }
 
-function summarizeCachedDocument(document) {
+function summarizeCachedDocument(document: unknown) {
   const missingRequiredTypes = ACTIVITYSTREAMS_REQUIRED_TYPES.filter(
     type => !containsActivityStreamsTerm(document, type)
   );
   return {
     present: document !== undefined && document !== null,
     topLevelKind: Array.isArray(document) ? 'array' : typeof document,
-    topLevelKeys: document && typeof document === 'object' && !Array.isArray(document)
-      ? Object.keys(document).sort().slice(0, 50)
-      : [],
-    hasContextKey: Boolean(document && typeof document === 'object' && Object.prototype.hasOwnProperty.call(document, '@context')),
+    topLevelKeys:
+      document && typeof document === 'object' && !Array.isArray(document)
+        ? Object.keys(document).sort().slice(0, 50)
+        : [],
+    hasContextKey: Boolean(
+      document && typeof document === 'object' && Object.prototype.hasOwnProperty.call(document, '@context')
+    ),
     requiredTypeCount: ACTIVITYSTREAMS_REQUIRED_TYPES.length,
     missingRequiredTypes,
     containsAllRequiredTypes: missingRequiredTypes.length === 0,
@@ -204,7 +225,7 @@ function summarizeCachedDocument(document) {
   };
 }
 
-function summarizeExpandedTypes(value) {
+function summarizeExpandedTypes(value: unknown) {
   const expected = expectedExpandedTypes();
   const actual = Array.isArray(value) ? value : [];
   const mismatches = ACTIVITYSTREAMS_REQUIRED_TYPES.filter((type, index) => actual[index] !== expected[index]);
@@ -222,16 +243,22 @@ function summarizeExpandedTypes(value) {
   };
 }
 
-async function pinnedCall(broker, nodeID, actionName, params, timeoutMs) {
+async function pinnedCall(
+  broker: Broker,
+  nodeID: string,
+  actionName: string,
+  params: object | undefined,
+  timeoutMs: number
+) {
   try {
     const value = await broker.call(actionName, params || {}, { nodeID, timeout: timeoutMs });
     return { ok: true, value };
   } catch (error) {
-    return { ok: false, error: errorRecord(error) };
+    return { ok: false, error: errorRecord(error as ErrorLike) };
   }
 }
 
-async function probeNode(broker, nodeID, timeoutMs) {
+async function probeNode(broker: Broker, nodeID: string, timeoutMs: number) {
   const ontologyCall = await pinnedCall(broker, nodeID, 'ontologies.list', {}, timeoutMs);
   const contextCall = await pinnedCall(broker, nodeID, 'jsonld.context.get', {}, timeoutMs);
   const localContextCall = await pinnedCall(broker, nodeID, 'jsonld.context.getLocal', {}, timeoutMs);
@@ -261,7 +288,7 @@ async function probeNode(broker, nodeID, timeoutMs) {
   };
 }
 
-function semanticProbePasses(node) {
+function semanticProbePasses(node: SemanticNode) {
   return Boolean(
     node.ontologies?.ok &&
       node.ontologies.hasActivityStreamsOntology &&
@@ -278,8 +305,8 @@ function semanticProbePasses(node) {
   );
 }
 
-async function startBrokerWithin(broker, timeoutMs) {
-  let timer;
+async function startBrokerWithin(broker: Broker, timeoutMs: number) {
+  let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
       broker.start(),
@@ -295,8 +322,8 @@ async function startBrokerWithin(broker, timeoutMs) {
   }
 }
 
-async function stopBrokerWithin(broker, timeoutMs = DEFAULT_STOP_TIMEOUT_MS) {
-  let timer;
+async function stopBrokerWithin(broker: Broker, timeoutMs = DEFAULT_STOP_TIMEOUT_MS) {
+  let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
       broker.stop(),
@@ -312,7 +339,17 @@ async function stopBrokerWithin(broker, timeoutMs = DEFAULT_STOP_TIMEOUT_MS) {
   }
 }
 
-async function runProbe({ namespace, transporterUrl, timeoutMs = DEFAULT_TIMEOUT_MS, nodes = EXPECTED_NODES }) {
+async function runProbe({
+  namespace,
+  transporterUrl,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  nodes = EXPECTED_NODES
+}: {
+  namespace: string;
+  transporterUrl?: string;
+  timeoutMs?: number;
+  nodes?: string[];
+}) {
   const broker = new ServiceBroker({
     nodeID: `adsp-p2-semantic-probe-${process.pid}-${Date.now()}`,
     namespace,
@@ -357,10 +394,13 @@ async function runProbe({ namespace, transporterUrl, timeoutMs = DEFAULT_TIMEOUT
 
 async function main(argv = process.argv.slice(2)) {
   const outputPath = path.resolve(argv[0] || '');
-  if (!argv[0]) throw new Error('Usage: adsp-p2-semantic-probe.js <output.json>');
+  if (!argv[0]) throw new Error('Usage: adsp-p2-semantic-probe.ts <output.json>');
   const namespace = process.env.SEMAPPS_MOLECULER_NAMESPACE || process.env.ADSP_P2_NAMESPACE;
   if (!namespace) throw new Error('ADSP P2 semantic probe requires an explicit Moleculer namespace');
-  const timeoutMs = positiveInteger(process.env.ADSP_P2_SEMANTIC_PROBE_TIMEOUT_MS || DEFAULT_TIMEOUT_MS, 'semantic probe timeout');
+  const timeoutMs = positiveInteger(
+    process.env.ADSP_P2_SEMANTIC_PROBE_TIMEOUT_MS || DEFAULT_TIMEOUT_MS,
+    'semantic probe timeout'
+  );
   const result = await runProbe({
     namespace,
     transporterUrl: process.env.SEMAPPS_REDIS_TRANSPORTER_URL || DEFAULT_TRANSPORTER_URL,

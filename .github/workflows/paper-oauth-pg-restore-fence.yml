@@ -19,7 +19,7 @@ on:
       - 'pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs'
       - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
       - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
-      - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mts'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v3-bound-commit-intents.sql'
@@ -47,7 +47,7 @@ on:
       - 'pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs'
       - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
       - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
-      - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mts'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v3-bound-commit-intents.sql'
@@ -128,7 +128,7 @@ jobs:
       - name: Check recovery fixture syntax and nonactivated status
         run: |
           set -euo pipefail
-          node --check pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mts && node --check /tmp/chk.mjs
           node --check pod-provider/backend/scripts/proof-oauth-external-witness.mjs
           node --check pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
           node --check pod-provider/backend/candidates/oauth-worm-epoch-attestor.mjs
@@ -183,7 +183,7 @@ jobs:
       - name: Prove monotonic PG revocation survives a restored Redis grant
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs
+          node pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mts
       - name: Prove separated witness survives primary PG and Redis rollback
         env:
           PAPER_OAUTH_WITNESS_DISPOSABLE: confirmed

@@ -14,7 +14,7 @@ const {
   summarize,
   waitForBarrier,
   waitForUniqueTrace
-} = require('../scripts/adsp-p2-horizontal-load');
+} = require('../scripts/adsp-p2-horizontal-load.ts');
 
 describe('ADSP P2 horizontal Redis load evidence helpers', () => {
   test('percentiles use deterministic nearest-rank semantics', () => {

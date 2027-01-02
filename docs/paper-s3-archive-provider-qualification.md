@@ -243,7 +243,7 @@ acceptance tool now lives at:
 
 - `pod-provider/backend/candidates/oauth-portable-s3-writeonce-probe.mjs`
 - `pod-provider/backend/scripts/probe-oauth-portable-s3-writeonce.mts`
-- `pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mjs`
+- `pod-provider/backend/scripts/proof-oauth-portable-s3-writeonce.mts`
 
 **This is an irreversible-storage test**: ONE synthetic object version
 may be retained under COMPLIANCE for at least 400 days. Use a new,
@@ -450,7 +450,7 @@ shorten its retention. The additional operator-only tools are:
 
 - `pod-provider/backend/candidates/oauth-portable-s3-hostile-lock-probe.mjs`
 - `pod-provider/backend/scripts/probe-oauth-portable-s3-hostile-lock.mts`
-- `pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs`
+- `pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mts`
 
 **Never run these against a production bucket or real user authorization
 data.** The only accepted bucket format is

@@ -164,7 +164,7 @@ jobs:
 
   # Same comparison through the backend's own request path: real SemApps LDP + WebACL services with the production
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
-  # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
+  # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.ts
   backend-path:
     name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}${{ matrix.readOnlyReopen && format(' READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }}
     runs-on: ubuntu-latest
@@ -314,7 +314,7 @@ jobs:
       - name: Benchmark through the backend
         if: steps.gate.outputs.run == 'true'
         run: |
-          node scripts/triplestore-backend-bench.js --kind ${{ matrix.kind }} --url http://127.0.0.1:3030/ \
+          node scripts/triplestore-backend-bench.ts --kind ${{ matrix.kind }} --url http://127.0.0.1:3030/ \
             --password "$STORE_PASSWORD" --redis redis://127.0.0.1:6379/0 --pods ${{ matrix.pods }} \
             --resources ${{ matrix.resources }} --container store --data-dir /tmp/store-data --out /tmp/backend-path.json \
             --workers ${{ matrix.workers || '1' }} ${{ matrix.spreads && format('--spreads {0}', matrix.spreads) || '' }} \
@@ -424,7 +424,7 @@ jobs:
               -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
             for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
             n=$(find /tmp -maxdepth 1 -name 'cache-*.json' | wc -l)
-            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+            node scripts/triplestore-backend-bench.ts --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
               --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
               --workers 2 --spreads 50,500 --out "/tmp/cache-$n-$cache.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
             echo "== $cache: $(docker exec kv sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory:')"
@@ -501,7 +501,7 @@ jobs:
             for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
             n=$(find /tmp -maxdepth 1 -name 'reopen-*.json' | wc -l)
             echo "== $cfg"
-            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+            node scripts/triplestore-backend-bench.ts --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
               --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
               --workers 2 --spreads 500,2000,5000 --out "/tmp/reopen-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
           done
@@ -586,7 +586,7 @@ jobs:
             for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
             n=$(find /tmp -maxdepth 1 -name 'rocks-*.json' | wc -l)
             echo "== $cfg"
-            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+            node scripts/triplestore-backend-bench.ts --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
               --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
               --workers 2 --spreads 500,2000,5000 --out "/tmp/rocks-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
           done

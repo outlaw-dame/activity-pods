@@ -4,8 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/adsp-p2-horizontal-redis-comparator.yml'
-      - 'pod-provider/backend/scripts/adsp-p2-horizontal-load.js'
-      - 'pod-provider/backend/scripts/adsp-p2-horizontal-resources.js'
+      - 'pod-provider/backend/scripts/adsp-p2-horizontal-load.ts'
+      - 'pod-provider/backend/scripts/adsp-p2-horizontal-resources.ts'
       - 'pod-provider/backend/scripts/adsp-p2-horizontal-summarize.ts'
       - 'pod-provider/backend/scripts/adsp-p2-provision.js'
       - 'pod-provider/backend/tests/adsp-p2-horizontal-load.test.ts'
@@ -291,7 +291,7 @@ jobs:
               docker compose $files run --rm -T --no-deps --entrypoint node \
                 -e ADSP_P2_TRACE_FILES="$ADSP_P2_TRACE_FILES" \
                 -e ADSP_P2_RUN_LABEL="$ADSP_P2_RUN_LABEL" \
-                backend scripts/adsp-p2-horizontal-load.js \
+                backend scripts/adsp-p2-horizontal-load.ts \
                   /app/backend/measurements/adsp-p2/actors.json "$count" "$replicas" \
                   "$ADSP_P2_REQUESTS" "$ADSP_P2_CONCURRENCY" \
                   "/app/backend/measurements/adsp-p2/runtime/${replicas}r-${count}n-warmup.json"
@@ -310,7 +310,7 @@ jobs:
                   -e ADSP_P2_TRACE_FILES="$ADSP_P2_TRACE_FILES" \
                   -e ADSP_P2_RUN_LABEL="$ADSP_P2_RUN_LABEL" \
                   -e ADSP_P2_BARRIER_DIR="$barrier_container" \
-                  backend scripts/adsp-p2-horizontal-load.js \
+                  backend scripts/adsp-p2-horizontal-load.ts \
                     /app/backend/measurements/adsp-p2/actors.json "$count" "$replicas" \
                     "$ADSP_P2_REQUESTS" "$ADSP_P2_CONCURRENCY" \
                     "/app/backend/measurements/adsp-p2/results/${replicas}r-${count}n-s${sample}.json" \
@@ -348,7 +348,7 @@ jobs:
       - name: Derive whole-system resource evidence
         run: |
           set -euo pipefail
-          node backend/scripts/adsp-p2-horizontal-resources.js \
+          node backend/scripts/adsp-p2-horizontal-resources.ts \
             measurements/adsp-p2/runtime measurements/adsp-p2/results \
             measurements/adsp-p2/resource-summary.json \
             > measurements/adsp-p2/resource-summary.stdout.json

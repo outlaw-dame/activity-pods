@@ -7,7 +7,7 @@
  * because the Phase 8 runner deletes them from its output).
  *
  * Usage:
- *   node scripts/apdm-fanout-profile-report.js <out.json> <out.md> <variant>=<dir> [<variant>=<dir> ...]
+ *   node scripts/apdm-fanout-profile-report.ts <out.json> <out.md> <variant>=<dir> [<variant>=<dir> ...]
  *
  * Each <dir> holds apdm-p8-<N>.jsonl and apdm-fanout-<N>.jsonl for the measured N values.
  * Per-recipient figures are least-squares slopes over the measured N values, so the
@@ -17,25 +17,73 @@
 const fs = require('fs');
 const path = require('path');
 
-function readJsonLines(filePath) {
+/** A measured Phase 8 record, as far as the report reads it. */
+interface P8Record {
+  requestId?: string;
+  errors?: unknown;
+  elapsedMs?: unknown;
+  cpuUserMs?: unknown;
+  cpuSystemMs?: unknown;
+  actionCount?: unknown;
+  fuseki?: { requestCount?: unknown };
+}
+/** Call counts and time of one action path in a call-path profile. */
+interface ActionStat {
+  path: string;
+  count: number;
+  totalDurationMs: number;
+}
+interface QueryStat extends ActionStat {
+  operation: string;
+  shapeHash: string;
+}
+/** A call-path profile record with the same requestId as its Phase 8 record. */
+interface ProfileRecord {
+  requestId?: string;
+  totalTriplestoreCalls: number;
+  droppedPaths: number;
+  droppedContexts: number;
+  actions: ActionStat[];
+  queries: QueryStat[];
+  shapes?: Record<string, string>;
+}
+interface Sample {
+  p8: P8Record;
+  profile: ProfileRecord | null;
+}
+interface CaseEntry {
+  count: number;
+  samples: Sample[];
+}
+/** The median of one key's per-sample totals at a recipient count x. */
+interface Point {
+  x: number;
+  count: number | null;
+  durationMs: number | null;
+}
+type Metrics = ReturnType<typeof caseMetrics>;
+
+function readJsonLines(filePath: string) {
   if (!fs.existsSync(filePath)) return [];
   return fs
     .readFileSync(filePath, 'utf8')
     .split(/\r?\n/u)
-    .map(line => line.trim())
+    .map((line: string) => line.trim())
     .filter(Boolean)
-    .map(line => JSON.parse(line));
+    .map((line: string) => JSON.parse(line));
 }
 
-function median(values) {
+function median(values: number[]) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
 }
 
-function slope(points) {
-  const usable = points.filter(point => Number.isFinite(point.x) && Number.isFinite(point.y));
+function slope(points: { x: number; y: number | null }[]) {
+  const usable = points.filter(
+    (point): point is { x: number; y: number } => Number.isFinite(point.x) && Number.isFinite(point.y)
+  );
   if (usable.length < 2) return null;
   const meanX = usable.reduce((sum, point) => sum + point.x, 0) / usable.length;
   const meanY = usable.reduce((sum, point) => sum + point.y, 0) / usable.length;
@@ -45,20 +93,20 @@ function slope(points) {
   return { perRecipient: value, intercept: meanY - value * meanX };
 }
 
-function round(value, digits = 2) {
+function round(value: number | null | undefined, digits = 2) {
   return value === null || value === undefined ? null : Number(value.toFixed(digits));
 }
 
-function loadVariant(variant, directory) {
-  const counts = fs
+function loadVariant(variant: string, directory: string) {
+  const counts: number[] = fs
     .readdirSync(directory)
-    .map(name => /^apdm-p8-(\d+)\.jsonl$/u.exec(name))
+    .map((name: string) => /^apdm-p8-(\d+)\.jsonl$/u.exec(name))
     .filter(Boolean)
-    .map(match => Number(match[1]))
-    .sort((a, b) => a - b);
-  const cases = [];
+    .map((match: RegExpExecArray) => Number(match[1]))
+    .sort((a: number, b: number) => a - b);
+  const cases: CaseEntry[] = [];
   for (const count of counts) {
-    const all = readJsonLines(path.join(directory, `apdm-p8-${count}.jsonl`));
+    const all: P8Record[] = readJsonLines(path.join(directory, `apdm-p8-${count}.jsonl`));
     const p8 = all.filter(record => Array.isArray(record.errors) && record.errors.length === 0);
     if (p8.length !== all.length) {
       // A variant that fails deliveries must not look faster: say so loudly.
@@ -66,8 +114,11 @@ function loadVariant(variant, directory) {
         `WARNING ${variant} N=${count}: ${all.length - p8.length} sample(s) had delivery errors and are excluded\n`
       );
     }
-    const profileByRequest = new Map(
-      readJsonLines(path.join(directory, `apdm-fanout-${count}.jsonl`)).map(record => [record.requestId, record])
+    const profileByRequest = new Map<string | undefined, ProfileRecord>(
+      readJsonLines(path.join(directory, `apdm-fanout-${count}.jsonl`)).map((record: ProfileRecord) => [
+        record.requestId,
+        record
+      ])
     );
     const samples = p8.map(record => ({ p8: record, profile: profileByRequest.get(record.requestId) || null }));
     cases.push({ count, samples });
@@ -75,9 +126,9 @@ function loadVariant(variant, directory) {
   return { variant, directory, cases };
 }
 
-function caseMetrics(entry) {
+function caseMetrics(entry: CaseEntry) {
   const p8 = entry.samples.map(sample => sample.p8);
-  const profiles = entry.samples.map(sample => sample.profile).filter(Boolean);
+  const profiles = entry.samples.map(sample => sample.profile).filter(Boolean) as ProfileRecord[];
   return {
     recipientCount: entry.count,
     samples: p8.length,
@@ -91,16 +142,21 @@ function caseMetrics(entry) {
   };
 }
 
-function aggregateBy(entries, selectRecords, keyOf, valueOf) {
+function aggregateBy<T>(
+  entries: CaseEntry[],
+  selectRecords: (sample: Sample) => T[],
+  keyOf: (item: T) => string,
+  valueOf: (item: T) => { count: number; durationMs: number }
+) {
   // Returns Map<key, Array<{x: N, y: median value per sample}>> and a merged label map.
-  const table = new Map();
+  const table = new Map<string, Point[]>();
   for (const entry of entries) {
     // Only samples that have a call-path profile: a sample whose profile is missing would count as zero
     // calls and pull the median (and the per-recipient slope) down.
     const perSample = entry.samples
       .filter(sample => sample.profile)
       .map(sample => {
-        const totals = new Map();
+        const totals = new Map<string, { count: number; durationMs: number }>();
         for (const item of selectRecords(sample)) {
           const key = keyOf(item);
           const current = totals.get(key) || { count: 0, durationMs: 0 };
@@ -115,7 +171,7 @@ function aggregateBy(entries, selectRecords, keyOf, valueOf) {
     const keys = new Set(perSample.flatMap(totals => [...totals.keys()]));
     for (const key of keys) {
       if (!table.has(key)) table.set(key, []);
-      table.get(key).push({
+      table.get(key)!.push({
         x: entry.count,
         count: median(perSample.map(totals => (totals.get(key) || { count: 0 }).count)),
         durationMs: median(perSample.map(totals => (totals.get(key) || { durationMs: 0 }).durationMs))
@@ -133,7 +189,7 @@ function aggregateBy(entries, selectRecords, keyOf, valueOf) {
   return table;
 }
 
-function rankPerRecipient(table) {
+function rankPerRecipient(table: Map<string, Point[]>) {
   return [...table.entries()]
     .map(([key, points]) => {
       const countSlope = slope(points.map(point => ({ x: point.x, y: point.count })));
@@ -147,20 +203,20 @@ function rankPerRecipient(table) {
       };
     })
     .filter(item => item.perRecipientCalls !== null && Math.abs(item.perRecipientCalls) >= 0.05)
-    .sort((a, b) => b.perRecipientCalls - a.perRecipientCalls || b.perRecipientMs - a.perRecipientMs);
+    .sort((a, b) => b.perRecipientCalls! - a.perRecipientCalls! || b.perRecipientMs! - a.perRecipientMs!);
 }
 
-function shortenPath(actionPath) {
+function shortenPath(actionPath: string) {
   return actionPath
     .replace(/^activitypub\.outbox\.post>?/u, '')
     .replace(/activitypub\./gu, 'ap.')
     .replace(/triplestore\./gu, 'ts.');
 }
 
-function analyzeVariant(loaded) {
+function analyzeVariant(loaded: ReturnType<typeof loadVariant>) {
   const entries = loaded.cases.filter(entry => entry.samples.length > 0);
   const metrics = entries.map(caseMetrics);
-  const fit = key => slope(metrics.map(item => ({ x: item.recipientCount, y: item[key] })));
+  const fit = (key: keyof Metrics) => slope(metrics.map(item => ({ x: item.recipientCount, y: item[key] })));
   const totals = {
     actionsPerRecipient: round(fit('actionCountMedian')?.perRecipient),
     fusekiRequestsPerRecipient: round(fit('fusekiRequestsMedian')?.perRecipient),
@@ -182,11 +238,11 @@ function analyzeVariant(loaded) {
     aggregateBy(
       profiled,
       sample => (sample.profile ? sample.profile.actions : []),
-      item => item.path.split('>').pop(),
+      item => item.path.split('>').pop()!,
       item => ({ count: item.count, durationMs: item.totalDurationMs })
     )
   );
-  const shapes = new Map();
+  const shapes = new Map<string | undefined, string>();
   for (const entry of profiled) {
     for (const sample of entry.samples) {
       if (!sample.profile) continue;
@@ -208,8 +264,8 @@ function analyzeVariant(loaded) {
   return { variant: loaded.variant, metrics, totals, actionNames, actionPaths, queryPaths };
 }
 
-function markdown(results) {
-  const lines = [];
+function markdown(results: ReturnType<typeof analyzeVariant>[]) {
+  const lines: string[] = [];
   for (const result of results) {
     lines.push(`## Variant \`${result.variant}\``, '');
     lines.push(
@@ -243,7 +299,7 @@ function markdown(results) {
     );
     for (const item of result.queryPaths.slice(0, 40)) {
       lines.push(
-        `| ${shortenPath(item.path)} | ${item.operation} | \`${item.shapeHash}\` | ${item.perRecipientCalls} | ${item.perRecipientMs} |`
+        `| ${shortenPath(item.path!)} | ${item.operation} | \`${item.shapeHash}\` | ${item.perRecipientCalls} | ${item.perRecipientMs} |`
       );
     }
     lines.push('', '<details><summary>Query shapes (IRIs and literals removed)</summary>', '');
@@ -257,15 +313,16 @@ function markdown(results) {
   }
   if (results.length > 1) {
     const [base, ...others] = results;
-    lines.push('## Comparison against `' + base.variant + '`', '');
+    lines.push('## Comparison against `' + base!.variant + '`', '');
     lines.push(
       '| variant | N | elapsed ms | Δ | Fuseki requests | Δ | actions | Δ |',
       '|---|---:|---:|---:|---:|---:|---:|---:|'
     );
-    const pct = (value, reference) => (reference ? `${(((value - reference) / reference) * 100).toFixed(1)}%` : 'n/a');
+    const pct = (value: number | null, reference: number | null) =>
+      reference ? `${(((value! - reference) / reference) * 100).toFixed(1)}%` : 'n/a';
     for (const other of others) {
       for (const item of other.metrics) {
-        const reference = base.metrics.find(metric => metric.recipientCount === item.recipientCount);
+        const reference = base!.metrics.find(metric => metric.recipientCount === item.recipientCount);
         if (!reference) continue;
         lines.push(
           `| ${other.variant} | ${item.recipientCount} | ${round(item.elapsedMsMedian, 0)} | ${pct(item.elapsedMsMedian, reference.elapsedMsMedian)} | ${item.fusekiRequestsMedian} | ${pct(item.fusekiRequestsMedian, reference.fusekiRequestsMedian)} | ${item.actionCountMedian} | ${pct(item.actionCountMedian, reference.actionCountMedian)} |`
@@ -280,7 +337,7 @@ function markdown(results) {
 function main(argv = process.argv.slice(2)) {
   const [jsonOut, mdOut, ...variantArgs] = argv;
   if (!jsonOut || !mdOut || variantArgs.length === 0) {
-    throw new Error('Usage: apdm-fanout-profile-report.js <out.json> <out.md> <variant>=<dir> [...]');
+    throw new Error('Usage: apdm-fanout-profile-report.ts <out.json> <out.md> <variant>=<dir> [...]');
   }
   const results = variantArgs.map(arg => {
     const separator = arg.indexOf('=');
@@ -295,7 +352,8 @@ if (require.main === module) {
   try {
     main();
   } catch (error) {
-    process.stderr.write(`${error.stack || error.message}\n`);
+    process.stderr.write(`${(error as Error).stack || (error as Error).message}\n`);
+
     process.exit(1);
   }
 }

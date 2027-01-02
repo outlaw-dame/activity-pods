@@ -600,15 +600,15 @@ function createHymtClient(
     return libreOffers.languages;
   };
 
-  const byLibre = async (request: TranslationRequest, signal: AbortSignal): Promise<TranslatedText[]> => {
-    const languages = await libreLanguages(signal);
+  type LibrePair = { source: string | null; target: string };
+  /** The two languages by LibreTranslate's codes, or an error when it doesn't translate between them. */
+  const librePair = (languages: ServiceLanguage[], from: string | null, request: TranslationRequest): LibrePair => {
     const offered = languages.map(({ code }) => code);
     const target = matchLanguage(request.askedTarget ?? request.target, offered);
-    const source = request.source && matchLanguage(request.source, offered);
+    const source = from && matchLanguage(from, offered);
     const pairs = languages.find(({ code }) => code === source)?.targets;
     if (!target || (source !== target && pairs && !pairs.includes(target))) throw new UnsupportedError();
-    const translated = await libre.translate({ ...request, source, target, signal });
-    return translated.map(each => ({ ...each, by: 'libretranslate' as const }));
+    return { source, target };
   };
 
   /** Each text's translation, or why there is none. */
@@ -671,7 +671,7 @@ function createHymtClient(
       // One deadline for everything, and an earlier one for Hy-MT3: LibreTranslate needs time for what is not done by then.
       const deadline = AbortSignal.timeout(timeoutMs);
       const known = (code: string) => matchLanguage(code, codes) !== null;
-      if (format === 'html' || !known(target) || (source && !known(source))) return byLibre(request, deadline);
+      const notForHymt = format === 'html' || !known(target);
       const signal = AbortSignal.timeout(Math.floor(timeoutMs * HYMT_SHARE));
 
       // Hy-MT3 reads any of its languages without being told which. So when none can be asked for, it still translates.
@@ -689,7 +689,7 @@ function createHymtClient(
       let characters = 0;
       for (const index of left) {
         const from = sources[index];
-        if (from && !known(from)) {
+        if (notForHymt || (from && !known(from))) {
           others.push(index);
           continue;
         }
@@ -722,20 +722,30 @@ function createHymtClient(
         from,
         indexes: rest.filter(index => (sources[index] ?? null) === from)
       }));
+      let pairs: LibrePair[];
+      try {
+        // All of them before any is sent: a refused pair then costs nothing.
+        const languages = groups.length > 0 ? await libreLanguages(deadline) : [];
+        pairs = groups.map(({ from }) => librePair(languages, from, request));
+      } catch (error) {
+        throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
+      }
       const ended = await Promise.allSettled(
-        groups.map(async ({ from, indexes }) => {
+        groups.map(async ({ indexes }, at) => {
           const some = indexes.map(index => texts[index] as string);
-          const stoodIn = await byLibre({ ...request, source: from, texts: some }, deadline);
-          indexes.forEach((index, at) => {
-            results[index] = { ...(stoodIn[at] as TranslatedText), ...(why.has(index) ? { passing: true } : {}) };
+          const stoodIn = await libre.translate({ ...request, ...pairs[at]!, texts: some, signal: deadline });
+          indexes.forEach((index, each) => {
+            const made = { ...(stoodIn[each] as TranslatedText), by: 'libretranslate' as const };
+            results[index] = { ...made, ...(why.has(index) ? { passing: true } : {}) };
           });
         })
       );
-      const failed = ended.find(each => each.status === 'rejected');
-      if (failed) {
-        // What was translated before or beside it was work, and counts.
-        const some = rest.length < left.length || ended.some(each => each.status === 'fulfilled');
-        throw some ? new PartlyDoneError((failed.reason as Error)?.message, { cause: failed.reason }) : failed.reason;
+      const failures = ended.flatMap(each => (each.status === 'rejected' ? [each.reason as unknown] : []));
+      if (failures.length > 0) {
+        // What was translated before or beside it, or may have been, was work and counts.
+        const billed = failures.some(each => translationError(each).data.billed);
+        const some = rest.length < left.length || failures.length < ended.length || billed;
+        throw some ? new PartlyDoneError((failures[0] as Error)?.message, { cause: failures[0] }) : failures[0];
       }
       return results;
     }

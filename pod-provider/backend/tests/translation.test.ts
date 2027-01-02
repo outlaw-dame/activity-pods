@@ -460,12 +460,16 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     }
   });
 
-  test('when LibreTranslate does one language and refuses another, the one it did counts', async () => {
-    const { translate } = both(() => says(''), {}, 'there', ['en', 'so', 'sw']);
-    expect(await translate(['subax'])).toMatchObject([{ text: 'libre en:subax' }]);
-    const caught = async (texts: string[]) => translationError(await translate(texts).catch((error: unknown) => error));
-    expect(await caught(['subax', 'asubuhi'])).toMatchObject({ data: { billed: true } });
-    expect(await caught(['asubuhi'])).toMatchObject({ code: 422, data: { billed: false } });
+  test('a pair LibreTranslate lacks is refused before anything is sent to it', async () => {
+    const { translate, libre } = both(() => says('hello'), {}, 'there', ['en', 'so', 'sw']);
+    const caught = async (texts: string[], target = 'en') =>
+      translationError(await translate(texts, { target }).catch((error: unknown) => error));
+    const refused = { code: 422, type: 'TRANSLATION_LANGUAGE_UNSUPPORTED', data: { billed: false } };
+    expect(await caught(['subax', 'asubuhi'])).toMatchObject(refused);
+    expect(await caught(['asubuhi'], 'so')).toMatchObject(refused);
+    expect(libre).not.toContain('/translate');
+    // What Hy-MT3 did before it counts.
+    expect(await caught(['hallo', 'asubuhi'])).toMatchObject({ data: { billed: true } });
   });
 
   test('a Japanese character counts as three', async () => {

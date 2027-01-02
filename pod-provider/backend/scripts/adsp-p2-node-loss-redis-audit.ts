@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { parseRedisCommandstats } = require('./adsp-p2-horizontal-resources');
+const { parseRedisCommandstats } = require('./adsp-p2-horizontal-resources.ts');
 
 interface CommandStats {
   calls: number;

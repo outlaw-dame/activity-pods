@@ -19,8 +19,8 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.ts'
       - 'pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.ts'
       - 'pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts'
-      - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.js'
-      - 'pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs'
+      - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts'
+      - 'pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cts'
       - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
   push:
@@ -31,7 +31,7 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.ts'
       - 'pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.ts'
       - 'pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts'
-      - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.js'
+      - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts'
       - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
   workflow_dispatch:
@@ -100,8 +100,8 @@ jobs:
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.ts && node --check /tmp/chk.cjs
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.ts && node --check /tmp/chk.cjs
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts && node --check /tmp/chk.cjs
-          node --check pod-provider/backend/scripts/proof-oauth-browser-session-redis.js
-          node --check pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts && node --check /tmp/chk.cjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cts && node --check /tmp/chk.cjs
           node --check pod-provider/backend/scripts/proof-provider-pds-oauth.js
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs
       - name: Install exact locked backend runtime without package scripts
@@ -127,11 +127,11 @@ jobs:
       - name: Verify owner bearer requires provider-issued RS256 signature
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs
+          node pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cts
       - name: Verify cross-replica Redis browser-session logout and denial
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-browser-session-redis.js
+          node pod-provider/backend/scripts/proof-oauth-browser-session-redis.ts
       - name: Verify Redis 8.2 single-use PAR, consent challenge and DPoP nonce
         run: |
           set -euo pipefail

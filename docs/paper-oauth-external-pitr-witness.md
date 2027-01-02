@@ -763,7 +763,7 @@ upstream password verification action, rather than making a separate
 race, also preserving SemApps' documented ability to verify usernames
 or email addresses. A tombstoned or malformed verified account is
 refused before a session cookie is issued. The existing
-`proof-oauth-owner-bearer-signature.cjs` tests signed RSA and HMAC
+`proof-oauth-owner-bearer-signature.cts` tests signed RSA and HMAC
 cookies, deleted/mismatched/absent account records, credential
 verification outages, email logins and invalid owner identities.
 
@@ -803,7 +803,7 @@ logout, even if the HTTP request previously verified the session before the
 logout. Provider-verified signed bearer flows retain their separate owner
 signature and live-account checks.
 
-Dedicated disposable `proof-oauth-browser-session-redis.js` uses two
+Dedicated disposable `proof-oauth-browser-session-redis.ts` uses two
 independent Redis clients/provider contexts to verify cross-replica
 revocation, wrong-owner denial, legacy-cookie invalidation, failure to issue
 a cookie without create acknowledgement, outage denial, and post-logout

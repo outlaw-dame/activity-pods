@@ -16,7 +16,7 @@
  *
  * Usage: PRIMARY_URL=http://127.0.0.1:3040/ PRIMARY_PASSWORD=... MIRROR_URL=http://127.0.0.1:3041/
  *        MIRROR_PASSWORD=... [PODS=60] [SECONDS=60] [WORKERS=16] [MIRROR_CONTAINER=name] [OUT=file.json]
- *        node scripts/proof-triplestore-mirror.js
+ *        node scripts/proof-triplestore-mirror.ts
  */
 const { execFile } = require('child_process');
 const { promisify } = require('util');
@@ -27,9 +27,48 @@ const { TripleStoreService } = require('@semapps/triplestore');
 const { TriplestoreMirrorMixin } = require('../mixins/triplestore-mirror.mts');
 const { createStoreClient, parseNQuads, fingerprint, sameFingerprint } = require('../utils/triplestore-mirror.mts');
 
+/** The mirror the TriplestoreMirrorMixin attaches to the triplestore service. */
+interface Mirror {
+  sweep(): Promise<unknown>;
+  deleted(dataset: string, remove: () => Promise<unknown>): Promise<unknown>;
+  status(): { busyPods: number };
+}
+/** The broker methods these proof steps use; every broker here is a real Moleculer broker. */
+interface Broker {
+  call(action: string, params?: object): Promise<unknown>;
+  getLocalService(name: string): { mirror: Mirror };
+  stop(): Promise<void>;
+}
+/** Sweep admission control for one broker's mirror, see trackMirrorSweeps(). */
+interface SweepDrain {
+  close(): Promise<unknown>[];
+  status(): { pending: number; admissions: number };
+}
+/** A container mount, as `docker inspect` reports it. */
+interface DockerMount {
+  Source: string;
+  Destination: string;
+  Type?: string;
+  RW?: boolean;
+}
+interface Report {
+  pods: number;
+  seconds: number;
+  workers: number;
+  withoutMirror?: Awaited<ReturnType<typeof traffic>>;
+  withMirror?: Awaited<ReturnType<typeof traffic>>;
+  mirrorRestarted?: boolean;
+  configuredFusekiGracefulStop?: Awaited<ReturnType<typeof stopFusekiGracefully>>;
+  mirror?: unknown;
+  mirrorBrokerDrain?: Awaited<ReturnType<typeof stopMirrorBrokerAndDrain>>;
+  verification?: Awaited<ReturnType<typeof compareStores>>['verification'];
+  forcedDefaultFusekiRebuild?: Awaited<ReturnType<typeof proveForcedFusekiRebuild>>;
+}
+
 const execFileAsync = promisify(execFile);
-const docker = (...args) => execFileAsync('docker', args);
-const env = name => {
+// MIRROR_CONTAINER may be unset; every step that passes it here runs only when it is set.
+const docker = (...args: (string | undefined)[]) => execFileAsync('docker', args);
+const env = (name: string) => {
   if (!process.env[name]) throw new Error(`${name} is required`);
   return process.env[name];
 };
@@ -63,16 +102,16 @@ const PREFIXES = Object.entries(P)
 
 const primaryStore = createStoreClient(PRIMARY);
 const mirrorStore = createStoreClient(MIRROR);
-const rand = n => Math.floor(Math.random() * n);
-const pick = list => list[rand(list.length)];
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const escape = s => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+const rand = (n: number) => Math.floor(Math.random() * n);
+const pick = <T>(list: T[]) => list[rand(list.length)]!;
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const escape = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 
 // --- Data shaped like SemApps' --------------------------------------------------------------------------------
 
-const container = pod => `${BASE}/${pod}/data/as/note`;
+const container = (pod: string) => `${BASE}/${pod}/data/as/note`;
 let serial = 0;
-const noteInsert = pod => {
+const noteInsert = (pod: string) => {
   serial += 1;
   const s = `<${container(pod)}/${serial}-${rand(1e9)}>`;
   const text = escape(pick(['Café crème', 'Ünïcödé "quoted"', 'line\nbreak', 'plain words', '日本語のテキスト']));
@@ -85,20 +124,20 @@ INSERT DATA {
   GRAPH <${WEBACL}> { <${BASE}/${pod}/_acl/${serial}#Read> a acl:Authorization ; acl:accessTo ${s} ; acl:mode acl:Read ; acl:agentClass <http://xmlns.com/foaf/0.1/Agent> . }
 }`;
 };
-const somePodNote = async (broker, pod) => {
-  const rows = await broker.call('triplestore.query', {
+const somePodNote = async (broker: Broker, pod: string) => {
+  const rows = (await broker.call('triplestore.query', {
     dataset: pod,
     webId: 'system',
     query: `${PREFIXES} SELECT ?s WHERE { <${container(pod)}> ldp:contains ?s } LIMIT 20`
-  });
+  })) as { s: { value: string } }[];
   return rows.length ? pick(rows).s.value : null;
 };
 
 // SemApps' resource delete shape (blank nodes two levels down), its patch, and other updates it sends
 const writes = {
-  insert: async (broker, pod) =>
+  insert: async (broker: Broker, pod: string) =>
     broker.call('triplestore.update', { dataset: pod, webId: 'system', query: noteInsert(pod) }),
-  patch: async (broker, pod) => {
+  patch: async (broker: Broker, pod: string) => {
     const s = await somePodNote(broker, pod);
     if (!s) return null;
     return broker.call('triplestore.update', {
@@ -107,7 +146,7 @@ const writes = {
       query: `${PREFIXES} DELETE { <${s}> as:content ?c } INSERT { <${s}> as:content "edited ${rand(1e6)}"@en } WHERE { <${s}> as:content ?c }`
     });
   },
-  delete: async (broker, pod) => {
+  delete: async (broker: Broker, pod: string) => {
     const s = await somePodNote(broker, pod);
     if (!s) return null;
     return broker.call('triplestore.update', {
@@ -118,22 +157,22 @@ DELETE WHERE { <${container(pod)}> ldp:contains <${s}> } ;
 DELETE WHERE { GRAPH <${WEBACL}> { ?a acl:accessTo <${s}> ; ?ap ?ao } }`
     });
   },
-  insertTriples: async (broker, pod) =>
+  insertTriples: async (broker: Broker, pod: string) =>
     broker.call('triplestore.insert', {
       dataset: pod,
       webId: 'system',
       graphName: MIRROR_GRAPH,
       resource: `<https://remote.example/${pod}/${rand(1e6)}> <${P.as}name> "mirrored ${rand(1e6)}" .`
     }),
-  clearMirrorGraph: async (broker, pod) =>
+  clearMirrorGraph: async (broker: Broker, pod: string) =>
     broker.call('triplestore.update', {
       dataset: pod,
       webId: 'system',
       query: `CLEAR SILENT GRAPH <${MIRROR_GRAPH}> ; INSERT DATA { GRAPH <${MIRROR_GRAPH}> { <urn:marker> <urn:at> "${Date.now()}" } }`
     }),
-  orphans: async (broker, pod) => broker.call('triplestore.deleteOrphanBlankNodes', { dataset: pod })
+  orphans: async (broker: Broker, pod: string) => broker.call('triplestore.deleteOrphanBlankNodes', { dataset: pod })
 };
-const WRITE_MIX = [
+const WRITE_MIX: (keyof typeof writes)[] = [
   ...Array(8).fill('insert'),
   ...Array(4).fill('patch'),
   ...Array(3).fill('delete'),
@@ -143,27 +182,29 @@ const WRITE_MIX = [
 ];
 
 const reads = [
-  pod =>
+  (pod: string) =>
     `${PREFIXES} SELECT DISTINCT ?s1 WHERE { <${container(pod)}> ldp:contains ?s1 . ?s1 as:published ?d } ORDER BY DESC(?d) ?s1 LIMIT 10`,
-  pod => `${PREFIXES} SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { <${container(pod)}> ldp:contains ?s }`,
-  pod =>
+  (pod: string) => `${PREFIXES} SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { <${container(pod)}> ldp:contains ?s }`,
+  (pod: string) =>
     `${PREFIXES} CONSTRUCT { ?s1 ?p1 ?o1 . ?o1 ?p2 ?o2 . ?o2 ?p3 ?o3 } WHERE { <${container(pod)}> ldp:contains ?s1 . ?s1 ?p1 ?o1 . OPTIONAL { FILTER(isBLANK(?o1)) ?o1 ?p2 ?o2 . OPTIONAL { FILTER(isBLANK(?o2)) ?o2 ?p3 ?o3 } } }`,
-  pod => `${PREFIXES} ASK WHERE { GRAPH <${WEBACL}> { ?a acl:mode acl:Read } }`,
-  pod =>
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- every query takes the Pod; this one does not use it
+  (pod: string) => `${PREFIXES} ASK WHERE { GRAPH <${WEBACL}> { ?a acl:mode acl:Read } }`,
+  (pod: string) =>
     `${PREFIXES} SELECT ?s1 WHERE { <${container(pod)}> ldp:contains ?s1 . ?s1 as:content ?v . FILTER(REGEX(STR(?v), "[cç]af[eéèêë]", "i")) }`,
-  pod => `${PREFIXES} SELECT ?n WHERE { ?n a as:Note ; as:location ?l . ?l as:name ?name } ORDER BY ?n`
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- every query takes the Pod; this one does not use it
+  (pod: string) => `${PREFIXES} SELECT ?n WHERE { ?n a as:Note ; as:location ?l . ?l as:name ?name } ORDER BY ?n`
 ];
 
 // --- Pods ------------------------------------------------------------------------------------------------------
 
 const podNames = Array.from({ length: PODS }, (_, i) => `mirror-p${i}`);
-const createPrimaryPod = async name => {
+const createPrimaryPod = async (name: string) => {
   await primaryStore.delete(name);
   await primaryStore.create(name);
   for (let i = 0; i < 100 && !(await primaryStore.exists(name)); i++) await sleep(50);
 };
 // The marker every Pod gets at creation, after the mirror has registered it (services/core/dataset-provisioning.mts)
-const bootstrap = (broker, name) =>
+const bootstrap = (broker: Broker, name: string) =>
   broker.call('triplestore.update', {
     dataset: name,
     webId: 'system',
@@ -173,11 +214,11 @@ const bootstrap = (broker, name) =>
 // The proof hosts multiple brokers in one Node process. Observe actual
 // scheduled sweep promises so the old broker cannot touch a new target after
 // its shutdown. No production mirror method or timer cadence is changed.
-const mirrorSweepDrains = new WeakMap();
-const trackMirrorSweeps = broker => {
+const mirrorSweepDrains = new WeakMap<Broker, SweepDrain>();
+const trackMirrorSweeps = (broker: Broker) => {
   const { mirror } = broker.getLocalService('triplestore');
   const sweep = mirror.sweep;
-  const pending = new Set();
+  const pending = new Set<Promise<unknown>>();
   let closed = false;
   let admissions = 0;
   mirror.sweep = () => {
@@ -202,7 +243,7 @@ const trackMirrorSweeps = broker => {
   });
 };
 
-const startBroker = async mirror => {
+const startBroker = async (mirror: boolean) => {
   const broker = new ServiceBroker({
     nodeID: `mirror-proof-${mirror ? 'on' : 'off'}`,
     logger: { type: 'Console', options: { level: process.env.LOG_LEVEL || 'warn' } }
@@ -231,17 +272,25 @@ const startBroker = async mirror => {
   return broker;
 };
 
-const percentile = (values, p) => {
+const percentile = (values: number[], p: number) => {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
-  return +sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))].toFixed(1);
+  return +sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))]!.toFixed(1);
 };
 
 // Concurrent writes and reads on the live Pods; creates and deletes Pods along the way when asked to
-const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
-  const latency = { write: [], read: [] };
+const traffic = async (
+  broker: Broker,
+  {
+    seconds,
+    live,
+    lifecycle,
+    onTick
+  }: { seconds: number; live: string[]; lifecycle?: boolean; onTick?: (n: number) => Promise<void> }
+) => {
+  const latency = { write: [] as number[], read: [] as number[] };
   const counts = { writes: 0, reads: 0, created: 0, deleted: 0, errors: 0 };
-  const deleted = [];
+  const deleted: string[] = [];
   const end = Date.now() + seconds * 1000;
   let n = 0;
   await Promise.all(
@@ -261,7 +310,7 @@ const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
             counts.created += 1;
           } else if (lifecycle && n % 2300 === 0 && live.length > PODS / 2) {
             // A Pod deleted, as services/core/triplestore.mts deletes one
-            const name = live.splice(rand(live.length), 1)[0];
+            const name = live.splice(rand(live.length), 1)[0]!;
             deleted.push(name);
             // As services/core/triplestore.mts deletes a Pod: on the primary and the mirror, under the Pod's lock.
             // Fuseki refuses while a read of the Pod is open, so retry as the deletion job does.
@@ -291,7 +340,7 @@ const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
           // A Pod deleted by another worker a moment ago
           if (!deleted.includes(pod)) {
             counts.errors += 1;
-            console.error(`traffic error on ${pod}: ${error.message.slice(0, 300)}`);
+            console.error(`traffic error on ${pod}: ${(error as Error).message.slice(0, 300)}`);
           }
         }
       }
@@ -306,20 +355,25 @@ const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
   };
 };
 
-
 /** Read only the specific non-secret Docker metadata required by the proof. */
-const inspect = async (container, format) => (await docker('inspect', '--format', format, container)).stdout.trim();
+const inspect = async (container: string | undefined, format: string) =>
+  (await docker('inspect', '--format', format, container)).stdout.trim();
 
 /** Guard the CI-only container/process operations against targeting any other store. */
 async function proofContainers() {
   const run = process.env.GITHUB_RUN_ID;
   if (
-    !run || !/^\d+$/.test(run) ||
+    !run ||
+    !/^\d+$/.test(run) ||
     MIRROR_CONTAINER !== 'mirror-target' ||
     PRIMARY.url !== 'http://127.0.0.1:3040/' ||
     MIRROR.url !== 'http://127.0.0.1:3041/'
-  ) throw new Error('Fuseki shutdown/rebuild requires the labeled, disposable CI mirror pair');
-  for (const [name, role] of [[PRIMARY_CONTAINER, 'primary'], [MIRROR_CONTAINER, 'target']]) {
+  )
+    throw new Error('Fuseki shutdown/rebuild requires the labeled, disposable CI mirror pair');
+  for (const [name, role] of [
+    [PRIMARY_CONTAINER, 'primary'],
+    [MIRROR_CONTAINER, 'target']
+  ]) {
     const actualRole = await inspect(name, '{{index .Config.Labels "io.papel.mirror-proof.role"}}');
     const actualRun = await inspect(name, '{{index .Config.Labels "io.papel.mirror-proof.run"}}');
     assert.equal(actualRole, role);
@@ -330,10 +384,12 @@ async function proofContainers() {
   assert.notEqual(primaryID, targetID);
   const primaryMounts = JSON.parse(await inspect(PRIMARY_CONTAINER, '{{json .Mounts}}'));
   const targetMounts = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Mounts}}'));
-  assert(primaryMounts.some(mount => mount.Source === PRIMARY_VOLUME && mount.Destination === '/data'));
-  assert(!targetMounts.some(mount => mount.Source === PRIMARY_VOLUME));
-  const data = targetMounts.find(mount => mount.Destination === '/fuseki' && mount.Type === 'bind');
-  assert(data && (data.Source === ORIGINAL_MIRROR_VOLUME || data.Source.startsWith(`${ORIGINAL_MIRROR_VOLUME}-rebuild-`)));
+  assert(primaryMounts.some((mount: DockerMount) => mount.Source === PRIMARY_VOLUME && mount.Destination === '/data'));
+  assert(!targetMounts.some((mount: DockerMount) => mount.Source === PRIMARY_VOLUME));
+  const data = targetMounts.find((mount: DockerMount) => mount.Destination === '/fuseki' && mount.Type === 'bind');
+  assert(
+    data && (data.Source === ORIGINAL_MIRROR_VOLUME || data.Source.startsWith(`${ORIGINAL_MIRROR_VOLUME}-rebuild-`))
+  );
   assert.notEqual(data.Source, PRIMARY_VOLUME);
   return { primaryID, targetID, image: await inspect(MIRROR_CONTAINER, '{{.Image}}'), targetVolume: data.Source };
 }
@@ -364,7 +420,15 @@ if [ "$1" = term ]; then kill -TERM "$pid"; fi
 /** Positive process identity evidence, optionally delivering TERM to the exact JVM. */
 async function fusekiProcess(terminate = false) {
   await proofContainers();
-  const { stdout } = await docker('exec', MIRROR_CONTAINER, 'sh', '-ec', FUSEKI_PROCESS, 'fuseki-proof', terminate ? 'term' : 'inspect');
+  const { stdout } = await docker(
+    'exec',
+    MIRROR_CONTAINER,
+    'sh',
+    '-ec',
+    FUSEKI_PROCESS,
+    'fuseki-proof',
+    terminate ? 'term' : 'inspect'
+  );
   const [pid1, pid, parent] = stdout.trim().split('|');
   const result = { pid1, javaPid: Number(pid), javaParentPid: Number(parent) };
   assert.match(result.pid1, /^(bash|sh)$/);
@@ -374,7 +438,7 @@ async function fusekiProcess(terminate = false) {
 }
 
 /** Wait for the container itself to exit without silently sending any escalation signal. */
-async function waitForContainerExit(timeoutMs) {
+async function waitForContainerExit(timeoutMs: number) {
   const { stdout } = await execFileAsync('docker', ['wait', MIRROR_CONTAINER], { timeout: timeoutMs });
   const state = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .State}}'));
   assert.equal(state.Running, false);
@@ -389,8 +453,10 @@ async function verifyConfiguredFuseki(checkStartup = false) {
   const cmd = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Config.Cmd}}'));
   assert(cmd.includes(`--jetty-config=${FUSEKI_JETTY_CONFIG}`));
   const mounts = JSON.parse(await inspect(MIRROR_CONTAINER, '{{json .Mounts}}'));
-  assert(mounts.some(mount => mount.Destination === FUSEKI_JETTY_CONFIG && mount.RW === false));
-  assert(mounts.some(mount => mount.Destination === '/jena-fuseki/log4j2.properties' && mount.RW === false));
+  assert(mounts.some((mount: DockerMount) => mount.Destination === FUSEKI_JETTY_CONFIG && mount.RW === false));
+  assert(
+    mounts.some((mount: DockerMount) => mount.Destination === '/jena-fuseki/log4j2.properties' && mount.RW === false)
+  );
   const xml = await docker('exec', MIRROR_CONTAINER, 'cat', FUSEKI_JETTY_CONFIG);
   assert(xml.stdout.includes('<Set name="stopAtShutdown">true</Set>'));
   assert(xml.stdout.includes('<Set name="stopTimeout">20000</Set>'));
@@ -423,16 +489,25 @@ async function stopFusekiGracefully() {
   assert.equal(after.primaryID, before.primaryID);
   assert.equal(after.targetID, before.targetID);
   assert.equal(after.targetVolume, before.targetVolume);
-  const evidence = { ...signal, signal: 'TERM to JVM', configuredJettyShutdown: true, connectorStopped, webappStopped, forcedKill: false, exitCode, ms: Date.now() - started };
+  const evidence = {
+    ...signal,
+    signal: 'TERM to JVM',
+    configuredJettyShutdown: true,
+    connectorStopped,
+    webappStopped,
+    forcedKill: false,
+    exitCode,
+    ms: Date.now() - started
+  };
   console.log(`verified Fuseki JVM stop ${JSON.stringify(evidence)}`);
   return evidence;
 }
 
 /** Compare all fixture datasets independently of the mirror's own counters. */
 async function compareStores() {
-  const primaryList = (await primaryStore.list()).filter(n => n.startsWith('mirror-')).sort();
-  const mirrorList = (await mirrorStore.list()).filter(n => n.startsWith('mirror-')).sort();
-  const mismatched = [];
+  const primaryList: string[] = (await primaryStore.list()).filter((n: string) => n.startsWith('mirror-')).sort();
+  const mirrorList: string[] = (await mirrorStore.list()).filter((n: string) => n.startsWith('mirror-')).sort();
+  const mismatched: string[] = [];
   let quads = 0;
   for (const name of primaryList) {
     // eslint-disable-next-line no-await-in-loop -- bounded sequential verification, no parallel full dumps
@@ -462,16 +537,30 @@ async function waitForMirror() {
 }
 
 /** Start the exact same immutable local image with stock CMD and a specified disposable bind volume. */
-async function startStockFuseki(image, volume) {
+async function startStockFuseki(image: string, volume: string) {
   assert(process.env.GITHUB_RUN_ID && /^\d+$/.test(process.env.GITHUB_RUN_ID));
   assert(volume === ORIGINAL_MIRROR_VOLUME || volume.startsWith(`${ORIGINAL_MIRROR_VOLUME}-rebuild-`));
   assert(fs.existsSync(volume));
   await execFileAsync(
     'docker',
     [
-      'run', '--detach', '--name', MIRROR_CONTAINER, '--ulimit', 'nofile=1048576:1048576',
-      '--label', 'io.papel.mirror-proof.role=target', '--label', `io.papel.mirror-proof.run=${process.env.GITHUB_RUN_ID}`,
-      '--env', 'ADMIN_PASSWORD', '-v', `${volume}:/fuseki`, '--publish', '127.0.0.1:3041:3030', image
+      'run',
+      '--detach',
+      '--name',
+      MIRROR_CONTAINER,
+      '--ulimit',
+      'nofile=1048576:1048576',
+      '--label',
+      'io.papel.mirror-proof.role=target',
+      '--label',
+      `io.papel.mirror-proof.run=${process.env.GITHUB_RUN_ID}`,
+      '--env',
+      'ADMIN_PASSWORD',
+      '-v',
+      `${volume}:/fuseki`,
+      '--publish',
+      '127.0.0.1:3041:3030',
+      image
     ],
     { env: { ...process.env, ADMIN_PASSWORD: MIRROR.password }, timeout: 30000 }
   );
@@ -483,41 +572,48 @@ async function startStockFuseki(image, volume) {
 }
 
 /** A uniquely identified controlled write, used only on the disposable primary/target pair. */
-const recoveryMarker = n => `INSERT DATA { GRAPH <urn:mirror-recovery-proof> { <urn:mirror-recovery-proof:${n}> <urn:marker> "accepted" } }`;
-const recoveryWrite = (broker, dataset, n) => broker.call('triplestore.update', {
-  dataset, webId: 'system', query: recoveryMarker(n)
-});
-
+const recoveryMarker = (n: number) =>
+  `INSERT DATA { GRAPH <urn:mirror-recovery-proof> { <urn:mirror-recovery-proof:${n}> <urn:marker> "accepted" } }`;
+const recoveryWrite = (broker: Broker, dataset: string, n: number) =>
+  broker.call('triplestore.update', {
+    dataset,
+    webId: 'system',
+    query: recoveryMarker(n)
+  });
 
 /** Close fixture sweep admission, stop timers, and await all actual old sweep promises. */
-async function stopMirrorBrokerAndDrain(broker) {
+async function stopMirrorBrokerAndDrain(broker: Broker) {
   // Capture the actual service before Moleculer removes it; the runtime
   // stopped callback clears timers but does not await their active promises.
   // Callers already await every explicitly submitted copy/write.
   const { mirror } = broker.getLocalService('triplestore');
   const drain = mirrorSweepDrains.get(broker);
   assert(drain);
-  const active = drain.close();
-  const before = drain.status();
+  const active = drain!.close();
+  const before = drain!.status();
   const started = Date.now();
   await broker.stop();
   // Each actual sweep awaits its coalesced copyAll work. No new sweep is
   // admitted after close, and no fresh target starts until all settle.
   await Promise.all(active);
-  const after = drain.status();
+  const after = drain!.status();
   assert.equal(after.pending, 0);
   assert.equal(after.admissions, before.admissions);
   assert.equal(mirror.status().busyPods, 0, 'old mirror still holds dataset locks after drain');
   const evidence = {
-    brokerStopped: true, sweepAdmissionClosed: true, pendingAtClose: active.length,
-    pendingAfterDrain: after.pending, busyPods: mirror.status().busyPods, ms: Date.now() - started
+    brokerStopped: true,
+    sweepAdmissionClosed: true,
+    pendingAtClose: active.length,
+    pendingAfterDrain: after.pending,
+    busyPods: mirror.status().busyPods,
+    ms: Date.now() - started
   };
   console.log(`mirror broker stopped and drained ${JSON.stringify(evidence)}`);
   return evidence;
 }
 
 /** Exercise the stock image's real crash behavior separately, then rebuild a fresh target from authority. */
-async function proveForcedFusekiRebuild(priorNames) {
+async function proveForcedFusekiRebuild(priorNames: string[]) {
   const configured = await proofContainers();
   assert.equal(configured.targetVolume, ORIGINAL_MIRROR_VOLUME);
   assert(priorNames.length >= 4);
@@ -538,13 +634,13 @@ async function proveForcedFusekiRebuild(priorNames) {
   await mirrorStore.list();
   console.log('stock Fuseki PID1 TERM was not forwarded to JVM');
 
-  const [untouched, changed, deleted, outageWitness] = priorNames;
+  const [untouched, changed, deleted, outageWitness] = priorNames as [string, string, string, string];
   const untouchedBefore = fingerprint(parseNQuads(await primaryStore.dump(untouched)));
   const added = 'mirror-recovery-fresh';
   assert(!priorNames.includes(added));
   const broker = await startBroker(true);
-  const markers = [];
-  const submit = n => {
+  const markers: number[] = [];
+  const submit = (n: number) => {
     markers.push(n);
     return recoveryWrite(broker, changed, n);
   };
@@ -553,6 +649,7 @@ async function proveForcedFusekiRebuild(priorNames) {
   assert.deepEqual((await broker.call('triplestore.mirror.status')).notSynced, []);
   const first = submit(1);
   const inFlight = Promise.all([first, ...Array.from({ length: 19 }, (_, i) => submit(i + 2))]);
+  // eslint-disable-next-line @typescript-eslint/no-empty-function -- the rejection is awaited later
   inFlight.catch(() => {});
   await first;
   assert((await broker.call('triplestore.mirror.status')).busyPods > 0, 'no in-flight mirror work at crash');
@@ -588,7 +685,7 @@ async function proveForcedFusekiRebuild(priorNames) {
   assert.equal(fresh.primaryID, configured.primaryID);
   assert.notEqual(fresh.targetID, stock.targetID);
   assert.notEqual(fresh.targetVolume, stock.targetVolume);
-  assert.equal((await waitForMirror()).filter(name => name.startsWith('mirror-')).length, 0);
+  assert.equal((await waitForMirror()).filter((name: string) => name.startsWith('mirror-')).length, 0);
   markers.push(24);
   await primaryStore.update(changed, recoveryMarker(24));
 
@@ -596,11 +693,14 @@ async function proveForcedFusekiRebuild(priorNames) {
   // full copy proceeds while more authoritative writes enter the actual service.
   const replacement = await startBroker(true);
   const copy = replacement.call('triplestore.mirror.copyAll', { force: true });
+  // eslint-disable-next-line @typescript-eslint/no-empty-function -- the rejection is awaited later
   copy.catch(() => {});
-  await Promise.all([25, 26, 27, 28].map(n => {
-    markers.push(n);
-    return recoveryWrite(replacement, changed, n);
-  }));
+  await Promise.all(
+    [25, 26, 27, 28].map(n => {
+      markers.push(n);
+      return recoveryWrite(replacement, changed, n);
+    })
+  );
   assert.equal((await copy).failed, 0);
   await replacement.call('triplestore.mirror.settle', { dataset: changed });
   assert.equal((await replacement.call('triplestore.mirror.copyAll', { force: true })).failed, 0);
@@ -616,25 +716,42 @@ async function proveForcedFusekiRebuild(priorNames) {
   assert(sameFingerprint(untouchedBefore, fingerprint(parseNQuads(await primaryStore.dump(untouched)))));
   assert(!(await mirrorStore.exists(deleted)));
   assert(await mirrorStore.exists(added));
-  const results = await primaryStore.query(changed, 'SELECT ?s WHERE { GRAPH <urn:mirror-recovery-proof> { ?s <urn:marker> "accepted" } }', 'application/sparql-results+json');
-  const observedMarkers = JSON.parse(results).results.bindings.map(row => row.s.value).sort();
+  const results = await primaryStore.query(
+    changed,
+    'SELECT ?s WHERE { GRAPH <urn:mirror-recovery-proof> { ?s <urn:marker> "accepted" } }',
+    'application/sparql-results+json'
+  );
+  const observedMarkers = JSON.parse(results)
+    .results.bindings.map((row: { s: { value: string } }) => row.s.value)
+    .sort();
   assert.deepEqual(observedMarkers, markers.map(n => `urn:mirror-recovery-proof:${n}`).sort());
   assert.equal((await proofContainers()).primaryID, configured.primaryID);
   assert.equal(await inspect(QUARANTINE_CONTAINER, '{{.Id}}'), stock.targetID);
   assert.equal(await inspect(QUARANTINE_CONTAINER, '{{.State.Running}}'), 'false');
-  assert(JSON.parse(await inspect(QUARANTINE_CONTAINER, '{{json .Mounts}}')).some(mount => mount.Source === ORIGINAL_MIRROR_VOLUME && mount.Destination === '/fuseki'));
+  assert(
+    JSON.parse(await inspect(QUARANTINE_CONTAINER, '{{json .Mounts}}')).some(
+      (mount: DockerMount) => mount.Source === ORIGINAL_MIRROR_VOLUME && mount.Destination === '/fuseki'
+    )
+  );
   assert(fs.existsSync(ORIGINAL_MIRROR_VOLUME));
   return {
-    stockPID1TermNotForwarded: true, actualSIGKILLExit: exitCode, oldVolumeQuarantined: true,
-    outageBrokerDrain, replacementBrokerDrain,
-    primaryWritesAcknowledged: markers.length, writesFailedDuringOutage: failed.writesFailed,
-    primaryUnchanged: true, untouchedDatasetUnchanged: true, newDatasetPresent: true, deletedDatasetAbsent: true,
+    stockPID1TermNotForwarded: true,
+    actualSIGKILLExit: exitCode,
+    oldVolumeQuarantined: true,
+    outageBrokerDrain,
+    replacementBrokerDrain,
+    primaryWritesAcknowledged: markers.length,
+    writesFailedDuringOutage: failed.writesFailed,
+    primaryUnchanged: true,
+    untouchedDatasetUnchanged: true,
+    newDatasetPresent: true,
+    deletedDatasetAbsent: true,
     verification: final.verification
   };
 }
 
 const main = async () => {
-  const report = { pods: PODS, seconds: SECONDS, workers: WORKERS };
+  const report: Report = { pods: PODS, seconds: SECONDS, workers: WORKERS };
   if (FUSEKI_GRACEFUL) await verifyConfiguredFuseki(true);
 
   // 1. Pods that predate the mirror, filled on the primary only
@@ -654,8 +771,8 @@ const main = async () => {
   // 3. The mirror on, copying the Pods while traffic writes to them
   const broker = await startBroker(true);
   let restarted = false;
-  let restartTask;
-  let gracefulStop;
+  let restartTask: Promise<void> | undefined;
+  let gracefulStop: Awaited<ReturnType<typeof stopFusekiGracefully>> | undefined;
   const live = [...podNames];
   const restartAt = Date.now() + SECONDS * 400;
   report.withMirror = await traffic(broker, {
@@ -683,6 +800,7 @@ const main = async () => {
         })();
         // Attach a handler immediately, but propagate the failure when
         // the traffic phase finishes instead of silently continuing.
+        // eslint-disable-next-line @typescript-eslint/no-empty-function -- the rejection is awaited later
         restartTask.catch(() => {});
       }
     }

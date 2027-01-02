@@ -64,8 +64,8 @@ jobs:
         run: |
           set -euo pipefail
           node -e "require('./pod-provider/backend/middlewares/credential-epoch.mts')"
-          node --check pod-provider/backend/scripts/proof-paper-credential-epoch.cjs
-          node --test pod-provider/backend/scripts/proof-paper-credential-epoch.cjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-paper-credential-epoch.cts && node --check /tmp/chk.cjs
+          node --test pod-provider/backend/scripts/proof-paper-credential-epoch.cts
       - name: Test enrollment authentication boundary
         run: node --test pod-provider/backend/tests/account-enrollment-node.test.cjs
       - name: Refuse inherited production account DB and closed-signup identity writes

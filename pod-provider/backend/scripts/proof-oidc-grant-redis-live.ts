@@ -12,8 +12,7 @@ const path = require('node:path');
 const execFileAsync = promisify(execFile);
 const { MAX_GRANT_TOKENS } = require('../config/oidc-grant-index-policy');
 
-if (process.env.NODE_ENV !== 'test' ||
-    process.env.ATPROTO_CAPACITY_PROOF_DISPOSABLE !== 'confirmed') {
+if (process.env.NODE_ENV !== 'test' || process.env.ATPROTO_CAPACITY_PROOF_DISPOSABLE !== 'confirmed') {
   throw Error('OIDC Redis proof requires an explicitly disposable test environment');
 }
 const input = process.env.SEMAPPS_REDIS_OIDC_PROVIDER_URL || 'redis://redis:6379/13';
@@ -29,7 +28,8 @@ const redisOptions = {
   maxRetriesPerRequest: 1
 };
 const redis = new Redis(url.toString(), {
-  ...redisOptions, keyPrefix: testKeyPrefix
+  ...redisOptions,
+  keyPrefix: testKeyPrefix
 });
 // SCAN and UNLINK operate on real Redis keys, not ioredis-prefixed keys.
 // Restrict cleanup to the random namespace created for this one test.
@@ -40,9 +40,7 @@ async function cleanupOwnKeys() {
     let inspectedPages = 0;
     do {
       if (++inspectedPages > 64) throw Error('Disposable Redis cleanup page limit exceeded');
-      const [next, keys] = await cleanupRedis.scan(
-        cursor, 'MATCH', testKeyPrefix + '*', 'COUNT', 256
-      );
+      const [next, keys] = await cleanupRedis.scan(cursor, 'MATCH', testKeyPrefix + '*', 'COUNT', 256);
       cursor = next;
       if (keys.length) {
         if (keys.length > 512) throw Error('Disposable Redis cleanup batch too large');
@@ -51,10 +49,13 @@ async function cleanupOwnKeys() {
     } while (cursor !== '0');
   }
 }
-async function waitReady(client) {
+// ioredis 4 ships no types; this is the part of a client waitReady() uses.
+type RedisConnection = import('node:events').EventEmitter & { status: string };
+
+async function waitReady(client: RedisConnection) {
   if (client.status === 'ready') return;
-  await new Promise((resolve, reject) => {
-    const done = (error) => {
+  await new Promise<void>((resolve, reject) => {
+    const done = (error?: Error) => {
       clearTimeout(timer);
       client.removeListener('ready', onReady);
       client.removeListener('error', onError);
@@ -62,10 +63,8 @@ async function waitReady(client) {
       else resolve();
     };
     const onReady = () => done();
-    const onError = error => done(error);
-    const timer = setTimeout(
-      () => done(Error('Disposable Redis did not become ready in time')), 5000
-    );
+    const onError = (error: Error) => done(error);
+    const timer = setTimeout(() => done(Error('Disposable Redis did not become ready in time')), 5000);
     timer.unref?.();
     client.once('ready', onReady);
     client.once('error', onError);
@@ -84,7 +83,8 @@ async function main() {
   // script guarantees they cannot push the list past the cap.
   const results = await Promise.allSettled(
     Array.from({ length: MAX_GRANT_TOKENS + 24 }, (_, i) =>
-      adapter.upsert('token-' + i, { ...basePayload, serial: i }, 1800))
+      adapter.upsert('token-' + i, { ...basePayload, serial: i }, 1800)
+    )
   );
   const fulfilled = results.filter(r => r.status === 'fulfilled').length;
   const rejected = results.filter(r => r.status === 'rejected');
@@ -100,10 +100,16 @@ async function main() {
   await adapter.upsert('token-1', { ...basePayload, serial: 1234 }, 1800);
   assert.equal(await redis.llen('grant:' + grantId), MAX_GRANT_TOKENS);
   await assert.rejects(
-    adapter.upsert('token-1', {
-      ...basePayload, grantId: 'different-grant', serial: 99
-    }, 1800),
-    e => e.code === 'OIDC_GRANT_TOKEN_ID_CONFLICT'
+    adapter.upsert(
+      'token-1',
+      {
+        ...basePayload,
+        grantId: 'different-grant',
+        serial: 99
+      },
+      1800
+    ),
+    (e: NodeJS.ErrnoException) => e.code === 'OIDC_GRANT_TOKEN_ID_CONFLICT'
   );
   assert.equal(await redis.llen('grant:' + grantId), MAX_GRANT_TOKENS);
   const active = await adapter.find('token-1');
@@ -114,35 +120,45 @@ async function main() {
   assert.equal(await adapter.find('token-1'), undefined);
   await assert.rejects(
     adapter.upsert('token-reissue', basePayload, 1800),
-    e => e.code === 'OIDC_GRANT_ALREADY_REVOKED'
+    (e: NodeJS.ErrnoException) => e.code === 'OIDC_GRANT_ALREADY_REVOKED'
   );
 
   // Four separate Node processes with independent Redis connections all
   // contend for the same grant. Redis, not process-local JavaScript state,
   // must enforce the cap across every worker.
   const sharedGrant = 'grant-mp-' + crypto.randomUUID();
-  const workers = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
-    const { stdout } = await execFileAsync(process.execPath, [
-      path.join(__dirname, 'proof-oidc-grant-worker.ts'),
-      sharedGrant, String(i), '150'
-    ], {
-      env: {
-        ...process.env,
-        ATPROTO_OIDC_REDIS_WORKER: 'confirmed',
-        ATPROTO_OIDC_TEST_KEY_PREFIX: testKeyPrefix
-      },
-      timeout: 12000, maxBuffer: 32 * 1024
-    });
-    return JSON.parse(stdout.trim());
-  }));
-  assert.equal(workers.reduce((sum, w) => sum + w.accepted, 0), MAX_GRANT_TOKENS);
-  assert.equal(workers.reduce((sum, w) => sum + w.rejected, 0), 600 - MAX_GRANT_TOKENS);
+  const workers = await Promise.all(
+    Array.from({ length: 4 }, async (_, i) => {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [path.join(__dirname, 'proof-oidc-grant-worker.ts'), sharedGrant, String(i), '150'],
+        {
+          env: {
+            ...process.env,
+            ATPROTO_OIDC_REDIS_WORKER: 'confirmed',
+            ATPROTO_OIDC_TEST_KEY_PREFIX: testKeyPrefix
+          },
+          timeout: 12000,
+          maxBuffer: 32 * 1024
+        }
+      );
+      return JSON.parse(stdout.trim());
+    })
+  );
+  assert.equal(
+    workers.reduce((sum, w) => sum + w.accepted, 0),
+    MAX_GRANT_TOKENS
+  );
+  assert.equal(
+    workers.reduce((sum, w) => sum + w.rejected, 0),
+    600 - MAX_GRANT_TOKENS
+  );
   assert.equal(await redis.llen('grant:' + sharedGrant), MAX_GRANT_TOKENS);
   await adapter.revokeByGrantId(sharedGrant);
   assert.equal(await redis.llen('grant:' + sharedGrant), 0);
   await assert.rejects(
     adapter.upsert('worker-replay', { ...basePayload, grantId: sharedGrant }, 1800),
-    e => e.code === 'OIDC_GRANT_ALREADY_REVOKED'
+    (e: NodeJS.ErrnoException) => e.code === 'OIDC_GRANT_ALREADY_REVOKED'
   );
 
   // Simulate a process killed after committing the revocation marker but
@@ -159,9 +175,7 @@ async function main() {
   // Existing deployments can have older, oversized token lists. Revoke
   // those incrementally, without issuing an unbounded LRANGE 0 -1.
   const legacy = 'legacy-' + crypto.randomUUID();
-  const list = Array.from({ length: MAX_GRANT_TOKENS + 20 }, (_, i) =>
-    'AccessToken:legacy-' + i
-  );
+  const list = Array.from({ length: MAX_GRANT_TOKENS + 20 }, (_, i) => 'AccessToken:legacy-' + i);
   const batch = redis.multi();
   for (const key of list) batch.set(key, '{"legacy":true}');
   batch.rpush('grant:' + legacy, ...list);
@@ -178,18 +192,26 @@ async function main() {
   const reusedPayload = { ...basePayload, grantId: reusedGrant };
   const keepId = 'recycle-keep-' + crypto.randomUUID();
   await adapter.upsert(keepId, reusedPayload, 1800);
-  const deadIds = Array.from({ length: MAX_GRANT_TOKENS - 1 }, (_, i) =>
-    'recycle-dead-' + i + '-' + crypto.randomUUID());
+  const deadIds = Array.from(
+    { length: MAX_GRANT_TOKENS - 1 },
+    (_, i) => 'recycle-dead-' + i + '-' + crypto.randomUUID()
+  );
   await Promise.all(deadIds.map(id => adapter.upsert(id, reusedPayload, 1800)));
   assert.equal(await redis.llen('grant:' + reusedGrant), MAX_GRANT_TOKENS);
   await Promise.all(deadIds.map(id => adapter.destroy(id)));
   assert.equal(await redis.exists('AccessToken:' + keepId), 1);
-  assert.equal(await redis.llen('grant:' + reusedGrant), MAX_GRANT_TOKENS,
-    'deleted/expired keys are still in the old pointer index until admission');
+  assert.equal(
+    await redis.llen('grant:' + reusedGrant),
+    MAX_GRANT_TOKENS,
+    'deleted/expired keys are still in the old pointer index until admission'
+  );
   const replacement = 'recycle-new-' + crypto.randomUUID();
   await adapter.upsert(replacement, reusedPayload, 1800);
-  assert.equal(await redis.llen('grant:' + reusedGrant), 2,
-    'at-cap compaction keeps live tokens and reclaims dead pointers');
+  assert.equal(
+    await redis.llen('grant:' + reusedGrant),
+    2,
+    'at-cap compaction keeps live tokens and reclaims dead pointers'
+  );
   assert.equal(await redis.exists('AccessToken:' + keepId), 1);
   await adapter.revokeByGrantId(reusedGrant);
   assert.equal(await redis.exists('AccessToken:' + keepId, 'AccessToken:' + replacement), 0);
@@ -200,8 +222,10 @@ async function main() {
   const expiredPayload = { ...basePayload, grantId: expiredGrant };
   const survivor = 'expiry-survivor-' + crypto.randomUUID();
   await adapter.upsert(survivor, expiredPayload, 1800);
-  const oneSecond = Array.from({ length: MAX_GRANT_TOKENS - 1 }, (_, i) =>
-    'expiry-short-' + i + '-' + crypto.randomUUID());
+  const oneSecond = Array.from(
+    { length: MAX_GRANT_TOKENS - 1 },
+    (_, i) => 'expiry-short-' + i + '-' + crypto.randomUUID()
+  );
   await Promise.all(oneSecond.map(id => adapter.upsert(id, expiredPayload, 1)));
   await new Promise(resolve => setTimeout(resolve, 1700));
   assert.equal(await redis.exists('AccessToken:' + oneSecond[0]), 0);
@@ -217,87 +241,93 @@ async function main() {
   // The Lua batch now selects, deletes and trims atomically.
   const concurrentRevokeGrant = 'grant-mp-' + crypto.randomUUID();
   const concurrentPayload = { ...basePayload, grantId: concurrentRevokeGrant };
-  const concurrentIds = Array.from({ length: 384 }, (_, i) =>
-    'race-revoke-' + i + '-' + crypto.randomUUID());
+  const concurrentIds = Array.from({ length: 384 }, (_, i) => 'race-revoke-' + i + '-' + crypto.randomUUID());
   await Promise.all(concurrentIds.map(id => adapter.upsert(id, concurrentPayload, 1800)));
   assert.equal(await redis.llen('grant:' + concurrentRevokeGrant), 384);
-  const revokeWorkers = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
-    const { stdout } = await execFileAsync(process.execPath, [
-      path.join(__dirname, 'proof-oidc-grant-worker.ts'),
-      concurrentRevokeGrant, String(i), '1', 'revoke'
-    ], {
-      env: {
-        ...process.env,
-        ATPROTO_OIDC_REDIS_WORKER: 'confirmed',
-        ATPROTO_OIDC_TEST_KEY_PREFIX: testKeyPrefix
-      },
-      timeout: 12000, maxBuffer: 32 * 1024
-    });
-    return JSON.parse(stdout.trim());
-  }));
+  const revokeWorkers = await Promise.all(
+    Array.from({ length: 4 }, async (_, i) => {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [path.join(__dirname, 'proof-oidc-grant-worker.ts'), concurrentRevokeGrant, String(i), '1', 'revoke'],
+        {
+          env: {
+            ...process.env,
+            ATPROTO_OIDC_REDIS_WORKER: 'confirmed',
+            ATPROTO_OIDC_TEST_KEY_PREFIX: testKeyPrefix
+          },
+          timeout: 12000,
+          maxBuffer: 32 * 1024
+        }
+      );
+      return JSON.parse(stdout.trim());
+    })
+  );
   assert(revokeWorkers.every(x => x.mode === 'revoke' && x.remainingPointers === 0));
   assert.equal(await redis.llen('grant:' + concurrentRevokeGrant), 0);
   for (let i = 0; i < concurrentIds.length; i += 128) {
     const batchIds = concurrentIds.slice(i, i + 128).map(id => 'AccessToken:' + id);
-    assert.equal(await redis.exists(...batchIds), 0,
-      'no token may remain after parallel grant revocation');
+    assert.equal(await redis.exists(...batchIds), 0, 'no token may remain after parallel grant revocation');
   }
   await assert.rejects(
     adapter.upsert('revoke-new-' + crypto.randomUUID(), concurrentPayload, 1800),
-    e => e.code === 'OIDC_GRANT_ALREADY_REVOKED'
+    (e: NodeJS.ErrnoException) => e.code === 'OIDC_GRANT_ALREADY_REVOKED'
   );
 
   // Estimate the storage footprint of the actual DPoP replay-key format.
   // MEMORY USAGE reports Redis allocation for the sample keys, not the
   // process's complete RSS or allocator fragmentation. It cannot be used
   // as a cloud pricing quote.
-  const sampleKeys = Array.from({ length: 32 }, () =>
-    'atproto:dpop:replay:' + crypto.randomBytes(32).toString('hex')
-  );
+  const sampleKeys = Array.from({ length: 32 }, () => 'atproto:dpop:replay:' + crypto.randomBytes(32).toString('hex'));
   for (const key of sampleKeys) {
     assert.equal(await redis.set(key, '1', 'EX', 130, 'NX'), 'OK');
   }
   // MEMORY USAGE is a Redis subcommand whose key argument is not
   // rewritten by ioredis keyPrefix. Inspect the fully qualified key on
   // the unprefixed cleanup connection; do not query the wrong namespace.
-  const used = await Promise.all(sampleKeys.map(k =>
-    cleanupRedis.memory('USAGE', testKeyPrefix + k)
-  ));
+  const used = await Promise.all(sampleKeys.map(k => cleanupRedis.memory('USAGE', testKeyPrefix + k)));
   assert(used.every(bytes => Number.isSafeInteger(bytes) && bytes > 0));
-  const replaySampleBytesPerKey = Math.round(
-    used.reduce((sum, n) => sum + n, 0) / used.length
-  );
+  const replaySampleBytesPerKey = Math.round(used.reduce((sum, n) => sum + n, 0) / used.length);
   await redis.del(...sampleKeys);
 
   const durationMs = Math.round(performance.now() - started);
-  console.log(JSON.stringify({
-    success: true, name: 'oidc-grant-index-real-redis',
-    concurrentAttempts: results.length, accepted: fulfilled, rejected: rejected.length,
-    limitPerGrant: MAX_GRANT_TOKENS,
-    multiProcessWorkers: workers.length,
-    multiProcessAccepted: workers.reduce((sum, w) => sum + w.accepted, 0),
-    multiProcessRejected: workers.reduce((sum, w) => sum + w.rejected, 0),
-    revokedLegacyTokens: list.length,
-    verifiedExpiredPointerCompaction: true,
-    verifiedConcurrentRevokeWorkers: revokeWorkers.length,
-    durationMs,
-    replaySampleBytesPerKey,
-    modeledReplayMegabytesAt1000Rps:
-      Number((replaySampleBytesPerKey * 1000 * 130 / 1048576).toFixed(2)),
-    heapUsedBytes: process.memoryUsage().heapUsed
-  }));
+  console.log(
+    JSON.stringify({
+      success: true,
+      name: 'oidc-grant-index-real-redis',
+      concurrentAttempts: results.length,
+      accepted: fulfilled,
+      rejected: rejected.length,
+      limitPerGrant: MAX_GRANT_TOKENS,
+      multiProcessWorkers: workers.length,
+      multiProcessAccepted: workers.reduce((sum, w) => sum + w.accepted, 0),
+      multiProcessRejected: workers.reduce((sum, w) => sum + w.rejected, 0),
+      revokedLegacyTokens: list.length,
+      verifiedExpiredPointerCompaction: true,
+      verifiedConcurrentRevokeWorkers: revokeWorkers.length,
+      durationMs,
+      replaySampleBytesPerKey,
+      modeledReplayMegabytesAt1000Rps: Number(((replaySampleBytesPerKey * 1000 * 130) / 1048576).toFixed(2)),
+      heapUsedBytes: process.memoryUsage().heapUsed
+    })
+  );
 }
-main().catch(error => {
-  console.error('OIDC grant Redis proof failed:', error.stack || error.message || String(error));
-  process.exitCode = 1;
-}).finally(async () => {
-  try {
-    await cleanupOwnKeys();
-  } catch (error) {
-    console.error('Disposable Redis cleanup failed:', error.code || error.message);
+main()
+  .catch(error => {
+    console.error('OIDC grant Redis proof failed:', error.stack || error.message || String(error));
     process.exitCode = 1;
-  } finally {
-    redis.disconnect();
-    cleanupRedis.disconnect();
-  }
-});
+  })
+  .finally(async () => {
+    try {
+      await cleanupOwnKeys();
+    } catch (error) {
+      console.error(
+        'Disposable Redis cleanup failed:',
+        (error as NodeJS.ErrnoException).code || (error as Error).message
+      );
+
+      process.exitCode = 1;
+    } finally {
+      redis.disconnect();
+      cleanupRedis.disconnect();
+    }
+  });

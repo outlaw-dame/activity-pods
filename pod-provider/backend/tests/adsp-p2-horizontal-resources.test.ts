@@ -10,7 +10,7 @@ const {
   parseRedisCommandstats,
   parseRedisMemory,
   summarizeWindow
-} = require('../scripts/adsp-p2-horizontal-resources');
+} = require('../scripts/adsp-p2-horizontal-resources.ts');
 
 function snapshot(service: string, usageUsec: number, memoryCurrent: number, memoryPeak = memoryCurrent) {
   return [

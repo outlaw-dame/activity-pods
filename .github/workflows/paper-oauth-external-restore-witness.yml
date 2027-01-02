@@ -11,7 +11,7 @@ on:
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v5-immutable-signed-intent-receipts.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v7-pre-deny-writer-fence.sql'
-      - 'pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mjs'
+      - 'pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mts'
       - 'pod-provider/backend/candidates/oauth-pre-deny-intent-coordinator.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-pre-deny-prepared-bridge.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs'
@@ -111,7 +111,7 @@ jobs:
           set -euo pipefail
           node --check pod-provider/backend/scripts/proof-oauth-external-witness.mjs
           node --check pod-provider/backend/scripts/proof-oauth-worm-signed-intents.mjs
-          node --check pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mjs
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mts && node --check /tmp/chk.mjs
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v7-pre-deny-writer-fence.sql
           if grep -R -n 'paper-oauth-external-restore-witness-v7-pre-deny-writer-fence' pod-provider/backend/services; then
             echo '::error::Witness v7 may not be auto-migrated or activated by production services'
@@ -199,4 +199,4 @@ jobs:
           PAPER_OAUTH_PRE_DENY_WITNESS_DISPOSABLE: confirmed
         run: |
           set -euo pipefail
-          node pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mjs
+          node pod-provider/backend/scripts/proof-oauth-witness-v7-pre-deny-pg18.mts

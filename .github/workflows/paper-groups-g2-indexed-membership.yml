@@ -10,7 +10,7 @@ on:
       - 'pod-provider/backend/utils/collective-membership-delta-snapshot.mts'
       - 'pod-provider/backend/tests/collective-membership-delta-snapshot.test.ts'
       - 'pod-provider/backend/tests/collective-membership-delta-merge.test.ts'
-      - 'pod-provider/backend/scripts/proof-collective-indexed-membership-fuseki.js'
+      - 'pod-provider/backend/scripts/proof-collective-indexed-membership-fuseki.ts'
       - '.github/workflows/paper-groups-g2-indexed-membership.yml'
   workflow_dispatch:
 
@@ -42,7 +42,7 @@ jobs:
           node --check /tmp/chk.cjs
           node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/tests/collective-membership-delta-merge.test.ts
           node --check /tmp/chk.cjs
-          node --check backend/scripts/proof-collective-indexed-membership-fuseki.js
+          node -e "const m=require('node:module');const fs=require('fs');fs.writeFileSync('/tmp/chk.cjs',m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')))" backend/scripts/proof-collective-indexed-membership-fuseki.ts && node --check /tmp/chk.cjs
       - name: Run isolated index and delta correctness regressions
         run: |
           set -euo pipefail
@@ -70,7 +70,7 @@ jobs:
             docker compose -f docker-compose-test.yml up -d fuseki_test
             FUSEKI_URL=http://127.0.0.1:3040 WAIT_SECONDS=120 ./scripts/fuseki-bootstrap.sh
             G2_BENCH_MEMBERS="$members" \
-              node backend/scripts/proof-collective-indexed-membership-fuseki.js |
+              node backend/scripts/proof-collective-indexed-membership-fuseki.ts |
               tee -a /tmp/g2-indexed-membership-evidence.jsonl
           done
       - name: Upload real TDB2 evidence

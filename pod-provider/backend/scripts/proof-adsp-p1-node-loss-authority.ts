@@ -16,11 +16,26 @@ const SURVIVOR_NODE = 'p1-authority-survivor';
 const CALL_TIMEOUT_MS = 7000;
 const REPLAY_OBSERVATION_MS = CALL_TIMEOUT_MS + 1000;
 
-function sleep(ms) {
+// Moleculer's typings leave out the registry's getActionEndpoints().
+type Broker = import('moleculer').ServiceBroker & {
+  registry: { getActionEndpoints(action: string): { count?(): number } | null | undefined };
+};
+type ChildProcess = import('node:child_process').ChildProcess;
+/** A line of the workers' shared mutation journal. */
+interface MutationRecord {
+  token: string;
+  nodeID: string;
+}
+type Worker = ReturnType<typeof spawnWorker>;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function waitForExit(child, timeoutMs = 10000) {
+function waitForExit(
+  child: ChildProcess,
+  timeoutMs = 10000
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
   }
@@ -37,16 +52,16 @@ function waitForExit(child, timeoutMs = 10000) {
   });
 }
 
-function readMutations(mutationPath) {
+function readMutations(mutationPath: string): MutationRecord[] {
   if (!fs.existsSync(mutationPath)) return [];
   return fs
     .readFileSync(mutationPath, 'utf8')
     .split(/\r?\n/u)
     .filter(Boolean)
-    .map(line => JSON.parse(line));
+    .map((line: string) => JSON.parse(line));
 }
 
-async function waitForMutationCount(mutationPath, token, expected, timeoutMs = 10000) {
+async function waitForMutationCount(mutationPath: string, token: string, expected: number, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const matches = readMutations(mutationPath).filter(record => record.token === token);
@@ -56,7 +71,7 @@ async function waitForMutationCount(mutationPath, token, expected, timeoutMs = 1
   throw new Error(`Timed out waiting for ${expected} durable mutation(s) for ${token}`);
 }
 
-async function assertMutationCountStable(mutationPath, token, expected, observationMs) {
+async function assertMutationCountStable(mutationPath: string, token: string, expected: number, observationMs: number) {
   const deadline = Date.now() + observationMs;
   while (Date.now() < deadline) {
     const matches = readMutations(mutationPath).filter(record => record.token === token);
@@ -70,12 +85,12 @@ async function assertMutationCountStable(mutationPath, token, expected, observat
   return readMutations(mutationPath).filter(record => record.token === token);
 }
 
-function endpointCount(broker) {
+function endpointCount(broker: Broker) {
   const endpoints = broker.registry.getActionEndpoints(ACTION_BLOCK);
   return endpoints?.count?.() ?? 0;
 }
 
-async function waitForEndpointCount(broker, expected, timeoutMs = 10000) {
+async function waitForEndpointCount(broker: Broker, expected: number, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const count = endpointCount(broker);
@@ -85,7 +100,7 @@ async function waitForEndpointCount(broker, expected, timeoutMs = 10000) {
   throw new Error(`Timed out waiting for ${expected} authority endpoints; observed ${endpointCount(broker)}`);
 }
 
-function spawnWorker(nodeID, mutationPath) {
+function spawnWorker(nodeID: string, mutationPath: string) {
   let stdout = '';
   let stderr = '';
   const child = spawn(process.execPath, ['scripts/adsp-p1-authority-probe-worker.ts'], {
@@ -99,10 +114,10 @@ function spawnWorker(nodeID, mutationPath) {
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  child.stdout.on('data', chunk => {
+  child.stdout.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
   });
-  child.stderr.on('data', chunk => {
+  child.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.toString();
   });
   return {
@@ -116,7 +131,7 @@ function spawnWorker(nodeID, mutationPath) {
   };
 }
 
-async function stopWorker(worker) {
+async function stopWorker(worker: Worker | undefined) {
   if (!worker || worker.child.exitCode !== null || worker.child.signalCode !== null) return;
   const exited = waitForExit(worker.child);
   worker.child.kill('SIGTERM');
@@ -124,7 +139,7 @@ async function stopWorker(worker) {
     await exited;
   } catch (error) {
     worker.child.kill('SIGKILL');
-    throw new Error(`${error.message}; stdout=${worker.stdout}; stderr=${worker.stderr}`);
+    throw new Error(`${(error as Error).message}; stdout=${worker.stdout}; stderr=${worker.stderr}`);
   }
 }
 
@@ -145,9 +160,9 @@ async function main() {
     registry: { preferLocal: true }
   });
 
-  let victim;
-  let survivor;
-  let rejoined;
+  let victim: Worker | undefined;
+  let survivor: Worker | undefined;
+  let rejoined: Worker | undefined;
 
   try {
     await caller.start();
@@ -157,13 +172,15 @@ async function main() {
     await waitForEndpointCount(caller, 1);
 
     const pending = caller.call(ACTION_BLOCK, { token: originalToken }, { timeout: CALL_TIMEOUT_MS }).then(
-      value => ({ resolved: true, value }),
-      error => ({ resolved: false, error })
+      (value: unknown) => ({ resolved: true, value }),
+      (error: { code?: string; type?: string; name?: string }) => ({ resolved: false, error })
     );
 
     const committed = await waitForMutationCount(mutationPath, originalToken, 1);
-    if (committed.length !== 1 || committed[0].nodeID !== VICTIM_NODE) {
-      throw new Error(`Initial authoritative mutation did not commit exactly once on victim: ${JSON.stringify(committed)}`);
+    if (committed.length !== 1 || committed[0]!.nodeID !== VICTIM_NODE) {
+      throw new Error(
+        `Initial authoritative mutation did not commit exactly once on victim: ${JSON.stringify(committed)}`
+      );
     }
 
     survivor = spawnWorker(SURVIVOR_NODE, mutationPath);
@@ -178,18 +195,15 @@ async function main() {
 
     const outcome = await pending;
     if (outcome.resolved) {
-      throw new Error(`Ambiguous request unexpectedly resolved after serving node loss: ${JSON.stringify(outcome.value)}`);
+      throw new Error(
+        `Ambiguous request unexpectedly resolved after serving node loss: ${JSON.stringify(outcome.value)}`
+      );
     }
 
     await waitForEndpointCount(caller, 1);
 
-    const afterLoss = await assertMutationCountStable(
-      mutationPath,
-      originalToken,
-      1,
-      REPLAY_OBSERVATION_MS
-    );
-    if (afterLoss[0].nodeID !== VICTIM_NODE) {
+    const afterLoss = await assertMutationCountStable(mutationPath, originalToken, 1, REPLAY_OBSERVATION_MS);
+    if (afterLoss[0]!.nodeID !== VICTIM_NODE) {
       throw new Error(`Original mutation moved to an unexpected node: ${JSON.stringify(afterLoss)}`);
     }
 
@@ -219,7 +233,8 @@ async function main() {
           namespace,
           ambiguousRequest: {
             token: originalToken,
-            committedOn: originalRecords[0].nodeID,
+            committedOn: originalRecords[0]!.nodeID,
+
             callerObservedFailure: true,
             errorCode: outcome.error?.code || null,
             errorType: outcome.error?.type || outcome.error?.name || null,

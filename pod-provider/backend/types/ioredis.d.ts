@@ -50,6 +50,10 @@ declare module 'ioredis' {
     lrange(key: string, start: number, stop: number): Promise<string[]>;
     incr(key: string): Promise<number>;
     pexpire(key: string, milliseconds: number): Promise<number>;
+    info(section?: string): Promise<string>;
+    unlink(...keys: string[]): Promise<number>;
+    dumpBuffer(key: string): Promise<Buffer | null>;
+    restore(key: string, ttlMs: number, serializedValue: Buffer, ...args: string[]): Promise<string>;
   }
 
   export = Redis;

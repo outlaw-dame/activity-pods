@@ -16,7 +16,7 @@ const {
   semanticReadinessSummary,
   waitForExactVictimRootEntry,
   waitForNodeSemanticReadiness
-} = require('../scripts/adsp-p2-node-loss-load');
+} = require('../scripts/adsp-p2-node-loss-load.ts');
 
 function writeJsonLine(filePath: string, record: unknown) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });

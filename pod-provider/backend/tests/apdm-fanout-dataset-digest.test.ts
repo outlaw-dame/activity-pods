@@ -1,4 +1,4 @@
-const { canonicalDataset, compare, shapeDiff, podDatasets } = require('../scripts/apdm-fanout-dataset-digest');
+const { canonicalDataset, compare, shapeDiff, podDatasets } = require('../scripts/apdm-fanout-dataset-digest.ts');
 
 const uri = (value: string) => ({ type: 'uri', value });
 const lit = (value: string, datatype?: string) => ({ type: 'literal', value, ...(datatype ? { datatype } : {}) });

@@ -63,7 +63,7 @@ credential revocation authority.
 
 ## Threat and failure tests
 
-`pod-provider/backend/scripts/proof-paper-credential-epoch.cjs` uses
+`pod-provider/backend/scripts/proof-paper-credential-epoch.cts` uses
 actual RS256 sign/verify operations and disposable account and
 authority fixtures. It tests issuance/expiry, stale credentials,
 authority outage and pending mutation refusal, credential generation
@@ -74,7 +74,7 @@ classification downgrades.
 Run after backend dependencies are installed:
 ```sh
 NODE_ENV=test PAPER_CREDENTIAL_EPOCH_DISPOSABLE=confirmed \
-  node --test pod-provider/backend/scripts/proof-paper-credential-epoch.cjs
+  node --test pod-provider/backend/scripts/proof-paper-credential-epoch.cts
 ```
 
 ## Remaining production P0: do NOT treat this prototype as acceptance

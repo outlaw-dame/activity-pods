@@ -8,7 +8,7 @@ on:
       - 'pod-provider/backend/scripts/check-local-signup-app.cts'
       - 'pod-provider/backend/scripts/proof-collective-provider-http.js'
       - 'pod-provider/backend/scripts/proof-collective-provider-oidc.js'
-      - 'pod-provider/backend/scripts/proof-native-membership-http.cjs'
+      - 'pod-provider/backend/scripts/proof-native-membership-http.cts'
       - 'pod-provider/backend/scripts/fixtures/sai-native-membership-probe.cjs'
       - 'pod-provider/backend/scripts/fixtures/g1-provider-origin.cts'
       - 'pod-provider/backend/tests/sai-scoped-endpoint.test.ts'

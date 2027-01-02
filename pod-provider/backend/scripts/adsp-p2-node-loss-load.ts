@@ -17,7 +17,7 @@ const {
   signalBarrier,
   waitForBarrier,
   waitForUniqueTrace
-} = require('./adsp-p2-horizontal-load');
+} = require('./adsp-p2-horizontal-load.ts');
 const {
   ACTIVITYSTREAMS_CONTEXT_URI,
   ACTIVITYSTREAMS_REQUIRED_TYPES,
@@ -26,7 +26,7 @@ const {
   summarizeContext,
   summarizeExpandedTypes,
   summarizeOntologies
-} = require('./adsp-p2-semantic-probe');
+} = require('./adsp-p2-semantic-probe.ts');
 
 const DEFAULT_TRANSPORTER_URL = 'redis://redis:6379/12';
 const DEFAULT_READY_TIMEOUT_MS = 120000;
@@ -45,21 +45,65 @@ const DEFAULT_POD_CELL_NODES = Object.freeze([
 ]);
 const EXPECTED_VICTIM_BOUNDARY = 'root-action-complete-response-held';
 
-function sleep(ms) {
+// Moleculer's typings leave out the registry's getActionEndpoints().
+type Broker = import('moleculer').ServiceBroker & {
+  registry: { getActionEndpoints(action: string): { count?(): number } | null | undefined };
+};
+type ErrorLike = { name?: string; type?: string; code?: string; message?: string } | null | undefined;
+/** The provisioned actors, as the measurement manifest lists them. */
+interface Manifest {
+  sender: { outbox: string; webId: string; username: string };
+  recipients: { webId: unknown }[];
+}
+/** What a submitted request settles to; the harness never retries it. */
+interface Outcome {
+  requestId: string;
+  resolved: boolean;
+  value?: { id?: string };
+  startedAtEpochMs: number;
+  settledAtEpochMs: number;
+  error?: { name: string | null; type: string | null; code: string | null; message: string };
+}
+/** A root-entry evidence line written by a Pod cell. */
+interface RootEntry {
+  phase?: string;
+  requestId?: string;
+  nodeID?: string;
+  boundary?: unknown;
+  enteredAt?: unknown;
+  enteredAtEpochMs?: unknown;
+}
+/** A probed node's semantic summary, as the readiness summary reads it. */
+interface ProbedNode {
+  nodeID?: string;
+  observedAt?: string;
+  ontologies?: { ok?: boolean; count?: number; hasActivityStreamsOntology?: boolean };
+  context?: { ok?: boolean; includesActivityStreamsContextUri?: boolean };
+  activityStreamsCache?: { ok?: boolean; containsAllRequiredTypes?: boolean; requiredTypeCount?: number };
+  expandActivityStreamsTypes?: {
+    ok?: boolean;
+    expandsAllRequiredTypes?: boolean;
+    expandsToActivityStreamsNote?: boolean;
+    expandsToActivityStreamsArticle?: boolean;
+  };
+}
+type Submitted = ReturnType<typeof submitRequest>;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function positiveInteger(value, label) {
+function positiveInteger(value: unknown, label: string) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
   return parsed;
 }
 
-function endpointCount(broker) {
+function endpointCount(broker: Broker) {
   return broker.registry.getActionEndpoints(ROOT_ACTION)?.count?.() ?? 0;
 }
 
-async function waitForEndpointCount(broker, expected, timeoutMs) {
+async function waitForEndpointCount(broker: Broker, expected: number, timeoutMs: number) {
   const started = performance.now();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -69,11 +113,11 @@ async function waitForEndpointCount(broker, expected, timeoutMs) {
   throw new Error(`Timed out waiting for ${expected} ${ROOT_ACTION} endpoints; observed ${endpointCount(broker)}`);
 }
 
-function createRequestId(runLabel, phase, index) {
+function createRequestId(runLabel: string, phase: string, index: number) {
   return `adsp-p2-loss-${runLabel}-${phase}-${index}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
-function requestPayload(manifest, recipients, requestId) {
+function requestPayload(manifest: Manifest, recipients: unknown[], requestId: string) {
   return {
     collectionUri: manifest.sender.outbox,
     type: 'Create',
@@ -86,7 +130,11 @@ function requestPayload(manifest, recipients, requestId) {
   };
 }
 
-function faultBurstNodeAssignments(requestCount, victimNode, nodeIDs = DEFAULT_POD_CELL_NODES) {
+function faultBurstNodeAssignments(
+  requestCount: number,
+  victimNode: string,
+  nodeIDs: readonly string[] = DEFAULT_POD_CELL_NODES
+) {
   if (!Number.isInteger(requestCount) || requestCount < nodeIDs.length) {
     throw new Error(`Fault burst must contain at least ${nodeIDs.length} requests to cover every Pod cell`);
   }
@@ -100,7 +148,7 @@ function faultBurstNodeAssignments(requestCount, victimNode, nodeIDs = DEFAULT_P
   const survivors = nodeIDs.filter(nodeID => nodeID !== victimNode);
   const assignments = [victimNode];
   for (let index = 1; index < requestCount; index += 1) {
-    assignments.push(survivors[(index - 1) % survivors.length]);
+    assignments.push(survivors[(index - 1) % survivors.length]!);
   }
   if (assignments.slice(1).some(nodeID => nodeID === victimNode)) {
     throw new Error('Non-target fault-burst request was assigned to the SIGKILL victim');
@@ -111,9 +159,23 @@ function faultBurstNodeAssignments(requestCount, victimNode, nodeIDs = DEFAULT_P
   return assignments;
 }
 
-function submitRequest({ broker, manifest, recipients, requestId, timeoutMs, nodeID }) {
+function submitRequest({
+  broker,
+  manifest,
+  recipients,
+  requestId,
+  timeoutMs,
+  nodeID
+}: {
+  broker: Broker;
+  manifest: Manifest;
+  recipients: unknown[];
+  requestId: string;
+  timeoutMs: number;
+  nodeID?: string;
+}) {
   const startedAtEpochMs = Date.now();
-  const options = {
+  const options: { meta: { webId: string; dataset: string }; requestID: string; timeout: number; nodeID?: string } = {
     meta: { webId: manifest.sender.webId, dataset: manifest.sender.username },
     requestID: requestId,
     timeout: timeoutMs
@@ -121,24 +183,26 @@ function submitRequest({ broker, manifest, recipients, requestId, timeoutMs, nod
   if (nodeID) options.nodeID = nodeID;
 
   const promise = broker
-    .call(ROOT_ACTION, requestPayload(manifest, recipients, requestId), options)
-    .then(value => ({ requestId, resolved: true, value, startedAtEpochMs, settledAtEpochMs: Date.now() }))
-    .catch(error => ({
-      requestId,
-      resolved: false,
-      startedAtEpochMs,
-      settledAtEpochMs: Date.now(),
-      error: {
-        name: error?.name || null,
-        type: error?.type || null,
-        code: error?.code || null,
-        message: error?.message || String(error)
-      }
-    }));
+    .call<{ id?: string }, object>(ROOT_ACTION, requestPayload(manifest, recipients, requestId), options)
+    .then((value): Outcome => ({ requestId, resolved: true, value, startedAtEpochMs, settledAtEpochMs: Date.now() }))
+    .catch(
+      (error: ErrorLike): Outcome => ({
+        requestId,
+        resolved: false,
+        startedAtEpochMs,
+        settledAtEpochMs: Date.now(),
+        error: {
+          name: error?.name || null,
+          type: error?.type || null,
+          code: error?.code || null,
+          message: error?.message || String(error)
+        }
+      })
+    );
   return { requestId, nodeID: nodeID || null, promise };
 }
 
-function assertUnique(values, label) {
+function assertUnique(values: unknown[], label: string) {
   const seen = new Set();
   for (const value of values) {
     if (seen.has(value)) throw new Error(`Duplicate ${label}: ${value}`);
@@ -146,9 +210,10 @@ function assertUnique(values, label) {
   }
 }
 
-function assertExecutorSet(executorCounts, expectedExecutors, requestCount) {
-  const total = Object.values(executorCounts).reduce((sum, count) => sum + Number(count || 0), 0);
-  if (total !== requestCount) throw new Error(`Executor accounting mismatch: expected ${requestCount}, observed ${total}`);
+function assertExecutorSet(executorCounts: Record<string, unknown>, expectedExecutors: string[], requestCount: number) {
+  const total = Object.values(executorCounts).reduce<number>((sum, count) => sum + Number(count || 0), 0);
+  if (total !== requestCount)
+    throw new Error(`Executor accounting mismatch: expected ${requestCount}, observed ${total}`);
   const actual = Object.keys(executorCounts).sort();
   const unexpected = actual.filter(name => !expectedExecutors.includes(name));
   if (unexpected.length) throw new Error(`Unexpected executor(s): ${unexpected.join(', ')}`);
@@ -167,8 +232,8 @@ function rootEntryFilesFromEnv() {
     .map(value => path.resolve(value));
 }
 
-function findRootEntries(rootEntryFiles, requestId) {
-  const matches = [];
+function findRootEntries(rootEntryFiles: string[], requestId: string) {
+  const matches: { filePath: string; record: RootEntry }[] = [];
   for (const filePath of rootEntryFiles) {
     for (const record of readJsonLines(filePath)) {
       if (record?.phase === 'ADSP-P2-ROOT-ENTRY' && record?.requestId === requestId) {
@@ -180,20 +245,22 @@ function findRootEntries(rootEntryFiles, requestId) {
 }
 
 async function waitForExactVictimRootEntry(
-  rootEntryFiles,
-  requestId,
-  victimNode,
-  timeoutMs,
+  rootEntryFiles: string[],
+  requestId: string,
+  victimNode: string,
+  timeoutMs: number,
   expectedBoundary = EXPECTED_VICTIM_BOUNDARY
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const matches = findRootEntries(rootEntryFiles, requestId);
     if (matches.length > 1) {
-      throw new Error(`Targeted request ${requestId} entered multiple root executors: ${matches.map(m => m.record?.nodeID).join(', ')}`);
+      throw new Error(
+        `Targeted request ${requestId} entered multiple root executors: ${matches.map(m => m.record?.nodeID).join(', ')}`
+      );
     }
     if (matches.length === 1) {
-      const [{ filePath, record }] = matches;
+      const [{ filePath, record }] = matches as [(typeof matches)[number]];
       if (record.nodeID !== victimNode) {
         throw new Error(`Targeted request ${requestId} entered ${record.nodeID}, expected victim ${victimNode}`);
       }
@@ -212,7 +279,7 @@ async function waitForExactVictimRootEntry(
   throw new Error(`Timed out waiting for targeted request ${requestId} to enter victim ${victimNode}`);
 }
 
-function readBarrierTimestamp(barrierDir, name) {
+function readBarrierTimestamp(barrierDir: string, name: string) {
   const marker = path.join(barrierDir, name);
   const raw = fs.readFileSync(marker, 'utf8').trim();
   const parsed = Number(raw);
@@ -220,7 +287,7 @@ function readBarrierTimestamp(barrierDir, name) {
   return parsed;
 }
 
-function semanticErrorRecord(error) {
+function semanticErrorRecord(error: ErrorLike) {
   return {
     name: error?.name || null,
     type: error?.type || null,
@@ -229,16 +296,22 @@ function semanticErrorRecord(error) {
   };
 }
 
-async function pinnedSemanticCall(broker, nodeID, actionName, params, timeoutMs) {
+async function pinnedSemanticCall(
+  broker: Broker,
+  nodeID: string,
+  actionName: string,
+  params: object | undefined,
+  timeoutMs: number
+) {
   try {
     const value = await broker.call(actionName, params || {}, { nodeID, timeout: timeoutMs });
     return { ok: true, value };
   } catch (error) {
-    return { ok: false, error: semanticErrorRecord(error) };
+    return { ok: false, error: semanticErrorRecord(error as ErrorLike) };
   }
 }
 
-async function probeNodeSemanticReadiness(broker, nodeID, timeoutMs) {
+async function probeNodeSemanticReadiness(broker: Broker, nodeID: string, timeoutMs: number) {
   const ontologyCall = await pinnedSemanticCall(broker, nodeID, 'ontologies.list', {}, timeoutMs);
   const contextCall = await pinnedSemanticCall(broker, nodeID, 'jsonld.context.get', {}, timeoutMs);
   const localContextCall = await pinnedSemanticCall(broker, nodeID, 'jsonld.context.getLocal', {}, timeoutMs);
@@ -268,7 +341,7 @@ async function probeNodeSemanticReadiness(broker, nodeID, timeoutMs) {
   };
 }
 
-function semanticReadinessSummary(node) {
+function semanticReadinessSummary(node: ProbedNode | null) {
   return {
     nodeID: node?.nodeID || null,
     observedAt: node?.observedAt || null,
@@ -284,14 +357,22 @@ function semanticReadinessSummary(node) {
 }
 
 async function waitForNodeSemanticReadiness(
-  broker,
-  nodeID,
-  timeoutMs,
-  { pollMs = DEFAULT_SEMANTIC_POLL_MS, attemptTimeoutMs = DEFAULT_SEMANTIC_ATTEMPT_TIMEOUT_MS, probeFn = probeNodeSemanticReadiness } = {}
+  broker: Broker,
+  nodeID: string,
+  timeoutMs: number,
+  {
+    pollMs = DEFAULT_SEMANTIC_POLL_MS,
+    attemptTimeoutMs = DEFAULT_SEMANTIC_ATTEMPT_TIMEOUT_MS,
+    probeFn = probeNodeSemanticReadiness
+  }: {
+    pollMs?: number;
+    attemptTimeoutMs?: number;
+    probeFn?: (broker: Broker, nodeID: string, timeoutMs: number) => Promise<ProbedNode>;
+  } = {}
 ) {
   const startedAtEpochMs = Date.now();
   const deadline = startedAtEpochMs + timeoutMs;
-  let lastProbe = null;
+  let lastProbe: ProbedNode | null = null;
   while (Date.now() < deadline) {
     const remainingMs = Math.max(1, deadline - Date.now());
     lastProbe = await probeFn(broker, nodeID, Math.min(attemptTimeoutMs, remainingMs));
@@ -310,12 +391,34 @@ async function waitForNodeSemanticReadiness(
   );
 }
 
-async function runAcceptedWave({ broker, manifest, recipients, traceFiles, count, concurrency, timeoutMs, runLabel, phase, expectedExecutors }) {
+async function runAcceptedWave({
+  broker,
+  manifest,
+  recipients,
+  traceFiles,
+  count,
+  concurrency,
+  timeoutMs,
+  runLabel,
+  phase,
+  expectedExecutors
+}: {
+  broker: Broker;
+  manifest: Manifest;
+  recipients: unknown[];
+  traceFiles: string[];
+  count: number;
+  concurrency: number;
+  timeoutMs: number;
+  runLabel: string;
+  phase: string;
+  expectedExecutors: string[];
+}) {
   const results = new Array(count);
   let cursor = 0;
   const startedPerfMs = performance.now();
 
-  async function worker(workerIndex) {
+  async function worker(workerIndex: number) {
     for (;;) {
       const index = cursor++;
       if (index >= count) return;
@@ -340,8 +443,14 @@ async function runAcceptedWave({ broker, manifest, recipients, traceFiles, count
   const executorCounts = Object.create(null);
   for (const result of results) executorCounts[result.executor] = (executorCounts[result.executor] || 0) + 1;
   assertExecutorSet(executorCounts, expectedExecutors, count);
-  assertUnique(results.map(result => result.requestId), `${phase} request ID`);
-  assertUnique(results.map(result => result.activityId), `${phase} Activity ID`);
+  assertUnique(
+    results.map(result => result.requestId),
+    `${phase} request ID`
+  );
+  assertUnique(
+    results.map(result => result.activityId),
+    `${phase} Activity ID`
+  );
 
   return {
     phase,
@@ -354,7 +463,7 @@ async function runAcceptedWave({ broker, manifest, recipients, traceFiles, count
   };
 }
 
-async function observeRejectedTraceCardinality(traceFiles, requestId, observationMs) {
+async function observeRejectedTraceCardinality(traceFiles: string[], requestId: string, observationMs: number) {
   const deadline = Date.now() + observationMs;
   while (Date.now() < deadline) {
     const matches = findTraceMatches(traceFiles, requestId);
@@ -370,14 +479,27 @@ async function observeRejectedTraceCardinality(traceFiles, requestId, observatio
   };
 }
 
-async function auditFaultBurst({ burst, traceFiles, recipientCount, timeoutMs, replayObservationMs }) {
+async function auditFaultBurst({
+  burst,
+  traceFiles,
+  recipientCount,
+  timeoutMs,
+  replayObservationMs
+}: {
+  burst: Submitted[];
+  traceFiles: string[];
+  recipientCount: number;
+  timeoutMs: number;
+  replayObservationMs: number;
+}) {
   const settled = await Promise.all(burst.map(entry => entry.promise));
   const accepted = [];
   const rejected = [];
 
   for (const outcome of settled) {
     if (outcome.resolved) {
-      if (!outcome.value?.id) throw new Error(`Resolved fault-burst request ${outcome.requestId} returned no Activity ID`);
+      if (!outcome.value?.id)
+        throw new Error(`Resolved fault-burst request ${outcome.requestId} returned no Activity ID`);
       const traced = await waitForUniqueTrace(traceFiles, outcome.requestId, recipientCount, timeoutMs);
       accepted.push({
         requestId: outcome.requestId,
@@ -399,12 +521,18 @@ async function auditFaultBurst({ burst, traceFiles, recipientCount, timeoutMs, r
     }
   }
 
-  assertUnique(settled.map(outcome => outcome.requestId), 'fault-burst request ID');
-  assertUnique(accepted.map(outcome => outcome.activityId), 'fault-burst accepted Activity ID');
+  assertUnique(
+    settled.map(outcome => outcome.requestId),
+    'fault-burst request ID'
+  );
+  assertUnique(
+    accepted.map(outcome => outcome.activityId),
+    'fault-burst accepted Activity ID'
+  );
   return { accepted, rejected };
 }
 
-function assertTargetedVictimRejected(fault, victimRequestId) {
+function assertTargetedVictimRejected(fault: Awaited<ReturnType<typeof auditFaultBurst>>, victimRequestId: string) {
   const acceptedMatches = fault.accepted.filter(outcome => outcome.requestId === victimRequestId);
   const rejectedMatches = fault.rejected.filter(outcome => outcome.requestId === victimRequestId);
   if (acceptedMatches.length !== 0 || rejectedMatches.length !== 1) {
@@ -412,7 +540,7 @@ function assertTargetedVictimRejected(fault, victimRequestId) {
       `Targeted ambiguous request ${victimRequestId} must be caller-rejected exactly once; accepted=${acceptedMatches.length} rejected=${rejectedMatches.length}`
     );
   }
-  return rejectedMatches[0];
+  return rejectedMatches[0]!;
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -420,7 +548,7 @@ async function main(argv = process.argv.slice(2)) {
   const recipientCount = positiveInteger(argv[1], 'recipient count');
   const outputPath = path.resolve(argv[2] || '');
   if (!argv[0] || !argv[2]) {
-    throw new Error('Usage: adsp-p2-node-loss-load.js <manifest> <recipientCount> <output.json>');
+    throw new Error('Usage: adsp-p2-node-loss-load.ts <manifest> <recipientCount> <output.json>');
   }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -436,11 +564,13 @@ async function main(argv = process.argv.slice(2)) {
     .map(value => value.trim())
     .filter(Boolean)
     .map(value => path.resolve(value));
-  if (traceFiles.length !== 4) throw new Error(`Node-loss evidence requires four trace files; observed ${traceFiles.length}`);
+  if (traceFiles.length !== 4)
+    throw new Error(`Node-loss evidence requires four trace files; observed ${traceFiles.length}`);
   for (const traceFile of traceFiles) fs.rmSync(traceFile, { force: true });
 
   const rootEntryFiles = rootEntryFilesFromEnv();
-  if (rootEntryFiles.length !== 4) throw new Error(`Node-loss evidence requires four root-entry files; observed ${rootEntryFiles.length}`);
+  if (rootEntryFiles.length !== 4)
+    throw new Error(`Node-loss evidence requires four root-entry files; observed ${rootEntryFiles.length}`);
   for (const filePath of rootEntryFiles) fs.rmSync(filePath, { force: true });
 
   const namespace = process.env.SEMAPPS_MOLECULER_NAMESPACE || process.env.ADSP_P2_NAMESPACE;
@@ -452,17 +582,31 @@ async function main(argv = process.argv.slice(2)) {
     fs.rmSync(path.join(barrierDir, marker), { force: true });
   }
 
-  const readyTimeoutMs = positiveInteger(process.env.ADSP_P2_READY_TIMEOUT_MS || DEFAULT_READY_TIMEOUT_MS, 'ready timeout');
-  const traceTimeoutMs = positiveInteger(process.env.ADSP_P2_TRACE_TIMEOUT_MS || DEFAULT_TRACE_TIMEOUT_MS, 'trace timeout');
-  const recoveryBoundMs = positiveInteger(process.env.ADSP_P2_RECOVERY_BOUND_MS || DEFAULT_RECOVERY_BOUND_MS, 'recovery bound');
-  const replayObservationMs = positiveInteger(process.env.ADSP_P2_REPLAY_OBSERVATION_MS || DEFAULT_REPLAY_OBSERVATION_MS, 'replay observation');
+  const readyTimeoutMs = positiveInteger(
+    process.env.ADSP_P2_READY_TIMEOUT_MS || DEFAULT_READY_TIMEOUT_MS,
+    'ready timeout'
+  );
+  const traceTimeoutMs = positiveInteger(
+    process.env.ADSP_P2_TRACE_TIMEOUT_MS || DEFAULT_TRACE_TIMEOUT_MS,
+    'trace timeout'
+  );
+  const recoveryBoundMs = positiveInteger(
+    process.env.ADSP_P2_RECOVERY_BOUND_MS || DEFAULT_RECOVERY_BOUND_MS,
+    'recovery bound'
+  );
+  const replayObservationMs = positiveInteger(
+    process.env.ADSP_P2_REPLAY_OBSERVATION_MS || DEFAULT_REPLAY_OBSERVATION_MS,
+    'replay observation'
+  );
   const runLabel = process.env.ADSP_P2_RUN_LABEL || `4r-${recipientCount}n`;
   const victimNode = process.env.ADSP_P2_VICTIM_NODE || DEFAULT_VICTIM_NODE;
   const faultBurstCount = positiveInteger(process.env.ADSP_P2_FAULT_BURST_REQUESTS || 8, 'fault burst requests');
   const recoveryRequests = positiveInteger(process.env.ADSP_P2_RECOVERY_REQUESTS || 8, 'recovery requests');
   const rejoinRequests = positiveInteger(process.env.ADSP_P2_REJOIN_REQUESTS || 8, 'rejoin requests');
   const concurrency = positiveInteger(process.env.ADSP_P2_CONCURRENCY || 8, 'concurrency');
-  const recipients = manifest.recipients.slice(0, recipientCount).map(recipient => recipient.webId);
+  const recipients = manifest.recipients
+    .slice(0, recipientCount)
+    .map((recipient: { webId: unknown }) => recipient.webId);
   const faultNodeAssignments = faultBurstNodeAssignments(faultBurstCount, victimNode);
 
   const broker = new ServiceBroker({
@@ -485,23 +629,27 @@ async function main(argv = process.argv.slice(2)) {
     await waitForBarrier(barrierDir, 'go', readyTimeoutMs);
 
     const victimRequestId = createRequestId(runLabel, 'fault', 1);
-    const burst = [submitRequest({
-      broker,
-      manifest,
-      recipients,
-      requestId: victimRequestId,
-      timeoutMs: traceTimeoutMs,
-      nodeID: faultNodeAssignments[0]
-    })];
-    for (let index = 2; index <= faultBurstCount; index += 1) {
-      burst.push(submitRequest({
+    const burst = [
+      submitRequest({
         broker,
         manifest,
         recipients,
-        requestId: createRequestId(runLabel, 'fault', index),
+        requestId: victimRequestId,
         timeoutMs: traceTimeoutMs,
-        nodeID: faultNodeAssignments[index - 1]
-      }));
+        nodeID: faultNodeAssignments[0]
+      })
+    ];
+    for (let index = 2; index <= faultBurstCount; index += 1) {
+      burst.push(
+        submitRequest({
+          broker,
+          manifest,
+          recipients,
+          requestId: createRequestId(runLabel, 'fault', index),
+          timeoutMs: traceTimeoutMs,
+          nodeID: faultNodeAssignments[index - 1]
+        })
+      );
     }
 
     const victimEntry = await waitForExactVictimRootEntry(
@@ -550,7 +698,9 @@ async function main(argv = process.argv.slice(2)) {
     const semanticReadiness = await waitForNodeSemanticReadiness(broker, victimNode, semanticBudgetMs);
     const semanticRejoinMs = Date.now() - restartEpochMs;
     if (semanticRejoinMs > recoveryBoundMs) {
-      throw new Error(`Victim semantic readiness exceeded recovery bound: ${semanticRejoinMs}ms > ${recoveryBoundMs}ms`);
+      throw new Error(
+        `Victim semantic readiness exceeded recovery bound: ${semanticRejoinMs}ms > ${recoveryBoundMs}ms`
+      );
     }
 
     const rejoin = await runAcceptedWave({
@@ -580,8 +730,14 @@ async function main(argv = process.argv.slice(2)) {
     const targetedVictimOutcome = assertTargetedVictimRejected(fault, victimRequestId);
 
     const allAccepted = [...fault.accepted, ...recovery.results, ...rejoin.results];
-    assertUnique(allAccepted.map(outcome => outcome.requestId), 'accepted request ID across node-loss scenario');
-    assertUnique(allAccepted.map(outcome => outcome.activityId), 'accepted Activity ID across node-loss scenario');
+    assertUnique(
+      allAccepted.map(outcome => outcome.requestId),
+      'accepted request ID across node-loss scenario'
+    );
+    assertUnique(
+      allAccepted.map(outcome => outcome.activityId),
+      'accepted Activity ID across node-loss scenario'
+    );
 
     const result = {
       version: 1,
@@ -653,17 +809,19 @@ async function main(argv = process.argv.slice(2)) {
 
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     fs.writeFileSync(outputPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
-    process.stdout.write(`${JSON.stringify({
-      ok: true,
-      outputPath,
-      endpointRemovalMs,
-      applicationRecoveryMs,
-      endpointRejoinMs,
-      semanticRejoinMs,
-      applicationRejoinMs,
-      faultAccepted: fault.accepted.length,
-      faultRejected: fault.rejected.length
-    })}\n`);
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        outputPath,
+        endpointRemovalMs,
+        applicationRecoveryMs,
+        endpointRejoinMs,
+        semanticRejoinMs,
+        applicationRejoinMs,
+        faultAccepted: fault.accepted.length,
+        faultRejected: fault.rejected.length
+      })}\n`
+    );
   } finally {
     await broker.stop().catch(() => undefined);
   }

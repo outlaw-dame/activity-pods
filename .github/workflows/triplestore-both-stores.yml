@@ -12,7 +12,7 @@ on:
       - 'pod-provider/backend/services/**'
       - 'pod-provider/backend/middlewares/**'
       - 'pod-provider/backend/mixins/**'
-      - 'pod-provider/backend/scripts/proof-triplestore-mirror.js'
+      - 'pod-provider/backend/scripts/proof-triplestore-mirror.ts'
       - 'pod-provider/fuseki/jetty-mirror-proof-graceful.xml'
       - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/config/**'
@@ -42,7 +42,7 @@ on:
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.ts'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
-      - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.js'
+      - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.ts'
       # postinstall runs these, and they change the SemApps code the proofs exercise
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/package.json'
@@ -223,7 +223,7 @@ jobs:
           node scripts/proof-collective-consent-fence.js prepare
 
       - name: Atomic SAI resource mutation primitive
-        run: node scripts/proof-sai-resource-atomicity.js prepare
+        run: node scripts/proof-sai-resource-atomicity.ts prepare
 
       - name: Replace the store container, keeping only the data folder
         # A new container, not a restart: a restart would keep the old container's own layer and the image's
@@ -251,7 +251,7 @@ jobs:
           node scripts/proof-collective-consent-fence.js verify
 
       - name: Verify atomic SAI mutation after store replacement
-        run: node scripts/proof-sai-resource-atomicity.js verify
+        run: node scripts/proof-sai-resource-atomicity.ts verify
 
       - name: Verify withdrawn owner and managed birth receipts after store replacement
         run: node scripts/proof-ldp-store-terms.ts verify-root-admission
@@ -538,7 +538,7 @@ jobs:
         run: |
           set -euo pipefail
           status=0
-          node scripts/proof-triplestore-mirror.js || status=$?
+          node scripts/proof-triplestore-mirror.ts || status=$?
           if [ -f "$OUT" ]; then
             {
               echo "### Triplestore mirror, $DIRECTION"

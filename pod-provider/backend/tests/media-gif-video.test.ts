@@ -517,7 +517,8 @@ describe('a post waits for its GIF to be processed', () => {
       'webacl.resource.removeRights': () => {},
       'media-pipeline-emitter.isActive': () => options.active !== false,
       'media-pipeline-emitter.promote': () => ({ queued: true }),
-      'activitypub.activity.getRecipients': () => []
+      'activitypub.activity.getRecipients': () => [],
+      'jsonld.context.get': () => 'https://pod.example/.well-known/context.jsonld'
     };
     const warnings: string[] = [];
     const ctx = {
@@ -548,6 +549,8 @@ describe('a post waits for its GIF to be processed', () => {
     const object = stored!.object || stored!;
     return {
       attachment: ([] as JsonLdDocument[]).concat(object.attachment)[0]!,
+      object,
+      context: stored!['@context'],
       calls,
       warnings,
       elapsed: Date.now() - started
@@ -600,7 +603,7 @@ describe('a post waits for its GIF to be processed', () => {
     });
     expect(attachment).toMatchObject({ type: 'Image', mediaType: 'image/gif' });
     expect(elapsed).toBeGreaterThanOrEqual(100);
-    expect(warnings.some(message => /before the media pipeline finished 1 GIF/.test(message))).toBe(true);
+    expect(warnings.some(message => /before the media pipeline finished 1 file/.test(message))).toBe(true);
   });
 
   test('other uploads are never held', async () => {
@@ -612,6 +615,85 @@ describe('a post waits for its GIF to be processed', () => {
       }
     );
     expect(calls).not.toContain('media-pipeline-emitter.isActive');
+  });
+
+  describe('and a new public post for its pictures to be looked at', () => {
+    const png = { ...uploadedGif(), 'semapps:mimeType': 'image/png' };
+    const picture = { type: 'Image', url: FILE, mediaType: 'image/png' };
+    const looked = (found: JsonLdDocument = {}) => ({
+      ...png,
+      'apods:mediaPipelineVisibility': 'public',
+      ...found
+    });
+    const nude = () =>
+      looked({
+        sensitive: true,
+        'as:sensitive': true,
+        'apods:mediaPipelineModerationAction': 'label',
+        'apods:mediaPipelineModerationLabel': ['nudity']
+      });
+    const MARKED = { sensitive: 'as:sensitive' };
+
+    test('one that may show nudity makes the post sensitive before it goes out', async () => {
+      const { object, context, attachment, calls } = await postWith(create([PUBLIC], picture), {
+        initial: png,
+        arrives: nude,
+        arriveAfterPolls: 3
+      });
+      expect(object.sensitive).toBe(true);
+      expect(context).toEqual(['https://pod.example/.well-known/context.jsonld', MARKED]);
+      expect(attachment).toEqual(picture);
+      expect(object.summary).toBeUndefined();
+      expect(calls.filter(call => call === 'media-pipeline-emitter.promote')).toHaveLength(1);
+      expect(calls.indexOf('media-pipeline-emitter.promote')).toBeLessThan(calls.indexOf('outbox.deliver'));
+    });
+
+    test("the post's own context is kept, also for a Note posted on its own", async () => {
+      const own = ['https://www.w3.org/ns/activitystreams', { toot: 'http://joinmastodon.org/ns#' }];
+      const note = { '@context': own, type: 'Note', attributedTo: ALICE, to: [PUBLIC], attachment: [picture] };
+      const { object, context } = await postWith(note, { initial: nude() });
+      expect(object).toMatchObject({ type: 'Note', sensitive: true });
+      expect(context).toEqual([...own, MARKED]);
+    });
+
+    test('one that shows nothing of the kind, or that the author marked on the file, leaves the post as written', async () => {
+      for (const file of [looked(), looked({ sensitive: true })]) {
+        const { object, context } = await postWith(create([PUBLIC], picture), {
+          initial: png,
+          arrives: () => file,
+          arriveAfterPolls: 2
+        });
+        expect(object).not.toHaveProperty('sensitive');
+        expect(context).toBeUndefined();
+      }
+    });
+
+    test('an edit keeps what the author says of it, without waiting', async () => {
+      const edit = { ...create([PUBLIC], picture), type: 'Update' };
+      (edit.object as JsonLdDocument).sensitive = false;
+      const { object, calls } = await postWith(edit, { initial: nude() });
+      expect(object.sensitive).toBe(false);
+      expect(calls).not.toContain('media-pipeline-emitter.isActive');
+    });
+
+    test('a picture that takes longer, and a pipeline that is off, never stop the post', async () => {
+      const slow = await postWith(create([PUBLIC], picture), { initial: png, privacy: holding({ reviewHoldMs: 100 }) });
+      expect(slow.object).not.toHaveProperty('sensitive');
+      expect(slow.elapsed).toBeLessThan(1500);
+      expect(slow.warnings.some(message => /before the media pipeline finished 1 file/.test(message))).toBe(true);
+      const off = await postWith(create([PUBLIC], picture), { initial: png, active: false });
+      expect(off.elapsed).toBeLessThan(500);
+    });
+
+    test('the wait is 5 s by default, and POD_MEDIA_REVIEW_HOLD_MS=0 turns it off', async () => {
+      expect(readMediaPrivacySettings({}).reviewHoldMs).toBe(5000);
+      expect(readMediaPrivacySettings({ POD_MEDIA_REVIEW_HOLD_MS: '0' }).reviewHoldMs).toBe(0);
+      const { calls } = await postWith(create([PUBLIC], picture), {
+        initial: png,
+        privacy: holding({ reviewHoldMs: 0 })
+      });
+      expect(calls).not.toContain('media-pipeline-emitter.isActive');
+    });
   });
 
   test('the hold is on by default, 20 s at most, and POD_MEDIA_GIF_HOLD_MS=0 turns it off', () => {

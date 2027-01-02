@@ -600,7 +600,10 @@ function createHymtClient(
     return libreOffers.languages;
   };
 
-  type LibrePair = { source: string | null; target: string };
+  interface LibrePair {
+    source: string | null;
+    target: string;
+  }
   /** The two languages by LibreTranslate's codes, or an error when it doesn't translate between them. */
   const librePair = (languages: ServiceLanguage[], from: string | null, request: TranslationRequest): LibrePair => {
     const offered = languages.map(({ code }) => code);

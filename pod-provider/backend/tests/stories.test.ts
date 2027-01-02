@@ -39,7 +39,8 @@ const {
   tappables,
   TID
 } = require('../lib/stories.mts');
-const { StoriesService, rangeOf } = require('../services/stories.service.mts');
+const { StoriesService } = require('../services/stories.service.mts');
+const { rangeOf } = require('../utils/file-parts.mts');
 const { StoryObjectsService } = require('../services/story-objects.service.mts');
 const { StoriesStore } = require('../utils/stories-store.mts');
 const { StoryRepo } = require('../utils/story-atproto.mts');

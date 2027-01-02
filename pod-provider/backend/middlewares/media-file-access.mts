@@ -24,11 +24,16 @@
  * configured media origins. The file's `url` is writable by its owner, so an
  * unverified one is never redirected to or signed; the file is served as is.
  *
+ * Bytes the pod serves itself are streamed from its disk, whole or the part a
+ * player asks for (utils/file-parts.mts), once the checks above let the reader
+ * have them. SemApps would read the whole file into memory and never send a part.
+ *
  * Unauthorised requests fall through to SemApps unchanged, so status codes
  * (401/403/404) stay as they were.
  */
 
 import urlJoin from 'url-join';
+import { sendFile, uploadedFile } from '../utils/file-parts.mts';
 import { readMediaPrivacySettings } from '../utils/media-privacy-settings.mts';
 import type { MediaPrivacySettings } from '../utils/media-privacy-settings.mts';
 import { readRemoteMediaSettings } from '../utils/remote-media-links.mts';
@@ -60,7 +65,8 @@ interface FileAccessContext {
   params: JsonRecord;
   meta: {
     webId?: string;
-    originalHeaders?: { accept?: string };
+    originalHeaders?: { accept?: string; range?: string; 'if-range'?: string };
+    $responseType?: unknown;
     $responseHeaders?: Record<string, unknown>;
     $statusCode?: number;
     $location?: string;
@@ -81,6 +87,8 @@ export interface MediaFileAccessOptions {
   takedowns?: TakedownCheck | null;
   origins?: MediaOrigins;
   bindingSecret?: string;
+  /** Where SemApps keeps uploads (ldp.resource.upload). */
+  uploadsRoot?: string;
 }
 
 const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
@@ -89,6 +97,10 @@ const RDF_ACCEPTS = new Set<unknown>(['application/ld+json', 'text/turtle']);
 
 const toArray = (value: unknown): unknown[] =>
   value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
+
+/** A browser opening the file's address may be sent to a page about it, and a few readers ask for it as data: SemApps answers those. */
+const asksForOtherThanBytes = (accept: unknown) =>
+  typeof accept === 'string' && /text\/html|json|turtle/iu.test(accept);
 
 const firstString = (value: unknown) => toArray(value).find((item): item is string => typeof item === 'string');
 
@@ -137,7 +149,8 @@ export const MediaFileAccessMiddleware = ({
   settings: settingsOverride,
   takedowns: takedownsOverride,
   origins: originsOverride,
-  bindingSecret: bindingSecretOverride
+  bindingSecret: bindingSecretOverride,
+  uploadsRoot = './uploads'
 }: MediaFileAccessOptions = {}) => {
   const pipeline = readRemoteMediaSettings();
   const { publicOrigins, privateOrigins } = originsOverride || readMediaOrigins();
@@ -268,8 +281,16 @@ export const MediaFileAccessMiddleware = ({
           return undefined;
         }
 
+        const wanted = ctx.meta.originalHeaders;
+        const stored = asksForOtherThanBytes(wanted?.accept)
+          ? null
+          : await uploadedFile(file?.['semapps:localPath'], uploadsRoot);
         let result: unknown;
-        if (capability) {
+        if (stored) {
+          ctx.meta.$responseType = file?.['semapps:mimeType'];
+          // No version of a file is ever named (they don't change), so a part that depends on one is the whole file.
+          result = sendFile(ctx.meta, stored.filePath, stored.size, wanted?.['if-range'] ? undefined : wanted?.range);
+        } else if (capability) {
           const previous = ctx.meta.webId;
           ctx.meta.webId = 'system';
           try {

@@ -21,6 +21,9 @@ jest.mock('@semapps/ldp', () => ({
   getDatasetFromUri: () => 'alice'
 }));
 
+const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
 const { MediaAudienceMiddleware } = require('../middlewares/media-audience.mts');
 const { MediaFileAccessMiddleware } = require('../middlewares/media-file-access.mts');
 const signing = require('../utils/media-signing.mts');
@@ -1028,6 +1031,8 @@ describe('MediaFileAccessMiddleware', () => {
     isPublic?: boolean;
     readable?: boolean;
     accept?: string;
+    headers?: Record<string, string>;
+    uploadsRoot?: string;
     takedowns?: { isTakenDown: (query: TakedownQuery) => Promise<boolean> } | null;
   }
   const run = async ({
@@ -1037,6 +1042,8 @@ describe('MediaFileAccessMiddleware', () => {
     isPublic = false,
     readable = true,
     accept,
+    headers = {},
+    uploadsRoot,
     takedowns = null
   }: FileRunOptions) => {
     const seenWebIds: (string | undefined)[] = [];
@@ -1054,7 +1061,7 @@ describe('MediaFileAccessMiddleware', () => {
         },
         'webacl.resource.isPublic': () => isPublic
       },
-      { webId, originalHeaders: accept ? { accept } : {} }
+      { webId, originalHeaders: { ...headers, ...(accept ? { accept } : {}) } }
     );
     let nextCalled = false;
     const next = async (c: MediaCtx) => {
@@ -1072,13 +1079,84 @@ describe('MediaFileAccessMiddleware', () => {
       settings: settings(),
       takedowns,
       origins: MEDIA_ORIGINS,
-      bindingSecret: BINDING_SECRET
+      bindingSecret: BINDING_SECRET,
+      uploadsRoot
     }).localAction(next, {
       name: 'ldp.api.get'
     });
     const result = await handler(ctx);
     return { ctx, calls, result, nextCalled, seenWebIds };
   };
+
+  describe('bytes on the pod', () => {
+    const uploadsRoot = mkdtempSync(path.join(tmpdir(), 'uploads-'));
+    const clip = path.join(uploadsRoot, 'clip.mp4');
+    writeFileSync(clip, '0123456789');
+    afterAll(() => rmSync(uploadsRoot, { recursive: true }));
+    const file = { id: FILE, url: FILE, 'semapps:localPath': clip, 'semapps:mimeType': 'video/mp4' };
+    const ask = async (options: Partial<FileRunOptions>) => {
+      const answer = await run({ webId: ALICE, file, uploadsRoot, ...options });
+      let body = '';
+      for await (const chunk of answer.result as AsyncIterable<Buffer>) body += chunk.toString();
+      return { ...answer, body, meta: answer.ctx.meta as Record<string, any> };
+    };
+
+    test('a player gets the part it asks for, which Safari needs to play anything', async () => {
+      const { body, meta, nextCalled } = await ask({ headers: { range: 'bytes=2-5' } });
+      expect(body).toBe('2345');
+      expect(nextCalled).toBe(false);
+      expect(meta.$statusCode).toBe(206);
+      expect(meta.$responseType).toBe('video/mp4');
+      expect(meta.$responseHeaders).toMatchObject({
+        'Accept-Ranges': 'bytes',
+        'Content-Range': 'bytes 2-5/10',
+        'Content-Length': '4'
+      });
+      expect(meta.$responseHeaders['Cache-Control']).toMatch(/^private/);
+    });
+
+    test('all of it otherwise, also when the part depends on a version', async () => {
+      for (const headers of [{}, { range: 'bytes=2-5', 'if-range': '"old"' }] as Record<string, string>[]) {
+        const { body, meta } = await ask({ headers });
+        expect(body).toBe('0123456789');
+        expect(meta.$statusCode).toBeUndefined();
+        expect(meta.$responseHeaders['Content-Length']).toBe('10');
+      }
+    });
+
+    test('a part past the end is refused with how long the file is', async () => {
+      const { body, meta } = await ask({ headers: { range: 'bytes=10-' } });
+      expect(body).toBe('');
+      expect(meta.$statusCode).toBe(416);
+      expect(meta.$responseHeaders['Content-Range']).toBe('bytes */10');
+    });
+
+    test('nobody gets a part of what they may not read', async () => {
+      const { ctx, result } = await run({
+        webId: 'anon',
+        file,
+        uploadsRoot,
+        readable: false,
+        headers: { range: 'bytes=0-1' }
+      });
+      expect(result).toBeUndefined();
+      expect(ctx.meta.$statusCode).toBe(403);
+    });
+
+    test('SemApps still answers a request for data or a page, and a file that is not among the uploads', async () => {
+      const outside = { ...file, 'semapps:localPath': path.join(uploadsRoot, '..', 'elsewhere.mp4') };
+      for (const options of [
+        { accept: 'application/activity+json' },
+        { accept: 'text/html,*/*;q=0.8' },
+        { file: outside },
+        { file: { ...file, 'semapps:localPath': `${clip}.gone` } }
+      ]) {
+        const { nextCalled, result } = await run({ webId: ALICE, file, uploadsRoot, ...options });
+        expect(nextCalled).toBe(true);
+        expect(String(result)).toBe('bytes');
+      }
+    });
+  });
 
   test('public files served from the pod get a short public cache, never a year', async () => {
     // Not processed yet: everyone, the owner included, gets the original bytes.

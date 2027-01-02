@@ -1543,7 +1543,12 @@ export const AtprotoPlcIdentityService = {
               await this.changingState(did, () =>
                 this.turnOff(this.broker, binding as Binding & { atprotoDid: string })
               );
-              await this.redis.del(this.driftKey(did));
+              await this.redis.set(
+                this.driftKey(did),
+                JSON.stringify({ checkedAt: new Date().toISOString(), differences: drift }),
+                'PX',
+                3 * DAY_MS
+              );
               summary.left += 1;
               continue;
             } catch (error) {

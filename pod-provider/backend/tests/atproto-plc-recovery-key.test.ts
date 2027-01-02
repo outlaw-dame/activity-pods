@@ -1080,9 +1080,17 @@ describe('the identity status', () => {
     });
     expect((await postOp(did, move)).status).toBe(200);
 
-    // The daily drift check sees it and flags it; the provider no longer has authority to sign anything.
+    // The provider no longer has authority to sign anything.
+    await expect(
+      provider.call('atproto-plc-identity.submitTransition', {
+        canonicalAccountId: ACCOUNT,
+        transition: { kind: 'update-handle', handle: 'new.example.org', userRequested: true }
+      })
+    ).rejects.toMatchObject({ type: 'PLC_TRANSITION_NOT_AUTHORIZED', code: 409 });
+
+    // The daily drift check sees it, notes it, and turns the account off: it lives at its new host now.
     const summary = await modules.Identity.methods.runDriftCheck.call(provider.identity);
-    expect(summary).toMatchObject({ checked: 1, drifted: 1 });
+    expect(summary).toMatchObject({ checked: 1, left: 1, drifted: 0 });
     const drift = JSON.parse(await provider.identity.redis.get(`plc-identity:drift:${did}`));
     expect(drift.differences.map((item: { code: string }) => item.code)).toEqual(
       expect.arrayContaining([
@@ -1092,12 +1100,7 @@ describe('the identity status', () => {
         'last-operation-not-signed-by-provider'
       ])
     );
-    await expect(
-      provider.call('atproto-plc-identity.submitTransition', {
-        canonicalAccountId: ACCOUNT,
-        transition: { kind: 'update-handle', handle: 'new.example.org', userRequested: true }
-      })
-    ).rejects.toMatchObject({ type: 'PLC_TRANSITION_NOT_AUTHORIZED', code: 409 });
+    expect(provider.binding.status).toBe('deactivated');
   });
 });
 

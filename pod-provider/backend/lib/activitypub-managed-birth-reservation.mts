@@ -18,6 +18,7 @@ import { replyInteractionPolicyOf } from '../utils/reply-interaction-policy.mts'
 import { resolveNativeRegistrationOwner } from '../services/utils/sai-v23-policy.mts';
 import { storedOwnerAssertionKeyWhere } from './activitypub-root-admission-receipt.mts';
 import { deriveManagedBirthIdentity, type ManagedBirthIdentity } from './activitypub-managed-birth-identity.mts';
+import { SEARCHABLE_BY_IRI, TOOT_INDEXABLE_IRI, TOOT_DISCOVERABLE_IRI, getSearchableBy, getIndexableValue, getDiscoverableValue } from '../utils/search-consent.mts';
 
 const NS='urn:apods:managed-conversation:v2:';
 const LEDGER='<urn:apods:managed-conversation:v2>';
@@ -736,6 +737,93 @@ async function readDisposableManagedBirthRootInvariant(ctx:Context,historyUri:un
     const latest=await read(ctx,ids);
     if(latest?.state!=='materialized'||latest.epoch!==epoch||!await collectionIdentity()||!isDeepStrictEqual(await Promise.all([ids.root,ids.create,ids.rootAddId].map(ldp)),[rootResource,createResource,addResource]))return null;
     return {ids,choice,epoch,digest,rawAdd:saved.raw,rawSha:saved.sha};
+  }catch{return null;}
+}
+
+/**
+ * Inactive same-owner source observation. This is not a sidecar authorization
+ * endpoint, a consent ledger or a signed transport response. The exact
+ * historic signed Create/managed receipt anchors identity only, never current
+ * search consent. Anonymous ACL and source scope are re-read; missing,
+ * unreadable, changing or malformed data returns null, NOT a global denial.
+ * Managed scope withdrawal also returns null: it does not delete the author's
+ * standalone object or imply an account-wide search opt-out.
+ * The caller of this proof must be the existing direct native owner.
+ */
+export async function readDisposableManagedRootSearchSource(
+  ctx:Context,input:Allocation&{expectedEpoch:string},baseUrl:unknown
+){
+  try{
+    if(process.env.NODE_ENV!=='test'||process.env.APODS_MANAGED_BIRTH_DISPOSABLE!=='confirmed'||
+      process.env.APODS_MANAGED_SOURCE_RECEIPT_DISPOSABLE!=='confirmed'||
+      typeof baseUrl!=='string'||Object.keys(input).sort().join(',')!=='activityUri,expectedEpoch,rootUri'||
+      !digestString(input.expectedEpoch))return null;
+    const ids=await ownerIdentity(ctx,input,baseUrl);
+    if(!ids||ids.dataset!=='managedallocator')return null;
+    const actorUrl=new URL(ids.owner),objectUrl=new URL(ids.root);
+    if(actorUrl.protocol!=='https:'||objectUrl.origin!==actorUrl.origin||
+      [actorUrl,objectUrl].some(url=>url.username||url.password||url.search||url.hash))return null;
+    const current=await currentPublishedScope(ctx,ids);
+    if(current?.state!=='active'||current.epoch!==input.expectedEpoch)return null;
+    const viewer:Context={meta:{webId:'anon'},call:ctx.call.bind(ctx)};
+    const rootProof=await readDisposableManagedBirthRootInvariant(viewer,ids.managedHistory,baseUrl);
+    if(!rootProof||rootProof.choice.mode!=='public-only'||rootProof.ids.owner!==ids.owner||
+      rootProof.ids.root!==ids.root||rootProof.ids.create!==ids.create||rootProof.epoch!==current.epoch||
+      rootProof.rawSha!==current.rawSha)return null;
+    const anonymous={meta:{dataset:ids.dataset,webId:'anon',$cache:false}};
+    const canRead=async(uri:string)=>asRecord(await ctx.call('webacl.resource.hasRights',
+      {resourceUri:uri,rights:{read:true},webId:'anon'},anonymous))?.read===true;
+    // Native unnormalized RDF documents, NOT actor.get's output defaults or
+    // frozen event metadata. Context terms are fixed locally, not fetched
+    // from an arbitrary remote context or supplied by the caller.
+    const context=[AS_CONTEXT,{
+      searchableBy:{'@id':SEARCHABLE_BY_IRI,'@type':'@id'},
+      indexable:{'@id':TOOT_INDEXABLE_IRI,'@type':XSD+'boolean'},discoverable:{'@id':TOOT_DISCOVERABLE_IRI,'@type':XSD+'boolean'}
+    }];
+    const readPair=async()=>{
+      if(!(await Promise.all([ids.owner,ids.root].map(canRead))).every(Boolean))return null;
+      const pair=await Promise.all([ids.owner,ids.root].map(uri=>ctx.call('ldp.resource.get',{
+        resourceUri:uri,webId:'anon',accept:'application/ld+json',jsonContext:context
+      },anonymous).then(asRecord)));
+      const [actor,object]=pair;
+      if(!actor||!object||actor.id!==ids.owner||object.id!==ids.root||
+        actor.type!=='Person'||object.type!=='Note'||refValue(object.attributedTo)!==ids.owner||
+        !['as:Public','Public',AS+'Public'].includes(String(refValue(object.to)))||
+        [actor,object].some(doc=>Object.hasOwn(doc,'@id')||Object.hasOwn(doc,'@graph')))return null;
+      // Multiple/conflicting or malformed policy values cannot be treated as
+      // affirmative or a sticky negative. Use the existing policy parsers.
+      for(const doc of [actor,object]){
+        if(Object.hasOwn(doc,'indexable')&&getIndexableValue(doc)===null||
+          Object.hasOwn(doc,'discoverable')&&getDiscoverableValue(doc)===null)return null;
+        if(Object.hasOwn(doc,'searchableBy')){
+          const raw=Array.isArray(doc.searchableBy)?doc.searchableBy:[doc.searchableBy];
+          const refs=raw.map(value=>typeof value==='string'?value:refValue(value));
+          if(refs.some(value=>typeof value!=='string'||!value)||getSearchableBy(doc).length!==new Set(refs).size)return null;
+        }
+        // A compacted policy alias must not be silently ignored.
+        if([SEARCHABLE_BY_IRI,TOOT_INDEXABLE_IRI,TOOT_DISCOVERABLE_IRI,'toot:indexable','toot:discoverable'].some(key=>Object.hasOwn(doc,key)))return null;
+      }
+      if(!(await Promise.all([ids.owner,ids.root].map(canRead))).every(Boolean))return null;
+      return {actor,object};
+    };
+    const pair=await readPair();
+    if(!pair)return null;
+    const confirm=await readDisposableManagedBirthRootInvariant(viewer,ids.managedHistory,baseUrl);
+    if(!confirm||confirm.rawSha!==current.rawSha||confirm.epoch!==current.epoch||
+      !isDeepStrictEqual(await readPair(),pair)||!isDeepStrictEqual(await currentPublishedScope(ctx,ids),current))return null;
+    // Only the public fields consumed by this initial Note/actor policy
+    // proof leave the helper. No key material, ledger, other profile fields
+    // or private resource body is returned. This is a policy projection,
+    // not a complete content document or a source-authentication token.
+    const policyView=(doc:Resource)=>Object.fromEntries(
+      ['id','type','attributedTo','to','cc','searchableBy','indexable','discoverable','noindex','tag','summary','content','name']
+        .filter(key=>Object.hasOwn(doc,key)).map(key=>[key,doc[key]])
+    );
+    // No default or policy decision is synthesized here. A future sidecar
+    // must authenticate the provider boundary and separately bind the actual
+    // projected content/event and current complete policy material.
+    return {actorUri:ids.owner,objectUri:ids.root,activityUri:ids.create,
+      epoch:current.epoch,rawSha:current.rawSha,actor:policyView(pair.actor),object:policyView(pair.object)};
   }catch{return null;}
 }
 

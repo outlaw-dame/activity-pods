@@ -5,8 +5,9 @@ import {createRequire} from 'node:module';
 import {fork,type ChildProcess} from 'node:child_process';
 import {readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManagedScope,withdrawDisposablePublishedManagedScope} from '../lib/activitypub-managed-birth-reservation.mts';
+import {qualifyDisposableManagedRootCreateReceipt,readDisposablePublishedManagedScope,withdrawDisposablePublishedManagedScope,readDisposableManagedRootSearchSource} from '../lib/activitypub-managed-birth-reservation.mts';
 import {DELIVERY_HANDOFF_QUEUE,DELIVERY_HANDOFF_JOB_NAME} from '../utils/activitypub-delivery-handoff.mts';
+import { AS_PUBLIC, SEARCHABLE_BY_IRI, TOOT_INDEXABLE_IRI, getIndexableValue, getSearchableBy, resolvePublicSearchConsent } from '../utils/search-consent.mts';
 const require=createRequire(import.meta.url);
 const NS='urn:apods:managed-conversation:v2';
 type Json=Record<string,unknown>;
@@ -42,6 +43,71 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
   };
   const state=async()=>String((await readRows()).state.value);
   const assertStored=async(r:Receipt)=>{const row=await readRows();assert.equal(row.state.value,'sidecar-accepted');assert.deepEqual([row.binding.value,row.admission.value,row.raw.value,row.published.value],[r.bindingDigest,r.messageId,r.rawSha,r.sourcePublished]);};
+  const observeSearch=()=>readDisposableManagedRootSearchSource(ctx,input,baseUrl);
+  const checkCurrent=async()=>{
+    const row=await observeSearch();assert.ok(row,'exact native same-Pod public source pair');
+    assert.deepEqual([row.actorUri,row.objectUri,row.activityUri,row.epoch,row.rawSha],[owner,root,create,current.epoch,current.rawSha]);
+    assert.equal(row.actor.id,owner);assert.equal(row.object.id,root);
+    for(const doc of [row.actor,row.object])for(const key of Object.keys(doc))
+      assert.ok(['id','type','attributedTo','to','cc','searchableBy','indexable','discoverable','noindex','tag','summary','content','name'].includes(key));
+    return row;
+  };
+  const proveCurrentSearch=async()=>{
+    const baseline=await checkCurrent();
+    assert.equal(getIndexableValue(baseline.actor),null,'raw native profile must not synthesize local default indexable');
+    assert.equal(getSearchableBy(baseline.object).length,0);
+    assert.equal(resolvePublicSearchConsent(baseline.object,{attributedToActor:baseline.actor}).explicitlySet,false);
+    assert.equal(await readDisposableManagedRootSearchSource({...ctx,meta:{webId:'https://other.example/actor'}},input,baseUrl),null);
+    assert.equal(await readDisposableManagedRootSearchSource(ctx,{...input,rootUri:owner},baseUrl),null);
+    const change=async(uri:string,predicate:string,value:string|null)=>{
+      await system('triplestore.update',{query:`DELETE { <${uri}> <${predicate}> ?old } ${value===null?'':`INSERT { <${uri}> <${predicate}> ${value} }`} WHERE { OPTIONAL { <${uri}> <${predicate}> ?old } }`,dataset,webId:'system'});
+    };
+    try{
+      await change(owner,TOOT_INDEXABLE_IRI,'true');
+      const yes=await checkCurrent();
+      assert.equal(getIndexableValue(yes.actor),true);
+      assert.equal(resolvePublicSearchConsent(yes.object,{attributedToActor:yes.actor}).isPublic,true);
+      // Warm the earlier native resource read without relying on its cache.
+      await broker.call('ldp.resource.get',{resourceUri:owner,webId:'anon',accept:'application/ld+json'},{meta:{dataset,webId:'anon',$cache:true}});
+      await change(owner,TOOT_INDEXABLE_IRI,'false');
+      const no=await checkCurrent();
+      assert.equal(getIndexableValue(no.actor),false);
+      assert.equal(resolvePublicSearchConsent(no.object,{attributedToActor:no.actor}).isPublic,false);
+      assert.equal(resolvePublicSearchConsent(no.object,{attributedToActor:no.actor}).explicitlySet,true);
+      await change(root,SEARCHABLE_BY_IRI,`<${AS_PUBLIC}>`);
+      const override=await checkCurrent();
+      assert.deepEqual(getSearchableBy(override.object),[AS_PUBLIC]);
+      assert.equal(resolvePublicSearchConsent(override.object,{attributedToActor:override.actor}).isPublic,true);
+      await change(root,SEARCHABLE_BY_IRI,`<${owner}>`);
+      const narrower=await checkCurrent();
+      assert.deepEqual(getSearchableBy(narrower.object),[owner]);
+      assert.equal(resolvePublicSearchConsent(narrower.object,{attributedToActor:narrower.actor}).isPublic,false);
+      // Competing current policy values are unresolved, never sticky denial.
+      await system('triplestore.update',{query:`INSERT DATA { <${owner}> <${TOOT_INDEXABLE_IRI}> true }`,dataset,webId:'system'});
+      assert.equal(await observeSearch(),null);
+      await change(owner,TOOT_INDEXABLE_IRI,'true');
+      // A root or actor whose public right is no longer established yields
+      // no document pair, not an inferred global opt-out.
+      for(const resourceUri of [root,owner]){
+        await system('webacl.resource.removeRights',{resourceUri,rights:{anon:{read:true}}});
+        try{assert.equal(await observeSearch(),null);}finally{
+          await system('webacl.resource.addRights',{resourceUri,additionalRights:{anon:{read:true}}});
+        }
+        await checkCurrent();
+      }
+    }finally{
+      await change(owner,TOOT_INDEXABLE_IRI,null);
+      await change(root,SEARCHABLE_BY_IRI,null);
+      for(const resourceUri of [owner,root]){
+        await system('webacl.cache.invalidateResourceRights',{uri:resourceUri,specificUriOnly:true});
+        await system('ldp.cache.invalidateResource',{resourceUri,dataset});
+      }
+    }
+    const restored=await checkCurrent();
+    assert.equal(getIndexableValue(restored.actor),null);
+    assert.equal(getSearchableBy(restored.object).length,0);
+    console.log('ok actual native same-Pod current actor/object source after signed receipt: explicit allow/deny/object override/narrowing, missing/malformed policy and actor/root ACL loss unavailable, wrong owner and root denied; immutable receipt unchanged');
+  };
   const child=fork(path.join(sidecarDir,'src/delivery/tests/ManagedSourceReceiptCasPeer.ts'),[],{cwd:sidecarDir,execArgv:['--import','tsx'],stdio:['ignore','inherit','inherit','ipc'],
     env:{...process.env,NODE_ENV:'development',APDM_COMPLETION_MARKER_V2_CUTOVER:'fresh',MANAGED_OUTBOX_ADMISSION_DISPOSABLE:'confirmed',
       MANAGED_PROVIDER_RECEIPT_CAS_DISPOSABLE:'confirmed',MANAGED_RECEIPT_REDIS_URL:redis,MANAGED_RECEIPT_CAS_MODE:verifyOnly?'verify':'prepare'}});
@@ -104,6 +170,8 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       const durable=await queue.getJob(source.intentId);assert.ok(durable);assert.equal(durable.progress(),100);assert.equal(durable.attemptsMade,1);
       const observed=await snapshot();assert.equal(observed.requests,7);assert.deepEqual(observed.receipt,result.receipt);assert.equal(observed.outbox,1);assert.equal(observed.outbound,0);
       assert.equal(await queue.getCompletedCount(),1);assert.equal(await queue.getWaitingCount(),0);
+      await proveCurrentSearch();
+      await assertStored(result.receipt);
       await writeFile(file,JSON.stringify({receipt:result.receipt,sourceId:source.sourceId,planDigest:source.planDigest}),{mode:0o600});
       console.log('ok actual native same-Pod source receipt CAS after changed frozen plan/actor/epoch and sidecar lost/corrupt/duplicate/oversized ACK and in-flight root ACL denial, then lost post-CAS result and actual Bull retry, one durable job/receipt/outbox row, no outbound/event');
     }else{
@@ -120,7 +188,11 @@ export async function proveManagedRootSourceReceiptCas(broker:Broker,fixture:{ow
       await replace(saved.receipt.messageId,badId);
       await assert.rejects(process(manual));assert.equal(manualProgress,1);assert.equal((await snapshot()).requests,(observed.requests??0)+1);
       await replace(badId,saved.receipt.messageId);await assertStored(saved.receipt);
+      const restoredSearch=await checkCurrent();
+      assert.equal(getIndexableValue(restoredSearch.actor),null);
+      assert.equal(getSearchableBy(restoredSearch.object).length,0);
       assert.ok(await withdrawDisposablePublishedManagedScope(ctx,{...input,explicitWithdrawChoice:true},baseUrl));
+      assert.equal(await observeSearch(),null,'managed membership withdrawal is unavailable, not global search denial');
       await assert.rejects(process(manual));assert.equal(manualProgress,1);assert.equal((await snapshot()).requests,(observed.requests??0)+1);
       await assertStored(saved.receipt);assert.equal(await queue.getCompletedCount(),1);
       console.log('ok actual independent owner-store and Valkey AOF replacement retains exact completed Bull/sidecar receipt and same-Pod historical receipt; conflicting historic receipt denied, current withdrawal refuses replay before network/progress, no requeue/outbound');

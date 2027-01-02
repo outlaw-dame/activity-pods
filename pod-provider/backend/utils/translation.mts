@@ -601,10 +601,12 @@ function createHymtClient(
   };
 
   const byLibre = async (request: TranslationRequest, signal: AbortSignal): Promise<TranslatedText[]> => {
-    const offered = (await libreLanguages(signal)).map(({ code }) => code);
+    const languages = await libreLanguages(signal);
+    const offered = languages.map(({ code }) => code);
     const target = matchLanguage(request.askedTarget ?? request.target, offered);
     const source = request.source && matchLanguage(request.source, offered);
-    if (!target) throw new UnsupportedError();
+    const pairs = languages.find(({ code }) => code === source)?.targets;
+    if (!target || (source !== target && pairs && !pairs.includes(target))) throw new UnsupportedError();
     const translated = await libre.translate({ ...request, source, target, signal });
     return translated.map(each => ({ ...each, by: 'libretranslate' as const }));
   };
@@ -655,11 +657,13 @@ function createHymtClient(
     /** Hy-MT3's, and those only LibreTranslate is used for. */
     async languages() {
       const others = await libreLanguages(AbortSignal.timeout(Math.min(timeoutMs, 5_000))).catch(() => []);
+      const added = others.filter(({ code }) => !matchLanguage(code, codes));
+      const all = [...codes, ...added.map(({ code }) => code)];
+      // Its targets by the codes of this list: what it calls "zh" is "zh-Hans" here.
+      const named = (targets: string[]) => targets.flatMap(code => matchLanguage(code, all) ?? []);
       return [
         ...HYMT_LANGUAGES,
-        ...others
-          .filter(({ code }) => !matchLanguage(code, codes))
-          .map(({ code, name, source, target }) => ({ code, name, source, target }))
+        ...added.map(each => (each.targets ? { ...each, targets: named(each.targets) } : each))
       ];
     },
     async translate(request) {

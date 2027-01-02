@@ -297,7 +297,7 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
         return Response.json(offers.map(code => ({ code, name: code, targets: offers })));
       }
       if (path === '/detect') {
-        return Response.json([{ confidence: body.q === 'hmm' ? 0 : 90, language: body.q === 'hej' ? 'sv' : 'de' }]);
+        return Response.json([{ confidence: body.q === 'hmm' ? 0 : 90, language: body.q === 'subax' ? 'so' : 'de' }]);
       }
       return Response.json({ translatedText: body.q.map((q: string) => `libre ${body.target}:${q}`) });
     };
@@ -437,17 +437,23 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
   });
 
   test('a language Hy-MT3 is not used for is left to LibreTranslate, and not as a stand-in', async () => {
-    const { client, translate, asked, stoodIn } = both(part => says(part.toUpperCase()), {}, 'there', ['de', 'en', 'sv']);
-    expect(await translate(['hej', 'welt'])).toEqual([
-      { text: 'libre en:hej', source: 'sv', by: 'libretranslate' },
+    const offers = ['de', 'en', 'zh', 'so'];
+    const { client, translate, asked, stoodIn } = both(part => says(part.toUpperCase()), {}, 'there', offers);
+    expect(await translate(['subax', 'welt'])).toEqual([
+      { text: 'libre en:subax', source: 'so', by: 'libretranslate' },
       { text: 'WELT', source: 'de' }
     ]);
-    expect(await translate(['welt'], { target: 'sv' })).toEqual([
-      { text: 'libre sv:welt', source: 'de', by: 'libretranslate' }
+    expect(await translate(['welt'], { target: 'so' })).toEqual([
+      { text: 'libre so:welt', source: 'de', by: 'libretranslate' }
     ]);
     expect([asked.length, stoodIn.length]).toEqual([1, 0]);
-    const codes = (await client.languages()).map(({ code }: { code: string }) => code);
-    expect(codes.filter((code: string) => ['de', 'sv', 'sw'].includes(code))).toEqual(['de', 'sv']);
+    const languages = await client.languages();
+    expect(languages.filter(({ code }: { code: string }) => ['de', 'so', 'am'].includes(code))).toEqual([
+      { code: 'de', name: 'German', source: true, target: true },
+      { code: 'so', name: 'so', source: true, target: true, targets: ['de', 'en', 'zh-Hans', 'so'] }
+    ]);
+    const lacking = await translate(['subax'], { source: 'so', target: 'ja' }).catch((error: unknown) => error);
+    expect(translationError(lacking)).toMatchObject({ code: 422, type: 'TRANSLATION_LANGUAGE_UNSUPPORTED' });
   });
 
   test('a Japanese character counts as three', async () => {

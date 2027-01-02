@@ -76,6 +76,12 @@ export const HYMT_LANGUAGES = Object.entries(LANGUAGES).map(([code, name]) => ({
 const DENSE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
 
+const DENSE_LANGUAGES = new Set(['ja', 'km', 'ko', 'my', 'th', 'yue', 'zh-Hans', 'zh-Hant']);
+
+/** Whether a translation from or into these scripts is asked for, which LibreTranslate does poorly. */
+export const isHardForLibre = (text: string, target: string): boolean =>
+  DENSE_LANGUAGES.has(target) || 3 * (text.match(DENSE)?.length ?? 0) > text.length;
+
 /** And a translation into one of these takes two to three times as long as into German. */
 const SLOW = new Set(['bn', 'gu', 'hi', 'km', 'kn', 'ml', 'mr', 'my', 'pa', 'ta', 'te']);
 

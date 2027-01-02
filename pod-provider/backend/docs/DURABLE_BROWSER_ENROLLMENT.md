@@ -122,7 +122,7 @@ To issue an invitation, supply an owner-private regular JSON file containing
 `providerId`, `appClientId`, `browserOrigin` and `returnUri` from the local
 provider configuration. Use an unused output path on the operator workstation:
 
-    NODE_ENV=test PAPER_ACCOUNTS_DISPOSABLE=confirmed APODS_ACCOUNT_COORDINATOR_DISPOSABLE=confirmed node scripts/issue-local-signup-invitation.cjs PRIVATE_INPUT.json PRIVATE_OUTPUT
+    NODE_ENV=test PAPER_ACCOUNTS_DISPOSABLE=confirmed APODS_ACCOUNT_COORDINATOR_DISPOSABLE=confirmed node scripts/issue-local-signup-invitation.cts PRIVATE_INPUT.json PRIVATE_OUTPUT
 
 The command creates a mode-0600 file. Give its contents to the intended local
 tester through a private channel. In the configured provider login form at

@@ -4,7 +4,7 @@ const {
   boundedNonNegativeInteger,
   createProofSummary,
   extractExternalDeliveryTarget
-} = require('../scripts/activitypub-federation-follow-proof');
+} = require('../scripts/activitypub-federation-follow-proof.ts');
 const { computeDeliveryPlanIntentId } = require('../utils/activitypub-delivery-plan.mts');
 
 import type { DeliveryPlanV1 } from '../utils/activitypub-delivery-plan.mts';

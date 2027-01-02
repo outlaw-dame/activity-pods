@@ -7,7 +7,7 @@ const {
   preloadBullScripts,
   readBullScripts,
   resolveBullCommandsDir
-} = require('../scripts/adsp-p2-preload-bull-scripts');
+} = require('../scripts/adsp-p2-preload-bull-scripts.ts');
 const {
   AdspP2RedisScriptPreloadService: preloadService
 } = require('../services/adsp-p2-redis-script-preload.service.mts');

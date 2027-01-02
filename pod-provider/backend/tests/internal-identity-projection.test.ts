@@ -151,3 +151,18 @@ describe('internal-identity-projection', () => {
     expect(schema.methods.readQueryBinding).toBeUndefined();
   });
 });
+
+describe('the status the sidecar is given', () => {
+  test('tells an account its owner turned off from one that was taken down', () => {
+    const { InternalIdentityProjectionService } = require('../services/internal-identity-projection.service.mts');
+    const { InternalIdentityChangesService } = require('../services/internal-identity-changes.service.mts');
+    for (const { methods } of [InternalIdentityProjectionService, InternalIdentityChangesService]) {
+      expect(['active', 'suspended', 'deactivated', undefined].map(status => methods.normalizeStatus(status))).toEqual([
+        'active',
+        'disabled',
+        'deactivated',
+        'pending'
+      ]);
+    }
+  });
+});

@@ -821,6 +821,21 @@ describe('posts the moderators took down', () => {
     ).rejects.toMatchObject({ code: 400 });
   });
 
+  test('its author deleting it does not undo that, and it leaves the cache at once', async () => {
+    const oxigraph = require('oxigraph');
+    const store = new oxigraph.Store();
+    const { call } = removedCall();
+    const cacher = { clean: jest.fn(async () => undefined) };
+    await shared.removeByModerator({ params: {}, meta: {}, call, broker: { cacher } }, shared.newState(), POST, 'x');
+    expect(cacher.clean).toHaveBeenCalled();
+    store.update(
+      `INSERT DATA { GRAPH <${shared.META_GRAPH}> { <${POST}> <${shared.REMOVED_BY_MODERATOR}> "x" ; <${shared.KEPT}> true } }`
+    );
+    store.update(shared.deleteBodiesUpdate(POST));
+    const left = (p: string) => store.query(`ASK { GRAPH <${shared.META_GRAPH}> { <${POST}> <${p}> ?o } }`);
+    expect([left(shared.REMOVED_BY_MODERATOR), left(shared.KEPT)]).toEqual([true, false]);
+  });
+
   test('no Pod reads a stored copy of it again, a stub or its own full copy', async () => {
     const { call } = removedCall([POST]);
     const read = (result: unknown) =>

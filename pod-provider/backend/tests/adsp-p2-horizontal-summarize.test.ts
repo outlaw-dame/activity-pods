@@ -5,7 +5,7 @@ const {
   buildSummary,
   compareScale,
   validateWindow
-} = require('../scripts/adsp-p2-horizontal-summarize');
+} = require('../scripts/adsp-p2-horizontal-summarize.ts');
 
 interface WindowOptions {
   replicas: number;

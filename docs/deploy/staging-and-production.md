@@ -249,7 +249,8 @@ the one that translated; in a mixed answer each translation by the other has a `
 the one that stood in is kept for ten minutes, not a day, and the log says how many texts it did and why.
 On 210 public posts in seven language pairs Hy-MT3 scored 84 of 100 for meaning (COMET) and LibreTranslate 77; from
 Japanese to English 81 and 66. Its server lets go of the model after half an hour without work. An app that asks for the
-status wakes it, and LibreTranslate translates until it is ready. It took some 1.7 s a post on 4 processors, and 1.9 GB while awake.
+status wakes it, and LibreTranslate translates until it is ready; Chinese, Japanese, Korean, Thai and the like, which
+LibreTranslate does poorly, wait for it for up to 0.4 of `TRANSLATION_TIMEOUT_MS`. It took some 1.7 s a post on 4 processors, and 1.9 GB while awake.
 
 LibreTranslate in Docker starts `LT_THREADS` processes (4 unless set), and each loads the models it uses: measured with
 1.11.0, about 120 MB for a process and 130 MB more for each direction it has translated. Each

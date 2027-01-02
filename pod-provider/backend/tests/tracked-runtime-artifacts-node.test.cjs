@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   forbiddenTrackedPath, readAssignments, validateSafeTemplates, auditTrackedArtifacts
-} = require('../scripts/proof-no-tracked-runtime-artifacts.cjs');
+} = require('../scripts/proof-no-tracked-runtime-artifacts.cts');
 
 test('reject runtime env files, RDB/AOF snapshots and persistence directories', () => {
   for (const filename of [

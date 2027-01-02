@@ -169,7 +169,7 @@ claiming to close the production custody or native-authorization release gate.
   signed head before **and after** its current PG state read, rejects
   mismatches, missing owners, pending/disabled reuse, forged signatures,
   stale replayed responses, and rollback. No positive cache or Redis fallback.
-- `scripts/proof-paper-credential-certified-pg18.cjs` and the dedicated
+- `scripts/proof-paper-credential-certified-pg18.cts` and the dedicated
   PostgreSQL18 CI workflow cover these invariants against a *real* restricted
   PG login, signed challenge issuer simulation, concurrent advances, and a
   deliberately rewound owner row.

@@ -7,7 +7,7 @@ const {
   readEpochMarker,
   runRemovalClock,
   waitForEndpointCountUntil
-} = require('../scripts/adsp-p2-node-loss-removal-clock');
+} = require('../scripts/adsp-p2-node-loss-removal-clock.ts');
 
 function makeBroker(counts: number[]) {
   let index = 0;

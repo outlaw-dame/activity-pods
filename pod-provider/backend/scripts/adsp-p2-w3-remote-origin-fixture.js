@@ -15,7 +15,7 @@ const {
   buildFixtureEvidence,
   createEvidenceLatch,
   validateRemoteActorUri
-} = require('./adsp-p0-remote-origin-fixture');
+} = require('./adsp-p0-remote-origin-fixture.ts');
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_TRANSPORTER_URL = 'redis://127.0.0.1:6379/12';

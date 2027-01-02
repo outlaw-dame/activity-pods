@@ -285,7 +285,7 @@ jobs:
             sudo chmod -R a+rX measurements/cpuprof
             biggest=$(ls -S measurements/cpuprof/*.cpuprofile | head -1)
             echo "=== CPU PROFILE ${variant} N=${max} BEGIN ==="
-            node backend/scripts/apdm-cpuprofile-summary.js "${biggest}" 45
+            node backend/scripts/apdm-cpuprofile-summary.ts "${biggest}" 45
             echo "=== CPU PROFILE ${variant} END ==="
             unset APDM_NODE_OPTIONS
           done
@@ -776,7 +776,7 @@ jobs:
               /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
             for count in ${COUNTS}; do
               ${COMPOSE} exec -T -e APDM_INBOUND_SAMPLES="${APDM_INBOUND_SAMPLES}" -e APDM_INBOUND_MODE="${APDM_INBOUND_MODE}" backend \
-                node scripts/apdm-inbound-measure.js /app/backend/measurements/apdm-p8-actors.json "${count}" | sed "s/^/[${variant}] /"
+                node scripts/apdm-inbound-measure.ts /app/backend/measurements/apdm-p8-actors.json "${count}" | sed "s/^/[${variant}] /"
             done
             sleep 15
             ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \

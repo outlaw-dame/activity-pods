@@ -1,6 +1,6 @@
 'use strict';
 
-const { auditRedisCommandstats } = require('../scripts/adsp-p2-node-loss-redis-audit');
+const { auditRedisCommandstats } = require('../scripts/adsp-p2-node-loss-redis-audit.ts');
 
 describe('ADSP P2 node-loss Redis commandstats audit', () => {
   test('accepts additive Redis 8 fields while requiring zero failed/rejected calls', () => {

@@ -16,7 +16,7 @@ const {
   waitForExactRootEndpoints,
   writeCorrelationEvidence
 } = require('../scripts/adsp-p2-w3-remote-origin-fixture');
-const { createLoopbackBridge, validateHost } = require('../scripts/adsp-p2-w3-loopback-bridge');
+const { createLoopbackBridge, validateHost } = require('../scripts/adsp-p2-w3-loopback-bridge.ts');
 
 // Listening on a TCP host and port, so address() is an AddressInfo.
 function listen(server: Server, host = '127.0.0.1', port = 0): Promise<AddressInfo> {
@@ -231,7 +231,7 @@ describe('ADSP P2 W3 ActivityPods companion', () => {
     expect(source).toMatch(/SIDECAR_DELIVERY_HANDOFF_URL:.*host\.docker\.internal:8080\/webhook\/outbox/u);
     expect(source).toMatch(/host\.docker\.internal:host-gateway/u);
     expect(source).toMatch(/SEMAPPS_MOLECULER_LOCALITY_TELEMETRY_ENABLED: 'true'/u);
-    expect(source).toMatch(/node scripts\/adsp-p2-w3-loopback-bridge\.js & exec pm2-runtime ecosystem\.config\.js/u);
+    expect(source).toMatch(/node scripts\/adsp-p2-w3-loopback-bridge\.ts & exec pm2-runtime ecosystem\.config\.js/u);
     expect((source.match(/command: \*adsp-p2-w3-command/gu) || []).length).toBe(4);
     for (const replica of [1, 2, 3, 4]) {
       expect(source).toMatch(new RegExp(`locality-r${replica}\\.json`, 'u'));

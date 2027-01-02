@@ -1,6 +1,6 @@
 'use strict';
 
-const { inboundActivity, boundedMap } = require('../scripts/apdm-inbound-measure');
+const { inboundActivity, boundedMap } = require('../scripts/apdm-inbound-measure.ts');
 
 describe('inbound delivery benchmark', () => {
   test('activities are deterministic per count and sample, so variants store the same data', () => {

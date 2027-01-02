@@ -24,6 +24,7 @@
  */
 import { createHash } from 'node:crypto';
 import moleculer from 'moleculer';
+import { cleanCacheByUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { quotedIrisOf } from '../lib/quote-authorization.mts';
 
@@ -37,6 +38,7 @@ export interface MiddlewareContext {
   params: JsonRecord;
   meta: JsonRecord;
   call: (action: string, params?: JsonRecord, opts?: JsonRecord) => Promise<unknown>;
+  broker?: { cacher?: unknown };
 }
 
 export const ENV = 'POD_SHARED_REMOTE_STORE';
@@ -465,6 +467,14 @@ export async function removedPosts(ctx: MiddlewareContext, state: SharedStoreSta
   return entry.uris;
 }
 
+/** Reads are cached outside this middleware, so a post that is gone must leave the cache too, or it shows for hours more. */
+async function forgetCachedReads(ctx: MiddlewareContext, uri: string): Promise<void> {
+  const cacher = ctx.broker?.cacher;
+  if (!cacher) return;
+  await cleanCacheByUri(cacher, 'ldp.remote.getStored', uri);
+  await cleanCacheByUri(cacher, 'ldp.resource.get', uri);
+}
+
 /** Takes a post from another server down for every Pod here: its shared bodies go, and it is never stored again. */
 export async function removeByModerator(ctx: MiddlewareContext, state: SharedStoreState, uri: string, ref: string): Promise<void> {
   if (!IRI_BODY.test(uri)) throw new MoleculerError('Not a post URI', 400, 'VALIDATION_ERROR');
@@ -481,6 +491,7 @@ export async function removeByModerator(ctx: MiddlewareContext, state: SharedSto
   });
   forgetPruned(state, [uri]);
   (await removedPosts(ctx, state)).add(uri);
+  await forgetCachedReads(ctx, uri);
 }
 
 const removedError = (uri: string) =>
@@ -734,13 +745,14 @@ async function refetch(ctx: MiddlewareContext, state: SharedStoreState, uri: str
 
 /**
  * Removes every shared body of a post, each version and audience, the record of which graphs they were, and the post's
- * own dates and marks (when it was last opened, whether a local user kept it).
+ * own dates and marks (when it was last opened, whether a local user kept it). That moderators took it down stays
+ * known: otherwise its author could bring it back by deleting it and sending it again.
  */
 export function deleteBodiesUpdate(uri: string): string {
   return [
     `DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } GRAPH ?g { ?s ?p ?o } }`,
     `DELETE WHERE { GRAPH <${META_GRAPH}> { ?g <${BODY_OF}> <${uri}> } }`,
-    `DELETE WHERE { GRAPH <${META_GRAPH}> { <${uri}> ?p ?o } }`
+    `DELETE { GRAPH <${META_GRAPH}> { <${uri}> ?p ?o } } WHERE { GRAPH <${META_GRAPH}> { <${uri}> ?p ?o } FILTER(?p != <${REMOVED_BY_MODERATOR}>) }`
   ].join(' ;\n');
 }
 
@@ -773,6 +785,7 @@ export async function deleteSharedOnDelete(
       await ctx.call('triplestore.update', { query: deleteBodiesUpdate(uri), webId: 'system', dataset: SHARED_DATASET });
       state.recent.forget(uri);
       state.recent.remember(uri, DELETED);
+      await forgetCachedReads(ctx, uri);
     });
   }
 }

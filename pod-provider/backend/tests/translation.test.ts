@@ -425,6 +425,24 @@ describe('Hy-MT3, with LibreTranslate behind it', () => {
     expect(await translating).toEqual([{ text: 'hello', source: 'de' }]);
   });
 
+  test('a Japanese post waits for it to wake, but not for long', async () => {
+    let ready: (answer: Response) => void = () => undefined;
+    const waking = (part: string) => (part === 'Hallo' ? new Promise<Response>(resolve => (ready = resolve)) : says('I like cats'));
+    const soon = both(waking);
+    soon.asleep.now = true;
+    const translating = soon.translate(['猫が好きです'], { source: 'ja' });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(soon.asked).toHaveLength(1);
+    ready(says('H', 'length'));
+    expect(await translating).toEqual([{ text: 'I like cats', source: 'ja' }]);
+    expect(soon.stoodIn).toEqual([]);
+
+    const never = both(waking, { TRANSLATION_TIMEOUT_MS: '200' }, 'there', ['ja', 'en']);
+    never.asleep.now = true;
+    expect(await never.translate(['猫が好きです'], { source: 'ja' })).toMatchObject([{ by: 'libretranslate', passing: true }]);
+    expect(never.stoodIn).toEqual([[1, 'Hy-MT3 is waking up']]);
+  });
+
   test('parts of a text without spaces are set apart in a language with spaces', () => {
     const text = `${'猫が好きです。'.repeat(60)}\n終わり。`;
     const parts: string[] = partsOf(text);
@@ -641,7 +659,7 @@ describe('the API', () => {
     expect(mixed.service).toMatchObject({ id: 'hymt', name: 'Hy-MT3' });
     expect(mixed.translations).toEqual([
       { text: 'a', source: 'fr' },
-      { text: 'b', source: 'fr', service: libre }
+      { text: 'b', source: 'fr', passing: true, service: libre }
     ]);
     expect(await call('translate', { texts: ['b', 'bb', ' '], target: 'en' })).toMatchObject({
       service: libre,

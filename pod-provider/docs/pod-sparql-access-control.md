@@ -23,7 +23,7 @@ A Solid-OIDC token sets `ctx.meta.webId` to the client (`azp`) and `ctx.meta.imp
 | Finding | How | Result before the fix |
 |---|---|---|
 | 1 | Real `app-control.mts` and SemApps 1.1.4 `sparqlEndpoint.query` and `WebAclMiddleware`, with stubbed services | Triplestore called with `webId: "system"` for an app with the right |
-| 2 | `scripts/proof-sparql-access-enforcement.js` against `semapps/jena-fuseki-webacl` (Fuseki 3.17.0) | Plain dataset gave an app the private key row and all 3 WebACL rows. A secured-assembler control dataset hid the key, showed the granted event and denied the WebACL graph |
+| 2 | `scripts/proof-sparql-access-enforcement.ts` against `semapps/jena-fuseki-webacl` (Fuseki 3.17.0) | Plain dataset gave an app the private key row and all 3 WebACL rows. A secured-assembler control dataset hid the key, showed the granted event and denied the WebACL graph |
 | 3 | Same harness as 1, client WebID with `impersonatedUser` = owner | Triplestore called as the unregistered client, which a plain dataset does not filter |
 
 What an affected application could read: everything in the Pod's default graph and named graphs. That includes the `/key` container. SemApps `KeysService` stores private keys there as `sec:privateKeyPem`: the ActivityPub RSA/Ed25519 keys and, through `keys.generateSecp256k1Key`, the ATProto signing and rotation keys.
@@ -32,7 +32,7 @@ Run the Fuseki proof against a disposable Fuseki only:
 
 ```
 docker run -d --name fuseki-proof -p 127.0.0.1:3399:3030 -e ADMIN_PASSWORD=proof-admin semapps/jena-fuseki-webacl
-FUSEKI_URL=http://127.0.0.1:3399/ FUSEKI_ADMIN_PASSWORD=proof-admin node pod-provider/backend/scripts/proof-sparql-access-enforcement.js
+FUSEKI_URL=http://127.0.0.1:3399/ FUSEKI_ADMIN_PASSWORD=proof-admin node pod-provider/backend/scripts/proof-sparql-access-enforcement.ts
 ```
 
 ## The fix

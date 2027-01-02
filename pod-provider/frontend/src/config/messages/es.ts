@@ -340,7 +340,7 @@ export default {
       own_domain_description: 'Usa un dominio tuyo en Bluesky y en el fediverso',
       atproto_identity: 'Identidad de ATProto',
       atproto_identity_description: 'Las claves de tu DID y sus cambios recientes',
-      move_account_here: 'Mudar una cuenta aquí',
+      move_account_here: 'Mudar una cuenta',
       move_account_here_description: 'Trae una cuenta de Bluesky o a tus seguidores desde otra cuenta del fediverso',
       mastodon_import: 'Importar desde Mastodon',
       mastodon_import_description: 'Seguidos, bloqueos, silencios y dominios bloqueados desde archivos CSV',
@@ -590,7 +590,8 @@ export default {
       give_own_help:
         '@%{name} tendrá su propio correo y contraseña, y saldrá de esta lista. Las aplicaciones que la usan te pedirán iniciar sesión de nuevo.',
       take_off: 'Quitarla de la lista',
-      take_off_help: '@%{name} se queda como está y solo se abre con su propio correo y contraseña. Las aplicaciones que la usan te pedirán iniciar sesión de nuevo.',
+      take_off_help:
+        '@%{name} se queda como está y solo se abre con su propio correo y contraseña. Las aplicaciones que la usan te pedirán iniciar sesión de nuevo.',
       add: 'Añadir una identidad',
       add_help: 'Elige un nombre. Tendrá un Pod nuevo y vacío en este servidor.',
       bring: 'Traer un Pod que ya tienes',
@@ -776,7 +777,7 @@ export default {
     },
     fediverse_move: {
       section: 'Cuentas del fediverso, como Mastodon',
-      title: 'Mudar una cuenta aquí',
+      title: 'Mudar una cuenta',
       intro:
         'Para mudarte desde otra cuenta del fediverso (por ejemplo, de Mastodon), primero añade abajo la cuenta antigua como alias de esta. Después, en tu servidor antiguo, abre los ajustes de migración de la cuenta («Mudarse a otra cuenta»), escribe esta cuenta y pulsa «Mover seguidores». Tus seguidores pasarán a seguir esta cuenta automáticamente.',
       this_account: 'Esta cuenta',
@@ -789,6 +790,35 @@ export default {
       alias_removed: 'Alias quitado.',
       moved_to: 'Esta cuenta se ha mudado a %{target}.',
       load_failed: 'No se pudieron cargar los ajustes de mudanza: %{error}'
+    },
+    move_out: {
+      title: 'Mudarte a otro servidor',
+      intro: 'Tu identidad y tus seguidores son tuyos y puedes llevártelos. Aquí no se borra nada cuando te vas.',
+      lists: '1. Guarda tus listas',
+      lists_intro: 'Tu nuevo servidor puede importar estos archivos. En Mastodon: Preferencias > Importar y exportar.',
+      list_following: 'Cuentas que sigues',
+      list_blocks: 'Cuentas bloqueadas',
+      list_mutes: 'Cuentas silenciadas',
+      list_domain_blocks: 'Dominios bloqueados',
+      reading: 'Leyendo las direcciones: %{count} hasta ahora',
+      unnamed: 'Los servidores de estas cuentas no respondieron, así que no están en el archivo:',
+      fediverse: '2. Muda a tus seguidores del fediverso',
+      fediverse_intro:
+        'Primero crea la cuenta nueva y añade allí esta como tu cuenta antigua (en Mastodon: «Mudarse desde otra cuenta»). Después escribe aquí la cuenta nueva. Las publicaciones se quedan en este perfil, porque Mastodon no las traslada.',
+      new_account: 'Cuenta nueva (@usuario@servidor o URL del perfil)',
+      move: 'Mover seguidores',
+      moved: 'Estamos avisando a tus seguidores de tu cuenta nueva.',
+      ask_title: '¿Mover a tus seguidores a %{target}?',
+      ask: 'Sus servidores harán que sigan la cuenta nueva. No se puede deshacer para quienes ya se hayan mudado, y solo podrás volver a mudarte después de 30 días.',
+      cancel_intro:
+        'Este perfil apunta a tu cuenta nueva. Puedes quitarlo, pero los seguidores que ya se mudaron se quedan allí.',
+      cancel: 'Dejar de apuntar a la cuenta nueva',
+      cancelled: 'Este perfil ya no apunta a otra cuenta.',
+      atproto: '3. Muda tu cuenta de Bluesky',
+      atproto_intro:
+        'Usa una herramienta de mudanza que inicie sesión con contraseña, como goat. Inicia sesión allí en %{server} como %{handle} con la contraseña de este Pod. Tus publicaciones, imágenes, seguidores e identidad van contigo. Te enviamos un código por correo y nada cambia hasta que lo escribas en la herramienta.',
+      atproto_left:
+        'Tu cuenta de Bluesky está desactivada aquí, como ocurre tras una mudanza a otro servidor. Tu Pod y tu perfil del fediverso siguen como antes.'
     },
     mastodon_import: {
       title: 'Importar desde Mastodon',

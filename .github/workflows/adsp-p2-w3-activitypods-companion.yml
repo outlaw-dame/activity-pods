@@ -8,7 +8,7 @@ on:
       - '.github/workflows/adsp-p2-w3-activitypods-companion.yml'
       - 'pod-provider/backend/services/activitypub-provisioning.mts'
       - 'pod-provider/backend/scripts/adsp-p2-w3-remote-origin-fixture.js'
-      - 'pod-provider/backend/scripts/adsp-p2-w3-loopback-bridge.js'
+      - 'pod-provider/backend/scripts/adsp-p2-w3-loopback-bridge.ts'
       - 'pod-provider/backend/tests/adsp-p2-w3-companion.test.ts'
       - 'pod-provider/docker-compose-adsp-p2-w3-external.yml'
       - 'pod-provider/docker-compose-adsp-p2-horizontal.yml'
@@ -84,7 +84,7 @@ jobs:
           grep -q 'SEMAPPS_ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW: "true"' /tmp/adsp-p2-w3-compose.yml
           grep -q 'SEMAPPS_ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER: "false"' /tmp/adsp-p2-w3-compose.yml
           grep -q 'host.docker.internal:8080/webhook/outbox' /tmp/adsp-p2-w3-compose.yml
-          grep -q 'adsp-p2-w3-loopback-bridge.js' /tmp/adsp-p2-w3-compose.yml
+          grep -q 'adsp-p2-w3-loopback-bridge.ts' /tmp/adsp-p2-w3-compose.yml
           grep -q 'pm2-runtime ecosystem.config.js' /tmp/adsp-p2-w3-compose.yml
 
       - name: Build production backend image once

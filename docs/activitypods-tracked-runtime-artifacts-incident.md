@@ -53,7 +53,7 @@ Do not publish their values in issues, CI, documentation or logs.
 - `backend/.env.example` contains no populated sensitive credential values.
   Use unique credentials through the deployment secret store; the example is
   not a functioning production configuration.
-- CI runs `proof-no-tracked-runtime-artifacts.cjs` before installing
+- CI runs `proof-no-tracked-runtime-artifacts.cts` before installing
   dependencies. It audits tracked INDEX paths, permits local untracked files,
   checks the test-only fixture's strict key allowlist, and rejects populated
   credential fields in the example.

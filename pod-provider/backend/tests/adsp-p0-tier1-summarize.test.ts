@@ -5,7 +5,7 @@ const {
   metricVariance,
   sampleStandardDeviation,
   summarizeAdspTier1
-} = require('../scripts/adsp-p0-tier1-summarize');
+} = require('../scripts/adsp-p0-tier1-summarize.ts');
 
 function record(recipientCount: number, index: number, overrides: Record<string, unknown> = {}) {
   return {

@@ -6,7 +6,7 @@ const {
   selectMeasuredRecords,
   summarizeCount,
   validateRecord
-} = require('../scripts/apdm-phase11-summarize');
+} = require('../scripts/apdm-phase11-summarize.ts');
 
 /** One per-shape query aggregate of a Phase 11 record. */
 interface QueryAggregate {

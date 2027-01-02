@@ -102,11 +102,11 @@ describe('APDM Phase 10 real measurement workflow contract', () => {
     expect(compareStep).toBeGreaterThan(validateStep);
 
     const validationBlock = source.slice(validateStep, compareStep);
-    expect(validationBlock).toContain('apdm-phase10-validate-environment.js');
+    expect(validationBlock).toContain('apdm-phase10-validate-environment.ts');
     expect(validationBlock).toContain('apdm-p10-environment-validation.json');
 
     const comparisonBlock = source.slice(compareStep);
-    expect(comparisonBlock).toContain('apdm-phase10-compare.js');
+    expect(comparisonBlock).toContain('apdm-phase10-compare.ts');
     expect(comparisonBlock).toContain('both arm orders');
     expect(source).toContain('if-no-files-found: error');
   });

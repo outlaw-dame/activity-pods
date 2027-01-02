@@ -171,7 +171,7 @@ credential lifecycle for existing candidate owner-consent and PDS flows.
   refresh AES-GCM key is required at production service startup; the
   historical example key is rejected.
 - Live disposable Redis 8.2 tests:
-  \`pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.js\`
+  \`pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.ts\`
   and \`proof-provider-pds-oauth.js\`, run by
   \`.github/workflows/paper-oauth-consent-epoch-proof.yml\`.
   Include two independent connections, code double-redeem, stale JWT and
@@ -224,7 +224,7 @@ An unknown GETDEL acknowledgment is a *burned/uncertain* request:
 never retry it blindly, fail closed and issue a fresh owner-authenticated
 authorization interaction instead.
 
-`pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.js`
+`pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.ts`
 runs against actual Redis 8.2 through two separate clients, verifies
 at most one winner for PAR, consent challenge and DPoP nonce, and
 deterministically forbids the previous GET + DEL implementation. The
@@ -255,7 +255,7 @@ constant-time comparison. The cookie parser uses a no-prototype key map.
 Invalid cookies always yield absent user authentication rather than
 unhandled exceptions or partial approvals.
 
-`pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.js`
+`pod-provider/backend/scripts/proof-oauth-session-cookie-boundary.ts`
 proves a legitimate session roundtrip, malformed and oversized signatures,
 appended token segments, malformed URI percent encodings, valid sessions
 alongside unrelated invalid cookies, and missing/weak production secret

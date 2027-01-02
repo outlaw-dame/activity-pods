@@ -48,6 +48,11 @@
  * processed media in the same way. Without a pipeline, or past the limit, the
  * post goes out as written.
  *
+ * A new public post attaching pictures is held too, more briefly (POD_MEDIA_REVIEW_HOLD_MS, 5 s at most): the
+ * pipeline looks at what becomes public, and a file that may show nudity or gore makes the post sensitive before it
+ * goes out, so every server and app covers it. The author's own mark is never taken off, and only a new post is
+ * marked: in an edit, what the author says of it stands.
+ *
  * Failures to grant are logged and never fail the post.
  */
 
@@ -101,6 +106,8 @@ interface MediaFacts {
   type?: string;
   presentation?: string;
   icon?: { type: string; url: string; mediaType?: string };
+  /** The pipeline found that it may show nudity or gore. Said of the post, not of the attachment. */
+  sensitive?: boolean;
 }
 type Delivery = Omit<ReaderDeliveryOptions, 'isPublic'>;
 export interface MediaAudienceOptions {
@@ -245,6 +252,16 @@ const isGifVideoFile = (file: Loose) =>
   ['presentation', 'apods:presentation'].some(key => toArray(file?.[key]).includes('gif')) &&
   baseMimeType(file?.mediaType) === 'video/mp4';
 
+/** The media policy marked the file sensitive (services/internal-media-pipeline-api.service.mts). */
+const isMarkedSensitive = (file: Loose) => {
+  const action = file?.['apods:mediaPipelineModerationAction'] ?? file?.mediaPipelineModerationAction;
+  const marked = file?.sensitive ?? file?.['as:sensitive'];
+  const isTrue = (value: unknown) => value === true || value === 'true' || (value as Loose)?.['@value'] === 'true';
+  return typeof action === 'string' && action !== 'accept' && isTrue(marked);
+};
+
+const SENSITIVE_CONTEXT = { sensitive: 'as:sensitive' };
+
 /** The poster frame the pipeline put on the file, when it is on a public media origin. */
 const posterOf = (file: Loose, publicOrigins: Set<string>) => {
   const iconValue = toArray(file?.icon)[0];
@@ -311,6 +328,7 @@ const describeProcessedFiles = async (
           if (digest) info.digestMultibase = digest;
         }
       }
+      if (isMarkedSensitive(file)) info.sensitive = true;
       if (isGifVideoFile(file)) {
         // A public post made the file public before this (holdPublic).
         let fileIsPublic = includeDigest;
@@ -347,6 +365,7 @@ const addMediaDescriptions = (object: JsonRecord, described: Map<string, MediaFa
     const info = url ? described.get(splitCapability(url).uri) : null;
     if (!info) return value;
     const { digestMultibase, mediaType, type, presentation, icon, ...facts } = info;
+    delete facts.sensitive; // said on the post
     const next: JsonRecord = { ...value };
     for (const [key, fieldValue] of Object.entries(facts)) {
       if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = fieldValue;
@@ -454,16 +473,28 @@ export const MediaAudienceMiddleware = ({
   /**
    * Holds the post until every attached upload that was a GIF has the
    * pipeline's result: any result for a non-public post, the public-tier one
-   * for a public post (asked for here, before delivery). Returns the files
-   * promoted here, so they are not promoted a second time after delivery.
+   * for a public post (asked for here, before delivery). With `review`, for a
+   * new public post, its other pictures are waited for too, each kind at most
+   * as long as its own setting says. Returns the files promoted here, so they
+   * are not promoted a second time after delivery.
    */
-  const holdForGifResults = async (
+  const holdForResults = async (
     ctx: AudienceContext,
     files: Set<string>,
-    { isPublic, settings, logger }: { isPublic: boolean; settings: MediaPrivacySettings; logger: Logger }
+    {
+      isPublic,
+      review,
+      settings,
+      logger
+    }: { isPublic: boolean; review: boolean; settings: MediaPrivacySettings; logger: Logger }
   ) => {
     const promoted = new Set<string>();
-    if (!(settings.gifHoldMs > 0)) return promoted;
+    const holdOf = (mimeType: string) =>
+      mimeType === 'image/gif'
+        ? settings.gifHoldMs
+        : review && mimeType.startsWith('image/')
+          ? settings.reviewHoldMs
+          : 0;
     const readFile = async (resourceUri: string) => {
       try {
         return (await ctx.call('ldp.resource.get', {
@@ -480,11 +511,12 @@ export const MediaAudienceMiddleware = ({
     const isReady = (file: Loose) =>
       isPublic ? pipelineVisibility(file) === 'public' : Boolean(pipelineVisibility(file));
 
-    const waiting = new Set<string>();
+    /** Each file waited for, and for how long. */
+    const waiting = new Map<string, number>();
     for (const resourceUri of files) {
       const file = await readFile(resourceUri);
-      if (!file || baseMimeType(file['semapps:mimeType'] ?? file.mimeType) !== 'image/gif' || isReady(file)) continue;
-      waiting.add(resourceUri);
+      const holdMs = file ? holdOf(baseMimeType(file['semapps:mimeType'] ?? file.mimeType)) : 0;
+      if (holdMs > 0 && !isReady(file)) waiting.set(resourceUri, holdMs);
     }
     if (waiting.size === 0) return promoted;
 
@@ -497,7 +529,7 @@ export const MediaAudienceMiddleware = ({
     if (!active) return promoted;
 
     if (isPublic) {
-      for (const resourceUri of [...waiting]) {
+      for (const resourceUri of [...waiting.keys()]) {
         try {
           const { queued } = ((await ctx.call('media-pipeline-emitter.promote', { resourceUri })) || {}) as {
             queued?: unknown;
@@ -513,16 +545,21 @@ export const MediaAudienceMiddleware = ({
       }
     }
 
-    const deadline = Date.now() + settings.gifHoldMs;
-    while (waiting.size > 0 && Date.now() < deadline) {
+    const started = Date.now();
+    let late = 0;
+    while (waiting.size > 0) {
       await new Promise(resolve => setTimeout(resolve, Math.max(10, settings.gifHoldPollMs ?? 250)));
-      for (const resourceUri of [...waiting]) {
+      for (const [resourceUri, holdMs] of [...waiting]) {
         if (isReady(await readFile(resourceUri))) waiting.delete(resourceUri);
+        else if (Date.now() - started >= holdMs) {
+          waiting.delete(resourceUri);
+          late += 1;
+        }
       }
     }
-    if (waiting.size > 0) {
+    if (late > 0) {
       logger.warn(
-        `[MediaAudience] Sending a post before the media pipeline finished ${waiting.size} GIF(s); held ${settings.gifHoldMs} ms`
+        `[MediaAudience] Sending a post before the media pipeline finished ${late} file(s); held ${Date.now() - started} ms`
       );
     }
     return promoted;
@@ -754,11 +791,12 @@ export const MediaAudienceMiddleware = ({
         // another post relies on them; files already public stay as they were.
         const held = isPublic ? await holdPublic(ctx, files, logger) : [];
 
-        // An uploaded GIF may become a video: wait for the pipeline's result so
-        // the post goes out describing what its readers will get.
+        // An uploaded GIF may become a video, and a picture may need covering: wait for the pipeline's result so the
+        // post goes out describing what its readers will get.
+        const isNew = typesOf(activity).includes('Create');
         let promotedEarly = new Set<string>();
         try {
-          promotedEarly = await holdForGifResults(ctx, files, { isPublic, settings, logger });
+          promotedEarly = await holdForResults(ctx, files, { isPublic, review: isPublic && isNew, settings, logger });
         } catch (error) {
           logger.warn(`[MediaAudience] Could not wait for the media pipeline: ${(error as Error).message}`);
         }
@@ -772,6 +810,12 @@ export const MediaAudienceMiddleware = ({
           delivery: { origins, bindingSecret, mediaUrlSigningSecret: settings.mediaUrlSigningSecret }
         });
         if (described.size > 0) setPostedObject(addMediaDescriptions(postedObject(), described));
+        if (isNew && postedObject().sensitive !== true && [...described.values()].some(facts => facts.sensitive)) {
+          setPostedObject({ ...postedObject(), sensitive: true });
+          // ActivityStreams doesn't define the term: without this it would be lost when the post is stored.
+          const context = ctx.params['@context'] ?? (await ctx.call('jsonld.context.get'));
+          ctx.params = { ...ctx.params, '@context': [...toArray(context), SENSITIVE_CONTEXT] };
+        }
 
         let result: unknown;
         try {

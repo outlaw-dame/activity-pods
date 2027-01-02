@@ -55,7 +55,7 @@ All replicas share:
 
 Replica 1 retains the canonical HTTP ingress on port 3000 so existing ActivityPods provisioning/measurement tooling can continue to use one stable entry point. Replicas 2–4 expose separate host ports for readiness and diagnostics only.
 
-The dedicated workflow grows the topology `1 → 2 → 4`, then contracts `4 → 2`. At every accepted size, `proof-adsp-p2-horizontal-pod-cells.js` requires the expected number of endpoints for representative production actions (`activitypub.outbox.post`, `activitypub.actor.getCollectionUri`, and `auth.awaitBootstrapComplete`) and verifies targeted `$node.health` reachability for every expected node ID.
+The dedicated workflow grows the topology `1 → 2 → 4`, then contracts `4 → 2`. At every accepted size, `proof-adsp-p2-horizontal-pod-cells.ts` requires the expected number of endpoints for representative production actions (`activitypub.outbox.post`, `activitypub.actor.getCollectionUri`, and `auth.awaitBootstrapComplete`) and verifies targeted `$node.health` reachability for every expected node ID.
 
 The final contraction must remove replicas 3 and 4 from the registry and return the representative action endpoint counts to two.
 

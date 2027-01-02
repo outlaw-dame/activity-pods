@@ -101,6 +101,8 @@ interface SharingState {
 }
 /** The query string and body parameters of the routes. */
 interface InternalFollowersSyncApiParams {
+  actor?: unknown;
+  object?: unknown;
   actorIdentifier?: unknown;
   domain?: unknown;
   remoteActorUri?: unknown;

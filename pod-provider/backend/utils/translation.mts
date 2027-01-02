@@ -310,9 +310,9 @@ const HYMT_SHARE = 0.65;
 const DETECT_SHARE = 0.15;
 /** Texts sent to Hy-MT3 at the same time: as many as its server works on. */
 const HYMT_AT_ONCE = 2;
-/** Work under way at Hy-MT3 (see workOf), for everyone and for one account. It does some 90 a second: more would be late. */
-const HYMT_CHARACTERS = 1_500;
-const HYMT_CHARACTERS_PER_ACCOUNT = 1_200;
+/** Work under way at Hy-MT3 (see workOf), for everyone and for one account: it does 40 to 90 a second. */
+const HYMT_CHARACTERS = 1_200;
+const HYMT_CHARACTERS_PER_ACCOUNT = 900;
 /** After this many requests in a row that got nothing from Hy-MT3, it is left alone for a while. */
 const HYMT_STRIKES = 3;
 const HYMT_REST_MS = 60_000;
@@ -693,7 +693,7 @@ function createHymtClient(
           others.push(index);
           continue;
         }
-        const work = workOf(texts[index] as string);
+        const work = workOf(texts[index] as string, target);
         const all = [...underWay.values()].reduce((sum, each) => sum + each, 0);
         if (all + work > HYMT_CHARACTERS || (underWay.get(account) ?? 0) + work > HYMT_CHARACTERS_PER_ACCOUNT) {
           why.set(index, 'too much at once');
@@ -719,10 +719,20 @@ function createHymtClient(
       const rest = [...why.keys(), ...others];
       if (rest.length > 0) {
         try {
-          const stoodIn = await byLibre({ ...request, texts: rest.map(index => texts[index] as string) }, deadline);
-          rest.forEach((index, at) => {
-            results[index] = { ...(stoodIn[at] as TranslatedText), ...(why.has(index) ? { passing: true } : {}) };
-          });
+          // Each with the language already told, so it is not asked again and a pair it lacks is refused.
+          const groups = [...new Set(rest.map(index => sources[index] ?? null))].map(from => ({
+            from,
+            indexes: rest.filter(index => (sources[index] ?? null) === from)
+          }));
+          await Promise.all(
+            groups.map(async ({ from, indexes }) => {
+              const some = indexes.map(index => texts[index] as string);
+              const stoodIn = await byLibre({ ...request, source: from, texts: some }, deadline);
+              indexes.forEach((index, at) => {
+                results[index] = { ...(stoodIn[at] as TranslatedText), ...(why.has(index) ? { passing: true } : {}) };
+              });
+            })
+          );
         } catch (error) {
           throw rest.length < left.length ? new PartlyDoneError((error as Error)?.message, { cause: error }) : error;
         }

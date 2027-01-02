@@ -5,9 +5,9 @@
  */
 
 /**
- * Our tag and the name the model knows the language by: the 33 it has had longest, and 17 more that did about as well in
- * our test (Google's WMT24++, five sentences each way). It claims others too, but those are untested or came out wrong,
- * so LibreTranslate does the ones it has.
+ * Our tag and the name the model knows the language by: the 33 it has had longest, and 20 more that did about as well in
+ * our test (Google's WMT24++, five sentences each way). It claims others too, but those are untested, or garbled as
+ * Swahili was, so LibreTranslate does the ones it has.
  */
 const LANGUAGES: Record<string, string> = {
   ar: 'Arabic',
@@ -35,14 +35,17 @@ const LANGUAGES: Record<string, string> = {
   it: 'Italian',
   ja: 'Japanese',
   km: 'Khmer',
+  kn: 'Kannada',
   ko: 'Korean',
   lt: 'Lithuanian',
   lv: 'Latvian',
+  ml: 'Malayalam',
   mr: 'Marathi',
   ms: 'Malay',
   my: 'Burmese',
   nb: 'Norwegian',
   nl: 'Dutch',
+  pa: 'Punjabi',
   pl: 'Polish',
   pt: 'Portuguese',
   ro: 'Romanian',
@@ -73,8 +76,12 @@ export const HYMT_LANGUAGES = Object.entries(LANGUAGES).map(([code, name]) => ({
 const DENSE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
 
-/** How much work a text is, in characters of an alphabet. */
-export const workOf = (text: string): number => text.length + 2 * (text.match(DENSE)?.length ?? 0);
+/** And a translation into one of these takes two to three times as long as into German. */
+const SLOW = new Set(['bn', 'gu', 'hi', 'km', 'kn', 'ml', 'mr', 'my', 'pa', 'ta', 'te']);
+
+/** How much work a text is, in characters of English into German. */
+export const workOf = (text: string, target: string): number =>
+  SLOW.has(target) ? 3 * text.length : text.length + 2 * (text.match(DENSE)?.length ?? 0);
 
 /** A small model loses its way in a long text, and one that is cut is done by several requests at once. */
 const PART_CHARACTERS = 400;
